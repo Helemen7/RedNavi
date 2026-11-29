@@ -27,9 +27,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL rn_wait_fences(VkDevice dev, uint32_t n, c
     const VkResult r = g_wait_real(dev, n, f, all, timeout);
     const uint64_t dt = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
     if (r == VK_SUCCESS && timeout >= RN_HANG_WAIT_NS && dt >= RN_HANG_WAIT_NS) {
-        if (rn_log) rn_log("rn_vk: a fence wait took %.1f s: the queue was reset as hung, the work is lost", dt / 1e9);
+        // The kext reset the shared graphics/compute queue because no fence moved for rednavi_hang_ms (8 s by default): another client of the card hung the queue and every
+        // connection's in-flight work was dropped (Resolve and the iOS simulator open at the same time is the typical case). The fence was signaled by the reset, so Vulkan is
+        // still consistent and the queue is usable again; only this frame is lost. Failing the command buffer here (VK_TIMEOUT) yields MTLCommandBufferStatusError and crashes
+        // clients that do not expect a lost device. Returning VK_SUCCESS loses one frame (one glitchy frame) but keeps the process alive: with two heavy clients sharing one
+        // queue that is the tolerable outcome. A real hang whose queue was not reset still returns g_wait_real's VK_TIMEOUT below.
+        static atomic_uint said;
+        if (rn_log && atomic_fetch_add(&said, 1) < 20) rn_log("rn_vk: queue reset as hung after %.1f s: this frame is lost, the process keeps running", dt / 1e9);
         if (g_fault_report) g_fault_report();
-        return VK_TIMEOUT;
+        return VK_SUCCESS;
     }
     return r;
 }
