@@ -11,8 +11,9 @@
 // Verified on the RX 7800 XT (docs/TEST_MACHINES.md). The RX 7700 XT is the same die and reports the same PCI device ID; it has 12 GB, which tells the two
 // apart (rn_asic_lookup). Nobody has run the kext on it: its row is data read from a Linux capture (docs/logs/navi32/rx7700xt-gigabyte), write_ok is 0, and the probe stays read-only.
 static const struct rn_asic_board kNavi32Boards[] = {
-    // VBIOS path: DisplayPort on UNIPHY2 (transmitter E, phy id 4), HPD pin 5, AUX 4, 4 lanes.
-    {0x747E, "AMD Radeon RX 7800 XT", 16384, kRNReplay, sizeof(kRNReplay) / sizeof(kRNReplay[0]), {4, 4, 5, 19, 4, 4}, 15872, 1},
+    // VBIOS path: DisplayPort on UNIPHY2 (transmitter E, phy id 4), HPD pin 5, AUX 4, 4 lanes. The second DisplayPort path is
+    // UNIPHY (transmitter A, phy id 0), HPD pin 4, AUX 3, DIG 0, as in the Linux hot-plug trace of this card.
+    {0x747E, "AMD Radeon RX 7800 XT", 16384, kRNReplay, sizeof(kRNReplay) / sizeof(kRNReplay[0]), {4, 4, 5, 19, 4, 4}, 15872, 1, {3, 0, 4, 19, 4, 0}},
     // Nominal 12 GB (the Linux log says 12272M, the register 16 MB under the nominal size like on the 7800 XT). The TMR offset is from the Linux log of the board ("reserve 0xa700000 from 0x82e0000000"),
     // not run on macOS. The replay table is the test pattern part (groups 1 to 9) of the pipe capture, DIG front end 0 / SYMCLKA, made with tools/gen_dcn_replay.py --dig 0 --max-group 9: the capture has
     // no plane registers (so no scanout groups) and was taken at 3840x2160 with a custom EDID. The DisplayPort path is known only as far as the DIG (0); AUX, PHY id and HPD pin are not in the capture.

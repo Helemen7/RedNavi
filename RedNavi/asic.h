@@ -66,6 +66,7 @@ struct rn_asic_board {
     // 1: the register offsets, firmware and layout constants compiled into the kext are those of this board, and the write stages may run on it (verified on the board).
     // 0: the board is known (it is named in the "asic" property and its Linux data is kept in the row) and the probe stays read-only on it.
     uint8_t write_ok;
+    struct rn_dp_path dp_other;   // another DisplayPort connector the cable can move to from HDMI (lanes 0: none known)
 };
 
 struct rn_asic {
