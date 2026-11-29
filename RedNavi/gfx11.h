@@ -161,8 +161,11 @@ void rn_set_doorbell(volatile void *base, u32 dword_index);
 // (a GPU address, VRAM aperture or GART) when the buffer has executed. The ring is addressed by the running wptr counter, so it wraps.
 int rn_compute_lock_init(void);   // allocates the lock rn_compute_submit_ib takes; call before the first submit
 void rn_compute_lock_free(void);
+// ts_va (0: none) is a 16-byte slot, 8-byte aligned, that gets the 64-bit GPU clock counter (RN_GPU_TICK_NS per tick) twice: at +0 when the work queued before this job has left
+// the pipeline and at +8 when this job has, before its fence is written.
+#define RN_GPU_TICK_NS 10                    // the 100 MHz reference clock of RDNA3 (unverified against wall time until the AppUsage figures are read on the card)
 int rn_compute_submit_ib(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u32 ring_bytes, u64 ib_va, u32 ib_dwords,
-                         u64 fence_va, u32 fence_value, u32 vmid);   // vmid: the VM the IB's addresses are translated in (0: the GART window, 1 to 7: a user VM)
+                         u64 fence_va, u32 fence_value, u32 vmid, u64 ts_va = 0);   // vmid: the VM the IB's addresses are translated in (0: the GART window, 1 to 7: a user VM)
 // The user VMIDs 1 to 7 (the MES owns 8 to 15): a page table in VRAM each, `depth` directory levels (0: flat) over [start_va, end_va].
 void rn_vm_enable_contexts(struct rn_device *adev, u64 start_va, u64 end_va, u32 depth, u32 first_vmid, u32 last_vmid);   // depth: directory levels above the page table (Linux: 3 over 48 bits)
 int rn_vm_bind(struct rn_device *adev, u32 vmid, u64 table_vram_offset);   // 0 unbinds; flushes the VMID's TLBs
@@ -188,12 +191,13 @@ struct rn_gfxq_result {
 };
 void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res);
 void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr);   // the graphics ring's read pointer word (in memory) and the write counter
+void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]);   // GC clock gating and GUI idle interrupts; out: CGTT override, CGCG/CGLS, CP_INT_CNTL, CP_INT_CNTL_RING0
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]);   // see gfx11.cpp; info as for rn_compute_queue_reset
 // An indirect buffer on the graphics queue followed by a fence write (the same two packets rn_compute_submit_ib sends); 0, -EAGAIN when the ring stayed full for 2 s without the
 // read position moving (nothing was written), -EINVAL.
 // One IB of a job: its address inside a mapping of the connection and its length. All the IBs of a job go into the ring as one frame.
 struct rn_gfx_ib { u64 va; u32 dwords; };
-int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32 count, u64 fence_va, u32 fence_value, u32 vmid);
+int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32 count, u64 fence_va, u32 fence_value, u32 vmid, u64 ts_va = 0);
 int rn_compute_queue_reset(struct rn_device *adev, u32 info[4]);   // see gfx11.cpp; info: [0] failed step, [1] HQD_ACTIVE after the dequeue, [2] api status of the failing frame, [3] HQD_ACTIVE after the re-map
 void rn_compute_ring_state(struct rn_device *adev, u32 out[4]);   // [0] rptr write-back word, [1] wptr word, [2] driver wptr of the mapped compute ring, all in dwords, [3] submits that had to wait for room
 void rn_compute_diag2(struct rn_device *adev, u32 out[8]);

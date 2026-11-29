@@ -49,3 +49,11 @@ extern "C" int rn_smu13_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out,
     if (rc == 0 && out) *out = RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_82);
     return rc;
 }
+
+extern "C" int rn_smu13_read_metrics(struct rn_device *adev, u64 tableVramOff, struct rn_smu13_metrics *out) {
+    const int rc = rn_smu13_send(adev, PPSMC_MSG_TransferTableSmu2Dram, SMU13_TABLE_SMU_METRICS, nullptr, nullptr, 100000);
+    if (rc) return rc;
+    u32 *w = reinterpret_cast<u32 *>(out);
+    for (u32 i = 0; i < sizeof(*out) / 4; i++) w[i] = rn_vram_rd32(adev, tableVramOff + i * 4);
+    return 0;
+}

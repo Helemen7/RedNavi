@@ -44,6 +44,26 @@
 #define mmMP1_SMN_C2PMSG_90 0x029a
 #define mmMP1_SMN_C2PMSG_90_BASE_IDX 0
 
+#define SMU13_TABLE_SMU_METRICS 5           // smu13_driver_if_v13_0_0.h
+
+// The head of SmuMetrics_t (smu13_driver_if_v13_0_0.h, SMU 13.0.0 and 13.0.10), up to the fan speed. Clocks in MHz, power in W, temperatures in C, activity in percent.
+// "PostDs" is the clock after deep sleep. Not yet compared with Linux on this card.
+struct rn_smu13_metrics {
+    u32 currClock[13];                       // PPCLK_COUNT; 0 GFX, 1 SOC, 2 UCLK, 3 FCLK
+    u16 gfxclkTarget, gfxclkPreDs, gfxclkPostDs, fclkPreDs, fclkPostDs, uclkPreDs, uclkPostDs, vclk0, dclk0, vclk1, dclk1;
+    u16 pcieBusy, dgpuWMax, padding;
+    u32 metricsCounter;
+    u16 voltage[5], current[5];              // SVI_PLANE_COUNT
+    u16 gfxActivity, uclkActivity, vcn0Activity, vcn1Activity;
+    u32 energy;
+    u16 socketPower, boardPower;
+    u16 temperature[13];                     // TEMP_COUNT; 0 edge, 1 hotspot, 4 memory
+    u16 fanIntake;
+    u8 pcieRate, pcieWidth, fanPwm, padding0;
+    u16 fanRpm;
+};
+static_assert(sizeof(struct rn_smu13_metrics) == 156, "layout of SmuMetrics_t");
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -53,6 +73,10 @@ extern "C" {
 // -EREMOTEIO (SMU failed the message), -EOPNOTSUPP (unknown command), -EBUSY / -EAGAIN (rejected).
 // *resp gets the raw response register value when it is not NULL.
 int rn_smu13_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out, u32 *resp, unsigned long timeout_us);
+
+// Asks the SMU for its metrics table and reads it from the driver table address (table_vram_offset in VRAM, the one given with SetDriverDramAddr). Not safe against another
+// sender of messages at the same time.
+int rn_smu13_read_metrics(struct rn_device *adev, u64 table_vram_offset, struct rn_smu13_metrics *out);
 
 #ifdef __cplusplus
 }

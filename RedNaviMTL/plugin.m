@@ -262,9 +262,22 @@ static void rn_crash_log_install(void) {
 
 extern void rn_compute_install(Class k, Class sup);
 
+// Activity Monitor (through SafeEjectGPU) reads a process's GPU time only from a user client of the accelerator that is an IOAccelSubmitter2, which the compute connection is not.
+// So every process with the device also holds a 2D context (client type 2, made by the family, never used), and the probe kext adds the GPU time of its jobs to it. Left open for
+// the life of the process.
+static void rn_gpu_time_context(void) {
+    io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviAccel2"));
+    if (!accel) return;
+    static io_connect_t context;
+    kern_return_t r = IOServiceOpen(accel, mach_task_self(), 2, &context);
+    if (r != KERN_SUCCESS) rn_log("GPU time context: IOServiceOpen -> 0x%x", r);
+    IOObjectRelease(accel);
+}
+
 __attribute__((constructor)) static void rn_load(void) {
     rn_log("bundle loaded");
     rn_crash_log_install();
+    rn_gpu_time_context();
     Class sup = objc_getClass("MTLIOAccelDevice");
     if (!sup) { rn_log("MTLIOAccelDevice not found, falling back to NSObject"); sup = [NSObject class]; }
     for (Class c = sup; c; c = class_getSuperclass(c)) {

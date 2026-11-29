@@ -428,6 +428,19 @@ private:
     IOTimerEventSource *hpdTimer {nullptr};
     uint32_t hpdLive {0}, hpdChanges {0};
     void hpdStart();
+    // Power telemetry: once a second the SMU's metrics table, published as "smu-power" (needs the features of rednavi_smu_enable=1; boot-arg rednavi_power_watch=0 turns it off).
+    // It is the only sender of SMU messages once the card is up.
+    IOTimerEventSource *powerTimer {nullptr};
+    bool smuEnabled {false};
+    IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry and the memory clock
+    uint32_t uclkTopMhz {0}, uclkLowMhz {0};
+    bool uclkAuto {false}, uclkLocked {false};
+    void uclkApply(bool lock);
+    void powerStart();
+    void powerStep();
+    volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
+    uint64_t utilBusyNs {0}, utilAtNs {0};
+    void publishUtilization();
     void hpdStep();
     IOInterruptEventSource *msiSrc {nullptr};      // the message-signalled interrupt of the GPU (rednavi_msi_test)
     volatile uint32_t msiCount {0};
@@ -1129,6 +1142,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             snprintf(key, sizeof(key), "%s_sdma_version", st.name); rnPublishOne(out, key, rd(sdmaVersion));
             if (rc == -ETIMEDOUT) break;
         }
+        smuEnabled = true;
         // Opt-in (rednavi_gfxclk=<MHz>): pin the graphics clock (PPCLK_GFX 0) with soft min and max, what Linux's smu_v13_0_set_soft_freq_limited_range sends for the
         // 'high' performance level. Without it the DPM state is left to the firmware: measured 2026-11-08, a compositor render pass of a few draws takes 3 to 5 ms on the card
         // (an empty submit and wait takes 34 us), and the DPM table of this card has GFX levels of 500 and 2675 MHz.
@@ -1145,8 +1159,8 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             rnPublishOne(out, "gfxclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
         }
         // Opt-in (rednavi_uclk=<MHz>): pin the memory clock (PPCLK_UCLK 2) the same way. The value is a level of the card's own DPM table (96 to 1218 MHz on the 7800 XT).
-        // When a display is active (rednavi_fb=1) and no explicit rednavi_uclk is given, raise the UCLK soft minimum to the card's top UCLK DPM level (disable with rednavi_uclk_lock=0)
-        // so UCLK P-state switches and idle memory clocks do not starve DCHUBBUB under GPU load (static watermarks in dcn_replay.h).
+        // When a display is active (rednavi_fb=1) and no explicit rednavi_uclk is given, raise the UCLK soft minimum to the card's top UCLK DPM level so UCLK P-state switches do not
+        // starve DCHUBBUB (static watermarks in dcn_replay.h). From then on the level follows the display mode (uclkApply); rednavi_uclk_lock=1 keeps it at the top, 0 never raises it.
         uint32_t uclk = 0;
         if (!PE_parse_boot_argn("rednavi_uclk", &uclk, sizeof(uclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_uclk")); if (n) uclk = n->unsigned32BitValue(); }
         if (uclk >= 96 && uclk <= 1300) {
@@ -1158,7 +1172,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             rnPublishOne(out, "uclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc1)));
             rnPublishOne(out, "uclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
         } else {
-            uint32_t fbOn = 0, uclkLock = 1;
+            uint32_t fbOn = 0, uclkLock = 2;
             PE_parse_boot_argn("rednavi_fb", &fbOn, sizeof(fbOn));
             PE_parse_boot_argn("rednavi_uclk_lock", &uclkLock, sizeof(uclkLock));
             if (fbOn == 1 && uclkLock != 0) {
@@ -1173,6 +1187,11 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
                         uint32_t result = 0;
                         int mrc = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | mhz, &result, &resp, 1000000);
                         IOLog("RedNavi: SMU uclk floor %u MHz (DPM %u/%u): soft min rc %d, response 0x%x\n", mhz, n - 1, n, mrc, resp);
+                        uint32_t low = 0;
+                        if (mrc == 0 && uclkLock != 1 && rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, 2u << 16, &low, &resp, 1000000) == 0) {
+                            uclkTopMhz = mhz; uclkLowMhz = low & 0x7fffffffu; uclkLocked = true;
+                            uclkAuto = uclkLowMhz >= 50 && uclkLowMhz < uclkTopMhz;
+                        }
                         rnPublishOne(out, "uclk_floor_mhz", mhz);
                         rnPublishOne(out, "uclk_floor_rc", static_cast<uint64_t>(static_cast<uint32_t>(mrc)));
                     }
@@ -1587,6 +1606,25 @@ bool RedNaviProbe::programLive(const rn_mode &m) {
     return false;
 }
 
+// A memory clock change has to fit in the vertical blank. In the Linux captures MIN_TTU_VBLANK is above the UCLK P-state watermark at 1280x720@60 and 1920x1080@60 and below it
+// at 1920x1080@144, and with the clock free the screen flickered at 144 Hz and not at 60 Hz (seen on the monitor). The display mode math that would decide it for other modes is
+// not here, so only modes of up to 60 Hz and up to the 1080p60 pixel clock let the clock change.
+static bool rnUclkMayChange(const rn_mode &m) {
+    return m.pclk_khz <= 148500 && static_cast<uint64_t>(m.pclk_khz) * 1000 <= 61ull * m.htotal * m.vtotal;
+}
+
+void RedNaviProbe::uclkApply(bool lock) {
+    if (!uclkAuto || !smuLock || lock == uclkLocked) return;
+    IOLockLock(smuLock);
+    uint32_t result = 0, resp = 0;
+    const uint32_t mhz = lock ? uclkTopMhz : uclkLowMhz;
+    const int rc = rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | mhz, &result, &resp, 1000000);
+    if (rc == 0) uclkLocked = lock;
+    IOLockUnlock(smuLock);
+    IOLog("RedNavi: SMU uclk soft min %u MHz: rc %d, response 0x%x\n", mhz, rc, resp);
+    setProperty("uclk-locked", uclkLocked ? 1ull : 0ull, 32);
+}
+
 // Live mode change for RedNaviFB (platform function "rednavi-set-mode", argument: index into the EDID mode list).
 IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     if (!pipeReady || !modeLock) return kIOReturnNotReady;
@@ -1601,6 +1639,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
         const rn_mode prevMode = selMode;
         IOLog("RedNavi: live mode change to %ux%u@%u\n", m.hactive, m.vactive, m.refresh_hz);
         selIndex = static_cast<int>(index);
+        uclkApply(true);                                                // at the top before the timing changes
         bool ok = programLive(m);
         if (!ok) {                                                      // the stream did not come up: go back to the working mode
             IOLog("RedNavi: live mode change failed, restoring %ux%u@%u\n", prevMode.hactive, prevMode.vactive, prevMode.refresh_hz);
@@ -1615,6 +1654,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
         { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }
         setProperty("fb-current-mode", static_cast<uint64_t>(selIndex < 0 ? 0 : selIndex), 32);
         if (cursorHave) cursorProgram(true);                                // the pipe was reprogrammed: the cursor plane again, with the new clock ratio
+        uclkApply(!rnUclkMayChange(selMode));
     }
     IOLockUnlock(modeLock);
     return rc;
@@ -2263,6 +2303,59 @@ class IOAccelRedNaviClient : public IOUserClient {
     static constexpr uint32_t kMaxSync = 512;
     Syncobj *sync {nullptr};
 
+    // GPU time of this connection, for Activity Monitor, which reads "accumulatedGPUTime" and "lastSubmittedTime" (nanoseconds) from the user clients under the accelerator, as
+    // the Intel accelerator publishes them. Every job gets a pair of GPU timestamps in the fence page (from byte kTsOff, kTsSlots slots per queue, picked by sequence number).
+    // A finished pair is added at the next submit or wait; a slot taken again before that is not counted. All under the queue lock.
+    static constexpr uint32_t kTsOff = 0x100, kTsSlots = 64;
+    uint32_t tsSeq[2][kTsSlots] {};                // the sequence number whose pair is still to be added, 0: none
+    uint64_t gpuBusyNs {0}, lastSubmitNs {0}, gpuPublishedNs {0}, gpuPushedNs {0};
+    static uint64_t uptimeNs() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns; }
+    void harvestGpuTime() {
+        if (fenceIdx < 0) return;
+        const uint8_t *page = static_cast<const uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy());
+        for (uint32_t ring = 0; ring < 2; ring++)
+            for (uint32_t i = 0; i < kTsSlots; i++) {
+                if (!tsSeq[ring][i] || !reached(tsSeq[ring][i])) continue;
+                tsSeq[ring][i] = 0;
+                const volatile uint64_t *ts = reinterpret_cast<const volatile uint64_t *>(page + kTsOff + (ring * kTsSlots + i) * 16);
+                const uint64_t from = ts[0], to = ts[1];
+                if (from && to > from && (to - from) < 20000000000ull / RN_GPU_TICK_NS) {
+                    gpuBusyNs += (to - from) * RN_GPU_TICK_NS;
+                    OSAddAtomic64(static_cast<SInt64>((to - from) * RN_GPU_TICK_NS), &gpuOwner->gpuBusyTotalNs);
+                }
+            }
+        const uint64_t now = uptimeNs();
+        if (now - gpuPublishedNs < 100000000ull) return;                     // the registry is not written more than ten times a second
+        gpuPublishedNs = now;
+        setProperty("accumulatedGPUTime", gpuBusyNs, 64);
+        setProperty("lastSubmittedTime", lastSubmitNs, 64);
+        pushGpuTime();
+    }
+    // Activity Monitor does not look at this client: SafeEjectGPU takes the time only from a client of the accelerator that is an IOAccelSubmitter2. The Metal plug-in opens a 2D
+    // context in each process for that; what this connection has used since the last call is added to the first one with the same creator.
+    void pushGpuTime() {
+        IOService *accel = getProvider();
+        OSObject *mine = copyProperty("IOUserClientCreator");
+        OSIterator *it = accel && mine ? accel->getClientIterator() : nullptr;
+        while (OSObject *o = it ? it->getNextObject() : nullptr) {
+            IOService *s = OSDynamicCast(IOService, o);
+            if (!s || strcmp(s->getMetaClass()->getClassName(), "RedNavi2DContext2")) continue;
+            OSObject *creator = s->copyProperty("IOUserClientCreator");
+            const bool same = creator && creator->isEqualTo(mine);
+            OSSafeReleaseNULL(creator);
+            if (!same) continue;
+            OSObject *had = s->copyProperty("accumulatedGPUTime");
+            const OSNumber *n = OSDynamicCast(OSNumber, had);
+            s->setProperty("accumulatedGPUTime", (n ? n->unsigned64BitValue() : 0) + (gpuBusyNs - gpuPushedNs), 64);
+            s->setProperty("lastSubmittedTime", lastSubmitNs, 64);
+            gpuPushedNs = gpuBusyNs;
+            OSSafeReleaseNULL(had);
+            break;
+        }
+        OSSafeReleaseNULL(it);
+        OSSafeReleaseNULL(mine);
+    }
+
     // The buffer behind a handle, or -1.
     int boOf(uint32_t handle) const {
         if (handle == 0 || handle > kMaxHandles) return -1;
@@ -2649,21 +2742,28 @@ public:
                 uint32_t seq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
                 if (gfx) seq = ((gfxSeqSubmitted + 1) & 0x7fffffffu) | 0x80000000u;
                 rn_gc_safe_mode(&gpuOwner->gpu, 1);                  // the graphics block stays awake until the wait returns
-                int r = gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw))
-                            : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(hw));
+                harvestGpuTime();
+                const uint32_t tsRing = gfx ? 1 : 0, tsSlot = seq % kTsSlots;
+                const uint32_t tsByte = kTsOff + (tsRing * kTsSlots + tsSlot) * 16;
+                tsSeq[tsRing][tsSlot] = 0;
+                memset(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + tsByte, 0, 16);
+                const uint64_t tsVa = gpuOwner->bos[fenceIdx].gpuVa + tsByte;
+                int r = gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw), tsVa)
+                            : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(hw), tsVa);
                 if (r == -EAGAIN && !gfx) {                                  // the ring stayed full for about 2 s: the queue is not draining, it is stuck
                     uint32_t info[4];
                     const int rr = gpuOwner->resetQueue(info);
                     IOLog("RedNavi: ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
-                    if (rr == 0) r = rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(hw));
+                    if (rr == 0) r = rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(hw), tsVa);
                 }
                 if (r == -EAGAIN && gfx) {
                     uint32_t info[4];
                     const int rr = gpuOwner->resetGfxQueue(info);
                     IOLog("RedNavi: graphics ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
-                    if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw));
+                    if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw), tsVa);
                 }
                 if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
+                if (r == 0) { tsSeq[tsRing][tsSlot] = seq; lastSubmitNs = uptimeNs(); }
                 IOLockUnlock(gpuOwner->queueLock);
                 gpuOwner->vmUnpin(hw);
                 if (r == 0) {
@@ -2701,6 +2801,7 @@ public:
                 IOLockLock(gpuOwner->queueLock);
                 o->signaled = fenceWord(ring);
                 o->reached = seqDone(o->signaled, in->seq);
+                harvestGpuTime();
                 {
                     const uint32_t from = ring ? gfxLostFrom : lostFrom, to = ring ? gfxLostTo : lostTo;
                     if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
@@ -2983,6 +3084,7 @@ int RedNaviProbe::resetQueue(uint32_t info[4]) {
         if (!c) continue;
         c->lostFrom = before[v] + 1;
         c->lostTo = c->seqSubmitted;
+        memset(c->tsSeq[0], 0, sizeof(c->tsSeq[0]));
         *reinterpret_cast<volatile uint32_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) = c->seqSubmitted;
     }
     return 0;
@@ -3000,6 +3102,7 @@ int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
         if (!c) continue;
         c->gfxLostFrom = (before[v] + 1) | 0x80000000u;
         c->gfxLostTo = c->gfxSeqSubmitted;
+        memset(c->tsSeq[1], 0, sizeof(c->tsSeq[1]));
         *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) + 8) = c->gfxSeqSubmitted;
     }
     return 0;
@@ -3908,6 +4011,15 @@ void RedNaviProbe::sdmaTest() {
                         rnPublish(this, "gfx-queue", gn, gv, sizeof(gv) / sizeof(gv[0]));
                         gfxQueueOk = gr.step >= 7;
                     }
+                    // Opt-in (rednavi_gfx_cg=1, on top of a working graphics queue): clock gating of the graphics block and the idle interrupts, as Linux sets them after init.
+                    // Without them the SMU reads the block as 100 % busy and holds the top clock (180 W at an idle desktop, 2026-11-29).
+                    uint32_t cg = 0;
+                    if (gfxQueueOk && PE_parse_boot_argn("rednavi_gfx_cg", &cg, sizeof(cg)) && cg == 1) {
+                        uint32_t cv[4] = {};
+                        rn_gfx_clock_gating(&gpu, cv);
+                        static const char *const cn[] = {"cgtt_override", "cgcg_cgls_ctrl", "cp_int_cntl", "cp_int_cntl_ring0"};
+                        rnPublish(this, "gfx-cg", cn, cv, 4);
+                    }
                 }
                 if ((mr.q_active & 1u) || mr.add_ok) computeRingOff = gMesBaseUsed + 0x40000;   // the queue the MES mapped
                 if (mesClean == 1 && ((mr.q_active & 1u) || mr.add_ok)) cr.ok = 1;
@@ -4022,6 +4134,76 @@ void RedNaviProbe::hpdStart() {
         if (self) self->hpdStep();
     });
     if (hpdTimer && wl->addEventSource(hpdTimer) == kIOReturnSuccess) { hpdStep(); IOLog("RedNavi: HPD watch running (rednavi_hpd_watch=1)\n"); }
+}
+
+void RedNaviProbe::powerStart() {
+    uint32_t arg = 1;
+    PE_parse_boot_argn("rednavi_power_watch", &arg, sizeof(arg));
+    if (!smuEnabled || arg == 0 || powerTimer) return;
+    IOWorkLoop *wl = getWorkLoop();
+    if (!wl) return;
+    powerTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+        RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o);
+        if (self) self->powerStep();
+    });
+    if (powerTimer && wl->addEventSource(powerTimer) == kIOReturnSuccess) powerTimer->setTimeoutMS(1000);
+}
+
+// "% GPU" of a process in Activity Monitor is the "Device Utilization %" of the accelerator's PerformanceStatistics times the process's share of the GPU time (seen with the
+// framework's session on macOS 15.7.3), and the family does not fill that key. It is the finished jobs' GPU time over the last interval, so the two queues together can pass 100
+// and are cut there, and a long job counts in the interval it ends in. The SMU's own activity figure is not used: it reads 100 on an idle desktop.
+void RedNaviProbe::publishUtilization() {
+    uint64_t t, now;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &now);
+    const uint64_t busy = static_cast<uint64_t>(gpuBusyTotalNs);
+    uint64_t pct = utilAtNs && now > utilAtNs ? (busy - utilBusyNs) * 100 / (now - utilAtNs) : 0;
+    if (pct > 100) pct = 100;
+    utilBusyNs = busy;
+    utilAtNs = now;
+    OSIterator *it = getProvider() ? getProvider()->getClientIterator() : nullptr;
+    while (OSObject *o = it ? it->getNextObject() : nullptr) {
+        IOService *accel = OSDynamicCast(IOService, o);
+        if (!accel || strcmp(accel->getMetaClass()->getClassName(), "RedNaviAccel2")) continue;
+        OSObject *had = accel->copyProperty("PerformanceStatistics");
+        const OSDictionary *old = OSDynamicCast(OSDictionary, had);
+        OSDictionary *stats = old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
+        if (stats) {
+            rnPublishOne(stats, "Device Utilization %", pct);
+            accel->setProperty("PerformanceStatistics", stats);
+            stats->release();
+        }
+        OSSafeReleaseNULL(had);
+    }
+    OSSafeReleaseNULL(it);
+}
+
+void RedNaviProbe::powerStep() {
+    publishUtilization();
+    rn_smu13_metrics m;
+    if (smuLock) IOLockLock(smuLock);
+    const int rc = rn_smu13_read_metrics(&gpu, 0x0C300000ull, &m);
+    if (smuLock) IOLockUnlock(smuLock);
+    if (rc) { IOLog("RedNavi: SMU metrics: %d, telemetry stops\n", rc); return; }   // an SMU that does not answer is left alone
+    if (OSDictionary *out = OSDictionary::withCapacity(16)) {
+        rnPublishOne(out, "socket_power_w", m.socketPower);
+        rnPublishOne(out, "board_power_w", m.boardPower);
+        rnPublishOne(out, "gfxclk_mhz", m.gfxclkPostDs);
+        rnPublishOne(out, "uclk_mhz", m.uclkPostDs);
+        rnPublishOne(out, "fclk_mhz", m.fclkPostDs);
+        rnPublishOne(out, "socclk_mhz", m.currClock[1]);
+        rnPublishOne(out, "gfx_activity_pct", m.gfxActivity);
+        rnPublishOne(out, "uclk_activity_pct", m.uclkActivity);
+        rnPublishOne(out, "temp_edge_c", m.temperature[0]);
+        rnPublishOne(out, "temp_hotspot_c", m.temperature[1]);
+        rnPublishOne(out, "temp_mem_c", m.temperature[4]);
+        rnPublishOne(out, "fan_rpm", m.fanRpm);
+        rnPublishOne(out, "energy_accumulator", m.energy);
+        rnPublishOne(out, "counter", m.metricsCounter);
+        setProperty("smu-power", out);
+        out->release();
+    }
+    powerTimer->setTimeoutMS(1000);
 }
 
 void RedNaviProbe::hpdStep() {
@@ -4269,6 +4451,7 @@ bool RedNaviProbe::start(IOService *provider) {
     trace("start: enter");
 
     modeLock = IOLockAlloc();
+    smuLock = IOLockAlloc();
     boLock = IOLockAlloc();
     bos = static_cast<RNBo *>(IOMalloc(sizeof(RNBo) * kBoCap));
     if (!bos) return false;
@@ -4388,6 +4571,8 @@ bool RedNaviProbe::start(IOService *provider) {
     publishFramebuffer();
     trace("start: hpd");
     hpdStart();
+    powerStart();
+    if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(!rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }
     trace("start: register service");
     registerService();
     trace("start: done");
@@ -4465,9 +4650,11 @@ void RedNaviProbe::runLadder33(uint32_t rung) {
 
 void RedNaviProbe::stop(IOService *provider) {
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
+    if (smuLock) { IOLockFree(smuLock); smuLock = nullptr; }
     rn_compute_lock_free();
     if (disc) { disc->release(); disc = nullptr; }
     if (vbiosCopy) { vbiosCopy->release(); vbiosCopy = nullptr; }
+    if (powerTimer) { powerTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(powerTimer); powerTimer->release(); powerTimer = nullptr; }
     if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
     if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
     if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }

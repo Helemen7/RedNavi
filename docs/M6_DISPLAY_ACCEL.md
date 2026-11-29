@@ -131,7 +131,7 @@ All of this was tested on the RX 7800 XT development machine (`rednavi_fb=1`, `r
 
 **Black top-third flash under GPU load.** With `rednavi_smu_enable=1` and static `DCHUBBUB` watermarks from `dcn_replay.h`, dynamic `UCLK` DPM / P-state transitions under GPU memory load could starve `DCHUBBUB` prefetch at the top of active scan; transient load could also trip `stagedQuarantine` after 8 timeouts.
 
-- In `RedNaviProbe::smuProbe()`, when `rednavi_fb=1` and no explicit `rednavi_uclk` is set (disable with `rednavi_uclk_lock=0`), the probe queries the top `PPCLK_UCLK` DPM level via `PPSMC_MSG_GetDpmFreqByIndex` and sets `PPSMC_MSG_SetSoftMinByFreq` to that level (`uclk_floor_mhz`, `uclk_floor_rc` in `smu-info`).
+- In `RedNaviProbe::smuProbe()`, when `rednavi_fb=1` and no explicit `rednavi_uclk` is set (disable with `rednavi_uclk_lock=0`), the probe queries the top `PPCLK_UCLK` DPM level via `PPSMC_MSG_GetDpmFreqByIndex` and sets `PPSMC_MSG_SetSoftMinByFreq` to that level (`uclk_floor_mhz`, `uclk_floor_rc` in `smu-info`). Since 2026-11-29 the level then follows the display mode (docs/COMPAT.md, "Power and GPU time").
 - `RedNaviProbe::presentStaged()` raises the `stagedExpiries` quarantine threshold from 8 to 30.
 - `RedNaviProbe::hpdStep()` publishes `ODM0_OPTC_INPUT_GLOBAL_CONTROL` (`optc-ctl-now`, `optc-ctl-seen`) for read-only underflow inspection.
 
