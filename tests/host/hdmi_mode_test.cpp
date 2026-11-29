@@ -51,5 +51,15 @@ int main() {
     assert(!memcmp(c, on, sizeof(on)));
     rn_hdmi::transmitterCmd(c, link, false, 0);
     assert(c[5] == 0 && c[7] == 0 && c[8] == 0 && c[14] == 0x0c);
+    // The commands of a cable move at 222.75 MHz, as Linux sent them on this card but for the deep colour ratio.
+    uint8_t want[64] = {128, 0, 0, 12, 3, 0x0f, 3, 4, 0x03, 0x57};
+    rn_hdmi::encoderSetupCmd(c, rn_hdmi::kNavi32Hdmi[1], 222750);
+    assert(!memcmp(c, want, sizeof(want)));
+    const uint8_t clockOn[14] = {128, 2, 0, 16, 0x2c, 0xfd, 0x21, 0x00, 23, 0x20, 3, 0, 0, 0};
+    rn_hdmi::setPixelClockCmd(c, rn_hdmi::kNavi32Hdmi[1], 222750);
+    assert(!memcmp(c, clockOn, sizeof(clockOn)));
+    const uint8_t clockOff[14] = {128, 2, 0, 16, 0, 0, 0, 0, 23, 0, 0x0f, 1, 0xff, 0};
+    rn_hdmi::pixelClockOffCmd(c, rn_hdmi::kNavi32Hdmi[1]);
+    assert(!memcmp(c, clockOff, sizeof(clockOff)));
     puts("hdmi_mode_test: ok");
 }

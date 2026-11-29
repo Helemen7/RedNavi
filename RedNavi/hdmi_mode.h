@@ -135,9 +135,15 @@ struct Link {
     uint8_t hpd;        // HPD pin, 0-based
 };
 
-// The two HDMI connectors of the RX 7800 XT reference board, from its VBIOS display objects (docs/DC_PLAN.md):
-// HDMI-A-3 is UNIPHY B on HPD2, HDMI-A-4 is UNIPHY D on HPD0. The stream encoder stays the one that is in use.
-constexpr Link kNavi32Hdmi[2] = {{1, 0, 2}, {3, 0, 0}};
+// The two HDMI connectors of the RX 7800 XT reference board, from its VBIOS display objects (docs/DC_PLAN.md) and what the
+// firmware does when it lights them (seen on hardware): HDMI-A-3 is UNIPHY B, stream encoder 1, HPD2; HDMI-A-4 is UNIPHY D,
+// stream encoder 3, HPD0.
+constexpr Link kNavi32Hdmi[2] = {{1, 1, 2}, {3, 3, 0}};
+
+// Stream encoder registers (offsets of DIG0, 0x100 apart) a move to another stream encoder carries over from the one in use:
+// DIG_FE_CNTL (with the timing generator it takes its pixels from), DIG_CLOCK_PATTERN, HDMI_CONTROL, HDMI_VBI_PACKET_CONTROL,
+// HDMI_INFOFRAME_CONTROL0 and 1, HDMI_GC.
+constexpr uint16_t kStreamEncoderRegs[] = {0x208b, 0x208e, 0x2094, 0x2098, 0x2099, 0x209a, 0x209e};
 
 inline uint8_t encoderObjectId(uint8_t phy) { return phy <= 1 ? 0x1e : (phy <= 3 ? 0x20 : 0x21); }
 
@@ -154,6 +160,36 @@ inline void setPixelClockCmd(uint8_t cmd[64], const Link &link, uint32_t pclkKhz
     cmd[10] = 3;                        // ATOM_ENCODER_MODE_HDMI
 }
 
+// SET_PIXEL_CLOCK with no clock, as Linux sends it for the PLL of a link it has turned off.
+inline void pixelClockOffCmd(uint8_t cmd[64], const Link &link) {
+    memset(cmd, 0, 64);
+    cmd[0] = 128;
+    cmd[1] = 2;
+    cmd[3] = 16;
+    cmd[8] = static_cast<uint8_t>(20 + link.phy);
+    cmd[10] = 0x0f;
+    cmd[11] = 1;
+    cmd[12] = 0xff;                     // no CRTC
+}
+
+// PHYPLLx_PIXCLK_RESYNC_CNTL (DMU base index 1) of PHY A to E, and the value Linux writes after setting the pixel clock.
+constexpr uint16_t kPllResyncRegs[5] = {0x40, 0x41, 0x42, 0x43, 0x4c};
+constexpr uint32_t kPllResync = 0x123;
+
+// DMUB_CMD__VBIOS / DIGX_ENCODER_CONTROL, stream setup (dig_encoder_stream_setup_parameters_v1_5): HDMI, bits per colour
+// left 0 as in the Linux trace of this card.
+inline void encoderSetupCmd(uint8_t cmd[64], const Link &link, uint32_t pclkKhz) {
+    memset(cmd, 0, 64);
+    cmd[0] = 128;                       // sub type 0: DIGX_ENCODER_CONTROL
+    cmd[3] = 12;                        // payload bytes
+    cmd[4] = link.fe;
+    cmd[5] = 0x0f;                      // ATOM_ENCODER_CMD_STREAM_SETUP
+    cmd[6] = 3;                         // ATOM_ENCODER_MODE_HDMI
+    cmd[7] = 4;                         // lanes
+    const uint32_t pclk10k = pclkKhz / 10u;
+    memcpy(cmd + 8, &pclk10k, 4);
+}
+
 // DMUB_CMD__VBIOS / DIG1_TRANSMITTER_CONTROL (dmub_dig_transmitter_control_data_v1_7). Disable names the connector and
 // carries no lanes or clock; enable carries four lanes and the symbol clock and leaves the connector zero.
 inline void transmitterCmd(uint8_t cmd[64], const Link &link, bool enable, uint32_t pclkKhz) {
@@ -168,6 +204,7 @@ inline void transmitterCmd(uint8_t cmd[64], const Link &link, bool enable, uint3
     cmd[7] = enable ? 4 : 0;
     memcpy(cmd + 8, &symclk10k, 4);
     cmd[12] = static_cast<uint8_t>(link.hpd + 1);
+    // Linux sends 0 here and no deep colour ratio in SET_PIXEL_CLOCK; with both so, a plain mode set lost the signal.
     cmd[13] = static_cast<uint8_t>(1u << link.fe);
     cmd[14] = enable ? 0 : 0x0c;        // connector object id: HDMI type A
     cmd[15] = 0xf6;                     // HPO instance of an output that is not HPO

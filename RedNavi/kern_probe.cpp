@@ -394,6 +394,7 @@ class RedNaviProbe : public IOService {
     IOLock *queueLock {nullptr};                   // sequence numbers, submits and resets of the compute queue, in that order
     uint32_t queueResets {0};
     uint32_t gfxQueueResets {0};
+    void publishReset(bool gfx, int result, const uint32_t info[4], const uint32_t state[11]);
     uint32_t hangMs {8000};                        // a wait this long without the fence moving resets the queue (rednavi_hang_ms)
     IOAccelRedNaviClient *vmClient[kVmSpaces + 1] {};     // the connection of each address space
     int resetQueue(uint32_t info[4]);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
@@ -1500,7 +1501,10 @@ bool RedNaviProbe::hdmiCmd(const uint8_t *cmd) {
 // Program pipe 0 and the link for the mode m, under modeLock. Order of Linux dcn32 as run in darrenintr's port: plane
 // blank, timing generator off (it is clocked by the PHY, so before the transmitter), transmitter off, pixel clock,
 // timing, plane delivery, timing generator on, stream encoder FIFO, transmitter on, unblank. A step that fails skips
-// the programming left but not the re-enabling. Result in "hdmi-modeset-last".
+// the programming left but not the re-enabling. With moveTo the link goes to the other connector, in the order of a
+// register and DMUB command trace of Linux moving a cable on this card (tools/linux_hotplug_trace.sh). On hardware the
+// new link then still reported DIG_FIFO_ERROR and gave no signal until a second, plain call. Result in
+// "hdmi-modeset-last".
 bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
     uint32_t b1 = 0, b2 = 0;
     if (!hdmiModeset || !ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
@@ -1512,48 +1516,61 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
     };
     liveSwitch = true;                                      // no page flips while the pipe is down
     applyMode(m);
+    // The steps of a move are spaced out a little: the move has run with long pauses between them, never back to back.
+    const auto step = [&](const char *name) {
+        trace(name);
+        if (moveTo) IOSleep(20);
+    };
+    uint32_t stream[sizeof(rn_hdmi::kStreamEncoderRegs) / sizeof(rn_hdmi::kStreamEncoderRegs[0])] = {};
+    if (moveTo) {
+        step("hdmi: read stream encoder");
+        for (size_t i = 0; i < sizeof(stream) / sizeof(stream[0]); i++) stream[i] = R(rn_hdmi::kStreamEncoderRegs[i] + hdmiLink.fe * 0x100);
+    }
     const rn_hdmi::PipeRegs r = rn_hdmi::computeRegs(hdmiBase, m);
     static uint8_t cmd[64];
     uint32_t failed = 0;
     const auto failAt = [&](uint32_t step) { if (!failed) failed = step; };
-    trace("hdmi: blank");
+    step("hdmi: blank");
     const uint32_t hubp = R(0x05f3) & 0x0b00f7f1u & ~((1u << 0) | (1u << 12));
     W(0x05f3, hubp | 1u);                                   // DCHUBP_CNTL: blank
     waitFor(0x05f3, (1u << 1) | (1u << 3), (1u << 1) | (1u << 3), 50);   // no request outstanding, in blank (not fatal)
-    trace("hdmi: timing generator off");
+    step("hdmi: timing generator off");
     const uint32_t otg = R(0x1b41) & 0x00007300u, vtg = R(0x052e);
     W(0x1b41, otg | (3u << 8));
     W(0x052e, vtg & ~rn_hdmi::kVtgEnable);
     if (!waitFor(0x1b85, 1u << 16, 0, 200)) failAt(1);      // OTG_BUSY
+    if (!failed && moveTo) {
+        // The firmware pairs the stream encoder with the link encoder of the connector, so both change. Take the old pair apart.
+        step("hdmi: old encoders off");
+        const uint32_t oldBe = 0x20b1 + hdmiLink.phy * 0x100, oldFifo = 0x2091 + hdmiLink.fe * 0x100;
+        W(oldFifo, R(oldFifo) & ~1u);                       // DIG_FIFO_ENABLE
+        W(oldBe, R(oldBe) & ~((7u << 28) | (0x7fu << 8)));  // no hot plug pin, no stream encoder
+    }
     bool linkOff = false;
     if (!failed) {
-        trace("hdmi: link off");
+        step("hdmi: link off");
         rn_hdmi::transmitterCmd(cmd, hdmiLink, false, 0);
         linkOff = hdmiCmd(cmd);
         if (!linkOff) failAt(2);
     }
     if (!failed && moveTo) {
-        // The stream encoder is taken from the old link encoder and routed to the one of the other connector.
-        trace("hdmi: other connector");
-        const uint32_t oldBe = 0x20b1 + hdmiLink.phy * 0x100, newBe = 0x20b1 + moveTo->phy * 0x100;
-        W(oldBe, R(oldBe) & ~(0x7fu << 8));
-        const uint32_t symclk = (b1 + 0xa0 + moveTo->phy) * 4;
-        wr(symclk, rd(symclk) | 1u);
-        W(newBe, (R(newBe) & ~((7u << 28) | (7u << 16) | (0x7fu << 8))) | (static_cast<uint32_t>(moveTo->hpd) << 28) | (3u << 16) | (1u << (8 + moveTo->fe)));
-        W(newBe + 1, R(newBe + 1) | 1u);                    // DIG_BE_EN_CNTL
+        step("hdmi: old pixel clock off");
+        rn_hdmi::pixelClockOffCmd(cmd, hdmiLink);
+        if (!hdmiCmd(cmd)) failAt(9);
         hdmiLink = *moveTo;
     }
     if (!failed) {
-        trace("hdmi: pixel clock");
+        step("hdmi: pixel clock");
         const uint32_t dentist = rd((b1 + 0x64) * 4);       // DENTIST_DISPCLK_CNTL: raised when the mode needs more
         int changed = 0;
         const uint32_t raised = rn_dispclk_register(dentist, &m, &changed);
         if (changed) { wr((b1 + 0x64) * 4, raised); IOSleep(5); }
         rn_hdmi::setPixelClockCmd(cmd, hdmiLink, m.pclk_khz);
         if (!hdmiCmd(cmd)) failAt(3);
+        else if (moveTo) wr((b1 + rn_hdmi::kPllResyncRegs[hdmiLink.phy]) * 4, rn_hdmi::kPllResync);
     }
     if (!failed) {
-        trace("hdmi: timing");
+        step("hdmi: timing");
         const uint32_t regsOtg[][2] = {{0x1b2a, r.hTotal}, {0x1b2b, r.hBlank}, {0x1b2c, r.hSync}, {0x1b2d, r.hSyncCntl},
             {0x1b2f, r.vTotal}, {0x1b36, r.vBlank}, {0x1b37, r.vSync}, {0x1b38, r.vSyncCntl},
             {0x1b86, r.vStartup}, {0x1b87, r.vUpdate}, {0x1b88, r.vReady}};
@@ -1570,22 +1587,52 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
         W(0x060a, static_cast<uint32_t>(mc));
         W(0x1aca, (R(0x1aca) & 0x300u) | (1u << 12));       // OPTC underflow clear
     }
-    trace("hdmi: timing generator on");
+    step("hdmi: timing generator on");
     W(0x052e, (failed ? vtg : r.vtgControl) | rn_hdmi::kVtgEnable);
     W(0x1b41, otg | 1u);
     if (!waitFor(0x1b41, 1u << 16, 1u << 16, 200)) failAt(4);
-    trace("hdmi: link on");
-    const uint32_t fifoReg = 0x2091 + hdmiLink.fe * 0x100;
-    const uint32_t fifo = ((R(fifoReg) & 0x1ffu & ~(0x7cu | 2u)) | (7u << 2));   // read start level 7
-    W(fifoReg, fifo | 2u);
-    waitFor(fifoReg, 1u << 20, 1u << 20, 10);
-    W(fifoReg, fifo);
-    waitFor(fifoReg, 1u << 20, 0, 10);
-    W(fifoReg, fifo | 1u);
+    const uint32_t beReg = 0x20b1 + hdmiLink.phy * 0x100, fifoReg = 0x2091 + hdmiLink.fe * 0x100;
+    const uint32_t feBit = 1u << (8 + hdmiLink.fe);
+    if (!failed && moveTo) {
+        // The new pair, only now that its PHY has a pixel clock and the timing generator runs from it.
+        step("hdmi: symbol clock");
+        const uint32_t symclk = (b1 + 0xa0 + hdmiLink.phy) * 4;
+        wr(symclk, rd(symclk) | 1u);
+        step("hdmi: link encoder mode and hot plug pin");
+        W(beReg, (R(beReg) & ~((7u << 28) | (7u << 16) | (0x7fu << 8))) |
+                     (static_cast<uint32_t>(hdmiLink.hpd) << 28) | (3u << 16));
+        step("hdmi: stream encoder source");
+        W(rn_hdmi::kStreamEncoderRegs[0] + hdmiLink.fe * 0x100, stream[0]);
+        step("hdmi: stream encoder setup command");
+        rn_hdmi::encoderSetupCmd(cmd, hdmiLink, m.pclk_khz);
+        if (!hdmiCmd(cmd)) failAt(10);
+        step("hdmi: stream encoder registers");
+        for (size_t n = 1; n < sizeof(stream) / sizeof(stream[0]); n++) W(rn_hdmi::kStreamEncoderRegs[n] + hdmiLink.fe * 0x100, stream[n]);
+        step("hdmi: connect encoders");
+        W(beReg, R(beReg) | feBit);
+    }
+    const auto resetFifo = [&]() {
+        const uint32_t fifo = ((R(fifoReg) & 0x1ffu & ~(0x7cu | 2u)) | (7u << 2));   // read start level 7
+        W(fifoReg, fifo | 2u);
+        waitFor(fifoReg, 1u << 20, 1u << 20, 10);
+        W(fifoReg, fifo);
+        waitFor(fifoReg, 1u << 20, 0, 10);
+        W(fifoReg, fifo | 1u);
+    };
+    step("hdmi: stream FIFO");
+    resetFifo();
     if (linkOff) {
         // After a failed step the pixel clock and timing may be the old ones; the caller programs the old mode again.
+        step("hdmi: link on");
         rn_hdmi::transmitterCmd(cmd, hdmiLink, true, m.pclk_khz);
         if (!hdmiCmd(cmd)) failAt(5);
+    }
+    if (!failed && moveTo) {
+        step("hdmi: reconnect encoders");
+        W(beReg, R(beReg) & ~feBit);
+        W(beReg, R(beReg) | feBit);
+        W(fifoReg, R(fifoReg) & ~1u);
+        resetFifo();
     }
     IOSleep(20);
     W(0x05f3, hubp | (1u << 31));                           // unblank, clear the plane's underflow
@@ -1606,20 +1653,20 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
 }
 
 // From the HPD poll (every 500 ms). A monitor that comes back, or is switched on again, finds a link nothing has set up
-// for it, so the current mode is programmed again once its pin has been up for two polls. With rednavi_hdmi_switch=1 (broken, see
-// below) a monitor on the other HDMI connector gets the link moved there. DisplayPort is not switched to.
+// for it, so the current mode is programmed again once its pin has been up for two polls. A monitor that shows up on the
+// other HDMI connector of the RX 7800 XT gets the link moved there (rednavi_hdmi_switch=0 turns that off). DisplayPort is
+// not switched to.
 void RedNaviProbe::hdmiHotplug(uint32_t levels) {
     const bool here = levels & (1u << hdmiLink.hpd);
     rn_hdmi::Link other {};
     bool move = false;
-    // Off unless rednavi_hdmi_switch=1: the one run on hardware (2026-11-29, HDMI-A-3 to HDMI-A-4) gave no signal on either connector and the machine stopped answering.
-    int sw = 0;
+    int sw = 1;
     PE_parse_boot_argn("rednavi_hdmi_switch", &sw, sizeof(sw));
-    if (sw == 1 && !here && pci->configRead16(kIOPCIConfigDeviceID) == 0x747e) {
+    if (sw && !here && pci->configRead16(kIOPCIConfigDeviceID) == 0x747e) {
         bool known = false;
-        for (const auto &c : rn_hdmi::kNavi32Hdmi) known |= c.phy == hdmiLink.phy && c.hpd == hdmiLink.hpd;
+        for (const auto &c : rn_hdmi::kNavi32Hdmi) known |= c.phy == hdmiLink.phy && c.fe == hdmiLink.fe && c.hpd == hdmiLink.hpd;
         for (const auto &c : rn_hdmi::kNavi32Hdmi)
-            if (known && c.phy != hdmiLink.phy && (levels & (1u << c.hpd))) { other = {c.phy, hdmiLink.fe, c.hpd}; move = true; }
+            if (known && c.phy != hdmiLink.phy && (levels & (1u << c.hpd))) { other = c; move = true; }
     }
     if (!here) hdmiLost = true;
     if (!hdmiLost || (!here && !move)) { hdmiPresent = 0; return; }
@@ -1628,7 +1675,9 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
     hdmiLost = false;
     IOLockLock(modeLock);
     const rn_mode m = selMode;
-    const bool ok = hdmiProgram(m, move ? &other : nullptr);
+    bool ok = hdmiProgram(m, move ? &other : nullptr);
+    // A moved link needs the mode programmed once more, as a replug does.
+    if (move) ok = hdmiProgram(m);
     if (ok && cursorHave) cursorProgram(true);
     IOLockUnlock(modeLock);
     setProperty("hdmi-replugs", static_cast<uint64_t>(++hdmiReplugs), 32);
@@ -3530,13 +3579,26 @@ public:
 };
 OSDefineMetaClassAndStructors(IOAccelRedNaviClient, IOUserClient)
 
+// The last queue reset as the property "queue-reset": IOLog and the clients' standard error are lost with a hung
+// desktop, and this can still be read over ssh. The monitor counts date it against cable moves.
+void RedNaviProbe::publishReset(bool gfx, int result, const uint32_t info[4], const uint32_t state[11]) {
+    const char *const n[] = {"gfx", "result", "step", "compute_resets", "gfx_resets", "cp_stat", "grbm_status", "fault_status",
+                             "fault_addr_lo", "fault_addr_hi", "hdmi_replugs"};
+    const uint32_t v[] = {gfx, static_cast<uint32_t>(result), info[0], queueResets, gfxQueueResets, state[3], state[9], state[4],
+                          state[5], state[6], hdmiReplugs};
+    rnPublish(this, "queue-reset", n, v, 11);
+}
+
 // The queue is shared by every connection, so a reset drops everybody's work. Each connection's numbers from the last fence value it saw to the last it
 // submitted are lost; the fence then jumps to the last submitted number so that no wait is left hanging (the work that finished before keeps its result).
 int RedNaviProbe::resetQueue(uint32_t info[4]) {
+    uint32_t state[11];
+    rn_compute_diag(&gpu, state);                      // as the hang left it
     uint32_t *const before = resetBefore;
     for (uint32_t v = 1; v <= kVmSpaces; v++) before[v] = vmClient[v] ? vmClient[v]->fenceNow() : 0;
     const int rr = rn_compute_queue_reset(&gpu, info);
     queueResets++;
+    publishReset(false, rr, info, state);
     if (rr != 0) return rr;
     for (uint32_t v = 1; v <= kVmSpaces; v++) {
         IOAccelRedNaviClient *c = vmClient[v];
@@ -3551,10 +3613,13 @@ int RedNaviProbe::resetQueue(uint32_t info[4]) {
 
 // The graphics queue's reset: same bookkeeping, with the fence in dword 2 and sequence numbers that carry bit 31.
 int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
+    uint32_t state[11];
+    rn_compute_diag(&gpu, state);
     uint32_t *const before = resetBefore;
     for (uint32_t v = 1; v <= kVmSpaces; v++) before[v] = vmClient[v] ? vmClient[v]->fenceWord(1) : 0;
     const int rr = rn_gfx_queue_reset(&gpu, info);
     gfxQueueResets++;
+    publishReset(true, rr, info, state);
     if (rr != 0) return rr;
     for (uint32_t v = 1; v <= kVmSpaces; v++) {
         IOAccelRedNaviClient *c = vmClient[v];
