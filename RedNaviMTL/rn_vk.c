@@ -526,7 +526,10 @@ static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b);
 void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b) {
     if (!b) return;
     batch_lock();
-    if (vk->brec) {
+    // Parking is opt-in (the file /Users/Shared/rednavi-retire): it had no effect on the black top third and kitty drew glitches with it installed, 2026-11-29 (bisect pending, not verified to be this).
+    static int retireOn = -1;
+    if (retireOn < 0) retireOn = access("/Users/Shared/rednavi-retire", F_OK) == 0;
+    if (retireOn && vk->brec) {
         if (vk->nretired == vk->capretired) {
             const unsigned cap = vk->capretired ? vk->capretired * 2 : 64;
             rn_vk_buffer **n = realloc(vk->retiredBuf, cap * sizeof(*n));

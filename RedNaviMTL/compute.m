@@ -5222,7 +5222,8 @@ void rn_compute_install(Class k, Class sup) {
         {
             Class archBase = NSClassFromString(@"MTLArchitecture");
             SEL sarch = sel_registerName("architecture");
-            if (archBase) {
+            // Opt-in (the file /Users/Shared/rednavi-arch): with the answer installed kitty (OpenGL through AppleMetalOpenGLRenderer) drew glitches, 2026-11-29; bisect pending, not verified to be this block.
+            if (archBase && access("/Users/Shared/rednavi-arch", F_OK) == 0) {
                 Class ak = objc_allocateClassPair(archBase, "RNMTLArchitecture", 0);
                 if (ak) {
                     class_addMethod(ak, sel_registerName("name"), imp_implementationWithBlock(^id(id self) { return @"rednavi-navi32"; }), "@16@0:8");
