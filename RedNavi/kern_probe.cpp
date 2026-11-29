@@ -555,6 +555,12 @@ private:
     uint32_t pspTmrSize {0};
     uint32_t pspFence {0};
     void dumpRegs(const RNMailboxReg *list, size_t count, const char *property);
+    void hdmiSurvey();
+    // HDMI (boot-arg rednavi_hdmi=1): the pipe the firmware of the machine lit is kept as it is and its plane is moved to the driver's scanout surface.
+    bool hdmiPipe {false};         // the inherited HDMI pipe is the display: no DMCUB load, DisplayPort stage or mode change
+    bool hdmiInherit();
+    bool i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
+    bool readEdidI2c(uint32_t line, uint8_t *out, uint32_t maxLen, uint32_t *outLen);
 
 public:
     bool start(IOService *provider) override;
@@ -1256,6 +1262,255 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
     out->release();
 }
 
+// Opt-in (rednavi_hdmi_survey=1), read only: the display pipe as the firmware of the machine (GOP) left it, for a monitor on HDMI. Published as "hdmi-survey".
+// Reading a clock-gated DCN block hangs the machine, so a block is read only after its clock register says it runs: the DIG registers of a back end whose SYMCLK is
+// enabled (and of the front end it names), the OTG and HUBP of a pipe whose OTG clock is on. DC_I2C_DATA is never read. Offsets are those of dcn_3_2_0_offset.h.
+void RedNaviProbe::hdmiSurvey() {
+    uint32_t b1 = 0, b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) { IOLog("RedNavi: HDMI survey: no DMU base\n"); return; }
+    OSDictionary *out = OSDictionary::withCapacity(64);
+    if (!out) return;
+    const auto get = [&](const char *name, int index, uint32_t base, uint32_t reg) -> uint32_t {
+        const uint32_t v = rd((base + reg) * 4);
+        char key[48];
+        if (index < 0) snprintf(key, sizeof(key), "%s", name);
+        else snprintf(key, sizeof(key), "%s_%d", name, index);
+        if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(v), 32)) { out->setObject(key, n); n->release(); }
+        return v;
+    };
+    for (uint32_t be = 0; be < 5; be++) {
+        const uint32_t sym = get("SYMCLK_CLOCK_ENABLE", static_cast<int>(be), b1, 0xa0 + be);
+        if (sym == 0xffffffffu || !(sym & 1u)) continue;
+        get("DIG_BE_CNTL", static_cast<int>(be), b2, 0x20b1 + be * 0x100);
+        get("DIG_BE_EN_CNTL", static_cast<int>(be), b2, 0x20b2 + be * 0x100);
+        const uint32_t fe = (sym >> 8) & 7u;                    // front end that drives this back end
+        if (fe >= 5) continue;
+        get("DIG_FE_CNTL", static_cast<int>(fe), b2, 0x208b + fe * 0x100);
+        get("DIG_FIFO_CTRL0", static_cast<int>(fe), b2, 0x2091 + fe * 0x100);
+        get("DIG_HDMI_CONTROL", static_cast<int>(fe), b2, 0x2094 + fe * 0x100);
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t clk = get("OTG_CLOCK_CONTROL", static_cast<int>(i), b2, 0x1b85 + i * 0x80);
+        if (clk == 0xffffffffu || !(clk & 0x100u)) continue;
+        const uint32_t ctl = get("OTG_CONTROL", static_cast<int>(i), b2, 0x1b41 + i * 0x80);
+        if (ctl == 0xffffffffu || !(ctl & 1u)) continue;
+        get("OTG_H_TOTAL", static_cast<int>(i), b2, 0x1b2a + i * 0x80);
+        get("OTG_H_BLANK_START_END", static_cast<int>(i), b2, 0x1b2b + i * 0x80);
+        get("OTG_V_TOTAL", static_cast<int>(i), b2, 0x1b2f + i * 0x80);
+        get("OTG_V_BLANK_START_END", static_cast<int>(i), b2, 0x1b36 + i * 0x80);
+        get("HUBP_CNTL", static_cast<int>(i), b2, 0x05f3 + i * 0xdc);
+        get("HUBP_SURFACE_CONFIG", static_cast<int>(i), b2, 0x05e5 + i * 0xdc);
+        get("HUBP_TILING_CONFIG", static_cast<int>(i), b2, 0x05e7 + i * 0xdc);
+        get("HUBP_VIEWPORT_DIMENSION", static_cast<int>(i), b2, 0x05ea + i * 0xdc);
+        get("HUBP_SURFACE_PITCH", static_cast<int>(i), b2, 0x0607 + i * 0xdc);
+        get("HUBP_SURFACE_ADDRESS", static_cast<int>(i), b2, 0x060a + i * 0xdc);
+        get("HUBP_SURFACE_ADDRESS_HIGH", static_cast<int>(i), b2, 0x060b + i * 0xdc);
+    }
+    get("DMCUB_REGION4_OFFSET", -1, b2, 0x0196);
+    get("DMCUB_REGION4_TOP_ADDRESS", -1, b2, 0x01a1);
+    get("DMCUB_INBOX1_BASE_ADDRESS", -1, b2, 0x01d4);
+    get("DMCUB_INBOX1_SIZE", -1, b2, 0x01d5);
+    get("DMCUB_INBOX1_WPTR", -1, b2, 0x01d6);
+    get("DMCUB_INBOX1_RPTR", -1, b2, 0x01d7);
+    get("DMCUB_SCRATCH0", -1, b2, 0x01e3);
+    get("DMCUB_CNTL", -1, b2, 0x01f6);
+    get("DC_I2C_ARBITRATION", -1, b2, 0x1e99);
+    get("DC_I2C_SW_STATUS", -1, b2, 0x1e9b);
+    for (uint32_t i = 0; i < 5; i++) get("DC_I2C_DDC_SPEED", static_cast<int>(i), b2, 0x1ea2 + i * 2);
+    setProperty("hdmi-survey", out);
+    out->release();
+}
+
+// One EDID block (up to 128 bytes) read through the I2C engine of the display on DDC line `line`; `segment` selects the 256-byte E-DDC segment.
+// Ported from darrenintr's Navi 33 driver (RedNaviProbe::i2cReadBlock, github.com/darrenintr/RedNavi_navi33 commit bb66e41), the sequence of Linux dce_i2c_hw.c.
+// DC_I2C_DATA is touched only while software owns the engine and its memory is powered: reading it otherwise took an RX 7600 off the bus.
+// Offsets and fields of dcn_3_2_0_offset.h / sh_mask.h (the same ones as DCN 3.2.1).
+bool RedNaviProbe::i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len) {
+    constexpr uint32_t kControl = 0x1e98, kArbitration = 0x1e99, kSwStatus = 0x1e9b, kDdcSpeed = 0x1ea2, kDdcSetup = 0x1ea3, kTransaction = 0x1eae, kData = 0x1eb2;
+    constexpr uint32_t kMemPwrStatus = 0x1edd, kMemPwrCtrl = 0x1ede;
+    constexpr uint32_t kGo = 1u << 0, kSoftReset = 1u << 1, kSendReset = 1u << 2, kSwStatusReset = 1u << 3, kDdcSelect = 7u << 8, kTransactionCount = 3u << 20;
+    constexpr uint32_t kSwPriority = 3u << 0, kRwStatus = 3u << 2, kRwDmcuOnly = 2u << 2, kNoQueuedSwGo = 1u << 4, kAbort = (1u << 8) | (1u << 12);
+    constexpr uint32_t kSwUseReq = 1u << 20, kSwDoneUsing = 1u << 21, kDmcuUseReq = 1u << 24;
+    constexpr uint32_t kStatus = 3u << 0, kUsedBySw = 1u, kDone = 1u << 2, kFail = 0x1f0u;
+    constexpr uint32_t kSetupEnable = 1u << 6, kSetupDriveAndDelay = 0x00ffff83u, kSetupTimeLimit = 0xff000000u;
+    constexpr uint32_t kForceSleep = 1u << 0, kSleepDisable = 1u << 1, kAsleep = 1u << 0;
+    if (line >= 5 || !buf || len == 0 || len > 128) return false;
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    bool dead = false;
+    auto R = [&](uint32_t d) -> uint32_t {
+        const uint32_t v = rd((b2 + d) * 4);
+        if (v == 0xffffffffu) dead = true;
+        return v;
+    };
+    auto W = [&](uint32_t d, uint32_t v) { if (!dead) wr((b2 + d) * 4, v); };
+    // Refuse while the engine is busy or owned by the DMCU.
+    const uint32_t arb = R(kArbitration), st = R(kSwStatus);
+    if (dead || (st & kStatus) != 0 || (arb & kDmcuUseReq) || (arb & kRwStatus) == kRwDmcuOnly) return false;
+    // Save what is changed, and wake the memory of the block if it sleeps.
+    const uint32_t speed0 = R(kDdcSpeed + line * 2), setup0 = R(kDdcSetup + line * 2), ctl0 = R(kControl), pwr0 = R(kMemPwrCtrl), pwrSt0 = R(kMemPwrStatus);
+    if (dead) return false;
+    const bool speedChanged = (speed0 >> 16) == 0u;
+    bool pwrChanged = false;
+    if ((pwr0 & kForceSleep) || (pwrSt0 & kAsleep)) {
+        W(kMemPwrCtrl, (pwr0 & ~kForceSleep) | kSleepDisable);
+        pwrChanged = true;
+        bool powered = false;
+        for (int i = 0; i < 5 && !powered; i++) { powered = !(R(kMemPwrStatus) & kAsleep); if (!powered) IOSleep(1); }
+        if (dead) return false;
+        if (!powered) { W(kMemPwrCtrl, pwr0); return false; }
+    }
+    // Own the engine for software (written twice, as setup_engine does) and check that the DMCU did not take it.
+    const uint32_t acquire = (arb & ~(kSwDoneUsing | kAbort)) | kSwUseReq;
+    W(kArbitration, acquire);
+    W(kArbitration, acquire);
+    const uint32_t owner = R(kArbitration);
+    if (dead || (owner & kRwStatus) == kRwDmcuOnly) { if (pwrChanged) W(kMemPwrCtrl, pwr0); return false; }
+    W(kControl, (ctl0 & ~(kGo | kSoftReset | kSendReset | kTransactionCount | kDdcSelect)) | kSwStatusReset | (line << 8));
+    if (speedChanged) W(kDdcSpeed + line * 2, 0x03e80002u);          // about 100 kHz, for a line the firmware never set up
+    W(kDdcSetup + line * 2, (setup0 & ~kSetupDriveAndDelay) | kSetupEnable | ((setup0 & kSetupTimeLimit) ? 0u : (0x30u << 24)));
+    W(kArbitration, R(kArbitration) & ~(kNoQueuedSwGo | kSwPriority | kSwDoneUsing | kAbort));
+    if (dead) return false;
+    // The transactions: the segment select when there is one, the offset, the read.
+    uint32_t n = 0, written = 0;
+    const auto transaction = [](bool read, bool stop, uint32_t count) -> uint32_t {
+        return (read ? 1u : 0u) | (1u << 8) | (1u << 12) | (stop ? (1u << 13) : 0u) | (count << 16);
+    };
+    auto data = [&](uint8_t byte) {
+        W(kData, (written == 0 ? (1u << 31) : 0u) | (static_cast<uint32_t>(byte) << 8));
+        written++;
+    };
+    if (segment != 0) { W(kTransaction + n++, transaction(false, false, 1)); data(0x60); data(segment); }
+    W(kTransaction + n++, transaction(false, false, 1));
+    data(0xA0);
+    data(offset);
+    W(kTransaction + n++, transaction(true, true, len));
+    data(0xA1);
+    W(kControl, (R(kControl) & ~(kGo | kSoftReset | kSendReset | kSwStatusReset | kTransactionCount)) | ((n - 1) << 20));
+    W(kControl, R(kControl) | kGo);
+    // Sleep before every poll: a 0 read right after GO is the engine not started yet.
+    uint32_t end = 0;
+    for (int i = 0; i < 300 && !dead; i++) {
+        IOSleep(1);
+        end = R(kSwStatus);
+        if ((end & kStatus) != kUsedBySw && (end & (kDone | kFail))) break;
+    }
+    if (dead) return false;
+    const bool ok = (end & kDone) && !(end & kFail);
+    if (ok) {
+        W(kData, (1u << 31) | (written << 16) | 1u);                  // index of the reply, read direction
+        for (uint32_t i = 0; i < len; i++) {
+            const uint32_t v = R(kData);
+            if (v == 0xffffffffu) return false;                       // the device went away mid-read
+            buf[i] = static_cast<uint8_t>((v >> 8) & 0xffu);
+        }
+    }
+    // Release the engine and put every saved register back, whatever the outcome.
+    const uint32_t last = R(kSwStatus);
+    W(kControl, (R(kControl) & ~kGo) | kSwStatusReset | (((last & kStatus) == kUsedBySw) ? kSoftReset : 0u));
+    W(kControl, ctl0 & ~kGo);
+    W(kDdcSetup + line * 2, setup0);
+    if (speedChanged) W(kDdcSpeed + line * 2, speed0);
+    W(kArbitration, (R(kArbitration) & ~(kSwUseReq | kAbort)) | kSwDoneUsing);
+    if (pwrChanged) W(kMemPwrCtrl, pwr0);
+    return ok && !dead;
+}
+
+// The EDID over DDC: the base block (checked: header and checksum) and the extension blocks that fit in maxLen.
+bool RedNaviProbe::readEdidI2c(uint32_t line, uint8_t *out, uint32_t maxLen, uint32_t *outLen) {
+    if (maxLen < 128 || (!i2cReadBlock(line, 0, 0, out, 128) && !i2cReadBlock(line, 0, 0, out, 128))) return false;
+    static const uint8_t kHeader[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    uint8_t sum = 0;
+    for (int i = 0; i < 128; i++) sum = static_cast<uint8_t>(sum + out[i]);
+    if (sum != 0 || memcmp(out, kHeader, sizeof(kHeader)) != 0) return false;
+    uint32_t got = 128;
+    for (uint32_t b = 1; b <= out[126] && got + 128 <= maxLen; b++) {
+        const uint8_t segment = static_cast<uint8_t>(b / 2), offset = static_cast<uint8_t>((b % 2) * 128);
+        if (!i2cReadBlock(line, segment, offset, out + got, 128) && !i2cReadBlock(line, segment, offset, out + got, 128)) break;
+        got += 128;
+    }
+    *outLen = got;
+    return true;
+}
+
+// Take over the HDMI pipe the firmware of the machine (GOP) lit: OTG0, HUBP0, a TMDS back end. Nothing of the output is reprogrammed; the mode is the one that is on the
+// screen, found among the EDID modes by its totals and its frame rate, and the plane is pointed at the scanout surface the rest of the driver draws into (surface 0).
+// The firmware's DMCUB stays loaded, so the driver's own DMCUB and the DisplayPort stages are not run. Published as "hdmi-inherit".
+bool RedNaviProbe::hdmiInherit() {
+    uint32_t b1 = 0, b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    const auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    uint32_t step = 0, line = 0xff, edidLen = 0, frames = 0;
+    const auto finish = [&](bool ok) {
+        const char *const n[] = {"ok", "step", "ddc_line", "edid_bytes", "millihertz", "width", "height", "refresh", "pitch_pixels"};
+        const uint32_t v[] = {ok, step, line, edidLen, frames, selMode.hactive, selMode.vactive, selMode.refresh_hz, selPitch};
+        rnPublish(this, "hdmi-inherit", n, v, 9);
+        IOLog("RedNavi: HDMI: %s at step %u\n", ok ? "the firmware's pipe taken over" : "not taken over", step);
+        return ok;
+    };
+    // 1. A back end with its symbol clock on, in HDMI mode (DIG_BE_CNTL bits 16:18 = 3).
+    step = 1;
+    bool tmds = false;
+    for (uint32_t be = 0; be < 5; be++) {
+        const uint32_t sym = rd((b1 + 0xa0 + be) * 4);
+        if (sym != 0xffffffffu && (sym & 1u) && ((R(0x20b1 + be * 0x100) >> 16) & 7u) == 3u) tmds = true;
+    }
+    if (!tmds) return finish(false);
+    // 2. OTG0 running, HUBP0 scanning a linear 32-bit surface in VRAM.
+    step = 2;
+    const uint32_t otgClk = R(0x1b85);
+    if (otgClk == 0xffffffffu || !(otgClk & 0x100u) || !(R(0x1b41) & 1u)) return finish(false);
+    const uint32_t hTotal = (R(0x1b2a) & 0x7fffu) + 1, vTotal = (R(0x1b2f) & 0x7fffu) + 1, hBlank = R(0x1b2b), vBlank = R(0x1b36);
+    const uint32_t width = (hBlank & 0x7fffu) - ((hBlank >> 16) & 0x7fffu), height = (vBlank & 0x7fffu) - ((vBlank >> 16) & 0x7fffu);
+    const uint32_t viewport = R(0x05ea), pitch = (R(0x0607) & 0x3fffu) + 1;
+    if ((R(0x05e5) & 0x7fu) != 8u || (R(0x05e7) & 0x1fu) != 0u || (viewport & 0xffffu) != width || (viewport >> 16) != height || pitch != rn_pitch_pixels(width)) return finish(false);
+    // 3. The EDID, on the DDC line the firmware set a clock prescale on (the one it read the monitor with).
+    step = 3;
+    const uint32_t sel = (R(0x1e98) >> 8) & 7u;
+    if (sel < 5 && (R(0x1ea2 + sel * 2) >> 16)) line = sel;
+    else for (uint32_t i = 0; i < 5; i++) if (R(0x1ea2 + i * 2) >> 16) { if (line != 0xff) { line = 0xff; break; } line = i; }
+    if (line == 0xff) return finish(false);
+    static uint8_t edid[512];
+    if (!readEdidI2c(line, edid, sizeof(edid), &edidLen)) return finish(false);
+    if (OSData *e = OSData::withBytes(edid, edidLen)) { setProperty("edid", e); e->release(); }
+    publishModes(edid, edidLen);
+    // 4. The frame rate over half a second, and the EDID mode with these sizes and totals that is closest to it.
+    step = 4;
+    uint64_t t0, t1, ns = 0;
+    const uint32_t first = R(0x1b4c);
+    clock_get_uptime(&t0);
+    IOSleep(500);
+    const uint32_t count = (R(0x1b4c) - first) & 0xffffffu;
+    clock_get_uptime(&t1);
+    absolutetime_to_nanoseconds(t1 - t0, &ns);
+    if (!ns || !count) return finish(false);
+    frames = static_cast<uint32_t>(static_cast<uint64_t>(count) * 1000000000000ull / ns);
+    const rn_mode *pick = nullptr;
+    uint32_t best = 3000;                                           // within 3 Hz: half a second counts to 2 Hz
+    for (unsigned i = 0; i < edidInfo.mode_count; i++) {
+        const rn_mode &m = edidInfo.modes[i];
+        if (m.hactive != width || m.vactive != height || m.htotal != hTotal || m.vtotal != vTotal) continue;
+        const uint32_t mhz = static_cast<uint32_t>(static_cast<uint64_t>(m.pclk_khz) * 1000000ull / (static_cast<uint64_t>(m.htotal) * m.vtotal));
+        const uint32_t off = mhz > frames ? mhz - frames : frames - mhz;
+        if (off < best) { best = off; pick = &m; }
+    }
+    if (!pick) return finish(false);
+    selIndex = static_cast<int>(pick - edidInfo.modes);
+    selMode = *pick;
+    selPitch = pitch;
+    frontSurface = 0;
+    // 5. The splash into surface 0, then the plane's address (the low half latches the pair at the next vertical update).
+    step = 5;
+    fillScanout();
+    const uint64_t mc = kRNVramMcBase + kRNScanoutVramOff;
+    wr((b2 + 0x061b) * 4, R(0x061b) & ~(1u << 1));
+    wr((b2 + 0x060b) * 4, static_cast<uint32_t>(mc >> 32));
+    wr((b2 + 0x060a) * 4, static_cast<uint32_t>(mc));
+    hdmiPipe = true;
+    pipeReady = true;
+    return finish(true);
+}
+
 // Opt-in (rednavi_fb=1): tell the RedNaviFB kext (a separate bundle, see RedNaviFB/kern_fb.cpp) where the lit
 // scanout surface is. It matches on rednavi-fb-ready, so that property has to be set last.
 void RedNaviProbe::publishFramebuffer() {
@@ -1264,7 +1519,7 @@ void RedNaviProbe::publishFramebuffer() {
         IOLog("RedNavi: framebuffer not requested (boot-arg rednavi_fb=1)\n");
         return;
     }
-    if (!PE_parse_boot_argn("rednavi_dcn_replay", &replay, sizeof(replay)) || replay < 14) {
+    if (!hdmiPipe && (!PE_parse_boot_argn("rednavi_dcn_replay", &replay, sizeof(replay)) || replay < 14)) {
         IOLog("RedNavi: framebuffer needs rednavi_dcn_replay=14, skipping\n");
         return;
     }
@@ -1280,7 +1535,7 @@ void RedNaviProbe::publishFramebuffer() {
     for (unsigned i = 0; i < edidInfo.mode_count; i++) {                        // modes the link can carry and that fit the scanout area
         const rn_mode &m = edidInfo.modes[i];
         int rate = rn_min_dp_link_rate(&m, 4);
-        if (rate < 0 || rate > 0x14) continue;
+        if (hdmiPipe ? static_cast<int>(i) != selIndex : (rate < 0 || rate > 0x14)) continue;     // the inherited HDMI pipe has one mode: there is no mode change for it yet
         if (kRNScanoutVramOff + static_cast<uint64_t>(rn_pitch_pixels(m.hactive)) * 4 * m.vactive > len) continue;
         list[nModes++] = {m.hactive, m.vactive, m.refresh_hz, i};
     }
@@ -1629,6 +1884,7 @@ void RedNaviProbe::uclkApply(bool lock) {
 IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     if (!pipeReady || !modeLock) return kIOReturnNotReady;
     if (index >= edidInfo.mode_count) return kIOReturnBadArgument;
+    if (hdmiPipe) return static_cast<int>(index) == selIndex ? kIOReturnSuccess : kIOReturnUnsupportedMode;
     const rn_mode m = edidInfo.modes[index];
     int rate = rn_min_dp_link_rate(&m, 4);
     if (rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
@@ -4532,6 +4788,13 @@ bool RedNaviProbe::start(IOService *provider) {
     dumpRegs(kRNHpdRegs, sizeof(kRNHpdRegs) / sizeof(kRNHpdRegs[0]), "hpd-regs");
     smuProbe("smu-info-early", false);   // registers only, before any stage that writes to the card
     dmcubSnapshot("dmcub-snap-boot");
+    uint32_t survey = 0;
+    if (PE_parse_boot_argn("rednavi_hdmi_survey", &survey, sizeof(survey)) && survey == 1) {     // nothing below this point runs: the firmware's pipe stays as it is
+        trace("start: hdmi survey");
+        hdmiSurvey();
+        registerService();
+        return true;
+    }
     trace("start: psp chain");
     loadPspChain();
     trace("start: psp ring");
@@ -4544,17 +4807,23 @@ bool RedNaviProbe::start(IOService *provider) {
         trace("start: gc fw");
         loadGcFw();
     }
-    trace("start: dmcub");
-    loadDmcub();
-    trace("start: dp init");
-    dpInit();
-    trace("start: aux");
-    probeAux();
-    selectMode();
-    trace("start: dp train");
-    dpTrain();
-    trace("start: dcn replay");
-    dcnReplay();
+    uint32_t hdmi = 0;
+    if (PE_parse_boot_argn("rednavi_hdmi", &hdmi, sizeof(hdmi)) && hdmi == 1) {     // the display is the firmware's HDMI pipe: its DMCUB stays, nothing of the DisplayPort path runs
+        trace("start: hdmi");
+        hdmiInherit();
+    } else {
+        trace("start: dmcub");
+        loadDmcub();
+        trace("start: dp init");
+        dpInit();
+        trace("start: aux");
+        probeAux();
+        selectMode();
+        trace("start: dp train");
+        dpTrain();
+        trace("start: dcn replay");
+        dcnReplay();
+    }
     trace("start: dcn dump");
     dcnDump();
     trace("start: smu probe");
@@ -4572,7 +4841,7 @@ bool RedNaviProbe::start(IOService *provider) {
     trace("start: hpd");
     hpdStart();
     powerStart();
-    if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(!rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }
+    if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(hdmiPipe || !rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
     trace("start: register service");
     registerService();
     trace("start: done");
