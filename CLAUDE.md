@@ -44,6 +44,7 @@ make test                   # host tests for the compat layer
 - The MES log area is 0x4000 bytes of log plus 0x40000 of scratch (0x44000; read it off the size of `debugfs amdgpu_mes_event_log`). A smaller area is overrun by the firmware, in host memory with a GCVM fault one page past the buffer, in VRAM over whatever follows (it was the GART page table).
 - The MES KIQ ring is filled with the NOP `0xFFFF1000` and each commit is padded to 256 dwords with it (`gfx_v11_0_ring_funcs_kiq`); a zero dword in the PM4 stream parks the KIQ pipe at 0x51ad and the scheduler's `MAP_QUEUES` is dropped. The healthy idle value is 0x518c (Linux, 3000 of 3000 samples).
 - A register that Linux reads without consequence can matter here: the MES firmware uses `GRBM_GFX_CNTL` itself, so poll loops that select ME/pipe while it runs are a suspect. Debug a hang by reading properties on a boot you can reach, not by looping reboots; and a result that depends on the boot is a layout problem until proven otherwise.
+- HDMI: the firmware (GOP) pairs stream and link encoder by PHY (HDMI-A-3 is phy 1, encoder 1, HPD2, DDC line 2; HDMI-A-4 is phy 3, encoder 3, HPD0, DDC line 0). Moving the link to the other connector while keeping the encoder (`rednavi_hdmi_switch=1`) gave no signal and the machine stopped answering. A read-only dump of display clock registers (0x52 to 0xa4 of DMU base 1) and of the whole 0x208b to 0x20b0 front-end range hung the boot: check each register is in a clocked block before reading it. Which one hung is not known.
 
 ## Safety
 

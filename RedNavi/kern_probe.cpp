@@ -89,6 +89,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include "edid.h"
 #include "mode_regs.h"
+#include "hdmi_mode.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
 #include "smu13.h"
 #include <IOKit/IODMACommand.h>
@@ -557,8 +558,19 @@ private:
     void dumpRegs(const RNMailboxReg *list, size_t count, const char *property);
     void hdmiSurvey();
     // HDMI (boot-arg rednavi_hdmi=1): the pipe the firmware of the machine lit is kept as it is and its plane is moved to the driver's scanout surface.
-    bool hdmiPipe {false};         // the inherited HDMI pipe is the display: no DMCUB load, DisplayPort stage or mode change
+    bool hdmiPipe {false};         // the inherited HDMI pipe is the display: no DMCUB load or DisplayPort stage
     bool hdmiInherit();
+    // Mode change and hot-plug on that pipe, through the DMCUB the firmware left running (hdmi_mode.h).
+    bool hdmiModeset {false};      // the DMCUB's mailbox and the link were read: modes can change
+    rn_hdmi::Link hdmiLink {};
+    rn_hdmi::PipeBaseline hdmiBase {};
+    bool hdmiLost {false};         // the monitor went away: the link is set up again when it is back
+    uint32_t hdmiPresent {0};      // consecutive polls with the monitor back
+    uint32_t hdmiReplugs {0};
+    bool hdmiPrepare(uint32_t be);
+    bool hdmiCmd(const uint8_t *cmd);
+    bool hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo = nullptr);
+    void hdmiHotplug(uint32_t hpdLevels);
     bool i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
     bool readEdidI2c(uint32_t line, uint8_t *out, uint32_t maxLen, uint32_t *outLen);
 
@@ -1436,6 +1448,193 @@ bool RedNaviProbe::readEdidI2c(uint32_t line, uint8_t *out, uint32_t maxLen, uin
 // Take over the HDMI pipe the firmware of the machine (GOP) lit: OTG0, HUBP0, a TMDS back end. Nothing of the output is reprogrammed; the mode is the one that is on the
 // screen, found among the EDID modes by its totals and its frame rate, and the plane is pointed at the scanout surface the rest of the driver draws into (surface 0).
 // The firmware's DMCUB stays loaded, so the driver's own DMCUB and the DisplayPort stages are not run. Published as "hdmi-inherit".
+// What a mode change needs, read from the pipe and the DMCUB while they are still as the firmware left them: the
+// link (DIG back end `be`), the mailbox of the running firmware and the baseline of pipe 0. Boot-arg
+// rednavi_hdmi_modes=0 keeps the one mode. Method from darrenintr's Navi 33 port.
+bool RedNaviProbe::hdmiPrepare(uint32_t be) {
+    uint32_t arg = 1, b2 = 0;
+    if (PE_parse_boot_argn("rednavi_hdmi_modes", &arg, sizeof(arg)) && !arg) return false;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    const auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    uint32_t step = 1;
+    uint64_t mailbox = 0;
+    const uint32_t beCntl = R(0x20b1 + be * 0x100), feMask = (beCntl >> 8) & 0x7f;
+    const auto finish = [&](bool ok) {
+        const char *const n[] = {"ok", "step", "phy", "stream_encoder", "hpd", "mailbox_low", "mailbox_high", "wptr"};
+        const uint32_t v[] = {ok, step, hdmiLink.phy, hdmiLink.fe, hdmiLink.hpd, static_cast<uint32_t>(mailbox),
+                              static_cast<uint32_t>(mailbox >> 32), R(0x1d6)};
+        rnPublish(this, "hdmi-modeset", n, v, 8);
+        return ok;
+    };
+    if (!feMask || (feMask & (feMask - 1)) || feMask > 0x10 || ((beCntl >> 28) & 7) > 4) return finish(false);
+    hdmiLink = {static_cast<uint8_t>(be), static_cast<uint8_t>(__builtin_ctz(feMask)), static_cast<uint8_t>((beCntl >> 28) & 7)};
+    // The firmware is enabled with its mailbox ready, and inbox1 is an idle ring of our size in region 4, in VRAM.
+    step = 2;
+    const uint32_t base = R(0x1d4), size = R(0x1d5), wp = R(0x1d6), rp = R(0x1d7), top = R(0x1a1);
+    if (!(R(0x1f6) & (1u << 16)) || !(R(0x1e3) & 2u) || size != kRNDmubRbSize || wp != rp || wp >= size || (wp & 63)) return finish(false);
+    step = 3;
+    if (base < 0x80000000u || base >= 0xa0000000u || !(top & 0x80000000u) || base - 0x80000000u + size - 1 > (top & 0x1fffffffu)) return finish(false);
+    const uint64_t mc = (static_cast<uint64_t>(R(0x197)) << 32 | R(0x196)) + (base - 0x80000000u);
+    if (mc < kRNVramMcBase || mc - kRNVramMcBase + size > static_cast<uint64_t>(vramMbytes) << 20) return finish(false);
+    mailbox = mc - kRNVramMcBase;
+    // The slot before the write pointer holds a command the firmware of the machine sent (type DMUB_CMD__VBIOS).
+    step = 4;
+    if ((vramRead(mailbox + (wp + size - 64) % size) & 0xff) != 128) return finish(false);
+    dmubUp = true;
+    dmubDmu = b2;
+    dmubMailbox = mailbox;
+    hdmiBase = {selMode, R(0x1b2d), R(0x1b38), R(0x1b86), R(0x1b87), R(0x1b88), R(0x052e),
+                R(0x0607), R(0x0643), R(0x0644), R(0x0645), R(0x0646), R(0x064a), R(0x064c), R(0x0652), R(0x0656),
+                R(0x0629), R(0x062a), R(0x062b), R(0x062c), R(0x065a), R(0x0659), R(0x065c), R(0x0d15)};
+    step = 5;
+    return finish(true);
+}
+
+bool RedNaviProbe::hdmiCmd(const uint8_t *cmd) {
+    const uint32_t wp = (dmubDmu + 0x1d6) * 4, rp = (dmubDmu + 0x1d7) * 4;
+    for (int i = 0; i < 50 && rd(wp) != rd(rp); i++) IOSleep(1);
+    uint32_t reply[16];
+    return rd(wp) == rd(rp) && dmubSend(cmd, 64, reply);
+}
+
+// Program pipe 0 and the link for the mode m, under modeLock. Order of Linux dcn32 as run in darrenintr's port: plane
+// blank, timing generator off (it is clocked by the PHY, so before the transmitter), transmitter off, pixel clock,
+// timing, plane delivery, timing generator on, stream encoder FIFO, transmitter on, unblank. A step that fails skips
+// the programming left but not the re-enabling. Result in "hdmi-modeset-last".
+bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
+    uint32_t b1 = 0, b2 = 0;
+    if (!hdmiModeset || !ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    const auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    const auto W = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    const auto waitFor = [&](uint32_t d, uint32_t mask, uint32_t want, unsigned ms) {
+        for (unsigned i = 0; i < ms; i++) { if ((R(d) & mask) == want) return true; IOSleep(1); }
+        return false;
+    };
+    liveSwitch = true;                                      // no page flips while the pipe is down
+    applyMode(m);
+    const rn_hdmi::PipeRegs r = rn_hdmi::computeRegs(hdmiBase, m);
+    static uint8_t cmd[64];
+    uint32_t failed = 0;
+    const auto failAt = [&](uint32_t step) { if (!failed) failed = step; };
+    trace("hdmi: blank");
+    const uint32_t hubp = R(0x05f3) & 0x0b00f7f1u & ~((1u << 0) | (1u << 12));
+    W(0x05f3, hubp | 1u);                                   // DCHUBP_CNTL: blank
+    waitFor(0x05f3, (1u << 1) | (1u << 3), (1u << 1) | (1u << 3), 50);   // no request outstanding, in blank (not fatal)
+    trace("hdmi: timing generator off");
+    const uint32_t otg = R(0x1b41) & 0x00007300u, vtg = R(0x052e);
+    W(0x1b41, otg | (3u << 8));
+    W(0x052e, vtg & ~rn_hdmi::kVtgEnable);
+    if (!waitFor(0x1b85, 1u << 16, 0, 200)) failAt(1);      // OTG_BUSY
+    bool linkOff = false;
+    if (!failed) {
+        trace("hdmi: link off");
+        rn_hdmi::transmitterCmd(cmd, hdmiLink, false, 0);
+        linkOff = hdmiCmd(cmd);
+        if (!linkOff) failAt(2);
+    }
+    if (!failed && moveTo) {
+        // The stream encoder is taken from the old link encoder and routed to the one of the other connector.
+        trace("hdmi: other connector");
+        const uint32_t oldBe = 0x20b1 + hdmiLink.phy * 0x100, newBe = 0x20b1 + moveTo->phy * 0x100;
+        W(oldBe, R(oldBe) & ~(0x7fu << 8));
+        const uint32_t symclk = (b1 + 0xa0 + moveTo->phy) * 4;
+        wr(symclk, rd(symclk) | 1u);
+        W(newBe, (R(newBe) & ~((7u << 28) | (7u << 16) | (0x7fu << 8))) | (static_cast<uint32_t>(moveTo->hpd) << 28) | (3u << 16) | (1u << (8 + moveTo->fe)));
+        W(newBe + 1, R(newBe + 1) | 1u);                    // DIG_BE_EN_CNTL
+        hdmiLink = *moveTo;
+    }
+    if (!failed) {
+        trace("hdmi: pixel clock");
+        const uint32_t dentist = rd((b1 + 0x64) * 4);       // DENTIST_DISPCLK_CNTL: raised when the mode needs more
+        int changed = 0;
+        const uint32_t raised = rn_dispclk_register(dentist, &m, &changed);
+        if (changed) { wr((b1 + 0x64) * 4, raised); IOSleep(5); }
+        rn_hdmi::setPixelClockCmd(cmd, hdmiLink, m.pclk_khz);
+        if (!hdmiCmd(cmd)) failAt(3);
+    }
+    if (!failed) {
+        trace("hdmi: timing");
+        const uint32_t regsOtg[][2] = {{0x1b2a, r.hTotal}, {0x1b2b, r.hBlank}, {0x1b2c, r.hSync}, {0x1b2d, r.hSyncCntl},
+            {0x1b2f, r.vTotal}, {0x1b36, r.vBlank}, {0x1b37, r.vSync}, {0x1b38, r.vSyncCntl},
+            {0x1b86, r.vStartup}, {0x1b87, r.vUpdate}, {0x1b88, r.vReady}};
+        for (const auto &x : regsOtg) W(x[0], x[1]);
+        const uint32_t regsHub[][2] = {{0x0643, r.blankOff0}, {0x0644, r.blankOff1}, {0x0645, r.dstDim}, {0x0646, r.dstAfterScaler},
+            {0x064a, r.vblank1}, {0x064c, r.vblank3}, {0x0652, r.nom1}, {0x0656, r.nom5}, {0x0629, r.ttuQosWm}, {0x062a, r.globalTtuCntl},
+            {0x062b, r.ttuCntl0}, {0x062c, r.ttuCntl1}, {0x0659, r.perLineDelPre}, {0x065a, r.perLineDel}, {0x065c, r.refToPix},
+            {0x05ea, r.viewport}, {0x05ee, r.viewport}, {0x0607, r.pitch}, {0x0d12, r.viewport}, {0x0d13, r.viewport}, {0x0d15, r.lbCtrl}};
+        for (const auto &x : regsHub) W(x[0], x[1]);
+        W(0x04fc, rn_hdmi::dramStateCntl(R(0x04fc), r.globalTtuCntl, R(0x0503), uclkLocked));
+        const uint64_t mc = kRNVramMcBase + kRNScanoutVramOff;   // applyMode made surface 0 the front one
+        W(0x061b, R(0x061b) & ~(1u << 1));
+        W(0x060b, static_cast<uint32_t>(mc >> 32));
+        W(0x060a, static_cast<uint32_t>(mc));
+        W(0x1aca, (R(0x1aca) & 0x300u) | (1u << 12));       // OPTC underflow clear
+    }
+    trace("hdmi: timing generator on");
+    W(0x052e, (failed ? vtg : r.vtgControl) | rn_hdmi::kVtgEnable);
+    W(0x1b41, otg | 1u);
+    if (!waitFor(0x1b41, 1u << 16, 1u << 16, 200)) failAt(4);
+    trace("hdmi: link on");
+    const uint32_t fifoReg = 0x2091 + hdmiLink.fe * 0x100;
+    const uint32_t fifo = ((R(fifoReg) & 0x1ffu & ~(0x7cu | 2u)) | (7u << 2));   // read start level 7
+    W(fifoReg, fifo | 2u);
+    waitFor(fifoReg, 1u << 20, 1u << 20, 10);
+    W(fifoReg, fifo);
+    waitFor(fifoReg, 1u << 20, 0, 10);
+    W(fifoReg, fifo | 1u);
+    if (linkOff) {
+        // After a failed step the pixel clock and timing may be the old ones; the caller programs the old mode again.
+        rn_hdmi::transmitterCmd(cmd, hdmiLink, true, m.pclk_khz);
+        if (!hdmiCmd(cmd)) failAt(5);
+    }
+    IOSleep(20);
+    W(0x05f3, hubp | (1u << 31));                           // unblank, clear the plane's underflow
+    const uint32_t frameMs = static_cast<uint32_t>(static_cast<uint64_t>(m.htotal) * m.vtotal / m.pclk_khz) + 1;
+    IOSleep(3 * frameMs);
+    const uint32_t first = R(0x1b4c);
+    IOSleep(3 * frameMs);
+    if (R(0x1b4c) == first) failAt(6);                      // the frame counter stands
+    const uint32_t optc = R(0x1aca);
+    if (optc & (1u << 13)) failAt(7);                       // underflow now
+    if (R(fifoReg) & (3u << 28)) failAt(8);
+    liveSwitch = false;
+    const char *const n[] = {"ok", "failed_step", "width", "height", "pclk_khz", "optc", "fifo", "hubp", "dispclk"};
+    const uint32_t v[] = {!failed, failed, m.hactive, m.vactive, m.pclk_khz, optc, R(fifoReg), R(0x05f3), rd((b1 + 0x64) * 4)};
+    rnPublish(this, "hdmi-modeset-last", n, v, 9);
+    IOLog("RedNavi: HDMI: %ux%u@%u: failed step %u\n", m.hactive, m.vactive, m.refresh_hz, failed);
+    return !failed;
+}
+
+// From the HPD poll (every 500 ms). A monitor that comes back, or is switched on again, finds a link nothing has set up
+// for it, so the current mode is programmed again once its pin has been up for two polls. With rednavi_hdmi_switch=1 (broken, see
+// below) a monitor on the other HDMI connector gets the link moved there. DisplayPort is not switched to.
+void RedNaviProbe::hdmiHotplug(uint32_t levels) {
+    const bool here = levels & (1u << hdmiLink.hpd);
+    rn_hdmi::Link other {};
+    bool move = false;
+    // Off unless rednavi_hdmi_switch=1: the one run on hardware (2026-11-29, HDMI-A-3 to HDMI-A-4) gave no signal on either connector and the machine stopped answering.
+    int sw = 0;
+    PE_parse_boot_argn("rednavi_hdmi_switch", &sw, sizeof(sw));
+    if (sw == 1 && !here && pci->configRead16(kIOPCIConfigDeviceID) == 0x747e) {
+        bool known = false;
+        for (const auto &c : rn_hdmi::kNavi32Hdmi) known |= c.phy == hdmiLink.phy && c.hpd == hdmiLink.hpd;
+        for (const auto &c : rn_hdmi::kNavi32Hdmi)
+            if (known && c.phy != hdmiLink.phy && (levels & (1u << c.hpd))) { other = {c.phy, hdmiLink.fe, c.hpd}; move = true; }
+    }
+    if (!here) hdmiLost = true;
+    if (!hdmiLost || (!here && !move)) { hdmiPresent = 0; return; }
+    if (++hdmiPresent < 2 || !modeLock) return;
+    hdmiPresent = 0;
+    hdmiLost = false;
+    IOLockLock(modeLock);
+    const rn_mode m = selMode;
+    const bool ok = hdmiProgram(m, move ? &other : nullptr);
+    if (ok && cursorHave) cursorProgram(true);
+    IOLockUnlock(modeLock);
+    setProperty("hdmi-replugs", static_cast<uint64_t>(++hdmiReplugs), 32);
+    setProperty("hdmi-hpd", static_cast<uint64_t>(hdmiLink.hpd), 32);
+}
+
 bool RedNaviProbe::hdmiInherit() {
     uint32_t b1 = 0, b2 = 0;
     if (!ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
@@ -1451,9 +1650,10 @@ bool RedNaviProbe::hdmiInherit() {
     // 1. A back end with its symbol clock on, in HDMI mode (DIG_BE_CNTL bits 16:18 = 3).
     step = 1;
     bool tmds = false;
+    uint32_t tmdsBe = 0;
     for (uint32_t be = 0; be < 5; be++) {
         const uint32_t sym = rd((b1 + 0xa0 + be) * 4);
-        if (sym != 0xffffffffu && (sym & 1u) && ((R(0x20b1 + be * 0x100) >> 16) & 7u) == 3u) tmds = true;
+        if (sym != 0xffffffffu && (sym & 1u) && ((R(0x20b1 + be * 0x100) >> 16) & 7u) == 3u) { tmds = true; tmdsBe = be; }
     }
     if (!tmds) return finish(false);
     // 2. OTG0 running, HUBP0 scanning a linear 32-bit surface in VRAM.
@@ -1508,6 +1708,7 @@ bool RedNaviProbe::hdmiInherit() {
     wr((b2 + 0x060a) * 4, static_cast<uint32_t>(mc));
     hdmiPipe = true;
     pipeReady = true;
+    hdmiModeset = hdmiPrepare(tmdsBe);
     return finish(true);
 }
 
@@ -1535,7 +1736,8 @@ void RedNaviProbe::publishFramebuffer() {
     for (unsigned i = 0; i < edidInfo.mode_count; i++) {                        // modes the link can carry and that fit the scanout area
         const rn_mode &m = edidInfo.modes[i];
         int rate = rn_min_dp_link_rate(&m, 4);
-        if (hdmiPipe ? static_cast<int>(i) != selIndex : (rate < 0 || rate > 0x14)) continue;     // the inherited HDMI pipe has one mode: there is no mode change for it yet
+        const bool carried = hdmiPipe ? static_cast<int>(i) == selIndex || (hdmiModeset && rn_hdmi::modeSupported(m)) : rate >= 0 && rate <= 0x14;
+        if (!carried) continue;
         if (kRNScanoutVramOff + static_cast<uint64_t>(rn_pitch_pixels(m.hactive)) * 4 * m.vactive > len) continue;
         list[nModes++] = {m.hactive, m.vactive, m.refresh_hz, i};
     }
@@ -1805,6 +2007,7 @@ void RedNaviProbe::applyMode(const rn_mode &m) {
     selPitch = rn_pitch_pixels(selMode.hactive);
     frontSurface = 0;                                                         // the replay points the plane at surface 0
     prevFront = 0; showPending = 0; for (auto &f : staged) f = {};
+    gpuDirect = 0;                              // the display pipe copies surfaces until the plug-in has put a frame of this size into the new scanout
     IOLog("RedNavi: mode %ux%u@%u pclk %u kHz, link rate 0x%02x, pitch %u pixels\n", selMode.hactive, selMode.vactive, selMode.refresh_hz, selMode.pclk_khz, selRate, selPitch);
     uint32_t vals[6] = {selMode.hactive, selMode.vactive, selMode.refresh_hz, selMode.pclk_khz, selRate, selPitch};
     const char *names[6] = {"width", "height", "refresh", "pclk_khz", "link_rate", "pitch_pixels"};
@@ -1884,10 +2087,10 @@ void RedNaviProbe::uclkApply(bool lock) {
 IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     if (!pipeReady || !modeLock) return kIOReturnNotReady;
     if (index >= edidInfo.mode_count) return kIOReturnBadArgument;
-    if (hdmiPipe) return static_cast<int>(index) == selIndex ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+    if (hdmiPipe && static_cast<int>(index) == selIndex) return kIOReturnSuccess;
     const rn_mode m = edidInfo.modes[index];
     int rate = rn_min_dp_link_rate(&m, 4);
-    if (rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
+    if (hdmiPipe ? !hdmiModeset || !rn_hdmi::modeSupported(m) : rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
     IOLockLock(modeLock);
     IOReturn rc = kIOReturnSuccess;
     if (static_cast<int>(index) != selIndex) {
@@ -1896,11 +2099,11 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
         IOLog("RedNavi: live mode change to %ux%u@%u\n", m.hactive, m.vactive, m.refresh_hz);
         selIndex = static_cast<int>(index);
         uclkApply(true);                                                // at the top before the timing changes
-        bool ok = programLive(m);
+        bool ok = hdmiPipe ? hdmiProgram(m) : programLive(m);
         if (!ok) {                                                      // the stream did not come up: go back to the working mode
             IOLog("RedNavi: live mode change failed, restoring %ux%u@%u\n", prevMode.hactive, prevMode.vactive, prevMode.refresh_hz);
             selIndex = prevIndex;
-            programLive(prevMode);
+            hdmiPipe ? hdmiProgram(prevMode) : programLive(prevMode);
             rc = kIOReturnIOError;
         }
         setProperty("fb-width", selMode.hactive, 32);
@@ -1910,7 +2113,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
         { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }
         setProperty("fb-current-mode", static_cast<uint64_t>(selIndex < 0 ? 0 : selIndex), 32);
         if (cursorHave) cursorProgram(true);                                // the pipe was reprogrammed: the cursor plane again, with the new clock ratio
-        uclkApply(!rnUclkMayChange(selMode));
+        uclkApply(hdmiPipe || !rnUclkMayChange(selMode));
     }
     IOLockUnlock(modeLock);
     return rc;
@@ -4382,14 +4585,15 @@ void RedNaviProbe::sdmaTest() {
 
 void RedNaviProbe::hpdStart() {
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_hpd_watch", &arg, sizeof(arg)) || arg != 1) return;
+    PE_parse_boot_argn("rednavi_hpd_watch", &arg, sizeof(arg));
+    if (arg != 1 && !hdmiModeset) return;
     IOWorkLoop *wl = getWorkLoop();
     if (!wl) return;
     hpdTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
         RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o);
         if (self) self->hpdStep();
     });
-    if (hpdTimer && wl->addEventSource(hpdTimer) == kIOReturnSuccess) { hpdStep(); IOLog("RedNavi: HPD watch running (rednavi_hpd_watch=1)\n"); }
+    if (hpdTimer && wl->addEventSource(hpdTimer) == kIOReturnSuccess) { hpdStep(); IOLog("RedNavi: HPD watch running\n"); }
 }
 
 void RedNaviProbe::powerStart() {
@@ -4475,6 +4679,7 @@ void RedNaviProbe::hpdStep() {
         setProperty("hpd-live", static_cast<uint64_t>(live), 32);
         setProperty("hpd-changes", static_cast<uint64_t>(hpdChanges), 32);
     }
+    if (hdmiModeset) hdmiHotplug(live);
     // Read-only look for display underflow (the black top third under GPU load, 2026-11-29): ODM0_OPTC_INPUT_GLOBAL_CONTROL (0x1aca) holds the sticky OPTC underflow flag on
     // Linux (OPTC_UNDERFLOW_OCCURRED_STATUS; the bit position is not checked on this card, so the raw value is published). Nothing is written, so a flag that was set stays set:
     // 'optc-ctl-seen' is the OR of every value read, 'optc-ctl-now' the last one. Compare both before and after a flash.

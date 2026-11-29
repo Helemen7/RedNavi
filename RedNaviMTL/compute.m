@@ -2514,24 +2514,37 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
 // Direct scanout (doc: the PCIe link carries about 6.4 GB/s each way, measured 2026-11-08, and a compositor pass with its surfaces in system memory took 3 to 5 ms): the render
 // passes into CoreDisplay's scanout surfaces are redirected to an image over the display's own VRAM surface (display surface 0, mapped by the bridge), so the GPU writes locally,
 // and the accelerator's display pipe, told by RN_PRESENT_FRAME_DONE, does not copy the IOSurface into the scanout. File /Users/Shared/rednavi-nodirectscan turns it off.
-static const uint8_t *g_scan_cpu; static uint32_t g_scan_pitch;
-static rn_vk_image *rn_scanout_image(rn_vk *vk, size_t w, size_t h) {
-    static rn_vk_image *img; static dispatch_once_t once; static size_t sw, sh;
+// The display surfaces as images, one set per mode size, made when a size is first drawn and kept: the mode can change while the process runs.
+typedef struct { size_t w, h; unsigned n; rn_vk_image *img[3]; } RNScanSet;
+static RNScanSet *rn_scan_set(rn_vk *vk, size_t w, size_t h) {
+    static RNScanSet sets[32]; static unsigned count; static RNScanSet *cur; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static dispatch_once_t once;
+    static int (*scan)(uint32_t, uint32_t *, uint32_t *, uint32_t *, void **, size_t *); static int (*info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *); static int fmt;
     dispatch_once(&once, ^{
         if (access("/Users/Shared/rednavi-nodirectscan", F_OK) == 0) { rn_log("direct scanout: turned off by /Users/Shared/rednavi-nodirectscan"); return; }
-        int (*scan)(uint32_t, uint32_t *, uint32_t *, uint32_t *, void **, size_t *) = rn_vk_symbol(vk, "rn_bridge_scanout");
-        if (!scan) { rn_log("direct scanout: rn_bridge_scanout not found in the Vulkan driver"); return; }
-        uint32_t bw = 0, bh = 0, bp = 0; void *cpu = NULL; size_t len = 0;
-        int r = scan(0, &bw, &bh, &bp, &cpu, &len);
-        const int fmt = rn_vk_format_of(MTLPixelFormatBGRA8Unorm);
-        if (r || !cpu || !fmt || bp != bw * 4) { rn_log("direct scanout: scanout surface 0 not available (%d, pitch %u, width %u)", r, bp, bw); return; }
-        g_scan_cpu = cpu; g_scan_pitch = bp;
-        img = rn_vk_image_from_host(vk, fmt, bw, bh, cpu, bp, len);
-        if (img) { sw = bw; sh = bh; rn_log("direct scanout: rendering CoreDisplay's passes into the %ux%u scanout surface", bw, bh); }
-        else rn_log("direct scanout: the scanout surface cannot be used as an image");
+        scan = rn_vk_symbol(vk, "rn_bridge_scanout"); info = rn_vk_symbol(vk, "rn_bridge_scanout_info"); fmt = rn_vk_format_of(MTLPixelFormatBGRA8Unorm);
+        if (!scan || !info) rn_log("direct scanout: rn_bridge_scanout not found in the Vulkan driver");
     });
-    return img && w == sw && h == sh ? img : NULL;
+    if (!scan || !info || !fmt) return NULL;
+    pthread_mutex_lock(&mu);
+    RNScanSet *r = cur && cur->w == w && cur->h == h ? cur : NULL;
+    uint32_t bw = 0, bh = 0, bp = 0, n = 0;
+    if (!r && info(&bw, &bh, &bp, &n) == 0 && bw == w && bh == h && bp == bw * 4) {        // another size than the last one: only the mode the display is in now has display surfaces
+        for (unsigned i = 0; i < count && !r; i++) if (sets[i].w == w && sets[i].h == h) r = &sets[i];
+        if (!r && count < 32) {
+            r = &sets[count++]; r->w = w; r->h = h;
+            for (unsigned i = 0; i < n && i < 3; i++) {
+                void *cpu = NULL; size_t len = 0;
+                if (scan(i, &bw, &bh, &bp, &cpu, &len) || !cpu || bw != w || bh != h || !(r->img[i] = rn_vk_image_from_host(vk, fmt, bw, bh, cpu, bp, len))) { rn_log("direct scanout: display surface %u not usable at %zux%zu", i, w, h); break; }
+                r->n++;
+            }
+            if (r->n) rn_log("direct scanout: rendering CoreDisplay's passes into %u display surfaces of %zux%zu", r->n, w, h);
+        }
+        if (r) cur = r;
+    }
+    pthread_mutex_unlock(&mu);
+    return r && r->n ? r : NULL;
 }
+static rn_vk_image *rn_scanout_image(rn_vk *vk, size_t w, size_t h) { RNScanSet *s = rn_scan_set(vk, w, h); return s ? s->img[0] : NULL; }
 // The card's own copy of a CoreDisplay scanout surface (device memory), one per IOSurface and not per texture: CoreDisplay makes a new MTLTexture over the same ring surface
 // for each frame and draws only the changed part into it, so the contents have to outlive the texture object.
 // Glitch locator (with /Users/Shared/rednavi-scandump): the last passes into display surfaces, one record per draw (shaders, the rectangle it covers, what it samples), kept in a ring.
@@ -2642,7 +2655,9 @@ static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL c
         cache[key] = [NSValue valueWithPointer:img]; [order addObject:key];
         // A new ring surface starts with whatever the card's memory held, and CoreDisplay draws only what changed into it: the picture on the screen is its best starting point.
         rn_vk_image *shown = g_last_shown ? g_last_shown : rn_scanout_image(vk, rt->w, rt->h);
-        if (shown && rn_vk_image_copy(vk, shown, img) != 0) rn_log("direct scanout: the card copy for IOSurface %u could not be filled from the scanout", (unsigned)IOSurfaceGetID(rt->surf));
+        int copied = shown ? rn_vk_image_copy(vk, shown, img) : 0;
+        if (copied && shown == g_last_shown) { shown = rn_scanout_image(vk, rt->w, rt->h); copied = shown ? rn_vk_image_copy(vk, shown, img) : 0; }      // the last frame was of another mode
+        if (copied) rn_log("direct scanout: the card copy for IOSurface %u could not be filled from the scanout", (unsigned)IOSurfaceGetID(rt->surf));
         {   // Experiment switch /Users/Shared/rednavi-magenta: a new ring surface starts as bright magenta instead of the picture on the screen, so that tiles CoreDisplay never draws show up.
             static int mag = -1;
             if (mag < 0) mag = access("/Users/Shared/rednavi-magenta", F_OK) == 0;
@@ -2681,29 +2696,20 @@ static int (*g_present)(uint32_t, int); static pthread_mutex_t g_stage_mu = PTHR
 static void rn_stage_id(uint32_t id) { static uint32_t last = ~0u; if (id != last) { g_present(0xFFFD0000u | (id & 0xFFFF), 0); g_present(0xFFFC0000u | (id >> 16), 0); last = id; } }
 static int rn_stage_commit(uint32_t id, uint32_t slot) { pthread_mutex_lock(&g_stage_mu); rn_stage_id(id); int r = g_present(0xFFFF0100u | slot, 0); pthread_mutex_unlock(&g_stage_mu); return r; }
 static rn_vk_image *rn_stage_lease(rn_vk *vk, uint32_t id, size_t w, size_t h, uint32_t *slot) {
-    static rn_vk_image *img[3]; static dispatch_once_t once; static int ok; static size_t sw, sh;
+    static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (access("/Users/Shared/rednavi-nostage", F_OK) == 0) { rn_log("direct scanout: staged frames turned off by /Users/Shared/rednavi-nostage"); return; }
         g_present = rn_vk_symbol(vk, "rn_bridge_present");
-        int (*scan)(uint32_t, uint32_t *, uint32_t *, uint32_t *, void **, size_t *) = rn_vk_symbol(vk, "rn_bridge_scanout");
-        const int fmt = rn_vk_format_of(MTLPixelFormatBGRA8Unorm);
-        if (!g_present || !scan || !fmt) { rn_log("direct scanout: staged frames not available (no rn_bridge_present)"); return; }
-        for (int i = 0; i < 3; i++) {
-            uint32_t bw = 0, bh = 0, bp = 0; void *cpu = NULL; size_t len = 0;
-            if (scan(i, &bw, &bh, &bp, &cpu, &len) || !cpu || bp != bw * 4) { rn_log("direct scanout: display surface %d not available for staging", i); return; }
-            img[i] = rn_vk_image_from_host(vk, fmt, bw, bh, cpu, bp, len);
-            if (!img[i]) { rn_log("direct scanout: display surface %d cannot be used as an image", i); return; }
-            sw = bw; sh = bh;
-        }
-        ok = 1; rn_log("direct scanout: staged frames over 3 display surfaces (%zux%zu)", sw, sh);
+        if (!g_present) rn_log("direct scanout: staged frames not available (no rn_bridge_present)");
     });
-    if (!ok || w != sw || h != sh || !id) return NULL;
+    RNScanSet *set = g_present && id ? rn_scan_set(vk, w, h) : NULL;
+    if (!set || set->n != 3) return NULL;
     pthread_mutex_lock(&g_stage_mu); rn_stage_id(id);
     int sf = g_present(0xFFFF0200u, 0);        // the status of the answer is the display surface leased (negative: an error)
     pthread_mutex_unlock(&g_stage_mu);
     if (sf < 0 || sf > 2) return NULL;
     *slot = (uint32_t)sf;
-    return img[sf];
+    return set->img[sf];
 }
 static void rn_scan_dump(rn_vk_image *src, size_t w, size_t h);
 // A frame of the compositor can be spread over more than one command buffer into the same ring surface (measured: 40% of the copies came from the surface of the copy before, all

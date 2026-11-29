@@ -897,12 +897,24 @@ int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint3
    return 0;
 }
 
-/* The display's geometry and how many display surfaces exist (0 is the desktop's), without mapping any: what the swapchain's surface capabilities are made of. */
+/* The display's geometry and how many display surfaces exist (0 is the desktop's), without mapping any: what the swapchain's surface capabilities are made of. The kext is asked each
+ * time, because the mode can change while the process runs; the surfaces mapped for another mode are then forgotten (their mappings stay), so that rn_bridge_scanout maps the new ones. */
 __attribute__((visibility("default")))
 int rn_bridge_scanout_info(uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, uint32_t *surfaces);
 __attribute__((visibility("default")))
 int rn_bridge_scanout_info(uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, uint32_t *surfaces)
 {
+   struct ac_drm_device *dev = last_dev;
+   struct rn_uc_info now;
+   if (dev && call(dev, RN_UC_INFO, NULL, 0, &now, sizeof(now)) == 0) {
+      pthread_mutex_lock(&dev->lock);
+      if (now.fb_width != dev->info.fb_width || now.fb_height != dev->info.fb_height || now.fb_pitch != dev->info.fb_pitch) {
+         dev->info.fb_width = now.fb_width; dev->info.fb_height = now.fb_height; dev->info.fb_pitch = now.fb_pitch; dev->info.fb_surfaces = now.fb_surfaces;
+         memset(dev->scan_cpu, 0, sizeof(dev->scan_cpu));
+         display_info.width = now.fb_width; display_info.height = now.fb_height; display_info.pitch = now.fb_pitch; display_info.surfaces = now.fb_surfaces;
+      }
+      pthread_mutex_unlock(&dev->lock);
+   }
    if (!display_info.pitch)
       return -ENODEV;
    *width = display_info.width;

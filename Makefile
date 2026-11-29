@@ -185,6 +185,8 @@ test:
 	./build/edid_test
 	clang++ -std=c++17 -Wall tests/host/mode_regs_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/mode_regs_test
 	./build/mode_regs_test
+	clang++ -std=c++17 -Wall tests/host/hdmi_mode_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/hdmi_mode_test
+	./build/hdmi_mode_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
 	python3 -I tests/host/compare_discovery_test.py
