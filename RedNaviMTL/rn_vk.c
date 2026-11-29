@@ -72,6 +72,7 @@ struct rn_vk {
     VkPipelineCache pcache; unsigned pcnew; uint64_t pcsaved; // the pipeline cache, kept on disk between runs (RADV compiles a shader the first time an effect shows up: hundreds of ms)
     int eds;                                   // VK_EXT_extended_dynamic_state is enabled: the depth and stencil state of a draw is set with commands
     int brec, brc;                             // render passes are being recorded into rcb (one submit for all of a command buffer's passes); the failure a nested flush had
+    struct rn_vk_buffer **retiredBuf; unsigned nretired, capretired;   // buffers released while a batch was recording: destroyed (or cached for reuse) once its submit has finished (Darren's retire list, simplified: every submit here is waited for)
     VkFramebuffer *bfb; unsigned nbfb, capbfb; // framebuffers of the recorded passes, destroyed after the submit
     struct rn_vk_image **bimg; unsigned nbimg, capbimg;   // images the recorded work uses (pending until the submit has finished)
     uint32_t rpoolUsedSets, rpoolUsed[5];      // what the recorded passes have taken from the descriptor pool
@@ -297,7 +298,10 @@ static rn_vk_buffer *g_buf_cache[RN_BUF_CACHE_SLOTS];
 static unsigned g_buf_cache_n;
 static pthread_mutex_t g_buf_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 uint64_t rn_vk_bufstat[6];                                    // hit, miss (small), big, kept on free, dropped on free (cache full), largest big size; read by the commit statistics
+static __thread char g_buf_err[96];                           // why the last rn_vk_buffer_create failed (the image creation reports it)
+const char *rn_vk_buffer_last_error(void) { return g_buf_err[0] ? g_buf_err : "no reason recorded"; }
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
+    g_buf_err[0] = 0;
     if (bytes > RN_BUF_CACHE_MAX_BYTES) { __atomic_fetch_add(&rn_vk_bufstat[2], 1, __ATOMIC_RELAXED); if (bytes > rn_vk_bufstat[5]) rn_vk_bufstat[5] = bytes; }
     if (bytes <= RN_BUF_CACHE_MAX_BYTES) {                       // size classes (powers of two from 256 bytes): sizes of setBytes data vary, an exact match almost never hit
         size_t cls = 256; while (cls < bytes) cls <<= 1;
@@ -315,7 +319,8 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     b->size = bytes;
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    if (vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf) != VK_SUCCESS) goto fail;
+    VkResult vr = vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf);
+    if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkCreateBuffer %zu bytes: VkResult %d", bytes, (int)vr); goto fail; }
     VkMemoryRequirements mr;
     vk->GetBufferMemoryRequirements(vk->dev, b->buf, &mr);
     int mt = -1;
@@ -325,12 +330,15 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     if (getenv("RN_VK_BUF_VRAM"))                                 // debugging: buffers in CPU-visible VRAM instead of host memory
         for (uint32_t i = 0; i < vk->mp.memoryTypeCount; i++)
             if ((mr.memoryTypeBits & (1u << i)) && (vk->mp.memoryTypes[i].propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { mt = (int)i; break; }
-    if (mt < 0) goto fail;
+    if (mt < 0) { snprintf(g_buf_err, sizeof(g_buf_err), "no host-visible memory type"); goto fail; }
     if (getenv("RN_VK_BUF_VRAM")) { static int once; if (!once++) fprintf(stderr, "rn_vk: buffers in memory type %d, flags 0x%x, heap %u\n", mt, vk->mp.memoryTypes[mt].propertyFlags, vk->mp.memoryTypes[mt].heapIndex); }
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
-    if (vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem) != VK_SUCCESS) goto fail;
-    if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) goto fail;
-    if (vk->MapMemory(vk->dev, b->mem, 0, VK_WHOLE_SIZE, 0, &b->map) != VK_SUCCESS) goto fail;
+    vr = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
+    if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkAllocateMemory %zu bytes: VkResult %d", (size_t)mr.size, (int)vr); goto fail; }
+    vr = vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0);
+    if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkBindBufferMemory: VkResult %d", (int)vr); goto fail; }
+    vr = vk->MapMemory(vk->dev, b->mem, 0, VK_WHOLE_SIZE, 0, &b->map);
+    if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkMapMemory %zu bytes: VkResult %d", (size_t)mr.size, (int)vr); goto fail; }
     return b;
 fail:
     rn_vk_buffer_destroy(vk, b);
@@ -504,8 +512,26 @@ int rn_vk_buffer_fill(rn_vk *vk, rn_vk_buffer *dst, uint64_t off, uint64_t size,
 }
 void *rn_vk_buffer_contents(rn_vk_buffer *b) { return b->map; }
 size_t rn_vk_buffer_length(const rn_vk_buffer *b) { return b->size; }
+static void batch_lock(void); static void batch_unlock(void);
+static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b);
+// A buffer released while a batch is being recorded may still be read by it: the pool could hand it to a new owner who rewrites it before the submit, and a real destroy would free it
+// under the recorded commands (under GPU load the black top third of 2026-11-29 was suspected of this; not verified). The release waits for the batch lock (a batch of another thread
+// is over by then) and, when this thread's own batch is still recording, is parked until batch_flush has waited for the card. darren/main dd14934 does the same with fence serials.
 void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b) {
     if (!b) return;
+    batch_lock();
+    if (vk->brec) {
+        if (vk->nretired == vk->capretired) {
+            const unsigned cap = vk->capretired ? vk->capretired * 2 : 64;
+            rn_vk_buffer **n = realloc(vk->retiredBuf, cap * sizeof(*n));
+            if (n) { vk->retiredBuf = n; vk->capretired = cap; }
+        }
+        if (vk->nretired < vk->capretired) { vk->retiredBuf[vk->nretired++] = b; batch_unlock(); return; }
+    }
+    buffer_destroy_now(vk, b);
+    batch_unlock();
+}
+static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
     if (b->sub) { vk->DestroyBuffer(vk->dev, b->buf, NULL); free(b); return; }
     if (b->vram) atomic_fetch_sub(&g_vram_bytes, b->size);
     if (b->dev && b->mem) atomic_fetch_sub(&g_dev_bytes, b->size);
@@ -815,6 +841,7 @@ static rn_vk_image *image_pool_take(int format, uint32_t w, uint32_t h, uint32_t
 }
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t w, uint32_t h) { return rn_vk_image_create3d(vk, format, w, h, 1); }
 static __thread const char *g_image_err = "";
+static __thread char g_image_buf[192];
 const char *rn_vk_image_last_error(void) { return g_image_err; }
 rn_vk_image *rn_vk_image_create3d(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d) { return rn_vk_image_create_layers(vk, format, w, h, d, 0); }
 rn_vk_image *rn_vk_image_create_layers(rn_vk *vk, int format, uint32_t w, uint32_t h, uint32_t d, int array) { return rn_vk_image_create_mips(vk, format, w, h, d, array, 1); }
@@ -864,7 +891,7 @@ rn_vk_image *rn_vk_image_create_mips(rn_vk *vk, int format, uint32_t w, uint32_t
     im->view0 = im->view;
     if (levels > 1) { vci.subresourceRange.levelCount = 1; if (vk->CreateImageView(vk->dev, &vci, NULL, &im->view0) != VK_SUCCESS) { im->view0 = VK_NULL_HANDLE; g_image_err = "vkCreateImageView (level 0)"; goto fail; } }
     im->stage = rn_vk_buffer_create(vk, im->hbytes);
-    if (!im->stage) { g_image_err = "the host copy of the image (buffer allocation failed)"; goto fail; }
+    if (!im->stage) { snprintf(g_image_buf, sizeof(g_image_buf), "the host copy of the image (buffer allocation failed: %s)", rn_vk_buffer_last_error()); g_image_err = g_image_buf; goto fail; }
     im->unzeroed = 1;
     im->dirty = 1;                              // the zeroes reach the image at its first use
     return im;
@@ -908,7 +935,7 @@ rn_vk_image *rn_vk_image_create_ms(rn_vk *vk, int format, uint32_t w, uint32_t h
     if (vk->CreateImageView(vk->dev, &vci, NULL, &im->view) != VK_SUCCESS) { g_image_err = "vkCreateImageView"; goto fail; }
     im->view0 = im->view;
     im->stage = rn_vk_buffer_create(vk, im->hbytes);
-    if (!im->stage) { g_image_err = "the host copy of the image (buffer allocation failed)"; goto fail; }
+    if (!im->stage) { snprintf(g_image_buf, sizeof(g_image_buf), "the host copy of the image (buffer allocation failed: %s)", rn_vk_buffer_last_error()); g_image_err = g_image_buf; goto fail; }
     im->unzeroed = 1;
     im->dirty = 1;                              // cleared to zero at its first use (images_in)
     return im;
@@ -1201,6 +1228,7 @@ static int batch_flush(rn_vk *vk) {
         rn_vk_buffer_destroy(vk, vk->snap[i].b);
     }
     vk->nsnap = 0;
+    while (vk->nretired) buffer_destroy_now(vk, vk->retiredBuf[--vk->nretired]);   // released during the recording, the card is done with the batch
     for (unsigned i = 0; i < vk->nbfb; i++) vk->DestroyFramebuffer(vk->dev, vk->bfb[i], NULL);
     vk->nbfb = 0;
     for (unsigned i = 0; i < vk->nbimg; i++) vk->bimg[i]->pending = 0;

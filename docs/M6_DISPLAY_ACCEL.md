@@ -119,3 +119,22 @@ The last one is the default outside WindowServer; `RN_ZC_DIRECT=1` draws straigh
 
 Open: the new path costs bandwidth (every surface a command buffer uses is copied in, changed or not). In a scripted scroll the card wait per command buffer was 9 to 11 ms against about 4 ms with direct zero copy, and 55 to 57 frames per second against 103 to 113, with worst pauses of 171 to 239 ms against about 2 s. The two modes did not create the same load (up to 1435 textures and 928 MB alive against about 200), the reason is not known, and one 1024x1024 texture allocation failed in such a run. The branch for shared events with the new path has no test of its own. DaVinci Resolve and Geekbench have not been run since.
 
+## Boot splash hang and black top-third flash under GPU load (2026-11-29)
+
+All of this was tested on the RX 7800 XT development machine (`rednavi_fb=1`, `rednavi_smu_enable=1`).
+
+**Intermittent boot hang on the splash screen.** `RedNaviAccel2::start()` previously published display-pipe capabilities and called `registerService()` immediately, racing `RedNaviProbe::start()`, `AMDRedNaviFB::start()`, and `rnBringUp()` (which attaches `RedNaviGraphicsControl` and powers on the display machine and pipe). In addition, `rednavi_accel2_pipe_hand=1` in `newUserClient(type 4)` handed out `IOAccelDisplayPipeUserClient2` before the pipe was active, and `rednavi-trace-prev` in `RedNaviProbe::start()` failed to copy persisted NVRAM properties exposed as `OSData`.
+
+- `RedNaviAccel2::start()` now holds `provider->adjustBusy(1)` when `rednavi_fb=1` (with a 90 s fallback watchdog) and defers `registerService()` until the end of `rnBringUp()` (after `attachGraphicsControl()`, `found_framebuffer`, and `framebuffer_did_power_on`), then releases `adjustBusy(-1)`. Boot-arg `rednavi_accel2_earlyreg=1` restores the old immediate registration.
+- `RedNaviAccel2::newUserClient` refuses `type 4` with `kIOReturnNotReady` when `rednavi_accel2_pipe_hand=1` is set and the framebuffer/pipe is not active yet.
+- `RedNaviProbe::start()` handles both `OSString` and `OSData` when saving `rednavi-trace-prev` and `rednavi-trace-accel-prev`.
+
+**Black top-third flash under GPU load.** With `rednavi_smu_enable=1` and static `DCHUBBUB` watermarks from `dcn_replay.h`, dynamic `UCLK` DPM / P-state transitions under GPU memory load could starve `DCHUBBUB` prefetch at the top of active scan; transient load could also trip `stagedQuarantine` after 8 timeouts.
+
+- In `RedNaviProbe::smuProbe()`, when `rednavi_fb=1` and no explicit `rednavi_uclk` is set (disable with `rednavi_uclk_lock=0`), the probe queries the top `PPCLK_UCLK` DPM level via `PPSMC_MSG_GetDpmFreqByIndex` and sets `PPSMC_MSG_SetSoftMinByFreq` to that level (`uclk_floor_mhz`, `uclk_floor_rc` in `smu-info`).
+- `RedNaviProbe::presentStaged()` raises the `stagedExpiries` quarantine threshold from 8 to 30.
+- `RedNaviProbe::hpdStep()` publishes `ODM0_OPTC_INPUT_GLOBAL_CONTROL` (`optc-ctl-now`, `optc-ctl-seen`) for read-only underflow inspection.
+
+Verified by the user on the RX 7800 XT desktop after deploying `RedNavi.kext` and `RedNaviAccel2.kext`: boot and display under load work cleanly.
+
+

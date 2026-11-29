@@ -2723,6 +2723,10 @@ static void rn_defer_copy(rn_vk_image *src, size_t w, size_t h) {
 // surface is what finishes this one anyway. After 100 ms without a change of surface a single frame waits only RN_DEFER_MS.
 #define RN_DEFER_MS 12
 #define RN_DEFER_ANIM_MS 60
+// /Users/Shared/rednavi-defer-ms (a number of milliseconds, read once at start) replaces the 12 ms idle wait and, if larger, the 60 ms animation wait: an experiment for the black top third that
+// shows under GPU load (2026-11-29), where the command buffers of one frame may be further apart than 12 ms. Not a setting to keep: a longer wait adds latency to every frame.
+static uint64_t rn_defer_idle_ms(void) { static uint64_t v; static dispatch_once_t once; dispatch_once(&once, ^{ v = RN_DEFER_MS; FILE *f = fopen("/Users/Shared/rednavi-defer-ms", "r"); unsigned n = 0; if (f) { if (fscanf(f, "%u", &n) == 1 && n >= 1 && n <= 500) { v = n; rn_log("direct scanout: idle wait %u ms (rednavi-defer-ms)", n); } fclose(f); } }); return v; }
+static uint64_t rn_defer_anim_ms(void) { uint64_t i = rn_defer_idle_ms(); return i > RN_DEFER_ANIM_MS ? i : RN_DEFER_ANIM_MS; }
 static void rn_defer_frame(rn_vk_image *src, size_t w, size_t h) {
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.scanout", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
@@ -2734,7 +2738,7 @@ static void rn_defer_frame(rn_vk_image *src, size_t w, size_t h) {
     const uint64_t nowAbs = mach_absolute_time();
     const uint64_t sinceMs = lastSwitch ? (nowAbs - lastSwitch) * tb.numer / tb.denom / 1000000ull : ~0ull;
     if (old) lastSwitch = nowAbs;
-    const uint64_t waitMs = sinceMs < 100 ? RN_DEFER_ANIM_MS : RN_DEFER_MS;
+    const uint64_t waitMs = sinceMs < 100 ? rn_defer_anim_ms() : rn_defer_idle_ms();
     os_unfair_lock_unlock(&g_defer_lock);
     if (old) rn_defer_copy(old, ow, oh);         // the surface before this one is finished
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitMs * NSEC_PER_MSEC), q, ^{
@@ -4183,6 +4187,14 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
         }
     }
     rn_log("compute pipeline for %s failed: %s", [f isKindOfClass:[RedNaviMTLFunction class]] ? f->name.UTF8String : "?", why.UTF8String);
+    // Debugging: with the file /Users/Shared/rednavi-dumpfail present, the bitcode of a function that did not translate goes to /Users/Shared/rnfail/<name>-<size>.bc
+    // (once per name and size), to be fed to the translator on another machine.
+    if ([f isKindOfClass:[RedNaviMTLFunction class]] && ((RedNaviMTLFunction *)f)->bitcode.length && access("/Users/Shared/rednavi-dumpfail", F_OK) == 0) {
+        RedNaviMTLFunction *ff = (RedNaviMTLFunction *)f;
+        mkdir("/Users/Shared/rnfail", 0777);
+        NSString *path = [NSString stringWithFormat:@"/Users/Shared/rnfail/%@-%lu.bc", ff->name, (unsigned long)ff->bitcode.length];
+        if (access(path.UTF8String, F_OK) != 0) { [ff->bitcode writeToFile:path atomically:YES]; rn_log("bitcode of %s written to %s (%lu function constants)", ff->name.UTF8String, path.UTF8String, (unsigned long)ff->fcs.count); }
+    }
     if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal userInfo:@{NSLocalizedDescriptionKey: why}];
     return nil;
 }
@@ -5205,6 +5217,28 @@ void rn_compute_install(Class k, Class sup) {
             rn_log("supportsFeatureSet: %ld -> %d", (long)set, yes);
             return yes;
         }), mfs ? method_getTypeEncoding(mfs) : "B24@0:8Q16");
+        // -architecture: +[MTLLoader sliceIDForDevice:...] (binary archives, used by Notes and RenderBox) asserts "Target device architecture is nil" when it is nil. The base class
+        // reads it from tables the plug-in's device does not have, so the answer is an MTLArchitecture subclass made here whose name is the card's (unverified on hardware until the Notes check).
+        {
+            Class archBase = NSClassFromString(@"MTLArchitecture");
+            SEL sarch = sel_registerName("architecture");
+            if (archBase) {
+                Class ak = objc_allocateClassPair(archBase, "RNMTLArchitecture", 0);
+                if (ak) {
+                    class_addMethod(ak, sel_registerName("name"), imp_implementationWithBlock(^id(id self) { return @"rednavi-navi32"; }), "@16@0:8");
+                    class_addMethod(ak, sel_registerName("copyWithZone:"), imp_implementationWithBlock(^id(id self, void *zone) { return self; }), "@24@0:8^{_NSZone=}16");
+                    objc_registerClassPair(ak);
+                    static id archObj;
+                    archObj = [[ak alloc] init];
+                    // Only Metal.framework itself (the binary archive loader) gets it; other callers (Chromium's Dawn and ANGLE, Skia) get what they got before, nil, so they keep their paths (Brave drew squares with it for every caller, 2026-11-28).
+                    class_addMethod(k, sarch, imp_implementationWithBlock(^id(id self) {
+                        Dl_info di;
+                        if (dladdr(__builtin_return_address(0), &di) && di.dli_fname && strstr(di.dli_fname, "/Metal.framework/")) return archObj;
+                        return nil;
+                    }), "@16@0:8");
+                }
+            }
+        }
         static const struct { const char *name; BOOL value; } caps[] = {
             {"supportsBufferlessClientStorageTexture", YES}, {"isHeadless", NO},   /* WindowServer composes the display with Metal only if some device is not headless (WSSystemCanCompositeWithMetal asks isHeadless of every device); this one drives a display */ {"supportsExtendedXR10Formats", NO}, {"supportsMemorylessRenderTargets", NO}, {"supportsNativeHardwareFP16", NO},
             {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", NO}, {"supportsSIMDReduction", NO}, {"supportsSIMDShuffleAndFill", NO}, {"supportsTileShaders", NO},

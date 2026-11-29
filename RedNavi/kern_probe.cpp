@@ -422,6 +422,13 @@ private:
     void mqdSnapshot(const char *property);
     void publishMes(const struct rn_mes_result &mr);
     void watchStep();
+    // rednavi_hpd_watch=1: polls the five HPD pins every 500 ms (read-only: only HPDn_DC_HPD_INT_STATUS, never the AUX registers of a pin) and publishes the
+    // pins that sense a sink ("hpd-live": bit n = HPDn, "hpd-changes": number of changes) so a cable swap can be seen without a reboot. The board's connectors
+    // sit on HPD4 (DisplayPort, path 0), HPD2 (HDMI-A-3, path 2) and HPD0 (HDMI-A-4, path 3), measured on Linux 2026-11-29 (docs/DC_PLAN.md).
+    IOTimerEventSource *hpdTimer {nullptr};
+    uint32_t hpdLive {0}, hpdChanges {0};
+    void hpdStart();
+    void hpdStep();
     IOInterruptEventSource *msiSrc {nullptr};      // the message-signalled interrupt of the GPU (rednavi_msi_test)
     volatile uint32_t msiCount {0};
     volatile uint32_t msiLastWptr {0};
@@ -1138,6 +1145,8 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             rnPublishOne(out, "gfxclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
         }
         // Opt-in (rednavi_uclk=<MHz>): pin the memory clock (PPCLK_UCLK 2) the same way. The value is a level of the card's own DPM table (96 to 1218 MHz on the 7800 XT).
+        // When a display is active (rednavi_fb=1) and no explicit rednavi_uclk is given, raise the UCLK soft minimum to the card's top UCLK DPM level (disable with rednavi_uclk_lock=0)
+        // so UCLK P-state switches and idle memory clocks do not starve DCHUBBUB under GPU load (static watermarks in dcn_replay.h).
         uint32_t uclk = 0;
         if (!PE_parse_boot_argn("rednavi_uclk", &uclk, sizeof(uclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_uclk")); if (n) uclk = n->unsigned32BitValue(); }
         if (uclk >= 96 && uclk <= 1300) {
@@ -1148,6 +1157,27 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
             rnPublishOne(out, "uclk_request_mhz", uclk);
             rnPublishOne(out, "uclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc1)));
             rnPublishOne(out, "uclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
+        } else {
+            uint32_t fbOn = 0, uclkLock = 1;
+            PE_parse_boot_argn("rednavi_fb", &fbOn, sizeof(fbOn));
+            PE_parse_boot_argn("rednavi_uclk_lock", &uclkLock, sizeof(uclkLock));
+            if (fbOn == 1 && uclkLock != 0) {
+                uint32_t cnt = 0, resp = 0;
+                int crc = rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, (2u << 16) | 0xff, &cnt, &resp, 1000000);
+                uint32_t n = cnt & 0x7fffffffu;
+                if (crc == 0 && n > 0 && n <= 16) {
+                    uint32_t mhz = 0;
+                    int frc = rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, (2u << 16) | (n - 1), &mhz, &resp, 1000000);
+                    mhz &= 0x7fffffffu;
+                    if (frc == 0 && mhz >= 96 && mhz <= 1500) {
+                        uint32_t result = 0;
+                        int mrc = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | mhz, &result, &resp, 1000000);
+                        IOLog("RedNavi: SMU uclk floor %u MHz (DPM %u/%u): soft min rc %d, response 0x%x\n", mhz, n - 1, n, mrc, resp);
+                        rnPublishOne(out, "uclk_floor_mhz", mhz);
+                        rnPublishOne(out, "uclk_floor_rc", static_cast<uint64_t>(static_cast<uint32_t>(mrc)));
+                    }
+                }
+            }
         }
         // Opt-in (rednavi_smu_setup=1): the rest of what Linux's smu_smc_hw_setup/smu_hw_init/smu_late_init send after the features
         // are on and that we did not: the combo pptable transfer, the DPM tables (level count and frequency of every clock), the power
@@ -1317,7 +1347,7 @@ void RedNaviProbe::dcnReplay() {
     }
     for (uint32_t g = 1; g <= maxGroup; g++) {
         RN_STEP("RedNavi: replay group %u: %s\n", g, names[g]);
-        if (liveSwitch) { char t[40]; snprintf(t, sizeof(t), "live: replay group %u", g); trace(t); }
+        { char t[40]; snprintf(t, sizeof(t), "%s: replay group %u", liveSwitch ? "live" : "start", g); trace(t); }
         if (g == 13 && !liveSwitch) { RN_STEP("RedNavi: replay: writing the scanout image to VRAM\n"); fillScanout(); RN_STEP("RedNavi: replay: scanout image written\n"); }
         for (uint32_t ri = 0; ri < replayCount; ri++) {
             const RNReplayReg &r = replay[ri];
@@ -1749,7 +1779,7 @@ IOReturn RedNaviProbe::presentStaged(uint32_t id) {
     // Stall detection (suggested by the author of a Navi 33 driver, who uses it): an expiry now and then is harmless, the next flip supersedes the pending one. Eight in a row
     // mean the display may not be taking flips at all, while every transaction reports success: one long wait, and if the flip still has not latched, staged frames are turned
     // off (the plug-in then copies into surface 0, which is shown again). Unverified on hardware: no expiry has happened yet.
-    if (timedOut && ++stagedExpiries >= 8) {
+    if (timedOut && ++stagedExpiries >= 30) {
         stagedExpiries = 0;
         bool latched = false;
         for (int i = 0; i < 100 && !latched; i++) { IOLockLock(modeLock); const uint32_t prev = frontSurface; IOLockUnlock(modeLock); latched = flipLatched(prev); if (!latched) IOSleep(1); }
@@ -3550,7 +3580,9 @@ void RedNaviProbe::sdmaTest() {
         }
         for (uint32_t pg = 0; hostBus && pg < 4 && (pg + 1) * 4096u <= hostBusLen; pg++) rn_gart_map_page(&gpu, &gmc, pg, hostBus + pg * 4096ull);
     }
+    this->trace("sdma: gfxhub enable");
     rn_gfxhub_enable(&gpu, &gmc);
+    this->trace("sdma: mmhub");
     {   // Opt-in (rednavi_mmhub=1): mmhub_v3_0_gart_enable after the gfxhub, as gmc_v11_0_gart_enable does; before/after of its main registers go to "mmhub-gart".
         uint32_t mm = 0;
         if (PE_parse_boot_argn("rednavi_mmhub", &mm, sizeof(mm)) && mm == 1) {
@@ -3690,7 +3722,9 @@ void RedNaviProbe::sdmaTest() {
 #ifdef RN_HAVE_GC_FW
     // Opt-in (rednavi_gc_init=1, after the memory hub is on): the gfx_v11_0_hw_init steps RedNavi had left out, in Linux's order (rn_gfx_constants_init).
     uint32_t gcInit = 0;
+    this->trace("sdma: gc init");
     if (PE_parse_boot_argn("rednavi_gc_init", &gcInit, sizeof(gcInit)) && gcInit == 1) rn_gfx_constants_init(&gpu);
+    this->trace("sdma: gfx test");
     // Opt-in (rednavi_gfx_test=1, on top of rednavi_sdma_test=1, which turns the memory hub on): a first command on the graphics
     // ring. Written from the Linux sources and not yet run on hardware.
     uint32_t gfx = 0;
@@ -3713,6 +3747,7 @@ void RedNaviProbe::sdmaTest() {
         tv[24] = gr.fault_status; tv[25] = gr.fault_addr_lo; tv[26] = gr.fault_addr_hi;
         rnPublish(this, "gfx-trace", tn, tv, 27);
 
+        this->trace("sdma: compute test");
         // Opt-in (rednavi_compute_test=1, after the gfx test, which sets the MEC entry points): a first command on a compute queue.
         uint32_t comp = 0;
         if (PE_parse_boot_argn("rednavi_compute_test", &comp, sizeof(comp)) && comp == 1) {
@@ -3977,6 +4012,42 @@ void RedNaviProbe::sdmaTest() {
 #endif
 }
 
+void RedNaviProbe::hpdStart() {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_hpd_watch", &arg, sizeof(arg)) || arg != 1) return;
+    IOWorkLoop *wl = getWorkLoop();
+    if (!wl) return;
+    hpdTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+        RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o);
+        if (self) self->hpdStep();
+    });
+    if (hpdTimer && wl->addEventSource(hpdTimer) == kIOReturnSuccess) { hpdStep(); IOLog("RedNavi: HPD watch running (rednavi_hpd_watch=1)\n"); }
+}
+
+void RedNaviProbe::hpdStep() {
+    uint32_t dmu = 0;
+    if (!ipBase(kRNHwIdDmu, &dmu, 2)) return;
+    static const uint32_t off[5] = {0x1f14, 0x1f1c, 0x1f24, 0x1f2c, 0x1f34};
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < 5; i++) if ((rd((dmu + off[i]) * 4) & 0x12) == 0x12) live |= 1u << i;   // DC_HPD_SENSE and DC_HPD_SENSE_DELAYED, the upper bits read as noise
+    if (live != hpdLive) {
+        IOLog("RedNavi: HPD sense 0x%02x -> 0x%02x (bit n = HPDn; HPD4 DisplayPort, HPD2 HDMI-A-3, HPD0 HDMI-A-4)\n", hpdLive, live);
+        hpdLive = live;
+        hpdChanges++;
+        setProperty("hpd-live", static_cast<uint64_t>(live), 32);
+        setProperty("hpd-changes", static_cast<uint64_t>(hpdChanges), 32);
+    }
+    // Read-only look for display underflow (the black top third under GPU load, 2026-11-29): ODM0_OPTC_INPUT_GLOBAL_CONTROL (0x1aca) holds the sticky OPTC underflow flag on
+    // Linux (OPTC_UNDERFLOW_OCCURRED_STATUS; the bit position is not checked on this card, so the raw value is published). Nothing is written, so a flag that was set stays set:
+    // 'optc-ctl-seen' is the OR of every value read, 'optc-ctl-now' the last one. Compare both before and after a flash.
+    static uint32_t optcSeen;
+    const uint32_t optc = rd((dmu + 0x1aca) * 4);
+    optcSeen |= optc;
+    setProperty("optc-ctl-now", static_cast<uint64_t>(optc), 32);
+    setProperty("optc-ctl-seen", static_cast<uint64_t>(optcSeen), 32);
+    if (hpdTimer) hpdTimer->setTimeoutMS(500);
+}
+
 void RedNaviProbe::loadDmcub() {
 #ifdef RN_HAVE_DMUB_FW
     uint32_t arg = 0;
@@ -4170,6 +4241,32 @@ bool RedNaviProbe::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
+    {   // Keep the last stage of the previous boot: a boot that stopped on the splash is overwritten by the next boot that works. `nvram rednavi-trace-prev` after any boot.
+        IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+        if (opt) {
+            auto savePrev = [&](const char *srcKey, const char *dstKey) {
+                OSObject *obj = opt->copyProperty(srcKey);
+                if (!obj) return;
+                if (OSString *s = OSDynamicCast(OSString, obj)) {
+                    opt->setProperty(dstKey, s);
+                } else if (OSData *d = OSDynamicCast(OSData, obj)) {
+                    // IODTNVRAM often exposes persisted NVRAM strings as OSData on reload.
+                    const uint32_t len = d->getLength();
+                    if (len > 0 && len < 256) {
+                        char buf[256];
+                        memcpy(buf, d->getBytesNoCopy(), len);
+                        buf[len] = '\0';
+                        if (OSString *s = OSString::withCString(buf)) { opt->setProperty(dstKey, s); s->release(); }
+                    }
+                }
+                obj->release();
+            };
+            savePrev("rednavi-trace", "rednavi-trace-prev");
+            savePrev("rednavi-trace-accel", "rednavi-trace-accel-prev");
+            opt->release();
+        }
+    }
+    trace("start: enter");
 
     modeLock = IOLockAlloc();
     boLock = IOLockAlloc();
@@ -4197,6 +4294,7 @@ bool RedNaviProbe::start(IOService *provider) {
     // The card is looked up once in the ASIC table (RedNavi/asic.cpp) by the versions in its IP discovery table and its PCI device ID.
     // Anything that is not in the table (the RX 7600, 1002:7480, for example) only gets the table and the VBIOS dumped: every register
     // number and firmware below belongs to the ASICs of the table, and nothing here has been checked on another die.
+    trace("start: discovery");
     dumpDiscovery();
     uint16_t pciDevice = pci->configRead16(kIOPCIConfigDeviceID);
     // The memory size picks the board among boards that share a device ID (the RX 7800 XT and the RX 7700 XT are both 1002:747E): the register says 16368 MB on the
@@ -4241,7 +4339,9 @@ bool RedNaviProbe::start(IOService *provider) {
         return true;
     }
 
+    trace("start: vbios");
     dumpVbios();
+    trace("start: reg dumps");
     dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
     if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
     else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
@@ -4249,21 +4349,32 @@ bool RedNaviProbe::start(IOService *provider) {
     dumpRegs(kRNHpdRegs, sizeof(kRNHpdRegs) / sizeof(kRNHpdRegs[0]), "hpd-regs");
     smuProbe("smu-info-early", false);   // registers only, before any stage that writes to the card
     dmcubSnapshot("dmcub-snap-boot");
+    trace("start: psp chain");
     loadPspChain();
+    trace("start: psp ring");
     if (createPspRing()) {
         sendPspBootCfgGet();
         sendPspLoadToc();
         sendPspSetupTmr();
+        trace("start: smu fw");
         loadSmuFw();
+        trace("start: gc fw");
         loadGcFw();
     }
+    trace("start: dmcub");
     loadDmcub();
+    trace("start: dp init");
     dpInit();
+    trace("start: aux");
     probeAux();
     selectMode();
+    trace("start: dp train");
     dpTrain();
+    trace("start: dcn replay");
     dcnReplay();
+    trace("start: dcn dump");
     dcnDump();
+    trace("start: smu probe");
     smuProbe("smu-info", true);          // messages, once the PSP and the display are up
     {
         struct rn_device *adev = &gpu;
@@ -4271,9 +4382,15 @@ bool RedNaviProbe::start(IOService *provider) {
         uint32_t hv[3] = {RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90), rd(0x1295 * 4), 0};
         rnPublish(this, "after-smu-probe", hn, hv, 3);
     }
+    trace("start: sdma test");
     sdmaTest();
+    trace("start: publish fb");
     publishFramebuffer();
+    trace("start: hpd");
+    hpdStart();
+    trace("start: register service");
     registerService();
+    trace("start: done");
     return true;
 }
 
@@ -4351,6 +4468,7 @@ void RedNaviProbe::stop(IOService *provider) {
     rn_compute_lock_free();
     if (disc) { disc->release(); disc = nullptr; }
     if (vbiosCopy) { vbiosCopy->release(); vbiosCopy = nullptr; }
+    if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
     if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
     if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
     for (uint32_t i = 0; bos && i < boCount; i++) {

@@ -89,3 +89,15 @@ Second half of step 2, not done: read the EDID through the AUX channel of that c
 ## First picture (2026-10-28)
 
 Steps 1 to 4 are done: the VBIOS display objects were parsed, HPD and EDID read, the DP link trained and a **colour-square test pattern is visible on the Samsung monitor** on path 0 (DisplayPort, UNIPHY2/DIG4, AUX4, HPD4), driven by our own kext at 1920x1080@60 (the link was first trained at HBR2 x4; the probe now trains at RBR x4 like Linux). It was done as the planned "strategy B" spike: the display register state of a lit pipe was captured from Linux and replayed (`tools/gen_dcn_replay.py`, `rednavi_dcn_replay=9`), with the PHY and link training done through the DMCUB (VBIOS command tables) and AUX. Later the same day a plane (HUBP/DPP reading a scanout buffer in VRAM) and the `IOFramebuffer` layer followed, and the macOS desktop showed on the monitor. Remaining distance to a usable driver: clock management through the SMU, hot-plug, the other connectors, a cursor plane and acceleration. Modes from the EDID and live mode changes were done on 2026-10-29 (see `DP_BRINGUP.md`).
+
+## Connector to HPD pin mapping on Linux (2026-11-29)
+
+`tools/linux_hpd_read.py` reads only the five `HPDn_DC_HPD_INT_STATUS` registers (reading the AUX registers of an HPD pin with no sink turned the screen green once, so the script avoids them). One monitor at a time, Navi 32 development board, Linux:
+
+| Connector (Linux) | HPD with `DC_HPD_SENSE` set (low bits `0x12`) | DIG / PHY seen in `linux_collect.py` |
+|---|---|---|
+| HDMI-A-3 | HPD2 (`0x1f24`) | DIG1, SYMCLKB, PHYPLLB, OTG0 |
+| HDMI-A-4 | HPD0 (`0x1f14`) | DIG3 (OTG0 idle in that capture) |
+| DP-2 | HPD4 (`0x1f34`, earlier macOS probe) | DIG4 |
+
+The VBIOS HPD pin ids are one more than the HPD index (path 0 pin 5 is HPD4), so HDMI path 2 (pin 3) is HPD2 and HDMI path 3 (pin 1) is HPD0: the pairing by order of step 1 holds (HDMI-A-3 is path 2, UNIPHY, DDC 0x92; HDMI-A-4 is path 3, UNIPHY1, DDC 0x90). The upper bits of the status registers read as noise (`0xff0ff000`) and are ignored; only the low bits count. `linux_collect.py` picks `hpd_aux<DIG number>`, which is wrong for these connectors (HDMI-A-3 sits on DIG1 but HPD2); not fixed yet.

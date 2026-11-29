@@ -17,6 +17,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/graphics/IOAccelerator.h>
 #include "../RedNaviAccel/IOGraphicsAccelerator2.h"
@@ -47,7 +48,7 @@ class RedNaviAccel2;
 static class RedNaviDisplayMachine *gMachine;   // the display machine the family was given, for the power-on notification
 static IOFramebuffer *gFb;    // the framebuffer createDisplayPipe was given, retained, for found_framebuffer
 static IOLock *gUpLock;
-static bool gStarted, gUpDone, gRegistered;   // start() finished / the bring-up was scheduled
+static bool gStarted, gUpDone, gRegistered, gBusyHeld;   // start() finished / the bring-up was scheduled / service registered / provider busy held
 static void rnMaybeBringUp();
 static IOService *gSelf;     // the accelerator, retained, for the delayed registerService()       // the PCI device, set in probe(); it outlives every object of this kext
 
@@ -62,6 +63,14 @@ static uint32_t accelExp() {
 }
 
 // A line of the log, to IOLog and to the provider's property. Safe from any thread that may sleep.
+// Last stage of this kext reached, kept in the NVRAM variable rednavi-trace-accel (survives a hang and a power cycle: `nvram rednavi-trace-accel` from the backup stick).
+static void rnTrace(const char *what) {
+    IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opt) return;
+    OSString *str = OSString::withCString(what);
+    if (str) { opt->setProperty("rednavi-trace-accel", str); str->release(); }
+    opt->release();
+}
 static void rnNote(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void rnNote(const char *fmt, ...) {
     char line[220];
@@ -796,7 +805,6 @@ static void rnPublishCaps(IOService *a) {
 static void rnBringUp(thread_call_param_t, thread_call_param_t) {
         rnNote("display bring-up");
         attachGraphicsControl();
-        if (!gRegistered) { gSelf->registerService(); gRegistered = true; rnNote("registerService returned"); }
         // The family made the display pipe when the framebuffer appeared (createDisplayPipe in the log) but the pipe is inactive ("isFramebufferActive" false) while the framebuffer
         // has not told the display machine it is powered on, and WindowServer's request for the pipe (client type 4) is refused until it is. RedNaviFB stays at power state 0
         // (no MaxPowerState in its IOPowerManagement: it never registers a power driver), so the notification is made here (rednavi_accel2_pipe=0 skips it).
@@ -853,6 +861,14 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
             }
         }
         if (accelExp() & 32) rnPublishCaps(gSelf);
+        // Register only after RedNaviGraphicsControl and the active display pipe are both ready so WindowServer/CoreDisplay never race half-armed state.
+        bool doReg = false, dropBusy = false;
+        if (gUpLock) IOLockLock(gUpLock);
+        if (!gRegistered && gSelf) { gRegistered = true; doReg = true; }
+        if (gBusyHeld) { gBusyHeld = false; dropBusy = true; }
+        if (gUpLock) IOLockUnlock(gUpLock);
+        if (doReg) { rnTrace("accel2: registerService (after bring-up)"); gSelf->registerService(); rnNote("registerService called (after bring-up)"); }
+        if (dropBusy && gProv) gProv->adjustBusy(-1);
 }
 
 static bool rnHeadless() {
@@ -890,6 +906,7 @@ bool RedNaviAccel2::start(IOService *provider) {
     // card. Waiting for the probe to finish (kext 0.0.3) did not change it: the next boot with the wait (the log shows it waited) gave ok 0 again, so this kext's start is not the cause.
     // So the wait is off by default: the accelerator starts and registers at once, and WindowServer (which starts a few seconds into the boot and decides once whether Metal can composite)
     // finds it. The compute connection waits for the probe instead (newUserClient). Boot-arg rednavi_accel2_wait=1 brings the old wait back.
+    rnTrace("accel2 start: enter");
     uint32_t waitProbe = 0;
     PE_parse_boot_argn("rednavi_accel2_wait", &waitProbe, sizeof(waitProbe));
     if (waitProbe) {
@@ -899,7 +916,9 @@ bool RedNaviAccel2::start(IOService *provider) {
         rnNote("waited for the probe: %s", probeSvc ? "registered" : "not found within 600 s");
         if (probeSvc) probeSvc->release();
     }
+    rnTrace("accel2 start: family start");
     bool ok = IOGraphicsAccelerator2::start(provider);
+    rnTrace("accel2 start: family start returned");
     rnNote("family start -> %s", ok ? "true" : "false");
     if (!ok || gStage < 3) return ok;
     // What the Intel accelerator publishes and the family leaves to the subclass (docs/M6_ACCELERATOR_STUDY.md, section 3): WindowServer looks for the display pipe of each
@@ -917,10 +936,65 @@ bool RedNaviAccel2::start(IOService *provider) {
     // display machine until a framebuffer appears, and the compute connection waits for the probe.
     uint32_t delayArg = 0;
     PE_parse_boot_argn("rednavi_accel2_delay", &delayArg, sizeof(delayArg));
-    if (!delayArg) { registerService(); gRegistered = true; rnNote("registerService called"); }
+    // Boot-arg rednavi_accel2_regwait=1: wait for the probe before registering; rednavi_accel2_earlyreg=1: register immediately in start() (the old racy behavior).
+    // Default with a display (rednavi_fb=1): hold the provider busy and let rnBringUp() register once AMDRedNaviFB, RedNaviGraphicsControl and the display pipe are all active.
+    uint32_t regWait = 0, earlyReg = 0;
+    PE_parse_boot_argn("rednavi_accel2_regwait", &regWait, sizeof(regWait));
+    PE_parse_boot_argn("rednavi_accel2_earlyreg", &earlyReg, sizeof(earlyReg));
+    if (!delayArg && regWait) {
+        thread_call_t rc = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
+            if (OSDictionary *match = IOService::serviceMatching("RedNaviProbe")) {
+                IOService *ready = IOService::waitForMatchingService(match, 120ULL * 1000000000ULL);
+                match->release();
+                rnNote("registration waited for the probe: %s", ready ? "registered" : "not found within 120 s");
+                if (ready) ready->release();
+            }
+            bool doReg = false;
+            if (gUpLock) IOLockLock(gUpLock);
+            if (!gRegistered && gSelf) { gRegistered = true; doReg = true; }
+            if (gUpLock) IOLockUnlock(gUpLock);
+            if (doReg) { gSelf->registerService(); rnNote("registerService called (after the probe)"); }
+        }, nullptr);
+        if (rc) { thread_call_enter(rc); rnNote("registration waits for the probe (rednavi_accel2_regwait=1)"); }
+        else {
+            if (gUpLock) IOLockLock(gUpLock);
+            bool doReg = !gRegistered;
+            gRegistered = true;
+            if (gUpLock) IOLockUnlock(gUpLock);
+            if (doReg) { registerService(); rnNote("registerService called (no thread call)"); }
+        }
+    } else if (!delayArg && (rnHeadless() || earlyReg)) {
+        if (gUpLock) IOLockLock(gUpLock);
+        bool doReg = !gRegistered;
+        gRegistered = true;
+        if (gUpLock) IOLockUnlock(gUpLock);
+        if (doReg) { rnTrace("accel2 start: registerService"); registerService(); rnNote("registerService called"); }
+    } else if (!delayArg) {
+        if (gUpLock) IOLockLock(gUpLock);
+        if (!gBusyHeld && provider) { provider->adjustBusy(1); gBusyHeld = true; }
+        if (gUpLock) IOLockUnlock(gUpLock);
+        rnTrace("accel2 start: waiting for bring-up");
+        rnNote("registration deferred until display bring-up (provider busy held)");
+        // Safety fallback: release busy and register if the framebuffer never arrives within 90 s.
+        if (thread_call_t wd = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
+            bool doReg = false, dropBusy = false;
+            if (gUpLock) IOLockLock(gUpLock);
+            if (!gRegistered && gSelf) { gRegistered = true; doReg = true; }
+            if (gBusyHeld) { gBusyHeld = false; dropBusy = true; }
+            if (gUpLock) IOLockUnlock(gUpLock);
+            if (doReg) { rnNote("registerService called (90 s bring-up timeout)"); gSelf->registerService(); }
+            if (dropBusy && gProv) gProv->adjustBusy(-1);
+        }, nullptr)) {
+            uint64_t dl;
+            clock_interval_to_deadline(90, NSEC_PER_SEC, &dl);
+            thread_call_enter_delayed(wd, dl);
+        }
+    }
     gStarted = true;
+    rnTrace("accel2 start: registered");
     rnNote("started");
     rnMaybeBringUp();
+    rnTrace("accel2 start: done");
     return ok;
 }
 
@@ -971,7 +1045,10 @@ IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt3
         PE_parse_boot_argn("rednavi_accel2_pipe_hand", &hand, sizeof(hand));
         r = kIOReturnUnsupported;
         if (!hand) r = IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, properties, handler);
-        else {
+        else if (!gFb || !gMachine || !gMachine->isFramebufferActive(0)) {
+            rnNote("display pipe client refused: pipe not active yet (fb %p, machine %p)", (void *)gFb, (void *)gMachine);
+            r = kIOReturnNotReady;
+        } else {
             const OSSymbol *sym = OSSymbol::withCString("IOAccelDisplayPipeUserClient2");
             const OSMetaClass *mc = sym ? OSMetaClass::getMetaClassWithName(sym) : nullptr;
             if (sym) sym->release();
