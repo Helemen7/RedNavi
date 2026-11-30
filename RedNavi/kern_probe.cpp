@@ -573,6 +573,8 @@ private:
     uint32_t pspFence {0};
     void dumpRegs(const RNMailboxReg *list, size_t count, const char *property);
     void hdmiSurvey();
+    bool dmubFirmwareRing(uint32_t b2, uint64_t *ring, uint32_t *wptr, uint32_t *step);
+    void dmubDumpBootRing();
     // HDMI (boot-arg rednavi_hdmi=1): the pipe the firmware of the machine lit is kept as it is and its plane is moved to the driver's scanout surface.
     bool hdmiPipe {false};         // the inherited HDMI pipe is the display: no DMCUB load or DisplayPort stage
     bool hdmiInherit();
@@ -941,14 +943,20 @@ bool RedNaviProbe::dpTx(uint8_t action, uint8_t modeOrLane, uint8_t lanes, uint3
     cmd[4 + 8] = dpNow().hpd_sel; cmd[4 + 9] = 0; cmd[4 + 10] = dpNow().connector_id;
     if (hdmiPipe) {
         // The firmware of the machine runs the DMCUB here: the 60-byte v1.7 command as Linux fills it (its trace of a move
-        // to this connector), with the stream encoder selected as the HDMI commands need it on this firmware.
+        // to this connector). Linux selects no stream encoder for DisplayPort (the HDMI commands need one on this firmware).
         cmd[3] = 60;
-        cmd[4 + 9] = static_cast<uint8_t>(1u << dpNow().dig);
         cmd[4 + 10] = action == 1 ? 0 : dpNow().connector_id;
         cmd[4 + 11] = action == 11 ? 0xf6 : 0xf4;                  // HPO instance of an output that is not HPO
     }
     uint32_t reply[16];
-    return dmubSend(cmd, hdmiPipe ? 64 : 20, reply);
+    const bool ok = dmubSend(cmd, hdmiPipe ? 64 : 20, reply);
+    if (!ok && !getProperty("dp-tx-fail")) {             // the first command the DMCUB did not consume in this boot
+        char text[96];
+        snprintf(text, sizeof(text), "phy%u action %u wptr %x rptr %x", dpNow().phy_id, action,
+                 rd((dmubDmu + 0x1d6) * 4), rd((dmubDmu + 0x1d7) * 4));
+        setProperty("dp-tx-fail", text);
+    }
+    return ok;
 }
 
 void RedNaviProbe::dpTrain(bool requested) {
@@ -1520,6 +1528,34 @@ bool RedNaviProbe::readEdidI2c(uint32_t line, uint8_t *out, uint32_t maxLen, uin
     return true;
 }
 
+// The inbox1 ring of the DMCUB the firmware of the machine runs (VRAM offset and write pointer): the DMCUB is enabled with
+// its mailbox ready, and inbox1 is an idle ring of our size in region 4, in VRAM. `step` is 2 or 3 on failure.
+bool RedNaviProbe::dmubFirmwareRing(uint32_t b2, uint64_t *ring, uint32_t *wptr, uint32_t *step) {
+    const auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    *step = 2;
+    const uint32_t base = R(0x1d4), size = R(0x1d5), wp = R(0x1d6), rp = R(0x1d7), top = R(0x1a1);
+    if (!(R(0x1f6) & (1u << 16)) || !(R(0x1e3) & 2u) || size != kRNDmubRbSize || wp != rp || wp >= size || (wp & 63)) return false;
+    *step = 3;
+    if (base < 0x80000000u || base >= 0xa0000000u || !(top & 0x80000000u) || base - 0x80000000u + size - 1 > (top & 0x1fffffffu)) return false;
+    const uint64_t mc = (static_cast<uint64_t>(R(0x197)) << 32 | R(0x196)) + (base - 0x80000000u);
+    if (mc < kRNVramMcBase || mc - kRNVramMcBase + size > static_cast<uint64_t>(vramMbytes) << 20) return false;
+    *ring = mc - kRNVramMcBase;
+    *wptr = wp;
+    return true;
+}
+
+// Read only: the commands the firmware of the machine (GOP) sent its DMCUB to light the display of this boot, as they are
+// still in the ring before the driver adds its own. Published as "dmub-boot-ring" (64 bytes each, oldest first).
+void RedNaviProbe::dmubDumpBootRing() {
+    uint32_t b2 = 0, wp = 0, step = 0;
+    uint64_t ring = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2) || !dmubFirmwareRing(b2, &ring, &wp, &step)) return;
+    static uint32_t words[1024];
+    const uint32_t n = wp < sizeof(words) ? wp / 4 : sizeof(words) / 4;
+    for (uint32_t i = 0; i < n; i++) words[i] = vramRead(ring + i * 4);
+    if (n) setProperty("dmub-boot-ring", words, n * 4);
+}
+
 // Take over the HDMI pipe the firmware of the machine (GOP) lit: OTG0, HUBP0, a TMDS back end. Nothing of the output is reprogrammed; the mode is the one that is on the
 // screen, found among the EDID modes by its totals and its frame rate, and the plane is pointed at the scanout surface the rest of the driver draws into (surface 0).
 // The firmware's DMCUB stays loaded, so the driver's own DMCUB and the DisplayPort stages are not run. Published as "hdmi-inherit".
@@ -1544,17 +1580,11 @@ bool RedNaviProbe::hdmiPrepare(uint32_t be) {
     if (!feMask || (feMask & (feMask - 1)) || feMask > 0x10 || ((beCntl >> 28) & 7) > 4) return finish(false);
     hdmiLink = {static_cast<uint8_t>(be), static_cast<uint8_t>(__builtin_ctz(feMask)), static_cast<uint8_t>((beCntl >> 28) & 7)};
     // The firmware is enabled with its mailbox ready, and inbox1 is an idle ring of our size in region 4, in VRAM.
-    step = 2;
-    const uint32_t base = R(0x1d4), size = R(0x1d5), wp = R(0x1d6), rp = R(0x1d7), top = R(0x1a1);
-    if (!(R(0x1f6) & (1u << 16)) || !(R(0x1e3) & 2u) || size != kRNDmubRbSize || wp != rp || wp >= size || (wp & 63)) return finish(false);
-    step = 3;
-    if (base < 0x80000000u || base >= 0xa0000000u || !(top & 0x80000000u) || base - 0x80000000u + size - 1 > (top & 0x1fffffffu)) return finish(false);
-    const uint64_t mc = (static_cast<uint64_t>(R(0x197)) << 32 | R(0x196)) + (base - 0x80000000u);
-    if (mc < kRNVramMcBase || mc - kRNVramMcBase + size > static_cast<uint64_t>(vramMbytes) << 20) return finish(false);
-    mailbox = mc - kRNVramMcBase;
+    uint32_t wp = 0;
+    if (!dmubFirmwareRing(b2, &mailbox, &wp, &step)) return finish(false);
     // The slot before the write pointer holds a command the firmware of the machine sent (type DMUB_CMD__VBIOS).
     step = 4;
-    if ((vramRead(mailbox + (wp + size - 64) % size) & 0xff) != 128) return finish(false);
+    if ((vramRead(mailbox + (wp + kRNDmubRbSize - 64) % kRNDmubRbSize) & 0xff) != 128) return finish(false);
     dmubUp = true;
     dmubDmu = b2;
     dmubMailbox = mailbox;
@@ -1808,28 +1838,29 @@ void RedNaviProbe::dpProbe() {
         selRate = (caps[1] >= 0x14) ? 0x14 : caps[1];                   // HBR2: the rate seen to train here
         // Training passes on some tries and leaves lanes unlocked on others (cause not known; in the two switches that
         // reached the picture the first try failed and the second passed): up to four tries with the transmitter off in
-        // between, as long as the monitor stays plugged in. Every try, the first too, starts from the transmitter off, and
-        // no INIT command is sent: Linux sends none when the cable moves. (Whether that helps is not known yet.)
+        // between, as long as the monitor stays plugged in and the DMCUB takes the commands. As Linux when the cable moves,
+        // no INIT is sent and no transmitter is turned off before the first try.
         uint8_t lane[3] = {};                              // DPCD 202..204: lane status and alignment
         uint32_t tries = 0;
         bool trained = false;
         while (!trained && tries < 4) {
-            tries++;
-            dpStep("dp probe: transmitter off before the try");
-            dpTx(0, 0, dp.lanes, 0);
-            IOSleep(500);
-            if ((rd((b2 + 0x1f14 + (dp.hpd_sel - 1) * 8) * 4) & 0x12) != 0x12) break;     // DC_HPDn_INT_STATUS: gone
+            if (tries++) {
+                dpStep("dp probe: transmitter off, next try");
+                if (!dpTx(0, 0, dp.lanes, 0)) break;
+                IOSleep(500);
+                if ((rd((b2 + 0x1f14 + (dp.hpd_sel - 1) * 8) * 4) & 0x12) != 0x12) break;     // DC_HPDn_INT_STATUS: gone
+            }
             dpTrain(true);
             memset(lane, 0, sizeof(lane));
             dpcdRead(dp.aux, 0x202, lane, 3);
             trained = lane[0] == 0x77 && lane[1] == 0x77 && (lane[2] & 1);
-            // The DIG and DP registers of this try (the transmitter runs, so they are clocked).
+            // The DIG and DP registers of this try, if the DMCUB took the commands (else the block may be unclocked).
+            const auto dg = [&](uint32_t dig4) -> uint32_t { return getProperty("dp-tx-fail") ? 0 : rd((b2 + rn_dig_off(dig4, dp.dig)) * 4); };
             size_t at = strlen(dpLog);
             if (at > sizeof(dpLog) - 200) { dpLog[0] = 0; at = 0; }
             snprintf(dpLog + at, sizeof(dpLog) - at, "phy%u try%u lanes %02x%02x%02x be %x,%x dp %x,%x,%x,%x symclk %x; ", dp.phy_id, tries,
-                     lane[0], lane[1], lane[2], rd((b2 + rn_dig_off(0x24b1, dp.dig)) * 4), rd((b2 + rn_dig_off(0x24b2, dp.dig)) * 4),
-                     rd((b2 + rn_dig_off(0x2508, dp.dig)) * 4), rd((b2 + rn_dig_off(0x250b, dp.dig)) * 4),
-                     rd((b2 + rn_dig_off(0x2517, dp.dig)) * 4), rd((b2 + rn_dig_off(0x2518, dp.dig)) * 4), rd((b1 + 0xa0 + dp.phy_id) * 4));
+                     lane[0], lane[1], lane[2], dg(0x24b1), dg(0x24b2), dg(0x2508), dg(0x250b), dg(0x2517), dg(0x2518),
+                     rd((b1 + 0xa0 + dp.phy_id) * 4));
             setProperty("dp-log", dpLog);
         }
         snprintf(note, sizeof(note), "link %02x %02x %02x rate %x tries %u symclk was %x", lane[0], lane[1], lane[2], selRate, tries, symclk);
@@ -5465,6 +5496,7 @@ bool RedNaviProbe::start(IOService *provider) {
     uint32_t hdmi = 0;
     if (PE_parse_boot_argn("rednavi_hdmi", &hdmi, sizeof(hdmi)) && hdmi == 1) {     // the display is the firmware's HDMI pipe: its DMCUB stays, nothing of the DisplayPort path runs
         trace("start: hdmi");
+        dmubDumpBootRing();
         hdmiInherit();
     } else {
         trace("start: dmcub");
