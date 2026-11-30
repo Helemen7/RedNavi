@@ -491,6 +491,7 @@ private:
     void dpStep(const char *what);
     unsigned dpPresent {0};        // HPD polls the DisplayPort monitor has been there with HDMI gone
     bool dpProbed {false};
+    const struct rn_dp_path *dpWaiting {nullptr};        // the connector dpPresent and dpProbed count for
     // The firmware's HDMI pipe moved to the DisplayPort connector (rednavi_dp_switch=3). modeLock guards these.
     bool dpActive {false};         // the DIG/DP block of dpNow() is the output of OTG0
     const struct rn_dp_path *dpPath {nullptr};           // the DisplayPort connector in use after a switch (null: the board's first)
@@ -1558,7 +1559,7 @@ void RedNaviProbe::dmubDumpBootRing() {
 
 // Take over the HDMI pipe the firmware of the machine (GOP) lit: OTG0, HUBP0, a TMDS back end. Nothing of the output is reprogrammed; the mode is the one that is on the
 // screen, found among the EDID modes by its totals and its frame rate, and the plane is pointed at the scanout surface the rest of the driver draws into (surface 0).
-// The firmware's DMCUB stays loaded, so the driver's own DMCUB and the DisplayPort stages are not run. Published as "hdmi-inherit".
+// The firmware's DMCUB stays loaded unless rednavi_dmub_load=1; the DisplayPort boot stages are not run. Published as "hdmi-inherit".
 // What a mode change needs, read from the pipe and the DMCUB while they are still as the firmware left them: the
 // link (DIG back end `be`), the mailbox of the running firmware and the baseline of pipe 0. Boot-arg
 // rednavi_hdmi_modes=0 keeps the one mode. Method from darrenintr's Navi 33 port.
@@ -2072,8 +2073,10 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
             if (!seen && p->lanes && (levels & (1u << (p->hpd_sel - 1)))) seen = p;
     }
     const bool onDp = dpSwitch >= 1 && dpSwitch <= 3 && !here && !move && seen;
-    if (!onDp) { dpPresent = 0; dpProbed = false; }
-    else if (!dpProbed && ++dpPresent >= 2 && modeLock) {   // once each time the cable arrives
+    // A cable moved from one DisplayPort connector to the other between two polls arrives anew too.
+    const struct rn_dp_path *const waiting = onDp ? seen : nullptr;
+    if (waiting != dpWaiting) { dpWaiting = waiting; dpPresent = 0; dpProbed = false; }
+    if (waiting && !dpProbed && ++dpPresent >= 2 && modeLock) {   // once each time the cable arrives
         dpProbed = true;
         IOLockLock(modeLock);
         dpPath = seen;
@@ -5238,6 +5241,7 @@ void RedNaviProbe::loadDmcub() {
     }
 
     // dmub_dcn32_reset: ask the running firmware to stop, then hold the DMCUB in reset.
+    dmubUp = false;                             // the mailbox adopted from the firmware of the machine (rednavi_hdmi=1) ends here
     bool enabled = (R(CNTL) >> 16) & 1, inReset = R(CNTL2) & 1;
     if (enabled && !inReset) {
         W(GPINT1, kRNDmubGpintStopFw);
@@ -5494,10 +5498,15 @@ bool RedNaviProbe::start(IOService *provider) {
         loadGcFw();
     }
     uint32_t hdmi = 0;
-    if (PE_parse_boot_argn("rednavi_hdmi", &hdmi, sizeof(hdmi)) && hdmi == 1) {     // the display is the firmware's HDMI pipe: its DMCUB stays, nothing of the DisplayPort path runs
+    if (PE_parse_boot_argn("rednavi_hdmi", &hdmi, sizeof(hdmi)) && hdmi == 1) {     // the display is the firmware's HDMI pipe: no DisplayPort boot stage runs
         trace("start: hdmi");
         dmubDumpBootRing();
-        hdmiInherit();
+        // With rednavi_dmub_load=1 the driver's DMCUB then replaces the firmware's and takes the mode and DisplayPort
+        // commands: the firmware's never finished the transmitter ENABLE of PHY 0 (the second DisplayPort connector).
+        if (hdmiInherit()) {
+            trace("start: dmcub");
+            loadDmcub();
+        }
     } else {
         trace("start: dmcub");
         loadDmcub();
