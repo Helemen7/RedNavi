@@ -9,7 +9,8 @@
 // Each ASIC translation unit exports one profile; add it to this registry.
 extern const struct rn_asic kRNAsicNavi32;
 extern const struct rn_asic kRNAsicNavi33;
-static const struct rn_asic *const kRNAsics[] = {&kRNAsicNavi32, &kRNAsicNavi33};
+extern const struct rn_asic kRNAsicNavi31;
+static const struct rn_asic *const kRNAsics[] = {&kRNAsicNavi32, &kRNAsicNavi33, &kRNAsicNavi31};
 
 uint32_t rn_disc_find_ip(const uint8_t *b, uint32_t len, uint16_t hw_id, bool *base64) {
     if (!b) return 0;
