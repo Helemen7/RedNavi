@@ -14,6 +14,10 @@
 #include "nbio_regs.h"
 #include "mmhub_regs.h"
 
+// Progress of rn_gfx_queue_map for a caller that records it somewhere that survives a hang (kern_probe.cpp sets it for the late Navi 31 run).
+void (*gRnGfxqHook)(uint32_t) = nullptr;
+#define GQH(n) do { if (gRnGfxqHook) gRnGfxqHook(n); } while (0)
+
 // rednavi_mes_host=1: the MES working memory (rings, write-back words, fences, contexts, MQDs, EOP buffers) lives in one host buffer mapped through the GART, as
 // in Linux, where every one of these is a GTT buffer or a write-back slot. Its "offset" is chosen so that vaBase + offset is the GART address; the accessors
 // below send an offset inside that range to the host mapping and everything else to VRAM through MM_INDEX/MM_DATA.
@@ -2475,20 +2479,36 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
     const u64 vaBase = gMesCtx.vaBase, blk = gMesCtx.qOff + 0x5C000;       // after the MES event log (base + 0x50000 .. 0x94000)
     gGfxBlk = blk;
     gGfxWptr = 0;
+    GQH(10);
     rn_gc_safe_mode(adev, 1);
+    GQH(11);
     // gfx_v11_0_cp_set_doorbell_range: the graphics doorbells, from gfx_ring0 to the end of the graphics user queues (0x100)
     WREG32_SOC15(RN_GC, 0, regCP_RB_DOORBELL_RANGE_LOWER, (0x8B * 2) << 2);
     WREG32_SOC15(RN_GC, 0, regCP_RB_DOORBELL_RANGE_UPPER, (0x100 * 2) << 2);
-    res->step = 1;
+    res->step = 1; GQH(1);
     // The hand-programmed graphics ring test left its hardware queue active: the MES maps a free one.
     grbmSelect(adev, 0, 0, 0, 0);
     res->hqd_active_before = RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE);
     WREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE, 0);
     for (int i = 0; i < 1000 && (RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE) & 1u); i++) udelay(1);
+    {   // Navi 31: the ME of pipe 0 still sits on the hand-programmed ring of the boot test (rptr stayed 0 on the MES-mapped queue): a reset pulse of PFP and ME pipe 0, as
+        // mes_v11_0_reset_pipe_mmio does, so the firmware restarts and picks up the queue the MES maps next.
+        const u32 hold = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
+        u32 reset = REG_SET_FIELD(hold, CP_ME_CNTL, PFP_PIPE0_RESET, 1);
+        reset = REG_SET_FIELD(reset, CP_ME_CNTL, ME_PIPE0_RESET, 1);
+        u32 clean = REG_SET_FIELD(hold, CP_ME_CNTL, PFP_PIPE0_RESET, 0);
+        clean = REG_SET_FIELD(clean, CP_ME_CNTL, ME_PIPE0_RESET, 0);
+        WREG32_SOC15(RN_GC, 0, regCP_ME_CNTL, reset);
+        udelay(50);
+        WREG32_SOC15(RN_GC, 0, regCP_ME_CNTL, clean);
+        udelay(50);
+    }
+    GQH(14);
+    GQH(12);
     writeGfxMqd(adev, vaBase, blk, kGfxRingBytes, kGfxDoorbell);
-    res->step = 2;
+    res->step = 2; GQH(2);
     res->add_ok = gfxMesAdd(adev, gMesCtx.vaBase, gGfxBlk, &res->add_status);
-    res->step = 3;
+    res->step = 3; GQH(3);
     grbmSelect(adev, 0, 0, 0, 0);
     res->hqd_active = RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE);
     res->hqd_cntl = RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_CNTL);
@@ -2498,8 +2518,9 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
     res->cp_stat = RREG32_SOC15(RN_GC, 0, regCP_STAT);
     res->me_cntl = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
     if (!(res->hqd_active & 1u)) goto out;
-    res->step = 4;
+    res->step = 4; GQH(4);
     res->csb_dwords = gfxEmitClearState(adev);
+    GQH(13);
     {   // the ring test of Linux: SET_UCONFIG_REG SCRATCH_REG0
         const u32 scratchDw = 0xc000u + 0x40u;
         WREG32_SOC15(RN_GC, 0, regSCRATCH_REG0, 0xCAFEDEADu);
@@ -2509,7 +2530,7 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
         res->scratch = RREG32_SOC15(RN_GC, 0, regSCRATCH_REG0);
     }
     if (res->scratch != 0xDEADBEEFu) goto out;
-    res->step = 5;
+    res->step = 5; GQH(5);
     {   // WRITE_DATA to memory (ME, DST_SEL 5, WR_CONFIRM)
         const u64 target = vaBase + blk + 0x1010;
         rn_vram_wr32(adev, blk + 0x1010, 0xCAFEDEADu);
@@ -2519,7 +2540,7 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
         res->write_data = rn_vram_rd32(adev, blk + 0x1010);
     }
     if (res->write_data != 0x600DC0DEu) goto out;
-    res->step = 6;
+    res->step = 6; GQH(6);
     {   // RELEASE_MEM, as the compute submit writes its fence
         const u64 fenceVa = vaBase + blk + 0x1018;
         rn_vram_wr32(adev, blk + 0x1018, 0);
@@ -2530,7 +2551,7 @@ void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res) {
         for (int i = 0; i < 2000; i++) { if (rn_vram_rd32(adev, blk + 0x1018) == 0x77u) break; udelay(10); }
         res->fence = rn_vram_rd32(adev, blk + 0x1018);
     }
-    if (res->fence == 0x77u) res->step = 7;
+    if (res->fence == 0x77u) { res->step = 7; GQH(7); }
 out:
     grbmSelect(adev, 0, 0, 0, 0);
     res->rptr = RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_RPTR);
