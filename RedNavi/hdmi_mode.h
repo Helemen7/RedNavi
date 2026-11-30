@@ -144,6 +144,9 @@ constexpr Link kNavi32Hdmi[2] = {{1, 1, 2}, {3, 3, 0}};
 // DIG_FE_CNTL (with the timing generator it takes its pixels from), DIG_CLOCK_PATTERN, HDMI_CONTROL, HDMI_VBI_PACKET_CONTROL,
 // HDMI_INFOFRAME_CONTROL0 and 1, HDMI_GC.
 constexpr uint16_t kStreamEncoderRegs[] = {0x208b, 0x208e, 0x2094, 0x2098, 0x2099, 0x209a, 0x209e};
+// Their values when no encoder is in use to copy from (booted on DisplayPort): those of stream encoder 1 as the firmware of
+// an RX 7800 XT leaves it on an HDMI boot (property "boot-pipe").
+constexpr uint32_t kStreamEncoderValues[] = {0x01000000, 0x1f, 0x00010011, 0, 0, 0, 4};
 
 inline uint8_t encoderObjectId(uint8_t phy) { return phy <= 1 ? 0x1e : (phy <= 3 ? 0x20 : 0x21); }
 

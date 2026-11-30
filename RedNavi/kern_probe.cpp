@@ -488,6 +488,7 @@ private:
     void dpInit();
     void dpTrain(bool requested = false);      // requested: run without boot-arg rednavi_dp_train
     void dpProbe();
+    void dpAuxPads(const struct rn_dp_path &dp, uint32_t old[3]);
     void dpStep(const char *what);
     unsigned dpPresent {0};        // HPD polls the DisplayPort monitor has been there with HDMI gone
     bool dpProbed {false};
@@ -497,6 +498,7 @@ private:
     const struct rn_dp_path *dpPath {nullptr};           // the DisplayPort connector in use after a switch (null: the board's first)
     const struct rn_dp_path &dpNow() const { return dpPath ? *dpPath : board->dp; }
     bool hdmiRelink {false};       // the HDMI encoders were taken apart: the next HDMI mode set builds the link again
+    bool hdmiFresh {false};        // booted on DisplayPort: the HDMI link of hdmiLink was never set up, nothing of it is read
     unsigned dpGone {0};           // HPD polls without the DisplayPort monitor while it is the output
     struct { uint32_t reg, value; } dpSaved[40] {};      // clock, timing generator and output formatter registers as HDMI had them
     unsigned dpSavedCount {0};
@@ -576,6 +578,7 @@ private:
     void hdmiSurvey();
     bool dmubFirmwareRing(uint32_t b2, uint64_t *ring, uint32_t *wptr, uint32_t *step);
     void dmubDumpBootRing();
+    void publishBootPipe();
     // HDMI (boot-arg rednavi_hdmi=1): the pipe the firmware of the machine lit is kept as it is and its plane is moved to the driver's scanout surface.
     bool hdmiPipe {false};         // the inherited HDMI pipe is the display: no DMCUB load or DisplayPort stage
     bool hdmiInherit();
@@ -586,12 +589,13 @@ private:
     bool hdmiLost {false};         // the monitor went away: the link is set up again when it is back
     uint32_t hdmiPresent {0};      // consecutive polls with the monitor back
     uint32_t hdmiReplugs {0};
-    bool hdmiPrepare(uint32_t be);
+    bool hdmiPrepare(const rn_hdmi::Link &link);
     bool hdmiCmd(const uint8_t *cmd);
     bool hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo = nullptr);
     void hdmiHotplug(uint32_t hpdLevels);
     bool i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
     bool readEdidI2c(uint32_t line, uint8_t *out, uint32_t maxLen, uint32_t *outLen);
+    bool readEdidAux(uint32_t eng, uint8_t *out, uint32_t maxLen, uint32_t *outLen);
 
 public:
     bool start(IOService *provider) override;
@@ -1512,13 +1516,17 @@ bool RedNaviProbe::i2cReadBlock(uint32_t line, uint8_t segment, uint8_t offset, 
     return ok && !dead;
 }
 
+static bool edidBaseValid(const uint8_t *block) {
+    static const uint8_t kHeader[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    uint8_t sum = 0;
+    for (int i = 0; i < 128; i++) sum = static_cast<uint8_t>(sum + block[i]);
+    return sum == 0 && memcmp(block, kHeader, sizeof(kHeader)) == 0;
+}
+
 // The EDID over DDC: the base block (checked: header and checksum) and the extension blocks that fit in maxLen.
 bool RedNaviProbe::readEdidI2c(uint32_t line, uint8_t *out, uint32_t maxLen, uint32_t *outLen) {
     if (maxLen < 128 || (!i2cReadBlock(line, 0, 0, out, 128) && !i2cReadBlock(line, 0, 0, out, 128))) return false;
-    static const uint8_t kHeader[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
-    uint8_t sum = 0;
-    for (int i = 0; i < 128; i++) sum = static_cast<uint8_t>(sum + out[i]);
-    if (sum != 0 || memcmp(out, kHeader, sizeof(kHeader)) != 0) return false;
+    if (!edidBaseValid(out)) return false;
     uint32_t got = 128;
     for (uint32_t b = 1; b <= out[126] && got + 128 <= maxLen; b++) {
         const uint8_t segment = static_cast<uint8_t>(b / 2), offset = static_cast<uint8_t>((b % 2) * 128);
@@ -1557,20 +1565,60 @@ void RedNaviProbe::dmubDumpBootRing() {
     if (n) setProperty("dmub-boot-ring", words, n * 4);
 }
 
+// Read only: the pipe the firmware of the machine lit in this boot, on whatever connector, so that boots with the cable on
+// HDMI and on DisplayPort can be compared. Only blocks whose clock says they run are read: the back ends with their symbol
+// clock on, and, if OTG0 runs, the registers a DisplayPort switch writes (groups 1 to 4 of the replay table), plane 0 and
+// the display clocks. Published as "boot-pipe" (base:dword=value).
+void RedNaviProbe::publishBootPipe() {
+    uint32_t base[4] = {};
+    for (uint32_t i = 0; i < 4; i++) if (!ipBase(kRNHwIdDmu, &base[i], i)) return;
+    if (!board || !board->replay) return;
+    static char text[3000];
+    size_t at = 0;
+    const auto add = [&](uint32_t bank, uint32_t d) -> uint32_t {
+        const uint32_t v = rd((base[bank] + d) * 4);
+        if (at < sizeof(text) - 20) at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "%u:%x=%x ", bank, d, v));
+        return v;
+    };
+    for (uint32_t be = 0; be < 5; be++) {
+        const uint32_t sym = add(1, 0xa0 + be);
+        if (sym == 0xffffffffu || !(sym & 1u)) continue;
+        static const uint16_t kDig[] = {0x20b1, 0x20b2, 0x2108, 0x2109, 0x210b, 0x210c, 0x2110, 0x2111, 0x2112, 0x2113};   // DIG0/DP0
+        for (uint16_t d : kDig) add(2, d + be * 0x100);
+        // The stream encoder of an HDMI back end (the lowest one selected in DIG_BE_CNTL bits 8:14).
+        const uint32_t beCntl = rd((base[2] + 0x20b1 + be * 0x100) * 4), feMask = (beCntl >> 8) & 0x1f;
+        if (((beCntl >> 16) & 7u) == 3u && feMask)
+            for (uint16_t d : rn_hdmi::kStreamEncoderRegs) add(2, d + static_cast<uint32_t>(__builtin_ctz(feMask)) * 0x100);
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t clk = add(2, 0x1b85 + i * 0x80);                       // OTGi_OTG_CLOCK_CONTROL
+        if (clk != 0xffffffffu && (clk & 0x100u)) add(2, 0x1b41 + i * 0x80);  // OTG_CONTROL
+    }
+    const uint32_t clk0 = rd((base[2] + 0x1b85) * 4);
+    if (clk0 != 0xffffffffu && (clk0 & 0x100u) && (rd((base[2] + 0x1b41) * 4) & 1u)) {
+        for (uint32_t i = 0; i < board->replay_count; i++) {
+            const RNReplayReg &e = board->replay[i];
+            if (e.group >= 1 && e.group <= 4 && !(e.baseIdx == 2 && e.dword >= 0x2000 && e.dword < 0x2600)) add(e.baseIdx, e.dword);
+        }
+        static const uint16_t kPipe[] = {0x1b2a, 0x1b2b, 0x1b2f, 0x1b36, 0x05e5, 0x05e7, 0x05ea, 0x0607, 0x060a, 0x060b, 0x1aca};
+        for (uint16_t d : kPipe) add(2, d);
+    }
+    setProperty("boot-pipe", text);
+}
+
 // Take over the HDMI pipe the firmware of the machine (GOP) lit: OTG0, HUBP0, a TMDS back end. Nothing of the output is reprogrammed; the mode is the one that is on the
 // screen, found among the EDID modes by its totals and its frame rate, and the plane is pointed at the scanout surface the rest of the driver draws into (surface 0).
 // The firmware's DMCUB stays loaded unless rednavi_dmub_load=1; the DisplayPort boot stages are not run. Published as "hdmi-inherit".
 // What a mode change needs, read from the pipe and the DMCUB while they are still as the firmware left them: the
 // link (DIG back end `be`), the mailbox of the running firmware and the baseline of pipe 0. Boot-arg
 // rednavi_hdmi_modes=0 keeps the one mode. Method from darrenintr's Navi 33 port.
-bool RedNaviProbe::hdmiPrepare(uint32_t be) {
+bool RedNaviProbe::hdmiPrepare(const rn_hdmi::Link &link) {
     uint32_t arg = 1, b2 = 0;
     if (PE_parse_boot_argn("rednavi_hdmi_modes", &arg, sizeof(arg)) && !arg) return false;
     if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
     const auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
     uint32_t step = 1;
     uint64_t mailbox = 0;
-    const uint32_t beCntl = R(0x20b1 + be * 0x100), feMask = (beCntl >> 8) & 0x7f;
     const auto finish = [&](bool ok) {
         const char *const n[] = {"ok", "step", "phy", "stream_encoder", "hpd", "mailbox_low", "mailbox_high", "wptr"};
         const uint32_t v[] = {ok, step, hdmiLink.phy, hdmiLink.fe, hdmiLink.hpd, static_cast<uint32_t>(mailbox),
@@ -1578,8 +1626,7 @@ bool RedNaviProbe::hdmiPrepare(uint32_t be) {
         rnPublish(this, "hdmi-modeset", n, v, 8);
         return ok;
     };
-    if (!feMask || (feMask & (feMask - 1)) || feMask > 0x10 || ((beCntl >> 28) & 7) > 4) return finish(false);
-    hdmiLink = {static_cast<uint8_t>(be), static_cast<uint8_t>(__builtin_ctz(feMask)), static_cast<uint8_t>((beCntl >> 28) & 7)};
+    hdmiLink = link;
     // The firmware is enabled with its mailbox ready, and inbox1 is an idle ring of our size in region 4, in VRAM.
     uint32_t wp = 0;
     if (!dmubFirmwareRing(b2, &mailbox, &wp, &step)) return finish(false);
@@ -1627,7 +1674,10 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
         if (moveTo) IOSleep(20);
     };
     uint32_t stream[sizeof(rn_hdmi::kStreamEncoderRegs) / sizeof(rn_hdmi::kStreamEncoderRegs[0])] = {};
-    if (moveTo) {
+    if (moveTo && hdmiFresh) {
+        static_assert(sizeof(stream) == sizeof(rn_hdmi::kStreamEncoderValues), "one value per stream encoder register");
+        memcpy(stream, rn_hdmi::kStreamEncoderValues, sizeof(stream));
+    } else if (moveTo) {
         step("hdmi: read stream encoder");
         for (size_t i = 0; i < sizeof(stream) / sizeof(stream[0]); i++) stream[i] = R(rn_hdmi::kStreamEncoderRegs[i] + hdmiLink.fe * 0x100);
     }
@@ -1644,7 +1694,7 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
     W(0x1b41, otg | (3u << 8));
     W(0x052e, vtg & ~rn_hdmi::kVtgEnable);
     if (!waitFor(0x1b85, 1u << 16, 0, 200)) failAt(1);      // OTG_BUSY
-    if (!failed && moveTo) {
+    if (!failed && moveTo && !hdmiFresh) {
         // The firmware pairs the stream encoder with the link encoder of the connector, so both change. Take the old pair apart.
         step("hdmi: old encoders off");
         const uint32_t oldBe = 0x20b1 + hdmiLink.phy * 0x100, oldFifo = 0x2091 + hdmiLink.fe * 0x100;
@@ -1652,16 +1702,19 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
         W(oldBe, R(oldBe) & ~((7u << 28) | (0x7fu << 8)));  // no hot plug pin, no stream encoder
     }
     bool linkOff = false;
-    if (!failed) {
+    if (hdmiFresh) linkOff = !failed;                       // no link yet
+    else if (!failed) {
         step("hdmi: link off");
         rn_hdmi::transmitterCmd(cmd, hdmiLink, false, 0);
         linkOff = hdmiCmd(cmd);
         if (!linkOff) failAt(2);
     }
     if (!failed && moveTo) {
-        step("hdmi: old pixel clock off");
-        rn_hdmi::pixelClockOffCmd(cmd, hdmiLink);
-        if (!hdmiCmd(cmd)) failAt(9);
+        if (!hdmiFresh) {
+            step("hdmi: old pixel clock off");
+            rn_hdmi::pixelClockOffCmd(cmd, hdmiLink);
+            if (!hdmiCmd(cmd)) failAt(9);
+        }
         hdmiLink = *moveTo;
     }
     if (!failed) {
@@ -1715,6 +1768,7 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
         for (size_t n = 1; n < sizeof(stream) / sizeof(stream[0]); n++) W(rn_hdmi::kStreamEncoderRegs[n] + hdmiLink.fe * 0x100, stream[n]);
         step("hdmi: connect encoders");
         W(beReg, R(beReg) | feBit);
+        hdmiFresh = false;
     }
     const auto resetFifo = [&]() {
         const uint32_t fifo = ((R(fifoReg) & 0x1ffu & ~(0x7cu | 2u)) | (7u << 2));   // read start level 7
@@ -1725,7 +1779,7 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
         W(fifoReg, fifo | 1u);
     };
     step("hdmi: stream FIFO");
-    resetFifo();
+    if (!hdmiFresh || !failed) resetFifo();
     if (linkOff) {
         // After a failed step the pixel clock and timing may be the old ones; the caller programs the old mode again.
         step("hdmi: link on");
@@ -1766,27 +1820,20 @@ void RedNaviProbe::dpStep(const char *what) {
     IOSleep(150);
 }
 
-// Switching from HDMI to DisplayPort (RX 7800 XT, boot-arg rednavi_dp_switch=N), under modeLock, with the monitor on the
-// board's DisplayPort connector. The DPCD is read over AUX, which works only with the pad and engine setup below (on
-// hardware: DPCD 1.2, HBR2, four lanes). N=1 runs the transmitter commands only, N=2 trains the link and turns the
-// transmitter off again, N=3 goes on to the picture (dpEnter). A DIG4 register access before the transmitter ran hung
-// the machine. Results in "dp-probe", "dp-note", "dp-train" and "dp-stream"; "dp-step" names the step running.
-void RedNaviProbe::dpProbe() {
-    uint32_t b1 = 0, b2 = 0;
-    if (!board || !ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return;
-    const struct rn_dp_path &dp = dpNow();
-    const uint32_t symclk = rd((b1 + 0xa0 + dp.phy_id) * 4);   // SYMCLKx_CLOCK_ENABLE, not written: Linux leaves it to the DMCUB
-    // The firmware leaves the DisplayPort connector's pads as it likes (the first run got no AUX answer), so they are put
-    // in AUX mode and the engine is reset, as in the Linux trace. Handled: AUX 3 and 4 (DDC4, DDC5).
-    dpStep("dp probe: aux pads");
-    uint32_t padMask = 0, padCtrl = 0, auxCntl = 0;
+// The firmware leaves the DisplayPort connector's pads as it likes (the first run got no AUX answer), so they are put in
+// AUX mode and the engine is reset, as in the Linux trace. Handled: AUX 3 and 4 (DDC4, DDC5). old: the three registers
+// as they were.
+void RedNaviProbe::dpAuxPads(const struct rn_dp_path &dp, uint32_t old[3]) {
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return;
     if (dp.aux == 3 || dp.aux == 4) {
         // DC_GPIO_DDC4_MASK or DDC5_MASK, and DC_GPIO_AUX_CTRL_5 with the I2C mode bit of the pad
         const uint32_t maskReg = (b2 + 0x28e0 - (4u - dp.aux) * 4) * 4, ctrlReg = (b2 + 0x291d) * 4;
         const uint32_t cntlReg = (b2 + 0x1f50 + dp.aux * 0x1c) * 4, rxReg = cntlReg + 0x0b * 4;   // DP_AUXn_AUX_CONTROL, _AUX_DPHY_RX_CONTROL1
-        padMask = rd(maskReg);
-        padCtrl = rd(ctrlReg);
-        auxCntl = rd(cntlReg);
+        const uint32_t padMask = rd(maskReg), padCtrl = rd(ctrlReg), auxCntl = rd(cntlReg);
+        old[0] = padMask;
+        old[1] = padCtrl;
+        old[2] = auxCntl;
         wr(maskReg, (padMask & ~((1u << 0) | (1u << 8))) | (1u << 4) | (1u << 12) | (1u << 16));   // pull-downs on, AUX_PAD_MODE
         wr(ctrlReg, padCtrl & ~(1u << (12 + dp.aux)));                               // DDC_PADn_I2CMODE off
         wr(rxReg, rd(rxReg) | (1u << 16));
@@ -1798,6 +1845,21 @@ void RedNaviProbe::dpProbe() {
         wr(cntlReg, (rd(cntlReg) | (1u << 0)) & ~(1u << 4));
         for (int i = 0; i < 100 && (rd(cntlReg) & (1u << 5)); i++) IODelay(10);
     }
+}
+
+// Switching from HDMI to DisplayPort (RX 7800 XT, boot-arg rednavi_dp_switch=N), under modeLock, with the monitor on the
+// board's DisplayPort connector. The DPCD is read over AUX, which works only with the pad and engine setup below (on
+// hardware: DPCD 1.2, HBR2, four lanes). N=1 runs the transmitter commands only, N=2 trains the link and turns the
+// transmitter off again, N=3 goes on to the picture (dpEnter). A DIG4 register access before the transmitter ran hung
+// the machine. Results in "dp-probe", "dp-note", "dp-train" and "dp-stream"; "dp-step" names the step running.
+void RedNaviProbe::dpProbe() {
+    uint32_t b1 = 0, b2 = 0;
+    if (!board || !ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const struct rn_dp_path &dp = dpNow();
+    const uint32_t symclk = rd((b1 + 0xa0 + dp.phy_id) * 4);   // SYMCLKx_CLOCK_ENABLE, not written: Linux leaves it to the DMCUB
+    dpStep("dp probe: aux pads");
+    uint32_t pads[3] = {};
+    dpAuxPads(dp, pads);
     dpStep("dp probe: aux");
     uint8_t caps[16] = {};
     uint32_t auxStatus = 0, auxReply = 0;
@@ -1875,7 +1937,7 @@ void RedNaviProbe::dpProbe() {
     }
     dpStep("dp probe: done");
     const char *const n[] = {"aux_ok", "dpcd_rev", "max_rate", "max_lanes", "aux_status", "aux_reply", "pad_mask_before", "pad_ctrl_before", "aux_control_before"};
-    const uint32_t v[] = {aux, caps[0], caps[1], static_cast<uint32_t>(caps[2] & 0x1f), auxStatus, auxReply, padMask, padCtrl, auxCntl};
+    const uint32_t v[] = {aux, caps[0], caps[1], static_cast<uint32_t>(caps[2] & 0x1f), auxStatus, auxReply, pads[0], pads[1], pads[2]};
     rnPublish(this, "dp-probe", n, v, 9);
 }
 
@@ -2095,6 +2157,9 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
     bool ok = hdmiProgram(m, move ? &other : relink ? &same : nullptr);
     // A moved link needs the mode programmed once more, as a replug does.
     if (move || relink) ok = hdmiProgram(m);
+    // The stream FIFO can still report an error after that (seen after a boot on DisplayPort: signal, black picture), and
+    // one more mode set clears it.
+    if ((move || relink) && !ok) ok = hdmiProgram(m);
     if (ok) hdmiRelink = false;
     if (ok && cursorHave) cursorProgram(true);
     IOLockUnlock(modeLock);
@@ -2114,15 +2179,27 @@ bool RedNaviProbe::hdmiInherit() {
         IOLog("RedNavi: HDMI: %s at step %u\n", ok ? "the firmware's pipe taken over" : "not taken over", step);
         return ok;
     };
-    // 1. A back end with its symbol clock on, in HDMI mode (DIG_BE_CNTL bits 16:18 = 3).
+    // 1. A back end with its symbol clock on, in HDMI mode (DIG_BE_CNTL bits 16:18 = 3). On the RX 7800 XT also the back
+    // end of a DisplayPort connector (mode 0) with a stream encoder and its video stream on (VID_STREAM_CNTL bit 0).
     step = 1;
     bool tmds = false;
     uint32_t tmdsBe = 0;
+    const struct rn_dp_path *dp = nullptr;
     for (uint32_t be = 0; be < 5; be++) {
         const uint32_t sym = rd((b1 + 0xa0 + be) * 4);
-        if (sym != 0xffffffffu && (sym & 1u) && ((R(0x20b1 + be * 0x100) >> 16) & 7u) == 3u) { tmds = true; tmdsBe = be; }
+        if (sym == 0xffffffffu || !(sym & 1u)) continue;
+        const uint32_t beCntl = R(0x20b1 + be * 0x100), mode = (beCntl >> 16) & 7u;
+        if (mode == 3u) { tmds = true; tmdsBe = be; }
+        if (mode || !(beCntl & (0x7fu << 8)) || !board || pci->configRead16(kIOPCIConfigDeviceID) != 0x747e) continue;
+        const struct rn_dp_path *const paths[] = {&board->dp, &board->dp_other};
+        for (const struct rn_dp_path *p : paths)
+            if (p->lanes && p->dig == be && (R(rn_dig_off(0x250c, p->dig)) & 1u)) dp = p;
     }
-    if (!tmds) return finish(false);
+    if (tmds) dp = nullptr;
+    int dpSwitch = 0;
+    PE_parse_boot_argn("rednavi_dp_switch", &dpSwitch, sizeof(dpSwitch));
+    if (dp && dpSwitch != 3) dp = nullptr;
+    if (!tmds && !dp) return finish(false);
     // 2. OTG0 running, HUBP0 scanning a linear 32-bit surface in VRAM.
     step = 2;
     const uint32_t otgClk = R(0x1b85);
@@ -2131,14 +2208,26 @@ bool RedNaviProbe::hdmiInherit() {
     const uint32_t width = (hBlank & 0x7fffu) - ((hBlank >> 16) & 0x7fffu), height = (vBlank & 0x7fffu) - ((vBlank >> 16) & 0x7fffu);
     const uint32_t viewport = R(0x05ea), pitch = (R(0x0607) & 0x3fffu) + 1;
     if ((R(0x05e5) & 0x7fu) != 8u || (R(0x05e7) & 0x1fu) != 0u || (viewport & 0xffffu) != width || (viewport >> 16) != height || pitch != rn_pitch_pixels(width)) return finish(false);
-    // 3. The EDID, on the DDC line the firmware set a clock prescale on (the one it read the monitor with).
+    // 3. The EDID: over AUX on DisplayPort, else on the DDC line the firmware set a clock prescale on (the one it read the
+    // monitor with).
     step = 3;
-    const uint32_t sel = (R(0x1e98) >> 8) & 7u;
-    if (sel < 5 && (R(0x1ea2 + sel * 2) >> 16)) line = sel;
-    else for (uint32_t i = 0; i < 5; i++) if (R(0x1ea2 + i * 2) >> 16) { if (line != 0xff) { line = 0xff; break; } line = i; }
-    if (line == 0xff) return finish(false);
     static uint8_t edid[512];
-    if (!readEdidI2c(line, edid, sizeof(edid), &edidLen)) return finish(false);
+    if (dp) {
+        uint32_t pads[3] = {};
+        dpAuxPads(*dp, pads);
+        bool got = false;
+        for (int i = 0; i < 5 && !got; i++) {
+            if (i) IOSleep(2);
+            got = readEdidAux(dp->aux, edid, sizeof(edid), &edidLen);
+        }
+        if (!got) return finish(false);
+    } else {
+        const uint32_t sel = (R(0x1e98) >> 8) & 7u;
+        if (sel < 5 && (R(0x1ea2 + sel * 2) >> 16)) line = sel;
+        else for (uint32_t i = 0; i < 5; i++) if (R(0x1ea2 + i * 2) >> 16) { if (line != 0xff) { line = 0xff; break; } line = i; }
+        if (line == 0xff) return finish(false);
+        if (!readEdidI2c(line, edid, sizeof(edid), &edidLen)) return finish(false);
+    }
     if (OSData *e = OSData::withBytes(edid, edidLen)) { setProperty("edid", e); e->release(); }
     publishModes(edid, edidLen);
     // 4. The frame rate over half a second, and the EDID mode with these sizes and totals that is closest to it.
@@ -2175,7 +2264,31 @@ bool RedNaviProbe::hdmiInherit() {
     wr((b2 + 0x060a) * 4, static_cast<uint32_t>(mc));
     hdmiPipe = true;
     pipeReady = true;
-    hdmiModeset = hdmiPrepare(tmdsBe);
+    if (!dp) {
+        const uint32_t beCntl = R(0x20b1 + tmdsBe * 0x100), feMask = (beCntl >> 8) & 0x7f;
+        if (feMask && !(feMask & (feMask - 1)) && feMask <= 0x10 && ((beCntl >> 28) & 7) <= 4)
+            hdmiModeset = hdmiPrepare({static_cast<uint8_t>(tmdsBe), static_cast<uint8_t>(__builtin_ctz(feMask)), static_cast<uint8_t>((beCntl >> 28) & 7)});
+        return finish(true);
+    }
+    // The state a switch from HDMI to this connector leaves, so that the hot plug poll can leave it the same way: the
+    // clocks and the timing generator as HDMI has them (the registers that differ between the two boots of the firmware),
+    // and an HDMI link that has still to be built (the second connector's; a monitor on the first moves it there).
+    uint32_t base[4] = {};
+    if (!ipBase(kRNHwIdDmu, &base[1], 1)) return finish(false);
+    const struct { uint32_t base, dword, value; } hdmiState[] = {
+        {base[1], 0x80, 0}, {base[1], 0x81, 0}, {base[1], 0x82, 0}, {base[1], 0x83, 3},
+        {b2, 0x1b41, (R(0x1b41) & 0x00006300u) | (3u << 8)}};
+    dpSavedCount = 0;
+    for (const auto &x : hdmiState) dpSaved[dpSavedCount++] = {(x.base + x.dword) * 4, x.value};
+    dpPath = dp;
+    dpActive = true;
+    dpProbed = true;
+    dpWaiting = dp;
+    selRate = 0x14;                                                 // HBR2, the rate the firmware trains
+    hdmiRelink = true;
+    hdmiFresh = true;
+    setProperty("dp-phy", static_cast<uint64_t>(dp->phy_id), 32);
+    hdmiModeset = hdmiPrepare(rn_hdmi::kNavi32Hdmi[1]);
     return finish(true);
 }
 
@@ -2404,30 +2517,32 @@ void RedNaviProbe::probeAux() {
     OSData *d = OSData::withBytes(dpcd, 16);
     if (d) { setProperty("dpcd", d); d->release(); }
 
-    // EDID: set the offset to 0 (I2C write with MOT), then read 16 byte chunks (MOT until the last one).
     uint8_t edid[256] = {};
-    uint32_t total = 128, got = 0;
-    uint8_t zero = 0;
-    uint32_t st = 0, rep = 0;
-    if (!auxTransfer(static_cast<uint32_t>(found), 0x40, 0x50, &zero, 1, &st, &rep)) {
-        IOLog("RedNavi: EDID: offset write failed, SW_STATUS=0x%08x reply=0x%x\n", st, rep);
-        return;
-    }
-    while (got < total) {
-        bool last = got + 16 >= total;
-        if (!auxTransfer(static_cast<uint32_t>(found), last ? 0x10 : 0x50, 0x50, edid + got, 16, &st, &rep)) {
-            IOLog("RedNavi: EDID: read at %u failed, SW_STATUS=0x%08x reply=0x%x\n", got, st, rep);
-            break;
-        }
-        got += 16;
-        if (got == 128 && edid[126] && total == 128) total = 256;            // one extension block
-    }
-    IOLog("RedNavi: EDID: %u bytes read from AUX%d\n", got, found);
-    if (got) {
+    uint32_t got = 0;
+    if (readEdidAux(static_cast<uint32_t>(found), edid, sizeof(edid), &got)) {
+        IOLog("RedNavi: EDID: %u bytes read from AUX%d\n", got, found);
         OSData *e = OSData::withBytes(edid, got);
         if (e) { setProperty("edid", e); e->release(); }
         publishModes(edid, got);
+    } else IOLog("RedNavi: EDID: no valid base block from AUX%d\n", found);
+}
+
+// The EDID of a DisplayPort monitor (I2C over AUX): the offset set to 0 (I2C write with MOT), then 16-byte chunks. Base block
+// and at most one extension.
+bool RedNaviProbe::readEdidAux(uint32_t eng, uint8_t *out, uint32_t maxLen, uint32_t *outLen) {
+    if (maxLen < 128) return false;
+    uint8_t zero = 0;
+    uint32_t st = 0, rep = 0, total = 128, got = 0;
+    if (!auxTransfer(eng, 0x40, 0x50, &zero, 1, &st, &rep)) return false;
+    while (got < total) {
+        const bool last = got + 16 >= total;
+        if (!auxTransfer(eng, last ? 0x10 : 0x50, 0x50, out + got, 16, &st, &rep)) break;
+        got += 16;
+        if (got == 128 && out[126] && total == 128 && maxLen >= 256) total = 256;
     }
+    if (got < 128 || !edidBaseValid(out)) return false;
+    *outLen = got & ~127u;
+    return true;
 }
 
 // Pick the mode to light: boot-arg rednavi_mode=WxH@R if the monitor lists it, else the preferred mode of the EDID, else the
@@ -5501,6 +5616,7 @@ bool RedNaviProbe::start(IOService *provider) {
     if (PE_parse_boot_argn("rednavi_hdmi", &hdmi, sizeof(hdmi)) && hdmi == 1) {     // the display is the firmware's HDMI pipe: no DisplayPort boot stage runs
         trace("start: hdmi");
         dmubDumpBootRing();
+        publishBootPipe();
         // With rednavi_dmub_load=1 the driver's DMCUB then replaces the firmware's and takes the mode and DisplayPort
         // commands: the firmware's never finished the transmitter ENABLE of PHY 0 (the second DisplayPort connector).
         if (hdmiInherit()) {
