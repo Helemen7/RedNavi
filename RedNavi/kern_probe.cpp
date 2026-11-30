@@ -87,6 +87,7 @@
 #include "dcn_reglist.h"
 #include "dcn_replay.h"
 #include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSCollectionIterator.h>
 #include "edid.h"
 #include "mode_regs.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
@@ -283,6 +284,48 @@ static void rnPublish(IOService *svc, const char *property, const char *const *n
 }
 
 static uint64_t gMesBaseUsed = 0x0C400000;   // base of the MES working area of this boot (a VRAM offset, or the logical offset of the host buffer)
+// The numbers of a few stage properties, written to the NVRAM variable rednavi-result, so the outcome of a boot whose screen went dark can be read after the next boot
+// (`nvram rednavi-result`). Only numeric entries of dictionary properties; truncated to fit the variable.
+static void rnTraceResult(IOService *svc) {
+    static const char *const keys[] = {"dp-init", "dp-train", "aux-probe", "dmub-load", "selected-mode", "dcn-replay", "fb"};
+    static char buf[1800];
+    size_t n = 0;
+    buf[0] = 0;
+    for (const char *k : keys) {
+        OSDictionary *d = OSDynamicCast(OSDictionary, svc->getProperty(k));
+        if (!d || n + 64 >= sizeof(buf)) continue;
+        int w = snprintf(buf + n, sizeof(buf) - n, "%s{", k);
+        if (w > 0) n += static_cast<size_t>(w);
+        OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
+        if (it) {
+            while (OSSymbol *sym = OSDynamicCast(OSSymbol, it->getNextObject())) {
+                OSNumber *num = OSDynamicCast(OSNumber, d->getObject(sym));
+                if (!num || n + 48 >= sizeof(buf)) continue;
+                w = snprintf(buf + n, sizeof(buf) - n, "%s=%llx,", sym->getCStringNoCopy(), num->unsigned64BitValue());
+                if (w > 0) n += static_cast<size_t>(w);
+                if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+            }
+            it->release();
+        }
+        if (n + 3 < sizeof(buf)) { buf[n++] = '}'; buf[n++] = ' '; buf[n] = 0; }
+    }
+    IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opt) return;
+    OSString *str = OSString::withCString(buf);
+    if (str) { opt->setProperty("rednavi-result", str); str->release(); }
+    opt->release();
+}
+
+extern void (*gRnGfxqHook)(uint32_t);
+// Records a step of the graphics-queue mapping (rednavi_gfx_queue=2, started from user space): the system log and the probe's property gfxq-step, which
+// a user-space watcher (n31.sh gfxlos) copies to a file on the disk and syncs. No NVRAM here: forcing an NVRAM sync hung the machine before. The pause lets the watcher see each step.
+static IORegistryEntry *gRnGfxqEntry = nullptr;
+static void rnGfxqHook(uint32_t n) {
+    IOLog("RedNavi: gfxq step %u\n", n);
+    if (gRnGfxqEntry) gRnGfxqEntry->setProperty("gfxq-step", static_cast<unsigned long long>(n), 32);
+    IOSleep(400);
+}
+
 static void rnPublishOne(OSDictionary *d, const char *key, uint64_t v) {
     OSNumber *n = OSNumber::withNumber(v, 64);
     if (n) { d->setObject(key, n); n->release(); }
@@ -357,6 +400,9 @@ class RedNaviProbe : public IOService {
     uint32_t boCount {0};
     uint32_t gartNextPage {16};                    // the first pages of the window are used by the boot-time tests
     struct rn_gmc gmcLive {};
+    bool gfxLatePending {false};                   // rednavi_gfx_queue=2: map the graphics queue 60 s after start, with each step recorded (Navi 31)
+    IOTimerEventSource *gfxLateTimer {nullptr};
+    void runGfxQueueLate();
     bool gfxQueueOk {false};                       // the graphics queue is mapped and passed its self test (rednavi_gfx_queue=1)
     bool gpuLive {false};                          // the memory hub is on and the GART window is set up
     // The user address spaces (rn_vm_*): VMIDs 1 to 7, 48 bits, a root directory (PDB2) and the directories and page tables below it made on demand,
@@ -390,6 +436,7 @@ class RedNaviProbe : public IOService {
     friend class IOAccelRedNaviClient;
 public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+    IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 private:
     IOMemoryMap *doorbellKeep {nullptr};           // the doorbell BAR mapping, kept while the compute queue is in use
     // rednavi_queue_watch=1: samples the compute queue every 250 ms for two minutes and records every change of its doorbell/control state.
@@ -2156,7 +2203,10 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
         case AMDGPU_INFO_READ_MMR_REG: {                                     // what RADV reads for the gpu info: GB_ADDR_CONFIG, offset 0x263e as the DRM interface numbers it (Linux answered 0x444 on this card)
             if (r->read_mmr_reg.dword_offset != 0x263e || r->read_mmr_reg.count != 1) return kIOReturnUnsupported;
-            const uint32_t v = 0x00000444;
+            // The card's own GB_ADDR_CONFIG (GC dword 0x13de, absolute 0x263e with GC base 0x1260): the tiling addrlib computes must match what the hardware swizzles with.
+            // Navi 32 reads 0x444; Navi 31 has more pipes, and the fixed 0x444 made addrlib size big tiled images too small (reads past their end, a GPUVM fault in the swap chain blit).
+            uint32_t v = gpuOwner->rd(0x263e * 4);
+            if (v == 0 || v == 0xffffffffu) v = 0x00000444;
             putOut(out, outSize, &v, sizeof(v));
             return kIOReturnSuccess;
         }
@@ -3554,7 +3604,8 @@ void RedNaviProbe::sdmaTest() {
                 publishMes(mr);
                 {   // Opt-in (rednavi_gfx_queue=1): the graphics queue through the MES, and a self test on it (docs/COMPAT.md, "Graphics queue")
                     uint32_t gq = 0;
-                    if (PE_parse_boot_argn("rednavi_gfx_queue", &gq, sizeof(gq)) && gq == 1 && ((mr.q_active & 1u) || mr.add_ok)) {
+                    if (PE_parse_boot_argn("rednavi_gfx_queue", &gq, sizeof(gq)) && gq == 2 && ((mr.q_active & 1u) || mr.add_ok)) gfxLatePending = true;
+                    if (gq == 1 && ((mr.q_active & 1u) || mr.add_ok)) {
                         static struct rn_gfxq_result gr;
                         rn_gfx_queue_map(&gpu, &gr);
                         static const char *const gn[] = {"step", "add_status", "add_ok", "hqd_active_before", "hqd_active", "hqd_cntl", "hqd_base", "mqd_base", "doorbell_ctl", "rptr", "wptr",
@@ -3857,6 +3908,48 @@ void RedNaviProbe::loadDmcub() {
 #endif
 }
 
+// User space asks for the graphics-queue mapping by setting rednavi-gfxq-run on the probe (n31_gfxq_run). It runs once, on the caller's thread.
+IOReturn RedNaviProbe::setProperties(OSObject *properties) {
+    OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+    if (!d || !d->getObject("rednavi-gfxq-run")) return kIOReturnUnsupported;
+    if (!gfxLatePending) return kIOReturnNotReady;
+    gfxLatePending = false;
+    setProperty("gfx-queue-late", "running");
+    runGfxQueueLate();
+    return gfxQueueOk ? kIOReturnSuccess : kIOReturnError;
+}
+
+void RedNaviProbe::runGfxQueueLate() {
+    static struct rn_gfxq_result gr;
+    gRnGfxqEntry = this;
+    rnGfxqHook(1000);
+    gRnGfxqHook = rnGfxqHook;
+    rn_gfx_queue_map(&gpu, &gr);
+    gRnGfxqHook = nullptr;
+    static const char *const gn[] = {"step", "add_status", "add_ok", "hqd_active_before", "hqd_active", "hqd_cntl", "hqd_base", "mqd_base", "doorbell_ctl", "rptr", "wptr",
+                                     "cp_stat", "me_cntl", "scratch", "write_data", "fence", "rptr_word", "fault_status", "fault_lo", "fault_hi", "csb_dwords"};
+    const uint32_t gv[] = {gr.step, gr.add_status, gr.add_ok, gr.hqd_active_before, gr.hqd_active, gr.hqd_cntl, gr.hqd_base, gr.mqd_base, gr.doorbell_ctl, gr.rptr, gr.wptr,
+                           gr.cp_stat, gr.me_cntl, gr.scratch, gr.write_data, gr.fence, gr.rptr_word, gr.fault_status, gr.fault_lo, gr.fault_hi, gr.csb_dwords};
+    rnPublish(this, "gfx-queue", gn, gv, sizeof(gv) / sizeof(gv[0]));
+    gfxQueueOk = gr.step >= 7;
+    if (gr.step == 4) {     // mapped but the ring test got no answer: the reset path (VMID reset, pipe reset if wedged, remove, add again, clear state, ring test)
+        rnGfxqHook(3000);
+        struct rn_device *adev = &gpu;
+        uint32_t info[4] = {};
+        gRnGfxqHook = rnGfxqHook;
+        const int rr = resetGfxQueue(info);
+        gRnGfxqHook = nullptr;
+        static const char *const rn[] = {"rc", "failed_step", "hqd_active_after_reset", "api_status", "hqd_active_after_map", "rptr", "wptr", "cp_stat", "scratch"};
+        uint32_t rv[] = {static_cast<uint32_t>(rr), info[0], info[1], info[2], info[3], RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_RPTR), RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_WPTR),
+                         RREG32_SOC15(RN_GC, 0, regCP_STAT), RREG32_SOC15(RN_GC, 0, regSCRATCH_REG0)};
+        rnPublish(this, "gfx-queue-retry", rn, rv, sizeof(rv) / sizeof(rv[0]));
+        rnGfxqHook(3100 + info[0]);
+        if (rr == 0) gfxQueueOk = true;
+    }
+    setProperty("gfx-queue-late", gfxQueueOk ? "done, queue up" : "done, queue not up");
+    rnGfxqHook(2000 + gr.step);
+}
+
 bool RedNaviProbe::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
@@ -3939,20 +4032,36 @@ bool RedNaviProbe::start(IOService *provider) {
     dumpRegs(kRNHpdRegs, sizeof(kRNHpdRegs) / sizeof(kRNHpdRegs[0]), "hpd-regs");
     smuProbe("smu-info-early", false);   // registers only, before any stage that writes to the card
     dmcubSnapshot("dmcub-snap-boot");
+    // Breadcrumbs in the NVRAM variable rednavi-trace (`nvram rednavi-trace` after a hang names the last step reached).
+    trace("main: psp chain");
     loadPspChain();
+    trace("main: psp ring");
     if (createPspRing()) {
+        trace("main: psp boot cfg");
         sendPspBootCfgGet();
+        trace("main: psp toc");
         sendPspLoadToc();
+        trace("main: psp tmr");
         sendPspSetupTmr();
+        trace("main: smu fw");
         loadSmuFw();
+        trace("main: gc fw");
         loadGcFw();
     }
+    trace("main: dmcub");
     loadDmcub();
+    trace("main: dp init");
     dpInit();
+    trace("main: aux");
     probeAux();
+    trace("main: mode");
     selectMode();
+    trace("main: dp train");
     dpTrain();
+    trace("main: dcn replay");
     dcnReplay();
+    trace("main: after replay");
+    rnTraceResult(this);
     dcnDump();
     smuProbe("smu-info", true);          // messages, once the PSP and the display are up
     {
@@ -3963,7 +4072,11 @@ bool RedNaviProbe::start(IOService *provider) {
     }
     sdmaTest();
     publishFramebuffer();
+    rnTraceResult(this);
+    setProperty("gb-addr-config", static_cast<unsigned long long>(rd(0x263e * 4)), 32);
+    trace("main: done");
     registerService();
+    if (gfxLatePending) setProperty("gfx-queue-late", "armed: waiting for n31_gfxq_run");
     return true;
 }
 
