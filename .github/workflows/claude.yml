@@ -11,11 +11,10 @@ on:
     types: [opened, assigned]
 
 jobs:
+  # Plain issues: only the text of the issue, with write access.
   claude:
     if: |
-      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
-      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
-      (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request && contains(github.event.comment.body, '@claude')) ||
       (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
     runs-on: ubuntu-latest
     permissions:
@@ -29,4 +28,37 @@ jobs:
           fetch-depth: 1
       - uses: anthropics/claude-code-action@v1
         with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}   
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+
+  # Pull requests, forks included. Their code and text are untrusted and may
+  # carry prompt injection, so this job can only read files and post comments:
+  # no shell, no edits, no network tools, and a token that cannot push.
+  # On a fork only a comment in the conversation gets secrets, not a review.
+  review:
+    if: |
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The job token is limited to the permissions above; the Claude app
+          # token, used when this is absent, is not.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          allow_fork_prs: "true"
+          include_comments_by_actor: ${{ github.repository_owner }}
+          # /proc holds the environment with the OAuth token, .git/config the
+          # job token: either could be read and then posted in a comment.
+          claude_args: |
+            --permission-mode default
+            --allowedTools "mcp__github__get_pull_request,mcp__github__get_pull_request_diff,mcp__github__get_pull_request_files,mcp__github_inline_comment__create_inline_comment"
+            --disallowedTools "Bash,Edit,MultiEdit,Write,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(./.git/**),Read(//home/runner/.claude/**)"
