@@ -154,7 +154,7 @@ typedef struct {
     int has_viewport; double viewport[6];              // x, y, width, height, znear, zfar (Metal's); default: the whole target
     int has_scissor; uint32_t scissor[4];              // x, y, width, height; default: the whole target
     uint32_t first_vertex, vertex_count, instance_count, first_instance;
-    const rn_vk_vbuf *vbufs;                           // 16 entries, by vertex buffer binding (used for the bindings the pipeline declares)
+    const rn_vk_vbuf *vbufs;                           // 31 entries, by vertex buffer binding (used for the bindings the pipeline declares)
     int has_blend_color; float blend_color[4];
     rn_vk_ds ds;                                       // used when the pipeline and the pass have a depth attachment
     rn_vk_buffer *index_buffer; uint64_t index_offset; int index32; int32_t base_vertex;   // indexed draw: vertex_count is the index count

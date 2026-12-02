@@ -1254,6 +1254,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 
 @interface RedNaviMTLRenderPipelineState : NSObject {
 @public
+    BOOL discard;                                   // a vertex-only pipeline with rasterization off: nothing reaches a pass, so its draws are skipped (the vertex function's own stores are not run)
     NSData *spv[2];                                 // vertex, fragment
     unsigned n[2], kind[2][RN_VK_MAX_BINDINGS], mi[2][RN_VK_MAX_BINDINGS];
     rn_vk_binding binds[2][RN_VK_MAX_BINDINGS];
@@ -1976,6 +1977,7 @@ static NSString *rn_run_blit(RNBlit *b) {
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { stencilRef[0] = f; stencilRef[1] = b; }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
     if (!pso) { rn_log("draw without a render pipeline state"); return; }
+    if (pso->discard) return;
     RNDraw *d = [RNDraw new];
     d->pso = pso;
     for (int s = 0; s < 2; s++) for (int i = 0; i < RN_MTL_SLOTS; i++) { d->bufs[s][i] = bufs[s][i]; d->offs[s][i] = offs[s][i]; d->bytesAt[s][i] = bytesAt[s][i]; d->texs[s][i] = texs[s][i]; d->samps[s][i] = samps[s][i]; }
@@ -2013,6 +2015,7 @@ static NSString *rn_run_blit(RNBlit *b) {
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)base {
     if (!pso) { rn_log("indexed draw without a render pipeline state"); return; }
+    if (pso->discard) return;
     [self drawPrimitives:type vertexStart:0 vertexCount:count instanceCount:instances baseInstance:base];
     RNDraw *d = pass->draws.lastObject;
     d->indexBuf = (RedNaviMTLBuffer *)indexBuffer; d->indexOffset = offset; d->index32 = indexType == MTLIndexTypeUInt32; d->baseVertex = (int32_t)baseVertex;
@@ -3017,7 +3020,7 @@ static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSe
     rn_vk_draw *dr = calloc(na, sizeof(*dr));
     rn_vk_arg (*va)[RN_VK_MAX_BINDINGS] = calloc(na, sizeof(*va));
     rn_vk_arg (*fa)[RN_VK_MAX_BINDINGS] = calloc(na, sizeof(*fa));
-    rn_vk_vbuf (*vbs)[16] = calloc(na, sizeof(*vbs));
+    rn_vk_vbuf (*vbs)[RN_MTL_SLOTS] = calloc(na, sizeof(*vbs));
     NSMutableArray *temps = rn_batch_keep();     // setBytes buffers stay alive until the batch has run (a freed one goes to the buffer cache and the next pass would overwrite it)
     NSString *bad = (dr && va && fa && vbs) ? nil : @"out of memory";
     // setBytes data goes into the batch's reused host buffers, as a dispatch's does: a buffer of its own per binding and draw cost an allocation and a mapping in the kernel each,
@@ -4539,7 +4542,14 @@ static id rn_render_pso_from_descriptor_body(id<MTLDevice> dev, MTLRenderPipelin
     const uint64_t tStart = mach_absolute_time(); uint64_t tTranslated = 0;
     rn_log("render pipeline asked: vertex %s, fragment %s", fn[0] ? [fn[0].name UTF8String] : "-", fn[1] ? [fn[1].name UTF8String] : "-");
     if (!vk) why = @"RADV is not available";
-    else if (!fn[0] || !fn[1]) why = @"a render pipeline needs a vertex and a fragment function";
+    else if (fn[0] && !fn[1] && !desc.rasterizationEnabled) {
+        // A vertex function with no fragment function and rasterization off (CoreSimulator's SimMetalHost makes these on every frame, 2026-11-28 log: 760 of them refused): no pixel is
+        // produced, so the pipeline exists and its draws are skipped. A vertex function that stores to a buffer does not run; no such function has been seen.
+        static unsigned said; if (said++ < 8) rn_log("render pipeline: vertex %s has no fragment function and rasterization is off: its draws are skipped", fn[0].name.UTF8String);
+        p->names[0] = fn[0].name; p->discard = YES; p->dev = dev;
+        return p;
+    }
+    else if (!fn[0] || !fn[1]) why = [NSString stringWithFormat:@"a render pipeline needs a vertex and a fragment function (rasterization %s)", desc.rasterizationEnabled ? "on" : "off"];
     else for (int s = 0; s < 2 && !why; s++) {
         if (![fn[s] isKindOfClass:[RedNaviMTLFunction class]] && !(fn[s] = rn_gl_function(fn[s], dev, &why))) break;
         if (fn[s]->type != (s ? MTLFunctionTypeFragment : MTLFunctionTypeVertex)) { why = @"the function has the wrong type for its stage"; break; }
@@ -4664,10 +4674,10 @@ static id rn_render_pso_from_descriptor_body(id<MTLDevice> dev, MTLRenderPipelin
             if (a.format == MTLVertexFormatInvalid) continue;
             const unsigned vf = intype[i] ? rn_vk_vertex_format_int(rn_vk_vertex_format(a.format)) : rn_vk_vertex_format(a.format);
             if (!vf) { why = [NSString stringWithFormat:@"vertex attribute %lu: format %lu is not supported", (unsigned long)i, (unsigned long)a.format]; break; }
-            if (a.bufferIndex >= 16) { why = @"a vertex buffer index is 16 or more"; break; }
+            if (a.bufferIndex >= RN_MTL_SLOTS) { why = @"a vertex buffer index is 31 or more"; break; }
             p->vattr[p->nvattr++] = (rn_vk_vattr){(unsigned)i, (unsigned)a.bufferIndex, vf, (unsigned)a.offset};
         }
-        for (NSUInteger i = 0; vd && !why && i < 16; i++) {
+        for (NSUInteger i = 0; vd && !why && i < RN_MTL_SLOTS; i++) {
             MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
             BOOL used = NO;
             for (unsigned k = 0; k < p->nvattr; k++) if (p->vattr[k].binding == i) used = YES;

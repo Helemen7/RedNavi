@@ -1876,7 +1876,7 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
     VkVertexInputAttributeDescription va[16];
     if (d->nvlayout > 16 || d->nvattr > 16) goto fail;
     for (unsigned i = 0; i < d->nvlayout; i++) {
-        if (d->vlayouts[i].binding >= 16) goto fail;
+        if (d->vlayouts[i].binding >= 31) goto fail;
         vb[i] = (VkVertexInputBindingDescription){d->vlayouts[i].binding, d->vlayouts[i].stride, d->vlayouts[i].per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
         r->vlbind[r->nvl++] = d->vlayouts[i].binding;
     }
