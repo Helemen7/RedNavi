@@ -96,7 +96,7 @@ struct rn_vk {
 };
 
 struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int dev; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
-struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; };   // unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
+struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; };   // unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 #define RN_IMG_MS(im) ((im)->samples > 1)
 // A 2D array keeps its layers in d like the depth of a 3D image (the host copy is the same: slice after slice), but Vulkan wants them as array layers.
 #define RN_IMG_LAYERS(im) ((im)->array ? (im)->d : 1u)
@@ -970,6 +970,7 @@ rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, c
     rn_vk_image *v = calloc(1, sizeof(*v));
     if (!v) return NULL;
     *v = *root;
+    v->storeProxy = NULL;
     v->base = root; v->fmt = vf; v->view = v->view0 = VK_NULL_HANDLE; v->initialized = v->dirty = 0;
     v->blevel = first; v->levels = count; v->w = lvl_dim(root->w, first); v->h = lvl_dim(root->h, first); if (!root->array) v->d = lvl_dim(root->d, first);
     v->storage = root->storage && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
@@ -1074,6 +1075,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
         free(im);
         return;
     }
+    if (im->storeProxy) { rn_vk_image_destroy(vk, im->storeProxy); im->storeProxy = NULL; }
     if (!im->hostmem && !RN_IMG_MS(im) && im->img && im->stage && im->view && im->texel && !rn_switch(&g_sw_nopool, "/Users/Shared/rednavi-nopool")) {          // kept for reuse
         const unsigned long long bytes = im->hbytes;
         rn_vk_image *evict[RN_IMG_POOL_MAX]; unsigned ne = 0; int kept = 0;
@@ -1105,10 +1107,69 @@ static void image_really_destroy(rn_vk *vk, rn_vk_image *im) {
 
 typedef struct { uint32_t local[3], groups[3], pc[12]; } region;
 
+// Metal lets a kernel write a texture whose format Vulkan cannot bind as a storage image: the sRGB formats (the wallpaper blur and the icon passes of the iOS simulator write
+// BGRA8Unorm_sRGB) and BGR10A2. Such a texture gets a linear RGBA16F stand-in of its size. The kernel reads and writes the stand-in; the texture is blitted into it before the
+// dispatch and out of it afterwards, and the blit converts the format both ways (the sRGB encoding included, which is what Metal does for a write to an sRGB texture). Only a
+// single level of a plain 2D image; the same idea as the stand-ins of the iOS simulator work of darrenintr/RedNavi_navi33, written for this image layout.
+typedef struct { rn_vk_image *real[RN_VK_MAX_BINDINGS], *proxy[RN_VK_MAX_BINDINGS]; unsigned n; } store_proxies;
+static atomic_ullong g_store_proxies_made;
+static int store_proxy_allowed(const rn_vk_image *im) {
+    if (!im || im->storage || im->hostmem || RN_IMG_MS(im) || im->array || im->d != 1 || im->levels != 1) return 0;
+    switch (im->fmt) {
+    case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_B8G8R8A8_UNORM: return 1;
+    default: return 0;
+    }
+}
+// Made before the submit lock is taken (an image is not created under it); the dispatch only uses what is there.
+static void store_proxy_prepare(rn_vk *vk, rn_vk_image *im) {
+    if (!store_proxy_allowed(im)) return;
+    rn_vk_image *root = im->base ? im->base : im;
+    if (im->storeProxy) return;
+    VkFormatProperties own, half;
+    vk->GetPhysicalDeviceFormatProperties(vk->pd, root->fmt, &own);
+    vk->GetPhysicalDeviceFormatProperties(vk->pd, VK_FORMAT_R16G16B16A16_SFLOAT, &half);
+    const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if ((own.optimalTilingFeatures & blit) != blit || (half.optimalTilingFeatures & (blit | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) != (blit | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return;
+    rn_vk_image *proxy = rn_vk_image_create(vk, RN_VK_RGBA16F, im->w, im->h);
+    if (!proxy) return;
+    if (!proxy->storage) { rn_vk_image_destroy(vk, proxy); return; }
+    im->storeProxy = proxy;
+    if (rn_log && atomic_fetch_add(&g_store_proxies_made, 1) < 8) rn_log("rn_vk: %ux%u texture of Vulkan format %u gets a linear RGBA16F stand-in for kernel writes", im->w, im->h, (unsigned)im->fmt);
+}
+static rn_vk_image *store_target(store_proxies *sp, rn_vk_image *im) {
+    if (!sp || !im->storeProxy) return NULL;
+    for (unsigned i = 0; i < sp->n; i++) if (sp->real[i] == im) return im->storeProxy;
+    if (sp->n == RN_VK_MAX_BINDINGS) return NULL;
+    sp->real[sp->n] = im; sp->proxy[sp->n++] = im->storeProxy;
+    return im->storeProxy;
+}
+// The blits of one dispatch: the textures into their stand-ins (to_proxy) before the kernel runs, out of them after it. Both images are in GENERAL (images_in).
+static void store_proxies_blit(rn_vk *vk, VkCommandBuffer cb, const store_proxies *sp, int to_proxy) {
+    if (!sp || !sp->n) return;
+    VkMemoryBarrier before = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
+    for (unsigned i = 0; i < sp->n; i++) {
+        rn_vk_image *real = sp->real[i], *proxy = sp->proxy[i], *root = real->base ? real->base : real;
+        const VkImageSubresourceLayers realLayers = {VK_IMAGE_ASPECT_COLOR_BIT, real->base ? real->blevel : 0, 0, 1};
+        const VkImageSubresourceLayers proxyLayers = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        const int32_t w = (int32_t)real->w, h = (int32_t)real->h;
+        const VkImageBlit blit = {.srcSubresource = to_proxy ? realLayers : proxyLayers, .srcOffsets = {{0, 0, 0}, {w, h, 1}},
+                                  .dstSubresource = to_proxy ? proxyLayers : realLayers, .dstOffsets = {{0, 0, 0}, {w, h, 1}}};
+        vk->CmdBlitImage(cb, to_proxy ? root->img : proxy->img, VK_IMAGE_LAYOUT_GENERAL, to_proxy ? proxy->img : root->img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+    }
+    VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                             .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+}
+static void store_proxies_prepare(rn_vk *vk, const rn_vk_compute *c, const rn_vk_arg *args) {
+    for (unsigned i = 0; i < c->nbind; i++) if (c->kinds[i] == RN_VK_STORAGE_IMAGE && args[i].image) store_proxy_prepare(vk, args[i].image);
+}
+
 // Fills the descriptor writes of one set from the resources of a dispatch or a draw. Every image goes into `in` (it must be current on the card before the work), the ones the shader
 // may write into `out` (copied back afterwards). 0, or 4 (buffer offset) or 6 (resource missing or unusable).
 static int fill_writes(rn_vk *vk, unsigned n, const unsigned *kinds, const unsigned *binds, const VkSampler *statics, const rn_vk_arg *args, VkDescriptorSet set, VkDescriptorSet inset, VkDescriptorBufferInfo *bi,
-                       VkDescriptorImageInfo *ii, VkWriteDescriptorSet *w, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout) {
+                       VkDescriptorImageInfo *ii, VkWriteDescriptorSet *w, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout, store_proxies *sp) {
     for (unsigned i = 0; i < n; i++) {
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binds[i], .descriptorCount = 1, .descriptorType = desc_type(kinds[i])};
         const rn_vk_arg *a = &args[i];
@@ -1121,8 +1182,18 @@ static int fill_writes(rn_vk *vk, unsigned n, const unsigned *kinds, const unsig
             break;
         case RN_VK_SAMPLED_IMAGE:
         case RN_VK_STORAGE_IMAGE:
-            if (!a->image || (kinds[i] == RN_VK_STORAGE_IMAGE && !a->image->storage)) return 6;
-            ii[i] = (VkDescriptorImageInfo){.imageView = kinds[i] == RN_VK_STORAGE_IMAGE ? a->image->view0 : a->image->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+            if (!a->image) return 6;
+            {
+                rn_vk_image *bound = a->image;
+                if (kinds[i] == RN_VK_STORAGE_IMAGE && !a->image->storage) {
+                    bound = store_target(sp, a->image);
+                    if (!bound) {
+                        static int said; if (rn_log && said++ < 20) rn_log("rn_vk: the image at the binding %u cannot be a storage image: Vulkan format %u, %ux%ux%u, %u levels, %u samples, view %d, host memory %d", binds[i], (unsigned)a->image->fmt, a->image->w, a->image->h, a->image->d, a->image->levels, a->image->samples, a->image->base != NULL, a->image->hostmem);
+                        return 6;
+                    }
+                }
+                ii[i] = (VkDescriptorImageInfo){.imageView = kinds[i] == RN_VK_STORAGE_IMAGE ? bound->view0 : bound->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+            }
             w[i].pImageInfo = &ii[i];
             in[(*nin)++] = a->image;
             if (kinds[i] == RN_VK_STORAGE_IMAGE) out[(*nout)++] = a->image;
@@ -1613,12 +1684,14 @@ static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     VkDescriptorBufferInfo bi[RN_VK_MAX_BINDINGS];
     VkDescriptorImageInfo ii[RN_VK_MAX_BINDINGS];
     VkWriteDescriptorSet w[RN_VK_MAX_BINDINGS];
-    rn_vk_image *up[RN_VK_MAX_BINDINGS], *down[RN_VK_MAX_BINDINGS];
+    rn_vk_image *up[2 * RN_VK_MAX_BINDINGS], *down[RN_VK_MAX_BINDINGS];
     unsigned nup = 0, ndown = 0;
+    store_proxies sp = {.n = 0};
     {
-        const int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, set, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown);
+        const int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, set, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown, &sp);
         if (fr) { rc = fr; goto out; }
     }
+    for (unsigned i = 0; i < sp.n; i++) up[nup++] = sp.proxy[i];
     if (c->nbind) vk->UpdateDescriptorSets(vk->dev, c->nbind, w, 0, NULL);
     if (!vk->rcb) {
         VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -1634,6 +1707,7 @@ static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     g_readback_vk = vk;
     for (unsigned i = 0; i < nup; i++) batch_hold(vk, up[i]);
     images_in(vk, cb, up, nup);
+    store_proxies_blit(vk, cb, &sp, 1);
     {   // everything recorded before (passes, copies, fills, dispatches) and the host's writes before the submit are visible to the shader
         VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
                               .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT};
@@ -1668,6 +1742,7 @@ static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
                               .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
         vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     }
+    store_proxies_blit(vk, cb, &sp, 0);
     for (unsigned i = 0; i < ndown; i++) batch_hold(vk, down[i]);
     images_mark_gpu(down, ndown);
     rc = 0;
@@ -1679,15 +1754,18 @@ out:
 }
 
 static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const region *regs, unsigned nregs) {
+    store_proxies_prepare(vk, c, args);
     { const int br = dispatch_batched(vk, c, args, push, regs, nregs); if (br >= 0) return br; }
     bsync(vk);
     VkDescriptorBufferInfo bi[RN_VK_MAX_BINDINGS];
     VkDescriptorImageInfo ii[RN_VK_MAX_BINDINGS];
     VkWriteDescriptorSet w[RN_VK_MAX_BINDINGS];
-    rn_vk_image *up[RN_VK_MAX_BINDINGS], *down[RN_VK_MAX_BINDINGS];
+    rn_vk_image *up[2 * RN_VK_MAX_BINDINGS], *down[RN_VK_MAX_BINDINGS];
     unsigned nup = 0, ndown = 0;
-    int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown);
+    store_proxies sp = {.n = 0};
+    int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown, &sp);
     if (fr) return fr;
+    for (unsigned i = 0; i < sp.n; i++) up[nup++] = sp.proxy[i];
     VkPipeline pipes[8];
     if (nregs > 8) return 5;
     for (unsigned i = 0; i < nregs; i++) if (!(pipes[i] = pipeline_for(vk, c, regs[i].local))) return 5;
@@ -1700,6 +1778,7 @@ static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     VkFence fence = VK_NULL_HANDLE;
     if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
     images_in(vk, cb, up, nup);
+    store_proxies_blit(vk, cb, &sp, 1);
     VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &in, 0, NULL, 0, NULL);
     vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl, 0, 1, &c->ds, 0, NULL);
@@ -1711,6 +1790,7 @@ static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     }
     VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    store_proxies_blit(vk, cb, &sp, 0);
     images_out(vk, cb, down, ndown);
     if (vk->EndCommandBuffer(cb) != VK_SUCCESS) goto done;
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -2181,7 +2261,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             if (!p->n[s]) continue;
             const rn_vk_arg *args = s ? draws[d].fargs : draws[d].vargs;
             if (!args) { rc = 6; goto done; }
-            const int fr = fill_writes(vk, p->n[s], p->kinds[s], p->binds[s], p->statics[s], args, sets[3 * d + s], sets[3 * d + 2], bi + nw, ii + nw, w + nw, in, &nin, out, &nout);
+            const int fr = fill_writes(vk, p->n[s], p->kinds[s], p->binds[s], p->statics[s], args, sets[3 * d + s], sets[3 * d + 2], bi + nw, ii + nw, w + nw, in, &nin, out, &nout, NULL);
             if (fr) { rc = fr; goto done; }
             nw += p->n[s];
         }
