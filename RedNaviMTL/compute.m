@@ -4549,8 +4549,9 @@ static id rn_render_pso_from_descriptor_body(id<MTLDevice> dev, MTLRenderPipelin
         p->names[0] = fn[0].name; p->discard = YES; p->dev = dev;
         return p;
     }
-    else if (!fn[0] || !fn[1]) why = [NSString stringWithFormat:@"a render pipeline needs a vertex and a fragment function (rasterization %s)", desc.rasterizationEnabled ? "on" : "off"];
+    else if (!fn[0]) why = @"a render pipeline needs a vertex function";
     else for (int s = 0; s < 2 && !why; s++) {
+        if (!fn[s]) continue;                                // no fragment function with rasterization on: depth and stencil only, no colour is written (2026-12-02 log: 58 refused, SpringBoard's icon masks)
         if (![fn[s] isKindOfClass:[RedNaviMTLFunction class]] && !(fn[s] = rn_gl_function(fn[s], dev, &why))) break;
         if (fn[s]->type != (s ? MTLFunctionTypeFragment : MTLFunctionTypeVertex)) { why = @"the function has the wrong type for its stage"; break; }
         char err[300] = "";

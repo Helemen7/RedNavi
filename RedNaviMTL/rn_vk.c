@@ -1812,8 +1812,10 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
     uint32_t count[4] = {0, 0, 0, 0};
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = d->vs_bytes, .pCode = d->vs};
     if (vk->CreateShaderModule(vk->dev, &sm, NULL, &r->vs) != VK_SUCCESS) goto fail;
-    sm.codeSize = d->fs_bytes; sm.pCode = d->fs;
-    if (vk->CreateShaderModule(vk->dev, &sm, NULL, &r->fs) != VK_SUCCESS) goto fail;
+    if (d->fs) {                                 // no fragment module: the pipeline writes depth and stencil only
+        sm.codeSize = d->fs_bytes; sm.pCode = d->fs;
+        if (vk->CreateShaderModule(vk->dev, &sm, NULL, &r->fs) != VK_SUCCESS) goto fail;
+    }
     r->n[0] = d->nvbind; r->n[1] = d->nfbind;
     if (!make_layout(vk, d->nvbind, d->vbinds, VK_SHADER_STAGE_VERTEX_BIT, r->kinds[0], r->binds[0], r->statics[0], count, &r->dsl[0])) goto fail;
     if (!make_layout(vk, d->nfbind, d->fbinds, VK_SHADER_STAGE_FRAGMENT_BIT, r->kinds[1], r->binds[1], r->statics[1], count, &r->dsl[1])) goto fail;
@@ -1899,7 +1901,7 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
         dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK; dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_WRITE_MASK; dyn[ndyn++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
     }
     VkPipelineDynamicStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = ndyn, .pDynamicStates = dyn};
-    VkGraphicsPipelineCreateInfo gp = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+    VkGraphicsPipelineCreateInfo gp = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = d->fs ? 2 : 1, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
                                        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = r->depth ? &dss : NULL, .pColorBlendState = &cb, .pDynamicState = &ds, .layout = r->pl,
                                        .renderPass = r->rp, .subpass = 0};
     if (vk->CreateGraphicsPipelines(vk->dev, vk->pcache, 1, &gp, NULL, &r->pipe) != VK_SUCCESS) goto fail;
