@@ -975,6 +975,24 @@ bool RedNaviAccel2::start(IOService *provider) {
         if (gUpLock) IOLockUnlock(gUpLock);
         rnTrace("accel2 start: waiting for bring-up");
         rnNote("registration deferred until display bring-up (provider busy held)");
+        // The bring-up waits for createDisplayPipe, and the family makes the display pipe only once this service is registered, so waiting for the
+        // bring-up alone ended every boot at the 90 s fallback below (seen on the RX 7800 XT, 2026-12-02: "registerService called (90 s bring-up timeout)",
+        // then createDisplayPipe and the bring-up within 1 ms). Registered as soon as the framebuffer service is: the same order as that fallback, without
+        // the wait. The provider stays busy until the bring-up has run. Not yet run on hardware.
+        if (thread_call_t fw = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
+            OSDictionary *match = IOService::serviceMatching("AMDRedNaviFB");
+            IOService *fb = match ? IOService::waitForMatchingService(match, 85ULL * 1000000000ULL) : nullptr;
+            if (match) match->release();
+            if (!fb) { rnNote("no AMDRedNaviFB within 85 s: the 90 s fallback registers"); return; }
+            fb->release();
+            bool doReg = false;
+            if (gUpLock) IOLockLock(gUpLock);
+            if (!gRegistered && gSelf) { gRegistered = true; doReg = true; }
+            if (gUpLock) IOLockUnlock(gUpLock);
+            if (doReg) { rnTrace("accel2: registerService (framebuffer registered)"); gSelf->registerService(); rnNote("registerService called (framebuffer registered)"); }
+        }, nullptr)) {
+            thread_call_enter(fw);
+        }
         // Safety fallback: release busy and register if the framebuffer never arrives within 90 s.
         if (thread_call_t wd = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
             bool doReg = false, dropBusy = false;

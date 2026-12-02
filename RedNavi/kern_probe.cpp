@@ -478,6 +478,7 @@ private:
     void publishAsic();
     void dumpVbios();
     void loadDmcub();
+    int loadDmcubOnce();
     void loadSmuFw();
     void loadGcFw();
     void sdmaTest();
@@ -538,6 +539,7 @@ private:
     void applyMode(const rn_mode &m);
     void quiescePipe();
     void trace(const char *what);
+    void traceKey(const char *key, const char *what);
     void runLadder33(uint32_t rung);
     bool programLive(const rn_mode &m);
     IOReturn setModeLive(uint32_t index);
@@ -591,6 +593,8 @@ private:
     bool hdmiLost {false};         // the monitor went away: the link is set up again when it is back
     uint32_t hdmiPresent {0};      // consecutive polls with the monitor back
     uint32_t hdmiReplugs {0};
+    const char *hdmiCaller {"?"};  // who asked for the mode set in progress ("ws", "hpd"), for the breadcrumb rednavi-trace-modeset
+    uint32_t dmubTimeouts {0};     // commands the DMCUB did not consume in time
     bool hdmiPrepare(const rn_hdmi::Link &link);
     bool hdmiCmd(const uint8_t *cmd);
     bool hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo = nullptr);
@@ -893,6 +897,7 @@ bool RedNaviProbe::dmubSend(const uint8_t *cmd, uint32_t len, uint32_t reply[16]
     uint32_t rp = 0;
     for (int i = 0; i < 1000; i++) { rp = rd((dmubDmu + IN_RP) * 4); if (rp == newWp) break; IOSleep(1); }
     for (uint32_t i = 0; i < 16; i++) reply[i] = vramRead(slotAddr + i * 4);
+    if (rp != newWp) setProperty("dmub-timeouts", static_cast<uint64_t>(++dmubTimeouts), 32);
     return rp == newWp;
 }
 
@@ -1645,9 +1650,12 @@ bool RedNaviProbe::hdmiPrepare(const rn_hdmi::Link &link) {
     return finish(true);
 }
 
+// The inbox must be idle first. A command dmubSend gave up on stays queued (the write pointer is past it, and the firmware may still read the
+// slot, so it is not taken back): a firmware that is only slow consumes it later. The wait is as long as dmubSend's, so one slow command
+// does not make every later one fail, as it did with a 50 ms wait.
 bool RedNaviProbe::hdmiCmd(const uint8_t *cmd) {
     const uint32_t wp = (dmubDmu + 0x1d6) * 4, rp = (dmubDmu + 0x1d7) * 4;
-    for (int i = 0; i < 50 && rd(wp) != rd(rp); i++) IOSleep(1);
+    for (int i = 0; i < 1000 && rd(wp) != rd(rp); i++) IOSleep(1);
     uint32_t reply[16];
     return rd(wp) == rd(rp) && dmubSend(cmd, 64, reply);
 }
@@ -1826,6 +1834,12 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
     if (R(fifoReg) & (1u << 28)) failAt(8);
     liveSwitch = false;
     step(failed ? "hdmi: done, failed" : "hdmi: done");
+    {
+        char t[96];
+        snprintf(t, sizeof(t), "%s %ux%u@%u%s: %s %u (dmcub %s, %u timeouts)", hdmiCaller, m.hactive, m.vactive, m.refresh_hz, moveTo ? " move" : "",
+                 failed ? "failed step" : "ok", failed, dmubUp ? "up" : "down", dmubTimeouts);
+        traceKey("rednavi-trace-modeset", t);
+    }
     const char *const n[] = {"ok", "failed_step", "width", "height", "pclk_khz", "optc", "fifo", "hubp", "dispclk"};
     const uint32_t v[] = {!failed, failed, m.hactive, m.vactive, m.pclk_khz, optc, R(fifoReg), R(0x05f3), rd((b1 + 0x64) * 4)};
     rnPublish(this, "hdmi-modeset-last", n, v, 9);
@@ -2187,12 +2201,14 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
     const rn_mode m = selMode;
     const rn_hdmi::Link same = hdmiLink;
     const bool relink = hdmiRelink;                                    // after DisplayPort the link is built as for a move
+    hdmiCaller = "hpd";
     bool ok = hdmiProgram(m, move ? &other : relink ? &same : nullptr);
     // A moved link needs the mode programmed once more, as a replug does.
     if (move || relink) ok = hdmiProgram(m);
     // The stream FIFO can still report an error after that (seen after a boot on DisplayPort: signal, black picture), and
-    // one more mode set clears it.
-    if ((move || relink) && !ok) ok = hdmiProgram(m);
+    // one more mode set clears it. A plain replug gets that second try too, as a live mode change does: hdmiLost is cleared
+    // above, so a replug that fails once is never tried again.
+    if (!ok) ok = hdmiProgram(m);
     if (ok) hdmiRelink = false;
     if (ok && cursorHave) cursorProgram(true);
     IOLockUnlock(modeLock);
@@ -2259,7 +2275,13 @@ bool RedNaviProbe::hdmiInherit() {
         if (sel < 5 && (R(0x1ea2 + sel * 2) >> 16)) line = sel;
         else for (uint32_t i = 0; i < 5; i++) if (R(0x1ea2 + i * 2) >> 16) { if (line != 0xff) { line = 0xff; break; } line = i; }
         if (line == 0xff) return finish(false);
-        if (!readEdidI2c(line, edid, sizeof(edid), &edidLen)) return finish(false);
+        // Up to three reads, as the DisplayPort side tries five: one failed read at boot would lose the whole pipe.
+        bool got = false;
+        for (int i = 0; i < 3 && !got; i++) {
+            if (i) IOSleep(50);
+            got = readEdidI2c(line, edid, sizeof(edid), &edidLen);
+        }
+        if (!got) return finish(false);
     }
     if (OSData *e = OSData::withBytes(edid, edidLen)) { setProperty("edid", e); e->release(); }
     publishModes(edid, edidLen);
@@ -2639,11 +2661,15 @@ void RedNaviProbe::applyMode(const rn_mode &m) {
 
 // Breadcrumbs for hangs during a live mode change: the last step reached is kept in the NVRAM variable rednavi-trace, which
 // survives a power cycle (read it with `nvram rednavi-trace` after the reboot). Only used on the live path.
-void RedNaviProbe::trace(const char *what) {
+void RedNaviProbe::trace(const char *what) { traceKey("rednavi-trace", what); }
+
+// The same into another NVRAM variable: rednavi-trace-dmcub (the result of the DMCUB load) and rednavi-trace-modeset (the last mode set,
+// who asked for it and the step that failed) are not overwritten by the steps that follow, and start() keeps the previous boot's as *-prev.
+void RedNaviProbe::traceKey(const char *key, const char *what) {
     IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
     if (!opt) return;
     OSString *str = OSString::withCString(what);
-    if (str) { opt->setProperty("rednavi-trace", str); str->release(); }
+    if (str) { opt->setProperty(key, str); str->release(); }
     opt->release();
 }
 
@@ -2728,6 +2754,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
         const auto program = [&](const rn_mode &x) {
             if (!hdmiPipe) return programLive(x);
             // A stream FIFO error after a mode set has been cleared by setting the mode once more.
+            hdmiCaller = "ws";
             if (!dpActive) return hdmiProgram(x) || hdmiProgram(x);
             const uint32_t trained = selRate;
             liveSwitch = true;                                          // no page flips while the pipe is down
@@ -5343,13 +5370,10 @@ void RedNaviProbe::hpdStep() {
     if (hpdTimer) hpdTimer->setTimeoutMS(500);
 }
 
-void RedNaviProbe::loadDmcub() {
 #ifdef RN_HAVE_DMUB_FW
-    uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_dmub_load", &arg, sizeof(arg)) || arg != 1) {
-        IOLog("RedNavi: DMUB load not requested (boot-arg rednavi_dmub_load=1)\n");
-        return;
-    }
+// One load of the driver's DMCUB. 0: it runs (dmubUp, its mailbox); 1: it failed before the running firmware was touched (with
+// rednavi_hdmi=1 the firmware's DMCUB and its mailbox are still in use); 2: it failed after the running firmware was stopped, so no DMCUB runs.
+int RedNaviProbe::loadDmcubOnce() {
     uint32_t mode = 0;
     PE_parse_boot_argn("rednavi_dmub_mode", &mode, sizeof(mode));
     uint32_t viaPsp = 0;
@@ -5371,13 +5395,13 @@ void RedNaviProbe::loadDmcub() {
         uint32_t pv[4] = {ok, resp[0], resp[2], resp[3]};
         rnPublish(this, "psp-load-dmub", pn, pv, 4);
         dmcubSnapshot("dmcub-snap-after-psp");
-        if (!ok || resp[0] != 0) return;
+        if (!ok || resp[0] != 0) return 1;
     }
     uint32_t dmu = 0;
-    if (!ipBase(kRNHwIdDmu, &dmu, 2)) { IOLog("RedNavi: DMUB: no DMU base 2\n"); return; }
-    if (!vbiosCopy || vbiosCopy->getLength() != kRNDmubVbiosSize) { IOLog("RedNavi: DMUB: VBIOS size does not match the firmware header\n"); return; }
+    if (!ipBase(kRNHwIdDmu, &dmu, 2)) { IOLog("RedNavi: DMUB: no DMU base 2\n"); return 1; }
+    if (!vbiosCopy || vbiosCopy->getLength() != kRNDmubVbiosSize) { IOLog("RedNavi: DMUB: VBIOS size does not match the firmware header\n"); return 1; }
     uint32_t regLen = static_cast<uint32_t>(regs->getLength());
-    if ((dmu + 0x21a) * 4 + 4 > regLen) { IOLog("RedNavi: DMUB: registers outside BAR\n"); return; }
+    if ((dmu + 0x21a) * 4 + 4 > regLen) { IOLog("RedNavi: DMUB: registers outside BAR\n"); return 1; }
 
     auto R = [&](uint32_t dword) { return rd((dmu + dword) * 4); };
     auto W = [&](uint32_t dword, uint32_t v) { wr((dmu + dword) * 4, v); };
@@ -5405,7 +5429,7 @@ void RedNaviProbe::loadDmcub() {
         for (; ms < 3000; ms++) { st = R(S0); if ((st & 3) == 3) break; IOSleep(1); }
         IOLog("RedNavi: DMUB minimal release: after %u ms SCRATCH0=0x%08x\n", ms, st);
         dmcubSnapshot("dmcub-snap-end");
-        return;
+        return (st & 3) == 3 ? 0 : 2;
     }
 
     // dmub_dcn32_reset: ask the running firmware to stop, then hold the DMCUB in reset.
@@ -5454,7 +5478,7 @@ void RedNaviProbe::loadDmcub() {
         if (vramRead(blockOff + kRNDmubWin_INST_CONST_Off + off) != v) bad++;
     }
     IOLog("RedNavi: DMUB: block of %u bytes built at VRAM +0x%llx, %u mismatching code dwords\n", kRNDmubBlockSize, blockOff, bad);
-    if (bad) return;
+    if (bad) return 2;
 
     auto addr = [&](uint32_t winOff) -> uint64_t { return mode ? blockOff + winOff : kRNVramMcBase + blockOff + winOff; };
     auto window = [&](uint32_t n, uint64_t offset, uint32_t base, uint32_t top) {
@@ -5528,6 +5552,34 @@ void RedNaviProbe::loadDmcub() {
     uint32_t vals[12] = {st, R(0x1e4), R(0x1e5), R(CNTL), R(CNTL2), R(IN_WP), R(IN_RP), mode, R(SEC), R(0x1fa), R(0x1fd), R(S14)};
     rnPublish(this, "dmub-load", names, vals, 12);
     dmcubSnapshot("dmcub-snap-end");
+    return (st & 3) == 3 ? 0 : 2;
+}
+#endif
+
+// The driver's DMCUB, tried twice: once it has stopped the firmware's, a load that does not come up leaves the card with no DMCUB at all
+// (every mode set and transmitter command then fails). The result of each try is the NVRAM variable rednavi-trace-dmcub. Whether a second
+// PSP LOAD_IP_FW in the same boot works is not verified on hardware.
+void RedNaviProbe::loadDmcub() {
+#ifdef RN_HAVE_DMUB_FW
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_dmub_load", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: DMUB load not requested (boot-arg rednavi_dmub_load=1)\n");
+        return;
+    }
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        uint64_t t0, t1, ns = 0;
+        clock_get_uptime(&t0);
+        const int rc = loadDmcubOnce();
+        clock_get_uptime(&t1);
+        absolutetime_to_nanoseconds(t1 - t0, &ns);
+        char t[96];
+        snprintf(t, sizeof(t), "attempt %d: %s after %llu ms", attempt,
+                 rc == 0 ? "running" : rc == 1 ? "failed, firmware's DMCUB kept" : "failed, no DMCUB", ns / 1000000ull);
+        traceKey("rednavi-trace-dmcub", t);
+        setProperty("dmub-load-result", t);
+        IOLog("RedNavi: DMUB load %s\n", t);
+        if (rc == 0) return;
+    }
 #else
     IOLog("RedNavi: built without dmub_fw.h, DMUB load not available\n");
 #endif
@@ -5559,6 +5611,8 @@ bool RedNaviProbe::start(IOService *provider) {
             };
             savePrev("rednavi-trace", "rednavi-trace-prev");
             savePrev("rednavi-trace-accel", "rednavi-trace-accel-prev");
+            savePrev("rednavi-trace-dmcub", "rednavi-trace-dmcub-prev");
+            savePrev("rednavi-trace-modeset", "rednavi-trace-modeset-prev");
             opt->release();
         }
     }
@@ -5675,6 +5729,13 @@ bool RedNaviProbe::start(IOService *provider) {
         if (hdmiInherit()) {
             trace("start: dmcub");
             loadDmcub();
+            // No DMCUB runs (the driver's did not come up after the firmware's was stopped): every mode set would fail and leave the pipe
+            // half programmed, so the pipe stays as the firmware lit it and nothing reprograms it (no mode change, no hot plug).
+            if (!dmubUp && hdmiModeset) {
+                hdmiModeset = false;
+                setProperty("hdmi-modeset-off", "no DMCUB after the load: modes and hot plug disabled");
+                traceKey("rednavi-trace-modeset", "disabled: no DMCUB");
+            }
         }
     } else {
         trace("start: dmcub");
