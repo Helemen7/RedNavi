@@ -29,6 +29,29 @@ The monitor must be on a DisplayPort input, on the connector the board row names
 
 Until WindowServer draws the desktop, the monitor shows the RedNavi splash (`assets/splash_1920x1080.png`, by Helemen7, embedded run-length encoded in `RedNavi/splash_1920x1080.h` by `tools/gen_splash.py`) in the 1920x1080 mode. It sits where the colour test pattern was and means the same: a screen that stays on it is a boot that did not go on (a kext that did not link, a hang). Boot-arg `rednavi_testpattern=1` brings the test pattern back, which is what to use when checking pitch, offset or format. Other modes still get the test pattern until a splash exists for them.
 
+## After a hang on the splash
+
+A boot that stops on the splash with no SSH keeps nothing in RAM. What survives a power cycle are the NVRAM breadcrumbs the kexts write, and the previous boot's values are copied by `RedNaviProbe::start()` before the new boot overwrites them. **Read them after the first boot that follows the hang, and do not reboot again before:** a second boot replaces `*-prev` with its own trace.
+
+```
+nvram rednavi-trace-prev rednavi-trace-accel-prev rednavi-trace-dmcub-prev rednavi-trace-modeset-prev
+```
+
+| Variable | What it holds |
+| --- | --- |
+| `rednavi-trace` | the last stage of `RedNaviProbe::start()` (`start: hdmi`, `start: dmcub`, ...) and of the live mode changes |
+| `rednavi-trace-accel` | the last stage of `RedNaviAccel2::start()` |
+| `rednavi-trace-dmcub` | the result of each load of the driver's DMCUB: `attempt 1: running after 557 ms`, or `failed, firmware's DMCUB kept` / `failed, no DMCUB` |
+| `rednavi-trace-modeset` | the last HDMI mode set: who asked (`ws` for WindowServer, `hpd` for the hot plug poll), the mode, `ok 0` or `failed step N` (the `failAt` number in `hdmiProgram`), whether the DMCUB was up and how many commands it did not consume in time. `disabled: no DMCUB` if the mode sets were switched off at boot |
+
+The unified log of a boot that hung ends a second or two after the hang: `log show` with `--start`/`--end` around the boot time shows only what the kernel had written to disk, and the OpenCore log file of that boot can be empty. Use `/usr/bin/log`: `log` is a shell builtin in zsh. If the next boot hangs too, boot the backup stick (it does not load the kexts) and run `nvram` there: the unprefixed variables still hold the hung boot's values.
+
+**What the 2026-12-02 hang left** (07:47 boot, power cycled, read at 07:58): `rednavi-trace-prev` = `hdmi: done, failed`, `rednavi-trace-accel-prev` = `accel2 start: done`. So a mode set (`hdmiProgram`) had run to its end with one of its checks failed, and the number of the check was lost, because it lived only in the property `hdmi-modeset-last`. The cause was never established. The DMCUB state and the caller were not recorded either, which is why the variables above were added. `docs/logs` has no record of that boot: the machine was not reachable.
+
+What the code allowed (read, not observed): `loadDmcub` stops the firmware's DMCUB before the driver's is known to run, and nothing checked the result, so a driver DMCUB that did not come up left every later mode set failing at step 2 or 3; `dmubSend` gave up after 1 s and the following `hdmiCmd` after 50 ms, so one slow command could fail every later one; a plain HDMI replug was tried once; the EDID read over I2C at boot was tried once. Branch `fix/boot-hang-hardening` changes these (two DMCUB loads, mode sets and hot plug switched off if none runs, `hdmiCmd` waits as long as `dmubSend`, a second mode set after a failed replug, three EDID reads). **Verified on the RX 7800 XT, one boot, 2026-12-02: the driver's DMCUB came up on the first try (`attempt 1: running after 557 ms`), the desktop came up and `hdmi-modeset-last` is ok. None of the failure paths ran, so they are not verified: the second load, the switch-off with no DMCUB, the longer wait and the extra mode set.**
+
+`RedNaviAccel2` now registers its service as soon as `AMDRedNaviFB` is registered, not at the 90 s fallback (`registerService called (framebuffer registered)` at 15.7 s of the boot, 102 s before). The display pipe is still created about 104 s into the boot (`createDisplayPipe` at 104.7 s), so the time to the desktop did not change: something other than the registration decides when WindowServer asks for the pipe, not found.
+
 ## Rollback over SSH: `scripts/rn_rollback.sh`
 
 Before a test that can take the desktop's picture or WindowServer with it (the Metal plug-in registered in WindowServer's process, `rednavi_accel2=3`), the way back must exist and have been used once. `scripts/rn_rollback.sh` reads and changes the boot-args in the OpenCore config of the internal EFI over SSH, always after a backup (`config.plist.pre-rollback-<date>`, never overwritten), and puts a backup back. It needs no sudo on the desktop (the EFI is writable by the user) and it only accepts an EFI that is internal and whose config has the rednavi boot-args. Commands: `status`, `backup [TAG]`, `set ARG=VALUE ...`, `unset NAME ...` (a name ending in `*` is a prefix), `safe` (`rednavi_accel2=2`: the accelerator answers Metal's questions but is not registered, WindowServer is untouched), `off` (removes `rednavi_accel2*`), `restore [FILE]`, `processes` (stops the test programs), `root-help` (the commands that need the desktop's password), and `-n` in front of a command to show what it would do. A boot-arg change applies at the next boot: the script does not reboot, and what needs root (restarting WindowServer, rebooting, removing the installed bundle or kext) is printed by `root-help`, not done.
