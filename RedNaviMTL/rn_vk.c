@@ -1110,11 +1110,11 @@ typedef struct { uint32_t local[3], groups[3], pc[12]; } region;
 // Metal lets a kernel write a texture whose format Vulkan cannot bind as a storage image: the sRGB formats (the wallpaper blur and the icon passes of the iOS simulator write
 // BGRA8Unorm_sRGB) and BGR10A2. Such a texture gets a linear RGBA16F stand-in of its size. The kernel reads and writes the stand-in; the texture is blitted into it before the
 // dispatch and out of it afterwards, and the blit converts the format both ways (the sRGB encoding included, which is what Metal does for a write to an sRGB texture). Only a
-// single level of a plain 2D image; the same idea as the stand-ins of the iOS simulator work of darrenintr/RedNavi_navi33, written for this image layout.
+// first level of a plain 2D image (the level a kernel can write through its view); the same idea as the stand-ins of the iOS simulator work of darrenintr/RedNavi_navi33, written for this image layout.
 typedef struct { rn_vk_image *real[RN_VK_MAX_BINDINGS], *proxy[RN_VK_MAX_BINDINGS]; unsigned n; } store_proxies;
 static atomic_ullong g_store_proxies_made;
 static int store_proxy_allowed(const rn_vk_image *im) {
-    if (!im || im->storage || im->hostmem || RN_IMG_MS(im) || im->array || im->d != 1 || im->levels != 1) return 0;
+    if (!im || im->storage || im->hostmem || RN_IMG_MS(im) || im->array || im->d != 1) return 0;   // a storage binding writes level 0 of its view (view0), so one level of the stand-in is enough
     switch (im->fmt) {
     case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_B8G8R8A8_UNORM: return 1;
     default: return 0;
