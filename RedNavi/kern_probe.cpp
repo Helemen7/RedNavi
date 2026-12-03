@@ -592,6 +592,7 @@ private:
     rn_hdmi::PipeBaseline hdmiBase {};
     bool hdmiLost {false};         // the monitor went away: the link is set up again when it is back
     uint32_t hdmiPresent {0};      // consecutive polls with the monitor back
+    uint32_t hdmiFailRounds {0};   // consecutive hot plug rounds in which every mode set failed; the poll stops retrying at kHdmiFailRoundsMax
     uint32_t hdmiReplugs {0};
     const char *hdmiCaller {"?"};  // who asked for the mode set in progress ("ws", "hpd"), for the breadcrumb rednavi-trace-modeset
     uint32_t dmubTimeouts {0};     // commands the DMCUB did not consume in time
@@ -1619,6 +1620,8 @@ void RedNaviProbe::publishBootPipe() {
 // What a mode change needs, read from the pipe and the DMCUB while they are still as the firmware left them: the
 // link (DIG back end `be`), the mailbox of the running firmware and the baseline of pipe 0. Boot-arg
 // rednavi_hdmi_modes=0 keeps the one mode. Method from darrenintr's Navi 33 port.
+static const uint32_t kHdmiFailRoundsMax = 3;
+
 bool RedNaviProbe::hdmiPrepare(const rn_hdmi::Link &link) {
     uint32_t arg = 1, b2 = 0;
     if (PE_parse_boot_argn("rednavi_hdmi_modes", &arg, sizeof(arg)) && !arg) return false;
@@ -1710,6 +1713,11 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
         return false;
     };
     liveSwitch = true;                                      // no page flips while the pipe is down
+    {   // Before the first register is written: a hang inside this function leaves who asked for which mode, not the previous mode set's record.
+        char t[96];
+        snprintf(t, sizeof(t), "%s %ux%u@%u%s: started (last step in rednavi-trace)", hdmiCaller, m.hactive, m.vactive, m.refresh_hz, moveTo ? " move" : "");
+        traceKey("rednavi-trace-modeset", t);
+    }
     applyMode(m);
     // The steps of a move are spaced out a little: the move has run with long pauses between them, never back to back.
     const auto step = [&](const char *name) {
@@ -2193,6 +2201,7 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
         dpProbe();
         IOLockUnlock(modeLock);
     }
+    if (!here) hdmiFailRounds = 0;                                     // a monitor that went away starts a new round
     if (!hdmiLost || (!here && !move)) { hdmiPresent = 0; return; }
     if (++hdmiPresent < 2 || !modeLock) return;
     hdmiPresent = 0;
@@ -2211,6 +2220,11 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
     if (!ok) ok = hdmiProgram(m);
     if (ok) hdmiRelink = false;
     if (ok && cursorHave) cursorProgram(true);
+    // hdmiLost was cleared above so that a round is not started twice; when every attempt failed (a DMCUB or FIFO failure that may pass) it is set
+    // again and the next polls retry, at most kHdmiFailRoundsMax rounds in a row, so a link that cannot come up does not reprogram the pipe for ever.
+    if (ok) hdmiFailRounds = 0;
+    else if (++hdmiFailRounds < kHdmiFailRoundsMax) hdmiLost = true;
+    setProperty("hdmi-fail-rounds", static_cast<uint64_t>(hdmiFailRounds), 32);
     IOLockUnlock(modeLock);
     setProperty("hdmi-replugs", static_cast<uint64_t>(++hdmiReplugs), 32);
     setProperty("hdmi-hpd", static_cast<uint64_t>(hdmiLink.hpd), 32);
@@ -5372,7 +5386,8 @@ void RedNaviProbe::hpdStep() {
 
 #ifdef RN_HAVE_DMUB_FW
 // One load of the driver's DMCUB. 0: it runs (dmubUp, its mailbox); 1: it failed before the running firmware was touched (with
-// rednavi_hdmi=1 the firmware's DMCUB and its mailbox are still in use); 2: it failed after the running firmware was stopped, so no DMCUB runs.
+// rednavi_hdmi=1 the firmware's DMCUB and its mailbox are still in use); 2: it failed after the running firmware was stopped, so no DMCUB runs;
+// 3: rednavi_dmub_min=1: released and running, but with no mailbox (a debugging stage; not usable for mode sets).
 int RedNaviProbe::loadDmcubOnce() {
     uint32_t mode = 0;
     PE_parse_boot_argn("rednavi_dmub_mode", &mode, sizeof(mode));
@@ -5396,12 +5411,15 @@ int RedNaviProbe::loadDmcubOnce() {
         rnPublish(this, "psp-load-dmub", pn, pv, 4);
         dmcubSnapshot("dmcub-snap-after-psp");
         if (!ok || resp[0] != 0) return 1;
+        // The sOS has replaced the firmware's DMCUB: the mailbox adopted from it (rednavi_hdmi=1) is gone, and any failure from here is "no DMCUB".
+        dmubUp = false;
     }
+    const int afterStop = viaPsp ? 2 : 1;
     uint32_t dmu = 0;
-    if (!ipBase(kRNHwIdDmu, &dmu, 2)) { IOLog("RedNavi: DMUB: no DMU base 2\n"); return 1; }
-    if (!vbiosCopy || vbiosCopy->getLength() != kRNDmubVbiosSize) { IOLog("RedNavi: DMUB: VBIOS size does not match the firmware header\n"); return 1; }
+    if (!ipBase(kRNHwIdDmu, &dmu, 2)) { IOLog("RedNavi: DMUB: no DMU base 2\n"); return afterStop; }
+    if (!vbiosCopy || vbiosCopy->getLength() != kRNDmubVbiosSize) { IOLog("RedNavi: DMUB: VBIOS size does not match the firmware header\n"); return afterStop; }
     uint32_t regLen = static_cast<uint32_t>(regs->getLength());
-    if ((dmu + 0x21a) * 4 + 4 > regLen) { IOLog("RedNavi: DMUB: registers outside BAR\n"); return 1; }
+    if ((dmu + 0x21a) * 4 + 4 > regLen) { IOLog("RedNavi: DMUB: registers outside BAR\n"); return afterStop; }
 
     auto R = [&](uint32_t dword) { return rd((dmu + dword) * 4); };
     auto W = [&](uint32_t dword, uint32_t v) { wr((dmu + dword) * 4, v); };
@@ -5429,7 +5447,7 @@ int RedNaviProbe::loadDmcubOnce() {
         for (; ms < 3000; ms++) { st = R(S0); if ((st & 3) == 3) break; IOSleep(1); }
         IOLog("RedNavi: DMUB minimal release: after %u ms SCRATCH0=0x%08x\n", ms, st);
         dmcubSnapshot("dmcub-snap-end");
-        return (st & 3) == 3 ? 0 : 2;
+        return (st & 3) == 3 ? 3 : 2;       // 3: running, but no windows or mailbox were set up: dmubUp stays false, nothing can send it a command
     }
 
     // dmub_dcn32_reset: ask the running firmware to stop, then hold the DMCUB in reset.
@@ -5566,19 +5584,21 @@ void RedNaviProbe::loadDmcub() {
         IOLog("RedNavi: DMUB load not requested (boot-arg rednavi_dmub_load=1)\n");
         return;
     }
+    char t[192] = "";                                   // both attempts, so that a retry does not hide the failure of the first
     for (int attempt = 1; attempt <= 2; attempt++) {
         uint64_t t0, t1, ns = 0;
         clock_get_uptime(&t0);
         const int rc = loadDmcubOnce();
         clock_get_uptime(&t1);
         absolutetime_to_nanoseconds(t1 - t0, &ns);
-        char t[96];
-        snprintf(t, sizeof(t), "attempt %d: %s after %llu ms", attempt,
-                 rc == 0 ? "running" : rc == 1 ? "failed, firmware's DMCUB kept" : "failed, no DMCUB", ns / 1000000ull);
+        const size_t len = strlen(t);
+        snprintf(t + len, sizeof(t) - len, "%sattempt %d: %s after %llu ms", len ? "; " : "", attempt,
+                 rc == 0 ? "running" : rc == 1 ? "failed, firmware's DMCUB kept" : rc == 3 ? "running without a mailbox (rednavi_dmub_min)" : "failed, no DMCUB",
+                 ns / 1000000ull);
         traceKey("rednavi-trace-dmcub", t);
         setProperty("dmub-load-result", t);
         IOLog("RedNavi: DMUB load %s\n", t);
-        if (rc == 0) return;
+        if (rc == 0 || rc == 3) return;
     }
 #else
     IOLog("RedNavi: built without dmub_fw.h, DMUB load not available\n");
