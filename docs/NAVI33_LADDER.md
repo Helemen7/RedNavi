@@ -1,6 +1,6 @@
 # RX 7600 (Navi 33): the bring-up ladder
 
-State (2026-11-17): **rung 1 ran to `rung1-done` on the tester's RX 7600, with no hang** (`nvram rednavi-trace` = `ladder33: done`). Verified there: PSP chain, ring, `BOOT_CFG_GET`, `LOAD_TOC`, `SETUP_TMR`, SMU firmware load through the PSP, SMU messages. Not verified and unexplained: `mmhub-regs` reads all `0xffffffff` (expected VRAM base `0x8000`), the `BOOT_CFG_GET` status is `0x80000310` and the ring status `0x80020000` (both differ from the 7800 XT), and `driver_if_version` 0x40 was not compared with the 13.0.7 value in Linux. GC, SDMA, MES, compute and display have not run on a Navi 33. The code is the 7800 XT sequence cut after the SMU, with the Navi 33 firmware and the TMR offset of the board's row.
+State (2026-11-22): the staged RX 7600 runs recorded below have progressed through PSP/SMU, GC, SDMA, graphics and compute queues, MES, a user-client shader dispatch, RADV Vulkan compute/graphics tests, and the 14-test Metal suite (four consecutive boots after the late-attach accelerator change). These are meaningful Navi 33 compute/graphics results, but **they do not establish native display support**: the test machine's display was on another GPU, and presentation, WindowServer composition and RX 7600 framebuffer output were not tested. The production ASIC row on `main` remains fail-closed (`write_ok = 0`, `replay = nullptr`); the staged test results must not be read as permission to enable the generic write path.
 
 ## Why a ladder
 
@@ -61,9 +61,9 @@ Properties to look at: `ladder33` (`rung1-start`, `rung1-done`, or `rung1-stoppe
 
 If the machine hangs or resets: after the power cycle, `nvram rednavi-trace` is the last step written before the hang (`ladder33: psp chain`, `psp ring`, `psp toc`, `psp tmr`, `smu firmware`, `smu messages`). OpenCore may keep NVRAM variables only in an emulated store that is written at a clean shutdown; if `nvram rednavi-trace` is empty after a hang, that tells us the breadcrumb did not survive and the last line of the OpenCore or verbose log has to be used instead.
 
-## What comes after rung 1
+## Original rung-1 follow-up plan (superseded by the results below)
 
-Only when rung 1 comes back clean: rung 2 adds the GC, SDMA and MES firmware (`gc_11_0_2_*.bin`, `sdma_6_0_2.bin`) with `rn_gc_select` (GC 11.0.2 uses the `gc_11_0_0` offsets, 44 of 199 differ from 11.0.3, never run), then the compute test `tools/rn_test.c`. The display, the HDMI pipe of DCN 3.2.1 and WindowServer come after the card computes (`docs/ROADMAP.md`).
+The original plan was to bring up GC, SDMA, MES and compute after rung 1; the subsequent sections record those RX 7600 runs. The remaining Navi 33 milestone is native display bring-up, starting with a source-backed, read-only capture of the **PowerColor board's active DisplayPort path**. The existing Gigabyte capture is HDMI-only and must not be used to infer the PowerColor DP PHY / DIG / AUX / HPD mapping. Track the capture and review in [issue #26](https://github.com/Helemen7/RedNavi/issues/26). Until that evidence is reviewed, keep `write_ok = 0` and `replay = nullptr`; do not reuse the RX 7800 XT's `dcn_replay.h`.
 
 ## Rung 2: GC firmware and the RLC autoload (ran on the RX 7600 2026-11-18: GC boots)
 
