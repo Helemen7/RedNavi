@@ -80,7 +80,6 @@ struct rn_vk {
     int eds;                                   // VK_EXT_extended_dynamic_state is enabled: the depth and stencil state of a draw is set with commands
     int brec, brc;                             // render passes are being recorded into rcb (one submit for all of a command buffer's passes); the failure a nested flush had
     struct rn_vk_buffer **retiredBuf; unsigned nretired, capretired;   // buffers released while a batch was recording: destroyed (or cached for reuse) once its submit has finished (Darren's retire list, simplified: every submit here is waited for)
-    rn_vk_image **bsnap; unsigned nbsnap, capbsnap;   // copies of a target made for a draw that samples it (/Users/Shared/rednavi-fbsnap), destroyed after the submit
     VkFramebuffer *bfb; unsigned nbfb, capbfb; // framebuffers of the recorded passes, destroyed after the submit
     struct rn_vk_image **bimg; unsigned nbimg, capbimg;   // images the recorded work uses (pending until the submit has finished)
     uint32_t rpoolUsedSets, rpoolUsed[5];      // what the recorded passes have taken from the descriptor pool
@@ -205,10 +204,6 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     // Experiment (2026-11-11): the first rows of the scanout held words that look like compression metadata (0xffffffff with two-bit fields cleared, 256-byte runs of zero), and the
     // desktop shows black squares of tile size. RADV's DCC and fast clears are turned off unless /Users/Shared/rednavi-dcc exists. Unverified whether they are the cause.
     if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
-    {   // Experiment: /Users/Shared/rednavi-radvdebug holds more RADV_DEBUG words (comma separated), e.g. nobinning, nongg, nohiz
-        FILE *rf = fopen("/Users/Shared/rednavi-radvdebug", "r");
-        if (rf) { char extra[200] = {0}; if (fgets(extra, sizeof(extra), rf)) { extra[strcspn(extra, "\r\n")] = 0; const char *cur = getenv("RADV_DEBUG"); char all[400]; snprintf(all, sizeof(all), "%s%s%s", cur ? cur : "", cur && *cur ? "," : "", extra); setenv("RADV_DEBUG", all, 1); } fclose(rf); }
-    }
     rn_vk *vk = calloc(1, sizeof(*vk));
     if (!vk) return NULL;
     vk->lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -1332,8 +1327,6 @@ static int batch_flush(rn_vk *vk) {
     while (vk->nretired) buffer_destroy_now(vk, vk->retiredBuf[--vk->nretired]);   // released during the recording, the card is done with the batch
     for (unsigned i = 0; i < vk->nbfb; i++) vk->DestroyFramebuffer(vk->dev, vk->bfb[i], NULL);
     vk->nbfb = 0;
-    for (unsigned i = 0; i < vk->nbsnap; i++) rn_vk_image_destroy(vk, vk->bsnap[i]);
-    vk->nbsnap = 0;
     for (unsigned i = 0; i < vk->nbimg; i++) vk->bimg[i]->pending = 0;
     vk->nbimg = 0;
     // The sets of the batch go with it. The pool is reset here and not at the next first dispatch or pass: a copy can be the first thing recorded after a flush.
@@ -1939,46 +1932,12 @@ static uint32_t *zero_undef(const uint32_t *spv, size_t bytes) {
         const uint32_t w = spv[pos], op = w & 0xffff, wc = w >> 16;
         if (!wc || pos + wc > n) { free(o); return NULL; }
         if (op == 54) break;
-        static int nofm = -1; if (nofm < 0) nofm = access("/Users/Shared/rednavi-nofm", F_OK) == 0;   // experiment: FPFastMathMode decorations (NotNaN, NotInf, AllowRecip...) cleared
-        if (nofm && op == 71 && wc == 4 && spv[pos + 2] == 6028 - 5988 /* FPFastMathMode = 40 */ && spv[pos + 3]) {
-            if (!o) { o = malloc(bytes); if (!o) return NULL; memcpy(o, spv, bytes); }
-            o[pos + 3] = 0;
-        }
         if (op == 1 && wc == 3 && undef_nullable(NULL, spv, 5, n, spv[pos + 1], 0)) {
             if (!o) { o = malloc(bytes); if (!o) return NULL; memcpy(o, spv, bytes); }
             o[pos] = (3u << 16) | 46;                                                                  // OpConstantNull, same operands
         }
         pos += wc;
     }
-    return o;
-}
-// Experiment /Users/Shared/rednavi-nocontract: NoContraction on every OpFAdd, OpFSub and OpFMul, so that the compiler does not fuse a multiply and an add into one rounding the way Metal's
-// compiler may not have. The vertices of neighbouring triangles of a path then come out bit for bit the same and the cracks between them close (UNVERIFIED that this is the cause).
-static uint32_t *no_contract(const uint32_t *spv, size_t bytes, size_t *out) {
-    static int on = -1;
-    if (on < 0) on = access("/Users/Shared/rednavi-nocontract", F_OK) == 0;
-    if (!on || !spv || bytes < 20 || (bytes & 3)) return NULL;
-    const size_t n = bytes / 4;
-    size_t cnt = 0, at = 0;
-    for (size_t pos = 5; pos < n;) {
-        const uint32_t w = spv[pos], op = w & 0xffff, wc = w >> 16;
-        if (!wc || pos + wc > n) return NULL;
-        if ((op >= 71 && op <= 75) || op == 72) at = pos + wc;
-        if (op == 129 || op == 131 || op == 133) cnt++;
-        pos += wc;
-    }
-    if (!cnt || !at) return NULL;
-    uint32_t *o = malloc((n + cnt * 3) * 4);
-    if (!o) return NULL;
-    size_t w = 0;
-    for (size_t i = 0; i < at; i++) o[w++] = spv[i];
-    for (size_t pos = 5; pos < n;) {
-        const uint32_t wd = spv[pos], op = wd & 0xffff, wc = wd >> 16;
-        if (op == 129 || op == 131 || op == 133) { o[w++] = (3u << 16) | 71; o[w++] = spv[pos + 2]; o[w++] = 42; }   // OpDecorate %result NoContraction
-        pos += wc;
-    }
-    for (size_t i = at; i < n; i++) o[w++] = spv[i];
-    *out = w * 4;
     return o;
 }
 static uint32_t *nan_preserve(const uint32_t *spv, size_t bytes, size_t *out) {
@@ -2030,22 +1989,20 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
     uint32_t count[4] = {0, 0, 0, 0};
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = d->vs_bytes, .pCode = d->vs};
     {   uint32_t *uv = zero_undef(d->vs, d->vs_bytes); const uint32_t *vsrc = uv ? uv : d->vs;
-        size_t nb = d->vs_bytes; uint32_t *nc = no_contract(vsrc, nb, &nb); if (nc) vsrc = nc;
-        size_t pb = 0; uint32_t *pv = nan_preserve(vsrc, nb, &pb);
-        sm.pCode = vsrc; sm.codeSize = nb;
+        size_t pb = 0; uint32_t *pv = nan_preserve(vsrc, d->vs_bytes, &pb);
+        sm.pCode = vsrc; sm.codeSize = d->vs_bytes;
         if (pv) { sm.codeSize = pb; sm.pCode = pv; }
         VkResult vr = vk->CreateShaderModule(vk->dev, &sm, NULL, &r->vs);
         if (vr != VK_SUCCESS && (pv || uv)) { sm.codeSize = d->vs_bytes; sm.pCode = d->vs; vr = vk->CreateShaderModule(vk->dev, &sm, NULL, &r->vs); }
-        free(pv); free(nc); free(uv);
+        free(pv); free(uv);
         if (vr != VK_SUCCESS) goto fail; }
     if (d->fs) {                                 // no fragment module: the pipeline writes depth and stencil only
         uint32_t *uf = zero_undef(d->fs, d->fs_bytes); const uint32_t *fsrc = uf ? uf : d->fs;
-        size_t nb = d->fs_bytes; uint32_t *nc = no_contract(fsrc, nb, &nb); if (nc) fsrc = nc;
-        size_t pb = 0; uint32_t *pf = nan_preserve(fsrc, nb, &pb);
-        sm.codeSize = pf ? pb : nb; sm.pCode = pf ? pf : fsrc;
+        size_t pb = 0; uint32_t *pf = nan_preserve(fsrc, d->fs_bytes, &pb);
+        sm.codeSize = pf ? pb : d->fs_bytes; sm.pCode = pf ? pf : fsrc;
         VkResult vr = vk->CreateShaderModule(vk->dev, &sm, NULL, &r->fs);
         if (vr != VK_SUCCESS && (pf || uf)) { sm.codeSize = d->fs_bytes; sm.pCode = d->fs; vr = vk->CreateShaderModule(vk->dev, &sm, NULL, &r->fs); }
-        free(pf); free(nc); free(uf);
+        free(pf); free(uf);
         if (vr != VK_SUCCESS) goto fail;
     }
     r->n[0] = d->nvbind; r->n[1] = d->nfbind;
@@ -2360,41 +2317,6 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     VkWriteDescriptorSet *w = calloc((size_t)nd * 2 * RN_VK_MAX_BINDINGS, sizeof(*w));
     VkDescriptorBufferInfo *bi = calloc((size_t)nd * 2 * RN_VK_MAX_BINDINGS, sizeof(*bi));
     VkDescriptorImageInfo *ii = calloc((size_t)nd * 2 * RN_VK_MAX_BINDINGS, sizeof(*ii));
-    rn_vk_draw *fbd = NULL; rn_vk_arg *fba = NULL; rn_vk_image **fbsrc = NULL, **fbsnap = NULL;
-    {   // Experiment /Users/Shared/rednavi-fbsnap: a draw that samples one of its own targets reads a copy made just before it, not the target itself
-        static int on = -1; if (on < 0) on = access("/Users/Shared/rednavi-fbsnap", F_OK) == 0;
-        if (on) {
-            fbd = calloc(nd, sizeof(*fbd)); fba = calloc((size_t)nd * 2 * RN_VK_MAX_BINDINGS, sizeof(*fba)); fbsrc = calloc(nd, sizeof(*fbsrc)); fbsnap = calloc(nd, sizeof(*fbsnap));
-            if (!fbd || !fba || !fbsrc || !fbsnap) goto done;
-            memcpy(fbd, draws, nd * sizeof(*fbd));
-            for (unsigned d = 0; d < nd; d++) {
-                if (!samples_target(&draws[d], targets, nt)) continue;
-                for (int s = 0; s < 2; s++) {
-                    const rn_vk_arg *args = s ? draws[d].fargs : draws[d].vargs;
-                    if (!args) continue;
-                    rn_vk_arg *cp = fba + ((size_t)d * 2 + s) * RN_VK_MAX_BINDINGS;
-                    memcpy(cp, args, draws[d].pipe->n[s] * sizeof(*cp));
-                    for (unsigned i = 0; i < draws[d].pipe->n[s]; i++) {
-                        if (draws[d].pipe->kinds[s][i] != RN_VK_SAMPLED_IMAGE || !args[i].image) continue;
-                        rn_vk_image *r = args[i].image->base ? args[i].image->base : args[i].image;
-                        int hit = 0; for (unsigned t = 0; t < nt; t++) if ((targets[t].image->base ? targets[t].image->base : targets[t].image) == r) hit = 1;
-                        if (!hit || r->levels > 1 || r->array || r->d > 1 || args[i].image->base) continue;
-                        if (!fbsnap[d]) {
-                            fbsnap[d] = rn_vk_image_create(vk, r->rnfmt, r->w, r->h);
-                            { static int said; if (rn_log && said++ < 12) rn_log("fbsnap: draw %u of %u, %ux%u fmt %d -> %s (dirty %d init %d)", d, nd, r->w, r->h, r->rnfmt, fbsnap[d] ? "copy" : "none", fbsnap[d] ? fbsnap[d]->dirty : -1, fbsnap[d] ? fbsnap[d]->initialized : -1); }
-                            if (!fbsnap[d]) continue;
-                            fbsrc[d] = r;
-                            if (vk->nbsnap == vk->capbsnap) { vk->capbsnap = vk->capbsnap ? vk->capbsnap * 2 : 16; vk->bsnap = realloc(vk->bsnap, vk->capbsnap * sizeof(*vk->bsnap)); }
-                            vk->bsnap[vk->nbsnap++] = fbsnap[d];
-                        }
-                        if (fbsrc[d] == r) cp[i].image = fbsnap[d];
-                    }
-                    if (s) fbd[d].fargs = cp; else fbd[d].vargs = cp;
-                }
-            }
-            draws = fbd;
-        }
-    }
     if (!sets || !in || !out || !w || !bi || !ii) goto done;
     unsigned nin = 0, nout = 0, nw = 0;
     for (unsigned i = 0; i < nt; i++) { in[nin++] = targets[i].image; if (!targets[i].discard) out[nout++] = targets[i].image; }
@@ -2510,22 +2432,13 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     int prevFeedback = 0;
     for (unsigned d = 0; d < nd; d++) {
         const rn_vk_draw *dr = &draws[d];
-        const int feedback = samples_target(dr, targets, nt) || (fbsnap && fbsnap[d]);   // with fbsnap the draw's args already point at the copy
-        static int fb0 = -1; if (fb0 < 0) fb0 = access("/Users/Shared/rednavi-fb0", F_OK) == 0;   // experiment: also restart before a first draw that samples its target
-        if ((d || (fb0 && feedback) || (fbsnap && fbsnap[d])) && (feedback || prevFeedback)) {          // the render pass is restarted (LOAD) around a draw that reads the target, with the writes made visible
+        const int feedback = samples_target(dr, targets, nt);
+        if (d && (feedback || prevFeedback)) {          // the render pass is restarted (LOAD) around a draw that reads the target, with the writes made visible
             vk->CmdEndRenderPass(cb);
             VkMemoryBarrier fb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
             vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                                    0, 1, &fb2, 0, NULL, 0, NULL);
-            if (fbsnap && fbsnap[d]) {
-                VkMemoryBarrier tb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-                vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &tb, 0, NULL, 0, NULL);
-                const VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {fbsrc[d]->w, fbsrc[d]->h, 1}};
-                vk->CmdCopyImage(cb, fbsrc[d]->img, VK_IMAGE_LAYOUT_GENERAL, fbsnap[d]->img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
-                VkMemoryBarrier ta = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
-                vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &ta, 0, NULL, 0, NULL);
-            }
             vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         }
         prevFeedback = feedback;
@@ -2613,7 +2526,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     if (rn_switch(&g_sw_passsubmit, "/Users/Shared/rednavi-passsubmit")) rc = batch_flush(vk);
 done:
     if (fb) vk->DestroyFramebuffer(vk->dev, fb, NULL);
-    free(sets); free(in); free(out); free(w); free(bi); free(ii); free(fbd); free(fba); free(fbsrc); free(fbsnap);
+    free(sets); free(in); free(out); free(w); free(bi); free(ii);
     pthread_mutex_unlock(&g_bmu);
     return rc;
 }
