@@ -94,6 +94,12 @@ void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
 #define RN_VK_MAX_BINDINGS 64
 enum { RN_VK_BUFFER = 0, RN_VK_SAMPLED_IMAGE = 1, RN_VK_STORAGE_IMAGE = 2, RN_VK_SAMPLER = 3, RN_VK_STATIC_SAMPLER = 4, RN_VK_INPUT_ATTACHMENT = 6 };    // the numbers of rn_air.h
 typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER
+// The global set 2 of sampled images and samplers that argument buffers index (a handle is a slot; 0 is the null handle). The slot of an image or a sampler is made the first time it is asked for
+// and lives as long as the object; 0 means the device cannot do it. rn_vk_bindless_use_image names an image the next dispatch of this thread reaches through an argument buffer, so that it is current
+// on the card.
+uint32_t rn_vk_bindless_image_slot(rn_vk *vk, rn_vk_image *im);
+uint32_t rn_vk_bindless_sampler_slot(rn_vk *vk, rn_vk_sampler *s);
+void rn_vk_bindless_use_image(rn_vk_image *im);
 rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size);
 void rn_vk_compute_destroy(rn_vk *vk, rn_vk_compute *c);
 unsigned rn_vk_compute_binding_count(const rn_vk_compute *c);

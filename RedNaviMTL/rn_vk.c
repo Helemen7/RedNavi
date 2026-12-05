@@ -72,6 +72,11 @@ struct rn_vk {
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
     VkDevice dev;
     VkQueue queue;
+    int bindless;                               // the device has descriptor indexing: a global set 2 of sampled images and samplers that argument buffers index (rn_vk_bindless_*)
+    VkDescriptorSetLayout bdsl, edsl;           // that set's layout, and an empty one for set 1
+    VkDescriptorPool bpool;
+    VkDescriptorSet bset;
+    uint32_t bnext[2], *bfree[2], bfreeN[2], bfreeCap[2];   // slot allocators: images (0) and samplers (1); slot 0 is the null handle
     uint32_t family;
     VkCommandPool pool;
     VkDescriptorPool rpool; uint32_t rpoolSets, rpoolCnt[5];   // the render pass's descriptor pool, kept and reset (a pool owns a buffer object: creating one per pass cost kernel calls each time)
@@ -98,7 +103,7 @@ struct rn_vk {
 };
 
 struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
-struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; };   // unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
+struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; };   // unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 #define RN_IMG_MS(im) ((im)->samples > 1)
 // A 2D array keeps its layers in d like the depth of a 3D image (the host copy is the same: slice after slice), but Vulkan wants them as array layers.
 #define RN_IMG_LAYERS(im) ((im)->array ? (im)->d : 1u)
@@ -122,13 +127,15 @@ static VkBufferImageCopy level_copy(const rn_vk_image *r, uint32_t l) {
     return (VkBufferImageCopy){.bufferOffset = level_offset(r, l), .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, RN_IMG_LAYERS(r)},
                                .imageExtent = {lvl_dim(r->w, l), lvl_dim(r->h, l), r->array ? 1u : lvl_dim(r->d, l)}};
 }
-struct rn_vk_sampler { VkSampler s; };
+struct rn_vk_sampler { VkSampler s; uint32_t slot; };
+static void bindless_release(rn_vk *vk, int kind, uint32_t slot);
 struct rn_vk_compute {
     VkShaderModule sm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkDescriptorPool dp; VkDescriptorSet ds;
     unsigned nbind, push, binds[RN_VK_MAX_BINDINGS], kinds[RN_VK_MAX_BINDINGS];
     int dyn;                                  // threads-dynamic kernels: 48 bytes of push constants per region
     VkSampler statics[RN_VK_MAX_BINDINGS];
     int spec;
+    int bindless;                                                            // the module indexes the global set 2 (rn_vk_bindless_*): bound with each dispatch
     struct rn_variant { uint32_t l[3]; VkPipeline pipe; } *variants;     // one per local size used, grown as needed (the border groups of dispatchThreads depend on the grid)
     unsigned nvariants, cvariants;
 };
@@ -267,8 +274,19 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     // the device refuses, or RN_VK_NO_BDA is set, as before (gpuAddress then answers 0).
     static const char *const allExt[] = {"VK_EXT_external_memory_host", "VK_EXT_extended_dynamic_state", "VK_KHR_buffer_device_address"};
     VkPhysicalDeviceBufferDeviceAddressFeaturesKHR bdaf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR, .bufferDeviceAddress = VK_TRUE};
+    // Descriptor indexing (VK_EXT_descriptor_indexing): the global set of sampled images and samplers that argument buffers index. Tried first with the buffer addresses; without it, as before.
+    static const char *const diExt[] = {"VK_EXT_external_memory_host", "VK_EXT_extended_dynamic_state", "VK_KHR_buffer_device_address", "VK_EXT_descriptor_indexing"};
+    VkPhysicalDeviceDescriptorIndexingFeaturesEXT dif = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT, .runtimeDescriptorArray = VK_TRUE, .descriptorBindingPartiallyBound = VK_TRUE,
+                                                         .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE, .descriptorBindingUpdateUnusedWhilePending = VK_TRUE, .shaderSampledImageArrayNonUniformIndexing = VK_TRUE};
     r = VK_ERROR_INITIALIZATION_FAILED;
-    if (!getenv("RN_VK_NO_BDA")) {
+    if (!getenv("RN_VK_NO_BDA") && !getenv("RN_VK_NO_BINDLESS")) {
+        bdaf.pNext = &dif; edsf.pNext = &bdaf;
+        dci.enabledExtensionCount = 4; dci.ppEnabledExtensionNames = diExt; dci.pNext = &edsf;
+        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        vk->bda = vk->bindless = r == VK_SUCCESS;
+        edsf.pNext = NULL; bdaf.pNext = NULL;
+    }
+    if (r != VK_SUCCESS && !getenv("RN_VK_NO_BDA")) {
         edsf.pNext = &bdaf;
         dci.enabledExtensionCount = 3; dci.ppEnabledExtensionNames = allExt; dci.pNext = &edsf;
         r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
@@ -620,6 +638,7 @@ rn_vk_sampler *rn_vk_sampler_create(rn_vk *vk, const rn_vk_sampler_desc *d) {
 }
 void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s) {
     if (!s) return;
+    bindless_release(vk, 1, s->slot);
     if (s->s) vk->DestroySampler(vk->dev, s->s, NULL);
     free(s);
 }
@@ -719,6 +738,101 @@ static int variant_room(rn_vk_compute *c) {
     c->variants = v; c->cvariants = n;
     return 1;
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------- bindless set
+// A Metal argument buffer holds a texture or sampler as a 64-bit handle (gpuResourceID). The translator reads it as an index into set 2: binding 0 an array of sampled images (131072
+// slots), binding 1 an array of samplers (2048), the handle's low bits masked with the count minus one. This is that set: one for the process, filled when a texture or a sampler is
+// first put into an argument buffer (rn_vk_bindless_*_slot), updated while in use (update after bind, partially bound). Slot 0 is the null handle and is never given out.
+#define RN_BL_IMAGES 131072u
+#define RN_BL_SAMPLERS 2048u
+static pthread_mutex_t g_bl_mu = PTHREAD_MUTEX_INITIALIZER;
+static int bindless_init(rn_vk *vk) {
+    if (vk->bset) return 1;
+    if (!vk->bindless) return 0;
+    VkDescriptorBindingFlagsEXT fl[2] = {VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT_EXT,
+                                         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT_EXT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT_EXT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT_EXT};
+    VkDescriptorSetLayoutBindingFlagsCreateInfoEXT bf = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO_EXT, .bindingCount = 2, .pBindingFlags = fl};
+    VkDescriptorSetLayoutBinding b[2] = {{.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = RN_BL_IMAGES, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+                                         {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = RN_BL_SAMPLERS, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
+    VkDescriptorSetLayoutCreateInfo dsl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .pNext = &bf, .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT_EXT, .bindingCount = 2, .pBindings = b};
+    if (vk->CreateDescriptorSetLayout(vk->dev, &dsl, NULL, &vk->bdsl) != VK_SUCCESS) return 0;
+    VkDescriptorSetLayoutCreateInfo empty = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    if (vk->CreateDescriptorSetLayout(vk->dev, &empty, NULL, &vk->edsl) != VK_SUCCESS) return 0;
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, RN_BL_IMAGES}, {VK_DESCRIPTOR_TYPE_SAMPLER, RN_BL_SAMPLERS}};
+    VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT_EXT, .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = ps};
+    if (vk->CreateDescriptorPool(vk->dev, &dpi, NULL, &vk->bpool) != VK_SUCCESS) return 0;
+    VkDescriptorSetAllocateInfo dsa = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = vk->bpool, .descriptorSetCount = 1, .pSetLayouts = &vk->bdsl};
+    if (vk->AllocateDescriptorSets(vk->dev, &dsa, &vk->bset) != VK_SUCCESS) { vk->bset = VK_NULL_HANDLE; return 0; }
+    vk->bnext[0] = vk->bnext[1] = 1;
+    return 1;
+}
+static uint32_t bindless_alloc(rn_vk *vk, int kind) {
+    const uint32_t cap = kind ? RN_BL_SAMPLERS : RN_BL_IMAGES;
+    if (vk->bfreeN[kind]) return vk->bfree[kind][--vk->bfreeN[kind]];
+    return vk->bnext[kind] < cap ? vk->bnext[kind]++ : 0;
+}
+static void bindless_release(rn_vk *vk, int kind, uint32_t slot) {
+    if (!slot) return;
+    pthread_mutex_lock(&g_bl_mu);
+    if (vk->bfreeN[kind] == vk->bfreeCap[kind]) {
+        const uint32_t n = vk->bfreeCap[kind] ? vk->bfreeCap[kind] * 2 : 256;
+        uint32_t *f = realloc(vk->bfree[kind], n * sizeof(*f));
+        if (f) { vk->bfree[kind] = f; vk->bfreeCap[kind] = n; }
+    }
+    if (vk->bfreeN[kind] < vk->bfreeCap[kind]) vk->bfree[kind][vk->bfreeN[kind]++] = slot;
+    pthread_mutex_unlock(&g_bl_mu);
+}
+uint32_t rn_vk_bindless_image_slot(rn_vk *vk, rn_vk_image *im) {
+    if (!vk || !im || !im->view) return 0;
+    pthread_mutex_lock(&g_bl_mu);
+    uint32_t slot = im->bslot;
+    if (!slot && bindless_init(vk) && (slot = bindless_alloc(vk, 0))) {
+        VkDescriptorImageInfo ii = {.imageView = im->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vk->bset, .dstBinding = 0, .dstArrayElement = slot, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &ii};
+        vk->UpdateDescriptorSets(vk->dev, 1, &w, 0, NULL);
+        im->bslot = slot;
+    }
+    pthread_mutex_unlock(&g_bl_mu);
+    return slot;
+}
+uint32_t rn_vk_bindless_sampler_slot(rn_vk *vk, rn_vk_sampler *s) {
+    if (!vk || !s) return 0;
+    pthread_mutex_lock(&g_bl_mu);
+    uint32_t slot = s->slot;
+    if (!slot && bindless_init(vk) && (slot = bindless_alloc(vk, 1))) {
+        VkDescriptorImageInfo ii = {.sampler = s->s};
+        VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vk->bset, .dstBinding = 1, .dstArrayElement = slot, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &ii};
+        vk->UpdateDescriptorSets(vk->dev, 1, &w, 0, NULL);
+        s->slot = slot;
+    }
+    pthread_mutex_unlock(&g_bl_mu);
+    return slot;
+}
+// The images a dispatch reaches through argument buffers: the caller names them before the dispatch, which makes them current on the card like the ones it binds and forgets them.
+#define RN_BL_USE_MAX 64
+static __thread rn_vk_image *g_bl_use[RN_BL_USE_MAX];
+static __thread unsigned g_bl_use_n;
+void rn_vk_bindless_use_image(rn_vk_image *im) { if (im && g_bl_use_n < RN_BL_USE_MAX) g_bl_use[g_bl_use_n++] = im; }
+// the set numbers and bindings a SPIR-V module declares in set 2: 0 none, else 1 + the highest binding
+static __attribute__((noinline)) unsigned spv_set2_bindings(const uint32_t *w, size_t bytes) {
+    const size_t n = bytes / 4;
+    if (n < 5) return 0;
+    const uint32_t bound = w[3];
+    if (bound > (1u << 22)) return 0;
+    uint8_t *in2 = calloc(bound ? bound : 1, 1);
+    uint32_t *bind = calloc(bound ? bound : 1, 4);
+    if (!in2 || !bind) { free(in2); free(bind); return 0; }
+    for (size_t i = 5; i < n; ) {
+        const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > n) break;
+        if (op == 71 && wc >= 4 && w[i + 1] < bound) { if (w[i + 2] == 34 && w[i + 3] == 2) in2[w[i + 1]] = 1; else if (w[i + 2] == 33) bind[w[i + 1]] = w[i + 3] + 1; }   // OpDecorate DescriptorSet / Binding
+        i += wc;
+    }
+    unsigned top = 0;
+    for (uint32_t id = 0; id < bound; id++) if (in2[id] && bind[id] > top) top = bind[id];
+    free(in2); free(bind);
+    return top;
+}
 rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size) {
     if (nbind == 0 || nbind > RN_VK_MAX_BINDINGS) return NULL;
     rn_vk_compute *c = calloc(1, sizeof(*c));
@@ -749,7 +863,18 @@ rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t byt
     VkDescriptorSetLayoutCreateInfo dsl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = nbind, .pBindings = b};
     if (vk->CreateDescriptorSetLayout(vk->dev, &dsl, NULL, &c->dsl) != VK_SUCCESS) goto fail;
     VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = push_bytes};
-    VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &c->dsl, .pushConstantRangeCount = push_bytes ? 1 : 0, .pPushConstantRanges = &pcr};
+    // a module that indexes the global set of sampled images and samplers (argument buffers with textures) gets it as set 2 of its layout
+    VkDescriptorSetLayout sets[3] = {c->dsl, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    const unsigned s2 = spv_set2_bindings(spirv, bytes);
+    if (s2) {
+        pthread_mutex_lock(&g_bl_mu);
+        const int ok = s2 <= 2 && bindless_init(vk);
+        pthread_mutex_unlock(&g_bl_mu);
+        if (!ok) { if (rn_log) rn_log("rn_vk: the module uses %u bindings of set 2 (images and samplers of argument buffers) and %s", s2, vk->bindless ? "only the first two are supported" : "the device has no descriptor indexing"); goto fail; }
+        sets[1] = vk->edsl; sets[2] = vk->bdsl;
+        c->bindless = 1;
+    }
+    VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = s2 ? 3 : 1, .pSetLayouts = sets, .pushConstantRangeCount = push_bytes ? 1 : 0, .pPushConstantRanges = &pcr};
     if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, &c->pl) != VK_SUCCESS) goto fail;
     VkDescriptorPoolSize used[4];
     uint32_t nps = 0;
@@ -1119,6 +1244,7 @@ void rn_vk_image_host_wrote(rn_vk_image *im) { (im->base ? im->base : im)->dirty
 static void image_really_destroy(rn_vk *vk, rn_vk_image *im);
 void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     if (!im) return;
+    bindless_release(vk, 0, im->bslot); im->bslot = 0;
     {   // pending is changed under the batch lock by the thread that records: read it there, or an image a batch still uses can go into the pool
         batch_lock();
         if ((im->base ? im->base : im)->pending) batch_flush(vk);
@@ -1691,7 +1817,7 @@ int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first,
 // with the card idle in between. The images it writes are read back only when the host asks for them, as for render passes. Returns -1 when no batch is open (the caller submits
 // the dispatch alone). On by default, except in WindowServer (not tried there yet); RN_CBATCH=0 or 1 in the environment, or the file /Users/Shared/rednavi-nocbatch, decide otherwise.
 // A batch is submitted after RN_BATCH_DISPATCHES dispatches, so that a long Metal command buffer stays well within the fence wait.
-static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const region *regs, unsigned nregs) {
+static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const region *regs, unsigned nregs, rn_vk_image *const *use, unsigned nuse) {
     if (!cbatch_on()) return -1;
     batch_lock();
     if (vk->bopen <= 0) { batch_unlock(); return -1; }
@@ -1739,7 +1865,7 @@ static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     VkDescriptorBufferInfo bi[RN_VK_MAX_BINDINGS];
     VkDescriptorImageInfo ii[RN_VK_MAX_BINDINGS];
     VkWriteDescriptorSet w[RN_VK_MAX_BINDINGS];
-    rn_vk_image *up[2 * RN_VK_MAX_BINDINGS], *down[RN_VK_MAX_BINDINGS];
+    rn_vk_image *up[2 * RN_VK_MAX_BINDINGS + RN_BL_USE_MAX], *down[RN_VK_MAX_BINDINGS];
     unsigned nup = 0, ndown = 0;
     store_proxies sp = {.n = 0};
     {
@@ -1747,6 +1873,7 @@ static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
         if (fr) { rc = fr; goto out; }
     }
     for (unsigned i = 0; i < sp.n; i++) up[nup++] = sp.proxy[i];
+    for (unsigned i = 0; i < nuse; i++) up[nup++] = use[i];
     if (c->nbind) vk->UpdateDescriptorSets(vk->dev, c->nbind, w, 0, NULL);
     if (!vk->rcb) {
         VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -1785,6 +1912,7 @@ static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
         }
     }
     vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl, 0, 1, &set, 0, NULL);
+    if (c->bindless) vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl, 2, 1, &vk->bset, 0, NULL);
     for (unsigned i = 0; i < nregs; i++) {
         vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[i]);
         if (c->dyn) vk->CmdPushConstants(cb, c->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(regs[i].pc), regs[i].pc);
@@ -1810,17 +1938,21 @@ out:
 
 static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, const void *push, const region *regs, unsigned nregs) {
     store_proxies_prepare(vk, c, args);
-    { const int br = dispatch_batched(vk, c, args, push, regs, nregs); if (br >= 0) return br; }
+    // the images named through rn_vk_bindless_use_image for this dispatch (thread-local: the next two functions read them, then they are forgotten)
+    rn_vk_image *use[RN_BL_USE_MAX]; const unsigned nuse = g_bl_use_n;
+    memcpy(use, g_bl_use, nuse * sizeof(use[0])); g_bl_use_n = 0;
+    { const int br = dispatch_batched(vk, c, args, push, regs, nregs, use, nuse); if (br >= 0) return br; }
     bsync(vk);
     VkDescriptorBufferInfo bi[RN_VK_MAX_BINDINGS];
     VkDescriptorImageInfo ii[RN_VK_MAX_BINDINGS];
     VkWriteDescriptorSet w[RN_VK_MAX_BINDINGS];
-    rn_vk_image *up[2 * RN_VK_MAX_BINDINGS], *down[RN_VK_MAX_BINDINGS];
+    rn_vk_image *up[2 * RN_VK_MAX_BINDINGS + RN_BL_USE_MAX], *down[RN_VK_MAX_BINDINGS];
     unsigned nup = 0, ndown = 0;
     store_proxies sp = {.n = 0};
     int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown, &sp);
     if (fr) return fr;
     for (unsigned i = 0; i < sp.n; i++) up[nup++] = sp.proxy[i];
+    for (unsigned i = 0; i < nuse; i++) up[nup++] = use[i];
     VkPipeline pipes[8];
     if (nregs > 8) return 5;
     for (unsigned i = 0; i < nregs; i++) if (!(pipes[i] = pipeline_for(vk, c, regs[i].local))) return 5;
@@ -1837,6 +1969,7 @@ static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &in, 0, NULL, 0, NULL);
     vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl, 0, 1, &c->ds, 0, NULL);
+    if (c->bindless) vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl, 2, 1, &vk->bset, 0, NULL);
     for (unsigned i = 0; i < nregs; i++) {
         vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[i]);
         if (c->dyn) vk->CmdPushConstants(cb, c->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(regs[i].pc), regs[i].pc);

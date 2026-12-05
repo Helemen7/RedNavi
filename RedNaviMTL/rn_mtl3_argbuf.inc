@@ -10,6 +10,8 @@
 //
 // Included from compute.m after rn_mtl3_functable.inc.
 
+static const char rn_argres_key;    // associated to an argument buffer: its textures and samplers per offset and id
+
 @interface RedNaviMTLArgumentEncoder : NSObject {
 @public
     id<MTLDevice> dev_;
@@ -66,17 +68,26 @@
 - (void *)constantDataAtIndex:(NSUInteger)index {
     return [self slotOf:[self fieldWithId:index] element:0];
 }
+// A texture or sampler is a slot number of the bridge's global set 2 (rn_vk_bindless_image_slot), the translator's handle model; the encoder also keeps the object beside the buffer (per offset, by id) so that it lives as long as the buffer's encoding and a
+// dispatch that binds the argument buffer names its textures to the bridge. The handle word in the buffer is the slot of the texture or sampler in the bridge's global set.
+- (NSMutableDictionary *)resources {
+    if (!buf_) return nil;
+    NSMutableDictionary *all = objc_getAssociatedObject(buf_, &rn_argres_key);
+    if (!all) { all = [NSMutableDictionary new]; objc_setAssociatedObject(buf_, &rn_argres_key, all, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    NSNumber *o = @(off_);
+    NSMutableDictionary *mine = all[o];
+    if (!mine) { mine = [NSMutableDictionary new]; all[o] = mine; }
+    return mine;
+}
 - (void)setTexture:(id)texture atIndex:(NSUInteger)index {
     uint8_t *p = [self slotOf:[self fieldWithId:index] element:0];
-    static int said; if (!said++) rn_log("argument encoder: textures in argument buffers are not encoded yet");
-    if (p) memset(p, 0, 8);
-    (void)texture;
+    if (p) { uint64_t h = [texture isKindOfClass:[RedNaviMTLTexture class]] && ((RedNaviMTLTexture *)texture)->img ? rn_vk_bindless_image_slot(rn_vk_shared(), ((RedNaviMTLTexture *)texture)->img) : 0; memcpy(p, &h, 8); }
+    @synchronized (buf_) { if (texture) [self resources][@(index)] = texture; else [[self resources] removeObjectForKey:@(index)]; }
 }
 - (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index {
     uint8_t *p = [self slotOf:[self fieldWithId:index] element:0];
-    static int said; if (!said++) rn_log("argument encoder: samplers in argument buffers are not encoded yet");
-    if (p) memset(p, 0, 8);
-    (void)sampler;
+    if (p) { uint64_t h = [sampler isKindOfClass:[RedNaviMTLSamplerState class]] ? rn_vk_bindless_sampler_slot(rn_vk_shared(), ((RedNaviMTLSamplerState *)sampler)->s) : 0; memcpy(p, &h, 8); }
+    @synchronized (buf_) { if (sampler) [self resources][@(index)] = sampler; else [[self resources] removeObjectForKey:@(index)]; }
 }
 - (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)index { (void)index; rn_log("argument encoder: nested argument buffers are not supported yet"); return nil; }
 @end
@@ -110,5 +121,17 @@ static void rn_install_argument_encoder_hooks(void) {
         if (!class_addMethod(c, s1, i1, "@24@0:8Q16")) method_setImplementation(class_getInstanceMethod(c, s1), i1);
         if (!class_addMethod(c, s2, i2, "@32@0:8Q16^@24")) method_setImplementation(class_getInstanceMethod(c, s2), i2);
         rn_log("argument encoder hooks installed on %s", names[i]);
+    }
+}
+
+// The textures the argument buffers of a dispatch point to are named to the bridge, which makes them current on the card before the dispatch (the shader reaches them through the global
+// set of images, not through a binding of its own).
+static void rn_use_argument_buffer_textures(RNDispatch *d) {
+    for (unsigned j = 0; j < RN_MTL_SLOTS; j++) {
+        RedNaviMTLBuffer *b = d->bufs[j];
+        if (!b) continue;
+        NSDictionary *mine = nil;
+        @synchronized (b) { mine = [[objc_getAssociatedObject(b, &rn_argres_key) objectForKey:@(d->offs[j])] copy]; }
+        for (id r in mine.allValues) if ([r isKindOfClass:[RedNaviMTLTexture class]] && ((RedNaviMTLTexture *)r)->img) rn_vk_bindless_use_image(((RedNaviMTLTexture *)r)->img);
     }
 }

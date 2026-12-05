@@ -893,7 +893,7 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 // makes a view; the generic answer 0 is no valid swizzle, and the renderer then gave up on the view ("unhandled ... diffSwizzleKey").
 - (uint32_t)swizzleKey { const MTLTextureSwizzleChannels c = [self swizzle]; return (uint32_t)c.red | (uint32_t)c.green << 8 | (uint32_t)c.blue << 16 | (uint32_t)c.alpha << 24; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
-- (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
+- (MTLResourceID)gpuResourceID { MTLResourceID r = {img ? rn_vk_bindless_image_slot(rn_vk_shared(), img) : 0}; return r; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device { rn_log("newRemoteTextureViewForDevice: not supported"); return nil; }
 - (MTLSharedTextureHandle *)newSharedTextureHandle { return rn_shared_texture_handle_of(self); }
@@ -984,7 +984,7 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 }
 @end
 @implementation RedNaviMTLSamplerState
-- (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
+- (MTLResourceID)gpuResourceID { MTLResourceID r = {s ? rn_vk_bindless_sampler_slot(rn_vk_shared(), s) : 0}; return r; }
 + (void)load { class_addProtocol(self, @protocol(MTLSamplerState)); }
 - (void)dealloc { if (s) rn_vk_sampler_destroy(rn_vk_shared(), s); }
 - (id<MTLDevice>)device { return dev; }
@@ -1157,6 +1157,10 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
     }
     return nil;
 }
+
+// forward: defined with the argument encoder (rn_mtl3_argbuf.inc)
+@class RNDispatch;
+static void rn_use_argument_buffer_textures(RNDispatch *d);
 
 // One recorded dispatch.
 @interface RNDispatch : NSObject {
@@ -3403,6 +3407,7 @@ static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSe
         memset(av, 0, sizeof(av));
         NSMutableArray *temps = [NSMutableArray new];       // buffers made from setBytes data, alive until the dispatch is done
         rn_vk_batch_bytes_begin(vk);
+        rn_use_argument_buffer_textures(d);                  // the textures the argument buffers bound here point to (rn_mtl3_argbuf.inc)
         NSString *bad = rn_bind_args(dev, p->nbind, p->kind, p->metalIndex, d->bufs, d->offs, d->bytesAt, d->texs, d->samps, av, temps, vk);
         if (bad) { [self fail:bad]; break; }
         const uint32_t groups[3] = {(uint32_t)d->groups.width, (uint32_t)d->groups.height, (uint32_t)d->groups.depth};
@@ -4212,6 +4217,11 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
     if (rn_air_translate_stage_tg(NULL, RN_AIR_KERNEL, f->bitcode.bytes, f->bitcode.length, f->name.UTF8String, fcc, nfc, tgs, ntgs, &info, &spv, &spvBytes, err, sizeof(err))) {
             why = [NSString stringWithUTF8String:err];
         } else {
+            if (getenv("RN_DUMP_CS")) {                      // debugging: the SPIR-V of a translated kernel and its bindings, to read with spirv-dis
+                char fp[PATH_MAX]; snprintf(fp, sizeof fp, "%s/%s.spv", getenv("RN_DUMP_CS"), f->name.UTF8String);
+                [[NSData dataWithBytes:spv length:spvBytes] writeToFile:@(fp) atomically:NO];
+                for (unsigned i = 0; i < info.binding_count; i++) rn_log("kernel %s binding %u: kind %u index %u descriptor %u dim %x", f->name.UTF8String, i, info.bindings[i].kind, info.bindings[i].metal_index, info.bindings[i].binding, info.bindings[i].dim);
+            }
             rn_vk_binding binds[RN_VK_MAX_BINDINGS];
             rn_vk_sampler_desc sds[RN_VK_MAX_BINDINGS];
             // a threadgroup buffer (kind 7, [[threadgroup(n)]]) has no descriptor: the module holds it, at the length given in tgs or the translator's default (2048 bytes)
