@@ -4949,6 +4949,7 @@ static char rn_heap_lease_key;
     return t;
 }
 @end
+#include "rn_mtl3_io.inc"
 #include "rn_mtl3_residency.inc"
 
 void rn_compute_install(Class k, Class sup) {
@@ -5039,6 +5040,7 @@ void rn_compute_install(Class k, Class sup) {
         if (!rn_gate()) return o7 ? o7(self, s7, desc) : 0;
         return (uintptr_t)CFBridgingRetain([[RedNaviMTLTexture alloc] initWithDevice:(id<MTLDevice>)self descriptor:desc]);
     }), m7 ? method_getTypeEncoding(m7) : "@24@0:8@16");
+    rn_install_io(k);                                // Metal I/O (see rn_mtl3_io.inc)
     // Shared textures (see rn_mtl3_shared_texture.inc)
     {
         SEL sst = sel_registerName("newSharedTextureWithDescriptor:"), ssh = sel_registerName("newSharedTextureWithHandle:");
