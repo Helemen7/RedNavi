@@ -3562,6 +3562,7 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDes
 @interface RedNaviMTLCommandQueue : NSObject {
     id<MTLDevice> dev;
     NSString *label_;
+    NSMutableOrderedSet *resSets_;                   // residency sets added to the queue (macOS 15): kept alive with it, nothing to make resident
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d;
 @end
@@ -3573,6 +3574,10 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> dev, MTLTextureDes
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
 - (id<MTLCommandBuffer>)commandBuffer { return (id)[[RedNaviMTLCommandBuffer alloc] initWithQueue:(id)self device:dev]; }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
+- (void)addResidencySet:(id)set { if (!set) return; @synchronized (self) { if (!resSets_) resSets_ = [NSMutableOrderedSet new]; [resSets_ addObject:set]; } }
+- (void)addResidencySets:(const id __unsafe_unretained [])sets count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self addResidencySet:sets[i]]; }
+- (void)removeResidencySet:(id)set { if (set) @synchronized (self) { [resSets_ removeObject:set]; } }
+- (void)removeResidencySets:(const id __unsafe_unretained [])sets count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self removeResidencySet:sets[i]]; }
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor { return [self commandBuffer]; }
 - (void)insertDebugCaptureBoundary {}
 @end
@@ -4941,6 +4946,7 @@ static char rn_heap_lease_key;
     return t;
 }
 @end
+#include "rn_mtl3_residency.inc"
 
 void rn_compute_install(Class k, Class sup) {
     {
@@ -5030,6 +5036,17 @@ void rn_compute_install(Class k, Class sup) {
         if (!rn_gate()) return o7 ? o7(self, s7, desc) : 0;
         return (uintptr_t)CFBridgingRetain([[RedNaviMTLTexture alloc] initWithDevice:(id<MTLDevice>)self descriptor:desc]);
     }), m7 ? method_getTypeEncoding(m7) : "@24@0:8@16");
+    // Residency sets (macOS 15; see rn_mtl3_residency.inc)
+    {
+        SEL srs = sel_registerName("newResidencySetWithDescriptor:error:");
+        class_addMethod(k, srs, imp_implementationWithBlock(^uintptr_t(id self, id desc, NSError **err) {
+            if (err) *err = nil;
+            if (!rn_gate()) return 0;
+            NSString *label = [desc respondsToSelector:@selector(label)] ? [desc label] : nil;
+            NSUInteger cap = [desc respondsToSelector:@selector(initialCapacity)] ? [(MTLResidencySetDescriptor *)desc initialCapacity] : 0;
+            return (uintptr_t)CFBridgingRetain([[RedNaviMTLResidencySet alloc] initWithDevice:(id<MTLDevice>)self label:label capacity:cap]);
+        }), "@32@0:8@16^@24");
+    }
     // Heaps (see RedNaviMTLHeap)
     SEL sh = sel_registerName("newHeapWithDescriptor:");
     Method mh = class_getInstanceMethod(sup, sh);
