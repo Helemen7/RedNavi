@@ -30,6 +30,8 @@ int rn_vk_buffer_is_vram(const rn_vk_buffer *b);   // made by rn_vk_buffer_creat
 rn_vk_buffer *rn_vk_buffer_create_vram(rn_vk *vk, size_t bytes);   // CPU-visible VRAM within a small per-process budget; NULL when it does not fit (take rn_vk_buffer_create)
 rn_vk_buffer *rn_vk_buffer_create_in(rn_vk *vk, rn_vk_buffer *parent, size_t offset, size_t bytes);   // bytes of parent's memory (a heap's buffer); NULL if offset is misaligned
 void *rn_vk_buffer_contents(rn_vk_buffer *b);
+uint64_t rn_vk_buffer_address(rn_vk *vk, rn_vk_buffer *b);       // the buffer's 64-bit GPU address; 0 without VK_KHR_buffer_device_address
+int rn_vk_has_buffer_addresses(rn_vk *vk);
 // A buffer in VRAM the CPU cannot map (Metal Private): contents is NULL, the memory starts zeroed. NULL when VRAM refuses it (the caller then takes host memory).
 rn_vk_buffer *rn_vk_buffer_create_device(rn_vk *vk, size_t bytes);
 int rn_vk_buffer_is_device(const rn_vk_buffer *b);

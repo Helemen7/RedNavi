@@ -211,6 +211,7 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
 @end
 
 @implementation RedNaviMTLBuffer
+- (uint64_t)gpuAddress { return b ? rn_vk_buffer_address(rn_vk_shared(), b) : 0; }       // the buffer's address on the card (0 without buffer device addresses): an argument buffer holds it
 - (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 + (void)load { class_addProtocol(self, @protocol(MTLBuffer)); class_addProtocol(self, @protocol(MTLResource)); }
@@ -1091,6 +1092,19 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
         const unsigned m = mi[i];
         switch (kind[i] & 0xff) {
         case RN_VK_BUFFER:
+            if ((kind[i] >> 8) & RN_AIR_DIM_ADDRESS_TABLE) {
+                // the GPU addresses of the buffers the app bound (rn_air.h): for a kernel that passes the address of one of its buffers on
+                uint64_t tbl[2 * 32] = {0};
+                rn_vk *vkd = rn_vk_shared();
+                for (unsigned j = 0; j < RN_MTL_SLOTS && j < 32; j++) if (bufs[j] && vkd) tbl[j] = tbl[32 + j] = rn_vk_buffer_address(vkd, bufs[j]->b) + offs[j];
+                if (arena && rn_vk_batch_bytes(arena, tbl, sizeof(tbl), &av[i].buffer, &av[i].offset)) break;
+                RedNaviMTLBuffer *t = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:sizeof(tbl) options:0];
+                if (!t) return @"no memory for the buffer address table";
+                memcpy(rn_vk_buffer_contents(t->b), tbl, sizeof(tbl));
+                [temps addObject:t];
+                av[i].buffer = t->b;
+                break;
+            }
             if (m < RN_MTL_SLOTS && bufs[m]) { av[i].buffer = bufs[m]->b; av[i].offset = offs[m]; break; }
             if (m < RN_MTL_SLOTS && bytesAt[m]) {
                 if (arena && !rn_vk_batch_bytes(arena, bytesAt[m].bytes, bytesAt[m].length, &av[i].buffer, &av[i].offset)) break;
@@ -4961,8 +4975,10 @@ static char rn_heap_lease_key;
 #include "rn_mtl3_io.inc"
 #include "rn_mtl3_residency.inc"
 #include "rn_mtl3_functable.inc"
+#include "rn_mtl3_argbuf.inc"
 
 void rn_compute_install(Class k, Class sup) {
+    if (!rn_is_ws()) rn_install_argument_encoder_hooks();
     {
         const char *classes[] = {"RedNaviMTLBuffer", "RedNaviMTLTexture", "RedNaviMTLSamplerState", "RedNaviMTLComputePipelineState", "RedNaviMTLRenderPipelineState", "RedNaviMTLComputeCommandEncoder",
                                  "RedNaviMTLRenderCommandEncoder", "RedNaviMTLBlitCommandEncoder", "RedNaviMTLCommandBuffer", "RedNaviMTLCommandQueue", "RedNaviMTLFunction", "RedNaviMTLLibrary",

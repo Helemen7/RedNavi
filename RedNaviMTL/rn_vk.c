@@ -58,7 +58,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL rn_wait_fences(VkDevice dev, uint32_t n, c
     X(CreateGraphicsPipelines) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdBindVertexBuffers) X(CmdSetBlendConstants) X(CmdBindIndexBuffer) X(CmdDrawIndexed) \
     X(CmdClearDepthStencilImage) X(CmdResolveImage) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) X(CmdSetStencilReference) \
     X(CreateQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
-    X(CmdSetDepthTestEnableEXT) X(CmdSetDepthWriteEnableEXT) X(CmdSetDepthCompareOpEXT) X(CmdSetStencilTestEnableEXT) X(CmdSetStencilOpEXT)
+    X(GetBufferDeviceAddressKHR) X(CmdSetDepthTestEnableEXT) X(CmdSetDepthWriteEnableEXT) X(CmdSetDepthCompareOpEXT) X(CmdSetStencilTestEnableEXT) X(CmdSetStencilOpEXT)
 
 struct rn_vk {
     void *lib;
@@ -89,6 +89,7 @@ struct rn_vk {
     int bopen;                                 // rn_vk_batch_begin calls not yet ended (the thread that holds the batch lock has a batch open): dispatches are recorded into it
     struct { rn_vk_buffer *b; unsigned seq, draw; uint32_t w, h; } snap[32]; struct { rn_vk_image *im; rn_vk_buffer *b; } aft[64]; unsigned naft;   // the small images read back right after their upload (capture only)
     unsigned nsnap;   // pass-capture snapshots waiting for the batch to run (rn_vk_snap_on)
+    int bda;                                   // VK_KHR_buffer_device_address is enabled: every buffer has a 64-bit GPU address (rn_vk_buffer_address) and its memory is allocated for it
     int hostimport;                            // the device has VK_EXT_external_memory_host: host memory (an IOSurface's) can back an image
 #define X(n) PFN_vk##n n;
     FUNCS(X)
@@ -96,7 +97,7 @@ struct rn_vk {
 #undef X
 };
 
-struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int dev; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
+struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
 struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; };   // unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 #define RN_IMG_MS(im) ((im)->samples > 1)
 // A 2D array keeps its layers in d like the depth of a 3D image (the host copy is the same: slice after slice), but Vulkan wants them as array layers.
@@ -262,8 +263,22 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     // The depth and stencil state of a draw (Metal sets it on the encoder) is dynamic state of the pipeline: first try with VK_EXT_extended_dynamic_state, then without it (no depth then).
     static const char *const bothExt[] = {"VK_EXT_external_memory_host", "VK_EXT_extended_dynamic_state"};
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT edsf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, .extendedDynamicState = VK_TRUE};
-    dci.enabledExtensionCount = 2; dci.ppEnabledExtensionNames = bothExt; dci.pNext = &edsf;
-    r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+    // Buffer device addresses (VK_KHR_buffer_device_address): a Metal argument buffer holds the GPU address of the buffers it points to (MTLBuffer.gpuAddress). First try with them; if
+    // the device refuses, or RN_VK_NO_BDA is set, as before (gpuAddress then answers 0).
+    static const char *const allExt[] = {"VK_EXT_external_memory_host", "VK_EXT_extended_dynamic_state", "VK_KHR_buffer_device_address"};
+    VkPhysicalDeviceBufferDeviceAddressFeaturesKHR bdaf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR, .bufferDeviceAddress = VK_TRUE};
+    r = VK_ERROR_INITIALIZATION_FAILED;
+    if (!getenv("RN_VK_NO_BDA")) {
+        edsf.pNext = &bdaf;
+        dci.enabledExtensionCount = 3; dci.ppEnabledExtensionNames = allExt; dci.pNext = &edsf;
+        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        vk->bda = r == VK_SUCCESS;
+        edsf.pNext = NULL;
+    }
+    if (r != VK_SUCCESS) {
+        dci.enabledExtensionCount = 2; dci.ppEnabledExtensionNames = bothExt; dci.pNext = &edsf;
+        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+    }
     vk->eds = r == VK_SUCCESS;
     if (r != VK_SUCCESS) { dci.pNext = NULL; dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = hostExt; r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev); }
     vk->hostimport = r == VK_SUCCESS;
@@ -324,7 +339,7 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     rn_vk_buffer *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
     b->size = bytes;
-    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | (vk->bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VkResult vr = vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf);
     if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkCreateBuffer %zu bytes: VkResult %d", bytes, (int)vr); goto fail; }
@@ -339,7 +354,8 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
             if ((mr.memoryTypeBits & (1u << i)) && (vk->mp.memoryTypes[i].propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { mt = (int)i; break; }
     if (mt < 0) { snprintf(g_buf_err, sizeof(g_buf_err), "no host-visible memory type"); goto fail; }
     if (getenv("RN_VK_BUF_VRAM")) { static int once; if (!once++) fprintf(stderr, "rn_vk: buffers in memory type %d, flags 0x%x, heap %u\n", mt, vk->mp.memoryTypes[mt].propertyFlags, vk->mp.memoryTypes[mt].heapIndex); }
-    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
+    VkMemoryAllocateFlagsInfo maf = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = vk->bda ? &maf : NULL, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
     vr = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
     if ((vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || vr == VK_ERROR_OUT_OF_HOST_MEMORY) && image_pool_drain(vk)) vr = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
     if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkAllocateMemory %zu bytes: VkResult %d", (size_t)mr.size, (int)vr); goto fail; }
@@ -365,7 +381,7 @@ rn_vk_buffer *rn_vk_buffer_create_vram(rn_vk *vk, size_t bytes) {
     rn_vk_buffer *b = calloc(1, sizeof(*b));
     if (!b) { atomic_fetch_sub(&g_vram_bytes, bytes); return NULL; }
     b->size = bytes; b->vram = 1;
-    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | (vk->bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     if (vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf) != VK_SUCCESS) goto fail;
     VkMemoryRequirements mr;
@@ -380,7 +396,8 @@ rn_vk_buffer *rn_vk_buffer_create_vram(rn_vk *vk, size_t bytes) {
     static void (*prefer)(int);
     static int looked;
     if (!looked) { prefer = (void (*)(int))rn_vk_symbol(vk, "rn_bridge_prefer_vram"); looked = 1; }
-    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
+    VkMemoryAllocateFlagsInfo maf = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = vk->bda ? &maf : NULL, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
     if (prefer) prefer(1);
     const VkResult ar = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
     if (prefer) prefer(0);
@@ -399,7 +416,7 @@ rn_vk_buffer *rn_vk_buffer_create_in(rn_vk *vk, rn_vk_buffer *parent, size_t off
     rn_vk_buffer *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
     b->size = bytes; b->sub = 1;
-    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | (vk->bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     if (vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
     VkMemoryRequirements mr;
@@ -430,14 +447,15 @@ rn_vk_buffer *rn_vk_buffer_create_device(rn_vk *vk, size_t bytes) {
     rn_vk_buffer *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
     b->size = bytes;
-    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | (vk->bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     if (vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf) != VK_SUCCESS) goto fail;
     VkMemoryRequirements mr;
     vk->GetBufferMemoryRequirements(vk->dev, b->buf, &mr);
     const int mt = dev_type(vk, mr.memoryTypeBits);
     if (mt < 0) goto fail;
-    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
+    VkMemoryAllocateFlagsInfo maf = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = vk->bda ? &maf : NULL, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
     if (vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem) != VK_SUCCESS) goto fail;
     if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) goto fail;
     atomic_fetch_add(&g_dev_bytes, b->size); b->dev = 1;      // counted from here on (rn_vk_buffer_destroy takes it off)
@@ -541,6 +559,16 @@ void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b) {
     }
     buffer_destroy_now(vk, b);
     batch_unlock();
+}
+int rn_vk_has_buffer_addresses(rn_vk *vk) { return vk && vk->bda; }
+// The 64-bit GPU address of the buffer's first byte (what a shader reads through a PhysicalStorageBuffer pointer), or 0 when the device has no buffer device addresses.
+uint64_t rn_vk_buffer_address(rn_vk *vk, rn_vk_buffer *b) {
+    if (!vk || !b || !vk->bda || !vk->GetBufferDeviceAddressKHR) return 0;
+    if (!b->addr) {
+        VkBufferDeviceAddressInfoKHR info = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR, .buffer = b->buf};
+        b->addr = vk->GetBufferDeviceAddressKHR(vk->dev, &info);
+    }
+    return b->addr;
 }
 static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
     if (b->sub) { vk->DestroyBuffer(vk->dev, b->buf, NULL); free(b); return; }

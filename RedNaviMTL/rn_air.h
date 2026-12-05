@@ -20,6 +20,13 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+// The layout of the argument buffer at [[buffer(buffer_index)]] of the kernel or function entry (bitcode or text), read from its AIR metadata (rn_mtl3_argbuf.inc). kind: 0 buffer, 1
+// constant bytes, 2 texture, 3 sampler, 255 not encoded. Needs a translator library with rn_air_argument_layout (else returns 1).
+#define RN_AIR_ARG_MAX_FIELDS 64
+typedef struct { uint32_t id, offset, size, kind, count; char type_name[32]; } rn_air_arg_field;
+typedef struct { uint32_t length, align, nfields; rn_air_arg_field fields[RN_AIR_ARG_MAX_FIELDS]; } rn_air_arg_layout;
+int rn_air_argument_layout(const char *dir, const void *bitcode, size_t bytes, const char *entry, uint32_t buffer_index, rn_air_arg_layout *out, char *err, size_t errlen);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -39,6 +46,7 @@ typedef struct {
     float lod_min, lod_max;
 } rn_air_binding;
 #define RN_AIR_DIM_MS 16
+#define RN_AIR_DIM_ADDRESS_TABLE 0x100   // a buffer binding (kind RN_AIR_BUFFER, metal_index 0xFFFF) with this dim is the table of GPU addresses of the kernel's buffers: 64-bit entry n is the address of the buffer at Metal index n (plus its offset), 32 + n the same for a buffer the kernel sees as array_ref; the plug-in fills it at each dispatch
 enum { RN_AIR_BUFFER = 0, RN_AIR_TEXTURE = 1, RN_AIR_STORAGE_IMAGE = 2, RN_AIR_SAMPLER = 3, RN_AIR_STATIC_SAMPLER = 4, RN_AIR_NULL_TEXTURE = 5, RN_AIR_COLOR_INPUT = 6 };   // 5: a texture the translator adds where the real one is absent in this variant: the plug-in binds a 1 x 1 texture; 6: a [[color(n)]] framebuffer-fetch input (metal_index n): an input attachment of the fragment stage, descriptor set 3, the plug-in binds render target n
 
 typedef struct {
