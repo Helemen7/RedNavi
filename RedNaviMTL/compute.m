@@ -5324,8 +5324,15 @@ void rn_compute_install(Class k, Class sup) {
             // MTLGPUFamilyMac1 2001, Mac2 2002, Common1..3 3001..3003, Metal3 5001. Metal 3 implies mesh shaders, function pointers and more that the translator does not do; the
             // reference plug-in claims it only when it can. It stays YES for WindowServer, where it has run since QuartzCore's renderer came up, and is NO for every other
             // process (Chromium's Dawn and ANGLE choose paths from it; one of them hung the GPU queue, 2026-11-22, cause not known yet).
+            // System Information and system_profiler read "Metal Support" from it, and only ask: they are listed too. The file /Users/Shared/rednavi-metal3 opts a process in by its name
+            // (one per line) or every process (empty file).
             static int ws = -1;
-            if (ws < 0) ws = strcmp(getprogname(), "WindowServer") == 0;
+            if (ws < 0) {
+                const char *pn = getprogname();
+                ws = !strcmp(pn, "WindowServer") || !strcmp(pn, "system_profiler") || !strcmp(pn, "System Information") || !strcmp(pn, "SystemInformation");
+                FILE *mf = ws ? NULL : fopen("/Users/Shared/rednavi-metal3", "r");
+                if (mf) { char l[128]; int any = 0; while (fgets(l, sizeof l, mf)) { l[strcspn(l, "\r\n")] = 0; if (!l[0]) continue; any = 1; if (!strcmp(l, pn)) ws = 1; } if (!any) ws = 1; fclose(mf); }
+            }
             const BOOL yes = family == 2001 || family == 2002 || (family >= 3001 && family <= 3003) || (family == 5001 && ws);
             rn_log("supportsFamily: %ld -> %d", (long)family, yes);
             return yes;
