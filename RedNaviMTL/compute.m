@@ -521,6 +521,7 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
     NSString *label_;
     IOSurfaceRef surf;
     BOOL counted_;
+    BOOL shareable_;                              // made by newSharedTextureWithDescriptor: or from a shared texture handle
     uint64_t site_;
     uint32_t surfSeed;                            // the surface's seed when the image and the surface last agreed: an unchanged surface is not copied again
     BOOL displayScan;                             // one of CoreDisplay's scanout surfaces (IOSurfaceName "CoreDisplay Scanout"): its render passes go straight into the display's own memory
@@ -541,6 +542,7 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
 - (RedNaviMTLTexture *)viewWithPixelFormat:(MTLPixelFormat)pf swizzle:(const MTLTextureSwizzleChannels *)sw;
 - (RedNaviMTLTexture *)viewWithPixelFormat:(MTLPixelFormat)pf swizzle:(const MTLTextureSwizzleChannels *)sw levels:(NSRange)lv;
 @end
+static MTLSharedTextureHandle *rn_shared_texture_handle_of(RedNaviMTLTexture *t);
 // A commit returns before its command buffer has run (the bodies run on one serial queue). Metal's rule is that a committed command buffer sees the textures as they were when it was
 // committed, so a host access to a texture (replaceRegion, getBytes) waits until the command buffers that use it have run. Without the wait a client that draws with a texture, commits
 // and writes the next picture into the same texture got the new pixels in the old frame. The wait ends when the card's work is done, before the completion handlers, and gives up after
@@ -893,7 +895,7 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 - (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)device { rn_log("newRemoteTextureViewForDevice: not supported"); return nil; }
-- (MTLSharedTextureHandle *)newSharedTextureHandle { rn_log("newSharedTextureHandle: not supported (an IOSurface-backed texture is shared through its IOSurface)"); return nil; }
+- (MTLSharedTextureHandle *)newSharedTextureHandle { return rn_shared_texture_handle_of(self); }
 - (id<MTLTexture>)remoteStorageTexture { return nil; }
 - (MTLTextureType)textureType { return (alen && (ttype == MTLTextureType1D || ttype == MTLTextureType1DArray)) || RN_LAYERED(ttype) || ttype == MTLTextureType2DMultisample ? ttype : (d > 1 ? MTLTextureType3D : MTLTextureType2D); }
 - (MTLPixelFormat)pixelFormat { return pf; }
@@ -971,6 +973,7 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
     [self getBytes:out bytesPerRow:bpr bytesPerImage:0 fromRegion:region mipmapLevel:level slice:0];
 }
 @end
+#include "rn_mtl3_shared_texture.inc"
 
 @interface RedNaviMTLSamplerState : NSObject {
 @public
@@ -5036,6 +5039,18 @@ void rn_compute_install(Class k, Class sup) {
         if (!rn_gate()) return o7 ? o7(self, s7, desc) : 0;
         return (uintptr_t)CFBridgingRetain([[RedNaviMTLTexture alloc] initWithDevice:(id<MTLDevice>)self descriptor:desc]);
     }), m7 ? method_getTypeEncoding(m7) : "@24@0:8@16");
+    // Shared textures (see rn_mtl3_shared_texture.inc)
+    {
+        SEL sst = sel_registerName("newSharedTextureWithDescriptor:"), ssh = sel_registerName("newSharedTextureWithHandle:");
+        class_addMethod(k, sst, imp_implementationWithBlock(^uintptr_t(id self, MTLTextureDescriptor *desc) {
+            if (!rn_gate()) return 0;
+            return (uintptr_t)CFBridgingRetain(rn_new_shared_texture((id<MTLDevice>)self, desc));
+        }), "@24@0:8@16");
+        class_addMethod(k, ssh, imp_implementationWithBlock(^uintptr_t(id self, id handle) {
+            if (!rn_gate()) return 0;
+            return (uintptr_t)CFBridgingRetain(rn_new_texture_from_shared_handle((id<MTLDevice>)self, handle));
+        }), "@24@0:8@16");
+    }
     // Residency sets (macOS 15; see rn_mtl3_residency.inc)
     {
         SEL srs = sel_registerName("newResidencySetWithDescriptor:error:");
