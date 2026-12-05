@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <mach/mach_time.h>
 #include <vulkan/vulkan.h>
+static int image_pool_drain(rn_vk *vk);
 
 extern void rn_log(const char *fmt, ...) __attribute__((weak_import));
 
@@ -345,6 +346,7 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     if (getenv("RN_VK_BUF_VRAM")) { static int once; if (!once++) fprintf(stderr, "rn_vk: buffers in memory type %d, flags 0x%x, heap %u\n", mt, vk->mp.memoryTypes[mt].propertyFlags, vk->mp.memoryTypes[mt].heapIndex); }
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
     vr = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
+    if (vr == VK_ERROR_OUT_OF_DEVICE_MEMORY && image_pool_drain(vk)) vr = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
     if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkAllocateMemory %zu bytes: VkResult %d", (size_t)mr.size, (int)vr); goto fail; }
     vr = vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0);
     if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkBindBufferMemory: VkResult %d", (int)vr); goto fail; }
@@ -853,6 +855,16 @@ static rn_vk_image *image_pool_take(int format, uint32_t w, uint32_t h, uint32_t
     }
     return hit;
 }
+// An allocation that failed for lack of device memory is tried once more after the idle images kept for reuse are freed: they are the only memory this process can give back at once.
+static void image_really_destroy(rn_vk *vk, rn_vk_image *im);
+static int image_pool_drain(rn_vk *vk) {
+    pthread_mutex_lock(&g_img_pool_lock);
+    unsigned n = g_img_pool_n; rn_vk_image *all[RN_IMG_POOL_MAX];
+    memcpy(all, g_img_pool, n * sizeof(*all)); g_img_pool_n = 0; g_img_pool_bytes = 0;
+    pthread_mutex_unlock(&g_img_pool_lock);
+    for (unsigned i = 0; i < n; i++) image_really_destroy(vk, all[i]);
+    return n != 0;
+}
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t w, uint32_t h) { return rn_vk_image_create3d(vk, format, w, h, 1); }
 static __thread const char *g_image_err = "";
 static __thread char g_image_buf[192];
@@ -893,7 +905,9 @@ rn_vk_image *rn_vk_image_create_mips(rn_vk *vk, int format, uint32_t w, uint32_t
         if ((mr.memoryTypeBits & (1u << i)) && (vk->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { mt = (int)i; break; }
     if (mt < 0) { g_image_err = "no device-local memory type"; goto fail; }
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
-    if (vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem) != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the image (out of device memory?)"; goto fail; }
+    { VkResult ir = vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem);
+      if (ir == VK_ERROR_OUT_OF_DEVICE_MEMORY && image_pool_drain(vk)) ir = vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem);
+      if (ir != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the image (out of device memory?)"; goto fail; } }
     if (vk->BindImageMemory(vk->dev, im->img, im->mem, 0) != VK_SUCCESS) { g_image_err = "vkBindImageMemory"; goto fail; }
     VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img, .viewType = array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : d > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D, .format = im->fmt,
                                  .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, VK_REMAINING_ARRAY_LAYERS}};
@@ -942,7 +956,9 @@ rn_vk_image *rn_vk_image_create_ms(rn_vk *vk, int format, uint32_t w, uint32_t h
         if ((mr.memoryTypeBits & (1u << i)) && (vk->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { mt = (int)i; break; }
     if (mt < 0) { g_image_err = "no device-local memory type"; goto fail; }
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
-    if (vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem) != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the image (out of device memory?)"; goto fail; }
+    { VkResult ir = vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem);
+      if (ir == VK_ERROR_OUT_OF_DEVICE_MEMORY && image_pool_drain(vk)) ir = vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem);
+      if (ir != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the image (out of device memory?)"; goto fail; } }
     if (vk->BindImageMemory(vk->dev, im->img, im->mem, 0) != VK_SUCCESS) { g_image_err = "vkBindImageMemory"; goto fail; }
     VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = im->fmt,
                                  .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
