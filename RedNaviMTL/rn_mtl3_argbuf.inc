@@ -116,8 +116,9 @@ static void rn_install_argument_encoder_hooks(void) {
         if (!c) continue;
         SEL s1 = sel_registerName("newArgumentEncoderWithBufferIndex:");
         SEL s2 = sel_registerName("newArgumentEncoderWithBufferIndex:reflection:");
-        IMP i1 = imp_implementationWithBlock(^id(id self, NSUInteger index) { return rn_new_argument_encoder(self, rn_argenc_device(), index); });
-        IMP i2 = imp_implementationWithBlock(^id(id self, NSUInteger index, id *reflection) { if (reflection) *reflection = nil; return rn_new_argument_encoder(self, rn_argenc_device(), index); });
+        // new... methods return an owned object: the blocks hand over a retained one
+        IMP i1 = imp_implementationWithBlock(^uintptr_t(id self, NSUInteger index) { return (uintptr_t)CFBridgingRetain(rn_new_argument_encoder(self, rn_argenc_device(), index)); });
+        IMP i2 = imp_implementationWithBlock(^uintptr_t(id self, NSUInteger index, id *reflection) { if (reflection) *reflection = nil; return (uintptr_t)CFBridgingRetain(rn_new_argument_encoder(self, rn_argenc_device(), index)); });
         if (!class_addMethod(c, s1, i1, "@24@0:8Q16")) method_setImplementation(class_getInstanceMethod(c, s1), i1);
         if (!class_addMethod(c, s2, i2, "@32@0:8Q16^@24")) method_setImplementation(class_getInstanceMethod(c, s2), i2);
         rn_log("argument encoder hooks installed on %s", names[i]);

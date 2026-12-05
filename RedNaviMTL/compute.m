@@ -4986,9 +4986,11 @@ static char rn_heap_lease_key;
 #include "rn_mtl3_residency.inc"
 #include "rn_mtl3_functable.inc"
 #include "rn_mtl3_argbuf.inc"
+#include "rn_mtl3_icb.inc"
 
 void rn_compute_install(Class k, Class sup) {
     if (!rn_is_ws()) rn_install_argument_encoder_hooks();
+    rn_install_icb(k);
     {
         const char *classes[] = {"RedNaviMTLBuffer", "RedNaviMTLTexture", "RedNaviMTLSamplerState", "RedNaviMTLComputePipelineState", "RedNaviMTLRenderPipelineState", "RedNaviMTLComputeCommandEncoder",
                                  "RedNaviMTLRenderCommandEncoder", "RedNaviMTLBlitCommandEncoder", "RedNaviMTLCommandBuffer", "RedNaviMTLCommandQueue", "RedNaviMTLFunction", "RedNaviMTLLibrary",
