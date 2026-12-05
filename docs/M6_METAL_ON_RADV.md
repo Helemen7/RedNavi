@@ -183,6 +183,6 @@ Symptom: in the iPhone 16e Simulator on the RX 7800 XT the icons drawn from vect
 
 What did not matter, tried and removed or left off: RADV `nobinning`, `nongg`, `nodcc`, fast-math decorations, `NoContraction`, extra render-pass restarts, a per-draw snapshot of the feedback target, drawing the strip as independent quads. Lesson: the pass dump's `draws.txt` did not say that a draw was indexed, and the first week of the search assumed sequential vertices. It now carries cull mode and winding as well.
 
-Not fixed here: when `vkAllocateMemory` fails (-2) the image pool is not drained and retried; the kext's `rednavi_bo_budget_mb=4096` only hides it.
+Out of memory: when `vkAllocateMemory` fails (device or host memory) the plug-in frees the idle images and the small buffers it keeps for reuse and tries once more. This was built but never triggered on hardware, since the kext's `rednavi_bo_budget_mb=4096` leaves room; the per-process cap `RN_BUFFER_BUDGET_MB` still fails an allocation outright.
 
 Credits: none of this uses darrenintr's code. The Simulator pipeline fixes before it (vertex-only pipelines, vertex buffer indices up to 30, pipelines without a fragment function) follow their `RedNavi_navi33` work and are credited in the README.

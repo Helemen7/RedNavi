@@ -341,7 +341,7 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
     if (getenv("RN_VK_BUF_VRAM")) { static int once; if (!once++) fprintf(stderr, "rn_vk: buffers in memory type %d, flags 0x%x, heap %u\n", mt, vk->mp.memoryTypes[mt].propertyFlags, vk->mp.memoryTypes[mt].heapIndex); }
     VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
     vr = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
-    if (vr == VK_ERROR_OUT_OF_DEVICE_MEMORY && image_pool_drain(vk)) vr = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
+    if ((vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || vr == VK_ERROR_OUT_OF_HOST_MEMORY) && image_pool_drain(vk)) vr = vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem);
     if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkAllocateMemory %zu bytes: VkResult %d", (size_t)mr.size, (int)vr); goto fail; }
     vr = vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0);
     if (vr != VK_SUCCESS) { snprintf(g_buf_err, sizeof(g_buf_err), "vkBindBufferMemory: VkResult %d", (int)vr); goto fail; }
@@ -858,7 +858,18 @@ static int image_pool_drain(rn_vk *vk) {
     memcpy(all, g_img_pool, n * sizeof(*all)); g_img_pool_n = 0; g_img_pool_bytes = 0;
     pthread_mutex_unlock(&g_img_pool_lock);
     for (unsigned i = 0; i < n; i++) image_really_destroy(vk, all[i]);
-    return n != 0;
+    // The small buffers kept for reuse are host memory the kext counts against its budget too.
+    pthread_mutex_lock(&g_buf_cache_lock);
+    unsigned nb = g_buf_cache_n; rn_vk_buffer **bufs = nb ? malloc(nb * sizeof(*bufs)) : NULL;
+    if (bufs) { memcpy(bufs, g_buf_cache, nb * sizeof(*bufs)); g_buf_cache_n = 0; } else nb = 0;
+    pthread_mutex_unlock(&g_buf_cache_lock);
+    for (unsigned i = 0; i < nb; i++) {
+        if (bufs[i]->buf) vk->DestroyBuffer(vk->dev, bufs[i]->buf, NULL);
+        if (bufs[i]->mem) vk->FreeMemory(vk->dev, bufs[i]->mem, NULL);
+        free(bufs[i]);
+    }
+    free(bufs);
+    return n != 0 || nb != 0;
 }
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t w, uint32_t h) { return rn_vk_image_create3d(vk, format, w, h, 1); }
 static __thread const char *g_image_err = "";
