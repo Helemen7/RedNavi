@@ -29,7 +29,7 @@ static stitch_fn g_stitch;
 typedef int (*stitch_function_fn)(const char *, const rn_air_dag_fn *, unsigned, const rn_air_stitch_node *, unsigned, int, char **, size_t *, char *, size_t);
 static stitch_function_fn g_stitch_function;
 typedef int (*link_visible_fn)(const void *, size_t, const rn_air_stitch_fn *, unsigned, char **, size_t *, char *, size_t);
-static link_visible_fn g_link_visible;
+static link_visible_fn g_link_visible, g_link_runtime;
 
 static int g_raster_samples;
 static int load(const char *dir, char *err, size_t errlen) {
@@ -55,6 +55,7 @@ static int load(const char *dir, char *err, size_t errlen) {
     g_stitch = (stitch_fn)dlsym(g_lib, "rn_air_stitch");
     g_stitch_function = (stitch_function_fn)dlsym(g_lib, "rn_air_stitch_function");
     g_link_visible = (link_visible_fn)dlsym(g_lib, "rn_air_link_visible");
+    g_link_runtime = (link_visible_fn)dlsym(g_lib, "rn_air_link_runtime");
     g_raster_samples = dlsym(g_lib, "rn_air_raster_samples_supported") != NULL;
     if (!g_translate || !g_free) { snprintf(err, errlen, "%s does not export rn_air_translate_stage and rn_air_free", path); g_translate = NULL; return 1; }
     return 0;
@@ -277,6 +278,12 @@ int rn_air_stitch_function(const char *dir, const char *function, const rn_air_d
     if (load(dir, err, errlen)) return 1;
     if (!g_stitch_function) { snprintf(err, errlen, "the AIR translator library has no rn_air_stitch_function (DAG functions)"); return 1; }
     return g_stitch_function(function, fns, nfns, nodes, nnodes, output, text, text_bytes, err, errlen);
+}
+
+int rn_air_link_runtime(const char *dir, const void *kernel, size_t bytes, const rn_air_stitch_fn *fns, unsigned nfns, char **text, size_t *text_bytes, char *err, size_t errlen) {
+    if (load(dir, err, errlen)) return 1;
+    if (!g_link_runtime) return rn_air_link_visible(dir, kernel, bytes, fns, nfns, text, text_bytes, err, errlen);
+    return g_link_runtime(kernel, bytes, fns, nfns, text, text_bytes, err, errlen);
 }
 
 int rn_air_link_visible(const char *dir, const void *kernel, size_t bytes, const rn_air_stitch_fn *fns, unsigned nfns, char **text, size_t *text_bytes, char *err, size_t errlen) {

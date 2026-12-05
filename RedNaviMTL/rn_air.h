@@ -96,6 +96,11 @@ int rn_air_stitch_function(const char *dir, const char *function, const rn_air_d
 // The kernel (bitcode or text) with the visible functions fns (name, LLVM text) linked in where it calls them; a function it calls that is not given returns zero. Pass the text to
 // rn_air_translate_stage_fc in place of the kernel's bitcode. Text released with rn_air_stitch_free().
 int rn_air_link_visible(const char *dir, const void *kernel, size_t bytes, const rn_air_stitch_fn *fns, unsigned nfns, char **text, size_t *text_bytes, char *err, size_t errlen);
+// rn_air_link_visible for a pipeline whose kernel may read visible function tables (-setVisibleFunctionTable:atBufferIndex:). fns are the pipeline's linked functions in order: the
+// function at position k has the handle word k + 1 (0 is the null function). A kernel that reads a table gets its table parameter turned into a buffer of 64-bit handle words, one per
+// slot, and each lookup dispatches on the word it reads, so the table can be filled after the pipeline exists. A kernel without a table is linked as rn_air_link_visible does. A
+// translator library without rn_air_link_runtime links with rn_air_link_visible, which has no tables. Text released with rn_air_stitch_free().
+int rn_air_link_runtime(const char *dir, const void *kernel, size_t bytes, const rn_air_stitch_fn *fns, unsigned nfns, char **text, size_t *text_bytes, char *err, size_t errlen);
 
 #ifdef __cplusplus
 }

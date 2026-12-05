@@ -3651,6 +3651,7 @@ static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out, uns
     NSString *sname;                                 // the specialized name (MTLFunctionDescriptor.specializedName), which -name answers; `name` stays the symbol in the bitcode
     id lib;                                          // the RedNaviMTLLibrary it came from (its visible functions are what its bitcode can refer to statically)
     NSArray *deps;                                   // stitched and DAG functions: the visible functions of the callees' libraries that they call (rn_static_deps)
+    NSArray *linkedFns;                              // a kernel linked for a pipeline (rn_linked_kernel): the functions of the pipeline in order; the one at k has the handle word k + 1 (rn_mtl3_functable.inc)
 }
 @end
 static void rn_probe_write_buf(rn_vk *vk, RedNaviMTLBuffer *x, const char *fn) {
@@ -4070,8 +4071,10 @@ static id rn_dag_library(id<MTLDevice> dev, NSString *dag, NSArray *fnObjs, NSEr
 // The kernel of a compute pipeline descriptor with its linked functions (MTLLinkedFunctions: visible functions of a DAG library, which the kernel calls through
 // @<name>.MTL_VISIBLE_FN_REF declarations) linked into it: a copy of the kernel whose "bitcode" is the LLVM text of rn_air_link_visible, with the kernel's constants. Without linked
 // functions it is the kernel itself.
-static id rn_linked_kernel(MTLComputePipelineDescriptor *desc, NSError **error) {
+static RedNaviMTLFunction *rn_source_function(id f, id<MTLDevice> dev);
+static id rn_linked_kernel(id<MTLDevice> dev, MTLComputePipelineDescriptor *desc, NSError **error) {
     id k = desc.computeFunction;
+    if (k && ![k isKindOfClass:[RedNaviMTLFunction class]]) { RedNaviMTLFunction *s = rn_source_function(k, dev); if (s) k = s; }       // a function of a source library
     MTLLinkedFunctions *lf = desc.linkedFunctions;
     NSMutableArray *all = [NSMutableArray array];
     if (lf.functions) [all addObjectsFromArray:lf.functions];
@@ -4079,6 +4082,11 @@ static id rn_linked_kernel(MTLComputePipelineDescriptor *desc, NSError **error) 
     if (getenv("RN_LOG_LINKED") || lf.binaryFunctions.count || lf.groups.count || desc.preloadedLibraries.count)
         rn_log("compute pipeline for %s: linked functions %lu, private %lu, binary %lu, groups %lu, preloaded libraries %lu", [[k name] UTF8String], (unsigned long)lf.functions.count,
                (unsigned long)lf.privateFunctions.count, (unsigned long)lf.binaryFunctions.count, (unsigned long)lf.groups.count, (unsigned long)desc.preloadedLibraries.count);
+    for (NSUInteger i = 0; i < all.count; i++) {
+        if ([all[i] isKindOfClass:[RedNaviMTLFunction class]]) continue;
+        RedNaviMTLFunction *s = rn_source_function(all[i], dev);
+        if (s) all[i] = s;
+    }
     if (!all.count || ![k isKindOfClass:[RedNaviMTLFunction class]]) return k;
     RedNaviMTLFunction *kf = k;
     [all addObjectsFromArray:rn_static_deps(all, NO)];       // not the kernel's own references: those are what the pipeline links (and stubs when absent)
@@ -4092,7 +4100,7 @@ static id rn_linked_kernel(MTLComputePipelineDescriptor *desc, NSError **error) 
     }
     char *text = NULL, err[400] = "";
     size_t tb = 0;
-    if (!why && rn_air_link_visible(NULL, kf->bitcode.bytes, kf->bitcode.length, fns, nf, &text, &tb, err, sizeof(err))) why = [NSString stringWithUTF8String:err];
+    if (!why && rn_air_link_runtime(NULL, kf->bitcode.bytes, kf->bitcode.length, fns, nf, &text, &tb, err, sizeof(err))) why = [NSString stringWithUTF8String:err];
     if (why) {
         rn_log("compute pipeline for %s: linking its functions failed: %s", kf->name.UTF8String, why.UTF8String);
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal userInfo:@{NSLocalizedDescriptionKey: why}];
@@ -4110,6 +4118,7 @@ static id rn_linked_kernel(MTLComputePipelineDescriptor *desc, NSError **error) 
     }
     RedNaviMTLFunction *c = [RedNaviMTLFunction new];
     c->name = kf->name; c->sname = kf->sname; c->type = kf->type; c->dev = kf->dev; c->fcs = kf->fcs; c->bitcode = [NSData dataWithBytes:text length:tb];
+    c->linkedFns = [all copy];
     rn_air_stitch_free(text);
     return c;
 }
@@ -4951,6 +4960,7 @@ static char rn_heap_lease_key;
 @end
 #include "rn_mtl3_io.inc"
 #include "rn_mtl3_residency.inc"
+#include "rn_mtl3_functable.inc"
 
 void rn_compute_install(Class k, Class sup) {
     {
@@ -5513,7 +5523,7 @@ void rn_compute_install(Class k, Class sup) {
     imp_fn_opt_refl_err o8p = cm8 ? (imp_fn_opt_refl_err)method_getImplementation(cm8) : NULL;
     class_addMethod(k, cs8, imp_implementationWithBlock(^uintptr_t(id self, MTLComputePipelineDescriptor *desc, NSUInteger options, void *reflection, NSError **error) {
         if (!rn_gate()) return o8p ? o8p(self, cs8, (id)desc, options, reflection, error) : 0;
-        id kf = rn_linked_kernel(desc, error);
+        id kf = rn_linked_kernel((id<MTLDevice>)self, desc, error);
         return kf ? (uintptr_t)CFBridgingRetain(rn_pso_from_function((id<MTLDevice>)self, kf, error)) : 0;
     }), cm8 ?method_getTypeEncoding(cm8) : "@48@0:8@16Q24^@32^@40");
     SEL cs9 = sel_registerName("newComputePipelineStateWithDescriptor:options:completionHandler:");
@@ -5522,7 +5532,7 @@ void rn_compute_install(Class k, Class sup) {
     class_addMethod(k, cs9, imp_implementationWithBlock(^void(id self, MTLComputePipelineDescriptor *desc, NSUInteger options, void (^handler)(id, id, NSError *)) {
         if (!rn_gate()) { if (o9p) o9p(self, cs9, (id)desc, options, (id)handler); return; }
         NSError *error = nil;
-        id kf = rn_linked_kernel(desc, &error);
+        id kf = rn_linked_kernel((id<MTLDevice>)self, desc, &error);
         id p = kf ? rn_pso_from_function((id<MTLDevice>)self, kf, &error) : nil;
         handler(p, nil, error);
     }), cm9 ? method_getTypeEncoding(cm9) : "v40@0:8@16Q24@?32");
