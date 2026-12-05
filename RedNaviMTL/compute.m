@@ -2109,6 +2109,34 @@ static float rn_half(uint16_t h) {
     return (h & 0x8000) ? -f : f;
 }
 static char g_pd_dir[64];
+// The second colour target of a pass (the path passes accumulate their coverage there, the PNG of the first target stays black): <dir>/<n>_t1_<w>x<h>.png, red and green are the absolute values of the first two channels.
+static void rn_passdump_t1(RNRenderPass *rp, rn_vk_image *img) {
+    RedNaviMTLTexture *t = rp->nt > 1 ? rp->tex[1] : nil;
+    if (!t || !img || t->w < 16 || t->h < 16 || (t->pf != MTLPixelFormatRG16Float && t->pf != MTLPixelFormatRGBA16Float)) return;
+    const uint16_t *h = (const uint16_t *)rn_vk_image_staging(img);
+    if (!h) return;
+    const size_t n = t->w * t->h, ch = t->pf == MTLPixelFormatRG16Float ? 2 : 4;
+    uint8_t *px = malloc(n * 4);
+    if (!px) return;
+    size_t nnan[2] = {0, 0}, ninf[2] = {0, 0}, nbig[2] = {0, 0}; float vmax[2] = {0, 0};
+    for (size_t i = 0; i < n; i++) {
+        for (int k = 0; k < 2; k++) { const uint16_t hh = h[ch * i + k]; if ((hh & 0x7c00) == 0x7c00) { if (hh & 0x3ff) nnan[k]++; else ninf[k]++; } else { float fv = fabsf(rn_half(hh)); if (fv > 1) nbig[k]++; if (fv > vmax[k]) vmax[k] = fv; } }
+        for (int k = 0; k < 2; k++) { float v = fabsf(rn_half(h[ch * i + k])); if (v != v) v = 1; px[4*i + k] = (uint8_t)((v > 1 ? 1 : v) * 255.f + .5f); }
+        px[4*i+2] = 0; px[4*i+3] = 255;
+    }
+    { char sp[112]; snprintf(sp, sizeof(sp), "%s/t1stats.txt", g_pd_dir); FILE *sf = fopen(sp, "a"); if (sf) { fprintf(sf, "%03u %lux%lu ch0 nan %zu inf %zu >1 %zu max %g | ch1 nan %zu inf %zu >1 %zu max %g\n", g_pd_seq, (unsigned long)t->w, (unsigned long)t->h, nnan[0], ninf[0], nbig[0], vmax[0], nnan[1], ninf[1], nbig[1], vmax[1]); fclose(sf); chmod(sp, 0644); } }
+    { char rpn[112]; snprintf(rpn, sizeof(rpn), "%s/%03u_t1raw_%lux%lu.bin", g_pd_dir, g_pd_seq, (unsigned long)t->w, (unsigned long)t->h); FILE *rf = fopen(rpn, "wb");
+      if (rf) { for (size_t i = 0; i < n; i++) { float two[2] = {rn_half(h[ch * i]), rn_half(h[ch * i + 1])}; fwrite(two, 4, 2, rf); } fclose(rf); chmod(rpn, 0644); } }
+    char path[112]; snprintf(path, sizeof(path), "%s/%03u_t1_%lux%lu.png", g_pd_dir, g_pd_seq, (unsigned long)t->w, (unsigned long)t->h);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, px, n * 4, NULL);
+    CGImageRef im = CGImageCreate(t->w, t->h, 8, 32, t->w * 4, cs, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault, dp, NULL, false, kCGRenderingIntentDefault);
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
+    CGImageDestinationRef dst = im ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
+    if (dst) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); CFRelease(dst); chmod(path, 0644); }
+    CFRelease(url); if (im) CGImageRelease(im); CGDataProviderRelease(dp); CGColorSpaceRelease(cs);
+    free(px);
+}
 // Called by rn_vk once the batch has run: the target of pass <seq> after draw <draw>, as <dir>/snap_<seq>_d<draw>.png.
 static void rn_snap_write(unsigned seq, unsigned draw, uint32_t w, uint32_t h, const uint8_t *bgra) {
     if (!g_pd_dir[0]) return;
@@ -2171,7 +2199,7 @@ static BOOL rn_passdump_on(void) {
         struct stat lst;
         if (stat("/Users/Shared/rednavi-passdump-live", &lst) == 0) {
             if (!g_pd_dir[0]) {
-                mkdir("/private/var/tmp/rnpass", 0755); chmod("/private/var/tmp/rnpass", 0755);
+                mkdir("/private/var/tmp/rnpass", 0755); chmod("/private/var/tmp/rnpass", 01777);
                 snprintf(g_pd_dir, sizeof(g_pd_dir), "/private/var/tmp/rnpass/%d", (int)getpid());
                 mkdir(g_pd_dir, 0755); chmod(g_pd_dir, 0755);
                 g_pd_seq = 0; rn_vk_snap_hook = rn_snap_write;
@@ -2185,7 +2213,7 @@ static BOOL rn_passdump_on(void) {
     static time_t seen; struct stat st;
     if (stat("/Users/Shared/rednavi-passdump-arm", &st) != 0 || st.st_mtime == seen) return NO;
     seen = st.st_mtime;
-    mkdir("/private/var/tmp/rnpass", 0755); chmod("/private/var/tmp/rnpass", 0755);
+    mkdir("/private/var/tmp/rnpass", 0755); chmod("/private/var/tmp/rnpass", 01777);
     snprintf(g_pd_dir, sizeof(g_pd_dir), "/private/var/tmp/rnpass/%d", (int)getpid());
     mkdir(g_pd_dir, 0755); chmod(g_pd_dir, 0755);
     g_pd_left = 240; g_pd_small = 400; g_pd_seq = 0;
@@ -2194,7 +2222,7 @@ static BOOL rn_passdump_on(void) {
 }
 static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
     RedNaviMTLTexture *t = rp->tex[0];
-    if (!t || !img || t->w < 48 || t->h < 48) return;
+    if (!t || !img || t->w < 16 || t->h < 16) return;
     const uint8_t *src = rn_vk_image_staging(img);
     if (!src) return;
     const size_t n = t->w * t->h;
@@ -2248,20 +2276,22 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
         char dpath[112]; snprintf(dpath, sizeof(dpath), "%s/%03u_draws.txt", g_pd_dir, g_pd_seq);
         FILE *df = fopen(dpath, "w");
         if (df) {
+            for (NSUInteger q = 0; q < rp->nt; q++) fprintf(df, "target %lu @%p\n", (unsigned long)q, rp->tex[q] ? (void *)rp->tex[q]->img : NULL);
             for (NSUInteger k = 0; k < nd; k++) {
                 RNDraw *d = rp->draws[k];
                 int x0 = 0, y0 = 0, x1 = (int)t->w, y1 = (int)t->h;
                 if (d->hasViewport) { x0 = (int)d->viewport[0]; y0 = (int)d->viewport[1]; x1 = (int)(d->viewport[0] + d->viewport[2]); y1 = (int)(d->viewport[1] + d->viewport[3]); }
                 if (d->hasScissor) { int a = (int)d->scissor[0], b = (int)d->scissor[1], c = a + (int)d->scissor[2], e = b + (int)d->scissor[3]; if (a > x0) x0 = a; if (b > y0) y0 = b; if (c < x1) x1 = c; if (e < y1) y1 = e; }
-                fprintf(df, "%3lu %s + %s [%s ; %s] rect (%d,%d)-(%d,%d) blend %d %u verts x %u inst:", (unsigned long)k, d->pso && d->pso->names[0] ? d->pso->names[0].UTF8String : "-", d->pso && d->pso->names[1] ? d->pso->names[1].UTF8String : "-", d->pso && d->pso->variant[0] ? d->pso->variant[0].UTF8String : "-", d->pso && d->pso->variant[1] ? d->pso->variant[1].UTF8String : "-",
-                        x0, y0, x1, y1, d->pso ? d->pso->blend[0].enabled : 0, (unsigned)d->vertexCount, (unsigned)d->instanceCount);
+                fprintf(df, "%3lu %s + %s [%s ; %s] rect (%d,%d)-(%d,%d) blend %d prim %d %u verts x %u inst: [b1 en %d src %u/%u dst %u/%u op %u/%u wm %x; b0 wm %x] cull %u cw %d", (unsigned long)k, d->pso && d->pso->names[0] ? d->pso->names[0].UTF8String : "-", d->pso && d->pso->names[1] ? d->pso->names[1].UTF8String : "-", d->pso && d->pso->variant[0] ? d->pso->variant[0].UTF8String : "-", d->pso && d->pso->variant[1] ? d->pso->variant[1].UTF8String : "-",
+                        x0, y0, x1, y1, d->pso ? d->pso->blend[0].enabled : 0, (int)d->prim, (unsigned)d->vertexCount, (unsigned)d->instanceCount,
+                        d->pso ? d->pso->blend[1].enabled : 0, d->pso ? (unsigned)d->pso->blend[1].src_rgb : 0, d->pso ? (unsigned)d->pso->blend[1].src_a : 0, d->pso ? (unsigned)d->pso->blend[1].dst_rgb : 0, d->pso ? (unsigned)d->pso->blend[1].dst_a : 0, d->pso ? (unsigned)d->pso->blend[1].op_rgb : 0, d->pso ? (unsigned)d->pso->blend[1].op_a : 0, d->pso ? (unsigned)d->pso->blend[1].write_mask : 0, d->pso ? (unsigned)d->pso->blend[0].write_mask : 0, d->cull, (int)d->clockwise);
                 for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
                     RedNaviMTLTexture *tx = d->texs[st][i];
-                    if (tx) fprintf(df, " %c%d=%lux%lu/pf%lu/surf%u%s", st ? 'f' : 'v', i, (unsigned long)tx->w, (unsigned long)tx->h, (unsigned long)tx->pf, tx->surf ? (unsigned)IOSurfaceGetID(tx->surf) : 0u, tx->img && rn_vk_image_is_host(tx->img) ? "H" : "");
+                    if (tx) fprintf(df, " %c%d=%lux%lu/pf%lu/surf%u%s@%p", st ? 'f' : 'v', i, (unsigned long)tx->w, (unsigned long)tx->h, (unsigned long)tx->pf, tx->surf ? (unsigned)IOSurfaceGetID(tx->surf) : 0u, tx->img && rn_vk_image_is_host(tx->img) ? "H" : "", (void *)tx->img);
                 }
                 fputc('\n', df);
                 const BOOL shadowDraw = d->pso && ((d->pso->names[0] && [d->pso->names[0] containsString:@"Shadow"]) || (d->pso->names[1] && [d->pso->names[1] containsString:@"Shadow"]) || (t->w == t->h && (t->w == 93 || t->w == 137 || t->w == 161 || t->w == 174 || t->w == 249 || t->w == 256)));   // the window shadow: its draws, and every draw into a square target of shadow size
-                if (d->pso && (shadowDraw || (d->pso->variant[1] && ([d->pso->variant[1] containsString:@"fc_image_function0=0a"] || [d->pso->variant[1] containsString:@"fc_image_function0=0b"] || [d->pso->variant[1] containsString:@"fc_image_function0=a"])))) {
+                if (d->pso && (shadowDraw || (d->pso->names[1] && ([d->pso->names[1] hasPrefix:@"ff"] || [d->pso->names[1] hasPrefix:@"fb"] || [d->pso->names[1] hasPrefix:@"fg"] || [d->pso->names[1] hasPrefix:@"path_"])) || (d->pso->variant[1] && ([d->pso->variant[1] containsString:@"fc_image_function0=0a"] || [d->pso->variant[1] containsString:@"fc_image_function0=0b"] || [d->pso->variant[1] containsString:@"fc_image_function0=a"])))) {
                     // the analytic (border and disc) draws, whole, for an offline replay: <n>_d<k>.bin = u32 magic RND1, u32 vertices, u32 instances, u32 blend, i32 x0 y0 x1 y1, u32 target w h, u32 buffers,
                     // then per buffer u32 stage, u32 index, u32 length, the bytes (at most 32 KB), then per stage (vertex, fragment) u32 count and per binding u32 binding, kind, Metal index, then the vertex attributes and layouts; and the two SPIR-V modules of the pipeline as <n>_d<k>_v.spv and _f.spv
                     char bpath[128]; snprintf(bpath, sizeof(bpath), "%s/%03u_d%lu.bin", g_pd_dir, g_pd_seq, (unsigned long)k);
@@ -3114,7 +3144,7 @@ static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSe
         // the capture is armed even after the budget is spent, up to 120 of them.
         static int shadowLeft = 200;
         if (!dump && g_pd_dir[0] && shadowLeft > 0 && rp->tex[0] && rp->tex[0]->w == rp->tex[0]->h && (rp->tex[0]->w == 93 || rp->tex[0]->w == 137 || rp->tex[0]->w == 161 || rp->tex[0]->w == 174 || rp->tex[0]->w == 249 || rp->tex[0]->w == 256)) { dump = YES; shadowLeft--; }
-        if (dump) { rn_passdump(rp, tg[0].image, nd); if (smallPass) g_pd_left++; }      // a small pass is not counted against the main budget
+        if (dump) { if (rp->nt > 1) rn_passdump_t1(rp, tg[1].image); rn_passdump(rp, tg[0].image, nd); if (smallPass) g_pd_left++; }      // a small pass is not counted against the main budget
     }
     if (direct && !rc) {         // a pass that only fills the surface with a colour (CoreDisplay clears a surface before it draws into it) is not a finished frame; any other is, and goes to the scanout
         static int noskip = -1;      // experiment switch /Users/Shared/rednavi-noframeskip: every pass into a scanout surface is a frame
