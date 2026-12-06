@@ -309,11 +309,21 @@ static BOOL rn_direct_copy_ok(const void *src, size_t n) {
     static int on = -1;
     if (on < 0) on = rn_is_ws() && access("/Users/Shared/rednavi-safecopy", F_OK) != 0;
     if (!on || n < 4096) return NO;
+    // mach_vm_region walks the task's map and cost 1800 of 8500 ms of a sample (WindowServer has thousands of regions): a range that was found readable is trusted for 200 ms.
+    static struct { uintptr_t lo, hi; uint64_t at; } seen[16]; static unsigned next; static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    const uint64_t now = mach_absolute_time(); static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    const uint64_t ttl = 200000000ull * tb.denom / tb.numer;
+    const uintptr_t lo = (uintptr_t)src, hi = lo + n;
+    os_unfair_lock_lock(&lk);
+    for (unsigned i = 0; i < 16; i++) if (seen[i].lo <= lo && hi <= seen[i].hi && now - seen[i].at < ttl) { os_unfair_lock_unlock(&lk); return YES; }
+    os_unfair_lock_unlock(&lk);
     mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)src; mach_vm_size_t sz = 0;
     vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
     if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return NO;
     // One region must hold the whole range and be readable (a range over two regions takes the kernel copy).
-    return a <= (mach_vm_address_t)(uintptr_t)src && (mach_vm_address_t)(uintptr_t)src + n <= a + sz && (info.protection & VM_PROT_READ);
+    const BOOL ok = a <= (mach_vm_address_t)(uintptr_t)src && (mach_vm_address_t)(uintptr_t)src + n <= a + sz && (info.protection & VM_PROT_READ);
+    if (ok) { os_unfair_lock_lock(&lk); seen[next++ & 15].lo = (uintptr_t)a; seen[(next - 1) & 15].hi = (uintptr_t)(a + sz); seen[(next - 1) & 15].at = now; os_unfair_lock_unlock(&lk); }
+    return ok;
 }
 static BOOL rn_copy_from_caller(void *dst, const void *src, size_t n) {
     if (rn_direct_copy_ok(src, n)) { memcpy(dst, src, n); return YES; }
@@ -3007,8 +3017,18 @@ static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSe
 // to a texture waits for the buffers that use it (rn_tex_wait_idle). WindowServer's main thread then goes on with the next frame while the previous one is recorded and drawn.
 // Whether the display can flip before the body has run is not known: off by default, to be tried on its own.
 static BOOL rn_async_flush(void) { static int v = -1; if (v < 0) v = rn_is_ws() && access("/Users/Shared/rednavi-asyncflush", F_OK) == 0; return v; }
-- (void)commitAndWaitUntilSubmitted { [self commitAsync:!rn_async_flush()]; }
-- (void)commitAndWaitUntilScheduled { [self commitAsync:!rn_async_flush()]; }
+// Not unbounded: the first try let WindowServer run ahead of the card until the animation played in slow motion (the display showed frames that were many frames old). Before each flush
+// the one from two flushes back has to be complete, so at most two are in flight (the one being drawn and the one being recorded).
+- (void)rn_asyncFlush {
+    static NSLock *lk; static __strong RedNaviMTLCommandBuffer *ring[2]; static unsigned n; static dispatch_once_t once;
+    dispatch_once(&once, ^{ lk = [NSLock new]; });
+    RedNaviMTLCommandBuffer *old;
+    [lk lock]; old = ring[n & 1]; ring[n & 1] = self; n++; [lk unlock];
+    [self commitAsync:NO];
+    if (old && old != self) [old waitUntilCompleted];
+}
+- (void)commitAndWaitUntilSubmitted { if (rn_async_flush()) [self rn_asyncFlush]; else [self commitAsync:YES]; }
+- (void)commitAndWaitUntilScheduled { if (rn_async_flush()) [self rn_asyncFlush]; else [self commitAsync:YES]; }
 - (void)commitAndWaitUntilCompleted { [self commitAsync:YES]; }
 // The first version runs everything at commit, so a drawable is presented at the end of commit.
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
