@@ -17,6 +17,7 @@
 #include <os/lock.h>
 #include <dlfcn.h>
 #import <Foundation/Foundation.h>
+#include <mach/mach_vm.h>
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"   // protocol methods newer than the deployment target are answered when Metal asks
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
@@ -283,7 +284,20 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
 // The buffers made over the caller's memory: what the caller wrote goes into the RADV buffer before a command buffer runs, what the GPU wrote comes back after it.
 // Copies to and from memory the caller owns. The caller can unmap or truncate it while the command buffer is being committed (it was the crash of 2026-11-07: SIGSEGV and SIGBUS in
 // memmove under -commitBody), so the copy goes through the kernel, which answers an error where memmove would fault.
+// In WindowServer the memory is its own (CoreAnimation's backing stores), and the kernel copy cost a mach message and an extra pass over the data on every commit (45% of the commit body in a
+// 12 s sample of an animation, 2026-12-06). There the range is checked with one region query and copied directly. The switch /Users/Shared/rednavi-safecopy goes back to the kernel copy.
+static BOOL rn_direct_copy_ok(const void *src, size_t n) {
+    static int on = -1;
+    if (on < 0) on = rn_is_ws() && access("/Users/Shared/rednavi-safecopy", F_OK) != 0;
+    if (!on || n < 4096) return NO;
+    mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)src; mach_vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+    if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return NO;
+    // One region must hold the whole range and be readable (a range over two regions takes the kernel copy).
+    return a <= (mach_vm_address_t)(uintptr_t)src && (mach_vm_address_t)(uintptr_t)src + n <= a + sz && (info.protection & VM_PROT_READ);
+}
 static BOOL rn_copy_from_caller(void *dst, const void *src, size_t n) {
+    if (rn_direct_copy_ok(src, n)) { memcpy(dst, src, n); return YES; }
     vm_size_t got = 0;
     return vm_read_overwrite(mach_task_self(), (vm_address_t)src, n, (vm_address_t)dst, &got) == KERN_SUCCESS && got == n;
 }
@@ -2967,8 +2981,12 @@ static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSe
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 // Private variants of commit that SkyLight and CoreAnimation use (SkyLight's MetalContext::Flush sends commitAndWaitUntilSubmitted, found with tools/ws_flush.sh): the commit here is synchronous,
 // so the buffer is submitted and completed when it returns. Without them the message is unimplemented and WindowServer's composition never reaches the GPU.
-- (void)commitAndWaitUntilSubmitted { [self commitAsync:YES]; }
-- (void)commitAndWaitUntilScheduled { [self commitAsync:YES]; }
+// In WindowServer, with the file /Users/Shared/rednavi-asyncflush, "submitted" and "scheduled" no longer wait for the card: the body runs on the serial commit queue in order, and a host access
+// to a texture waits for the buffers that use it (rn_tex_wait_idle). WindowServer's main thread then goes on with the next frame while the previous one is recorded and drawn.
+// Whether the display can flip before the body has run is not known: off by default, to be tried on its own.
+static BOOL rn_async_flush(void) { static int v = -1; if (v < 0) v = rn_is_ws() && access("/Users/Shared/rednavi-asyncflush", F_OK) == 0; return v; }
+- (void)commitAndWaitUntilSubmitted { [self commitAsync:!rn_async_flush()]; }
+- (void)commitAndWaitUntilScheduled { [self commitAsync:!rn_async_flush()]; }
 - (void)commitAndWaitUntilCompleted { [self commitAsync:YES]; }
 // The first version runs everything at commit, so a drawable is presented at the end of commit.
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {

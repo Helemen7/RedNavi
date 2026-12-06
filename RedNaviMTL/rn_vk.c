@@ -103,7 +103,7 @@ struct rn_vk {
 };
 
 struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
-struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; };   // unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
+struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; };   // memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 #define RN_IMG_MS(im) ((im)->samples > 1)
 // A 2D array keeps its layers in d like the depth of a 3D image (the host copy is the same: slice after slice), but Vulkan wants them as array layers.
 #define RN_IMG_LAYERS(im) ((im)->array ? (im)->d : 1u)
@@ -337,6 +337,16 @@ const char *rn_vk_device_name(const rn_vk *vk) { return vk->name; }
 static rn_vk_buffer *g_buf_cache[RN_BUF_CACHE_SLOTS];
 static unsigned g_buf_cache_n;
 static pthread_mutex_t g_buf_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+// Larger buffers (the host copies of window-sized textures: every image has one, and a window that changes size every frame asks for a new one each time; 2026-12-06 sample: the buffer
+// creates and frees were the main cost of making and dropping a texture). Freed ones are kept by size class (a size rounded up to 1/8 of its power of two, so neighbouring sizes share a
+// buffer), zeroed on reuse, bounded in count and bytes. Off with /Users/Shared/rednavi-nobigcache.
+#define RN_BIG_CACHE_MAX_BYTES (64u << 20)
+#define RN_BIG_CACHE_SLOTS 24
+#define RN_BIG_CACHE_BYTES (512ull << 20)
+static rn_vk_buffer *g_big_cache[RN_BIG_CACHE_SLOTS]; static unsigned g_big_cache_n; static unsigned long long g_big_cache_bytes;
+static pthread_mutex_t g_big_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static int big_cache_off(void) { static int v = -1; if (v < 0) v = access("/Users/Shared/rednavi-nobigcache", F_OK) == 0; return v; }
+static size_t big_bucket(size_t n) { size_t p = 1; while (p * 2 <= n) p *= 2; const size_t step = p / 8; return (n + step - 1) / step * step; }
 uint64_t rn_vk_bufstat[6];                                    // hit, miss (small), big, kept on free, dropped on free (cache full), largest big size; read by the commit statistics
 static __thread char g_buf_err[96];                           // why the last rn_vk_buffer_create failed (the image creation reports it)
 const char *rn_vk_buffer_last_error(void) { return g_buf_err[0] ? g_buf_err : "no reason recorded"; }
@@ -353,6 +363,15 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
         pthread_mutex_unlock(&g_buf_cache_lock);
         if (hit) { __atomic_fetch_add(&rn_vk_bufstat[0], 1, __ATOMIC_RELAXED); memset(hit->map, 0, bytes ? bytes : 1); return hit; }
         __atomic_fetch_add(&rn_vk_bufstat[1], 1, __ATOMIC_RELAXED);
+    }
+    if (bytes > RN_BUF_CACHE_MAX_BYTES && bytes <= RN_BIG_CACHE_MAX_BYTES && !big_cache_off()) {
+        bytes = big_bucket(bytes);
+        rn_vk_buffer *hit = NULL;
+        pthread_mutex_lock(&g_big_cache_lock);
+        for (unsigned i = 0; i < g_big_cache_n; i++)
+            if (g_big_cache[i]->size == bytes) { hit = g_big_cache[i]; g_big_cache[i] = g_big_cache[--g_big_cache_n]; g_big_cache_bytes -= bytes; break; }
+        pthread_mutex_unlock(&g_big_cache_lock);
+        if (hit) { __atomic_fetch_add(&rn_vk_bufstat[0], 1, __ATOMIC_RELAXED); memset(hit->map, 0, bytes); return hit; }
     }
     rn_vk_buffer *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
@@ -599,6 +618,21 @@ static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
         pthread_mutex_unlock(&g_buf_cache_lock);
         __atomic_fetch_add(&rn_vk_bufstat[kept ? 3 : 4], 1, __ATOMIC_RELAXED);
         if (kept) return;
+    }
+    if (!b->vram && b->map && b->buf && b->mem && !b->sub && b->size > RN_BUF_CACHE_MAX_BYTES && b->size <= RN_BIG_CACHE_MAX_BYTES && b->size == big_bucket(b->size) && !big_cache_off()) {
+        rn_vk_buffer *evict = NULL;
+        pthread_mutex_lock(&g_big_cache_lock);
+        if (g_big_cache_n == RN_BIG_CACHE_SLOTS || g_big_cache_bytes + b->size > RN_BIG_CACHE_BYTES) {
+            if (g_big_cache_n) {
+                evict = g_big_cache[0]; g_big_cache_bytes -= evict->size;       // the oldest goes
+                memmove(&g_big_cache[0], &g_big_cache[1], (g_big_cache_n - 1) * sizeof(g_big_cache[0])); g_big_cache_n--;
+            }
+        }
+        const int kept = g_big_cache_n < RN_BIG_CACHE_SLOTS && g_big_cache_bytes + b->size <= RN_BIG_CACHE_BYTES;
+        if (kept) { g_big_cache[g_big_cache_n++] = b; g_big_cache_bytes += b->size; }
+        pthread_mutex_unlock(&g_big_cache_lock);
+        if (evict) { if (evict->buf) vk->DestroyBuffer(vk->dev, evict->buf, NULL); if (evict->mem) vk->FreeMemory(vk->dev, evict->mem, NULL); free(evict); }
+        if (kept) { __atomic_fetch_add(&rn_vk_bufstat[3], 1, __ATOMIC_RELAXED); return; }
     }
     if (b->buf) vk->DestroyBuffer(vk->dev, b->buf, NULL);
     if (b->mem) vk->FreeMemory(vk->dev, b->mem, NULL);
@@ -987,6 +1021,62 @@ uint64_t rn_vk_imgstat[3];                                     // reused, made, 
 // Experiment switches, read once: /Users/Shared/rednavi-nopool (no image reuse) and /Users/Shared/rednavi-passsubmit (every render pass submitted and waited for on its own).
 static int rn_switch(int *v, const char *path) { if (*v < 0) *v = access(path, F_OK) == 0; return *v; }
 static int g_sw_nopool = -1, g_sw_passsubmit = -1;
+static int image_pool_drain(rn_vk *vk);
+// Device memory of destroyed images, kept for the next image that fits (2026-12-06: WindowServer's main thread spent 6% of a 12 s animation in radv_alloc_memory, and the pool of whole
+// images only helps when a size comes back exactly, which a window that changes size every frame never does). Sizes are rounded up to 1/8 of their power of two so that neighbouring
+// sizes share memory. Bounded in count and bytes; image_pool_drain gives it all back when the device runs out of memory. Off with /Users/Shared/rednavi-nomempool.
+#define RN_MEM_POOL_MAX 24
+#define RN_MEM_POOL_BYTES (768ull << 20)
+static struct { VkDeviceMemory mem; VkDeviceSize size; uint32_t type; } g_mem_pool[RN_MEM_POOL_MAX]; static unsigned g_mem_pool_n; static unsigned long long g_mem_pool_bytes;
+static pthread_mutex_t g_mem_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_sw_nomempool = -1;
+static VkDeviceSize mem_bucket(VkDeviceSize n) {
+    if (n < (1u << 16)) return n;
+    VkDeviceSize p = 1; while (p * 2 <= n) p *= 2;
+    const VkDeviceSize step = p / 8;
+    return (n + step - 1) / step * step;
+}
+static VkResult image_mem_alloc(rn_vk *vk, VkDeviceSize need, uint32_t type, VkDeviceMemory *out, VkDeviceSize *got) {
+    const VkDeviceSize want = rn_switch(&g_sw_nomempool, "/Users/Shared/rednavi-nomempool") ? need : mem_bucket(need);
+    pthread_mutex_lock(&g_mem_pool_lock);
+    for (unsigned i = 0; i < g_mem_pool_n; i++) {
+        if (g_mem_pool[i].type == type && g_mem_pool[i].size >= need && g_mem_pool[i].size <= want + want / 8) {
+            *out = g_mem_pool[i].mem; *got = g_mem_pool[i].size; g_mem_pool_bytes -= g_mem_pool[i].size;
+            g_mem_pool[i] = g_mem_pool[--g_mem_pool_n];
+            pthread_mutex_unlock(&g_mem_pool_lock);
+            return VK_SUCCESS;
+        }
+    }
+    pthread_mutex_unlock(&g_mem_pool_lock);
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = want, .memoryTypeIndex = type};
+    VkResult r = vk->AllocateMemory(vk->dev, &mai, NULL, out);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && image_pool_drain(vk)) r = vk->AllocateMemory(vk->dev, &mai, NULL, out);
+    *got = want;
+    return r;
+}
+// Takes the memory of a destroyed image (true) or lets the caller free it (false).
+static int image_mem_keep(rn_vk *vk, VkDeviceMemory mem, VkDeviceSize size, uint32_t type) {
+    if (rn_switch(&g_sw_nomempool, "/Users/Shared/rednavi-nomempool") || !size) return 0;
+    VkDeviceMemory evict = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_mem_pool_lock);
+    if (g_mem_pool_n == RN_MEM_POOL_MAX || g_mem_pool_bytes + size > RN_MEM_POOL_BYTES) {
+        if (!g_mem_pool_n) { pthread_mutex_unlock(&g_mem_pool_lock); return 0; }
+        evict = g_mem_pool[0].mem; g_mem_pool_bytes -= g_mem_pool[0].size;     // the oldest goes
+        memmove(&g_mem_pool[0], &g_mem_pool[1], (g_mem_pool_n - 1) * sizeof(g_mem_pool[0])); g_mem_pool_n--;
+    }
+    g_mem_pool[g_mem_pool_n].mem = mem; g_mem_pool[g_mem_pool_n].size = size; g_mem_pool[g_mem_pool_n].type = type; g_mem_pool_n++; g_mem_pool_bytes += size;
+    pthread_mutex_unlock(&g_mem_pool_lock);
+    if (evict) vk->FreeMemory(vk->dev, evict, NULL);
+    return 1;
+}
+static void image_mem_drain(rn_vk *vk) {
+    pthread_mutex_lock(&g_mem_pool_lock);
+    unsigned n = g_mem_pool_n; VkDeviceMemory all[RN_MEM_POOL_MAX];
+    for (unsigned i = 0; i < n; i++) all[i] = g_mem_pool[i].mem;
+    g_mem_pool_n = 0; g_mem_pool_bytes = 0;
+    pthread_mutex_unlock(&g_mem_pool_lock);
+    for (unsigned i = 0; i < n; i++) vk->FreeMemory(vk->dev, all[i], NULL);
+}
 static rn_vk_image *image_pool_take(int format, uint32_t w, uint32_t h, uint32_t d, int array, uint32_t levels) {
     rn_vk_image *hit = NULL;
     if (rn_switch(&g_sw_nopool, "/Users/Shared/rednavi-nopool")) return NULL;
@@ -1011,6 +1101,7 @@ static int image_pool_drain(rn_vk *vk) {
     memcpy(all, g_img_pool, n * sizeof(*all)); g_img_pool_n = 0; g_img_pool_bytes = 0;
     pthread_mutex_unlock(&g_img_pool_lock);
     for (unsigned i = 0; i < n; i++) image_really_destroy(vk, all[i]);
+    unsigned nm; pthread_mutex_lock(&g_mem_pool_lock); nm = g_mem_pool_n; pthread_mutex_unlock(&g_mem_pool_lock); image_mem_drain(vk); n += nm;
     // The small buffers kept for reuse are host memory the kext counts against its budget too.
     pthread_mutex_lock(&g_buf_cache_lock);
     unsigned nb = g_buf_cache_n; rn_vk_buffer **bufs = nb ? malloc(nb * sizeof(*bufs)) : NULL;
@@ -1022,7 +1113,12 @@ static int image_pool_drain(rn_vk *vk) {
         free(bufs[i]);
     }
     free(bufs);
-    return n != 0 || nb != 0;
+    pthread_mutex_lock(&g_big_cache_lock);
+    unsigned nbig = g_big_cache_n; rn_vk_buffer *big[RN_BIG_CACHE_SLOTS];
+    memcpy(big, g_big_cache, nbig * sizeof(*big)); g_big_cache_n = 0; g_big_cache_bytes = 0;
+    pthread_mutex_unlock(&g_big_cache_lock);
+    for (unsigned i = 0; i < nbig; i++) { if (big[i]->buf) vk->DestroyBuffer(vk->dev, big[i]->buf, NULL); if (big[i]->mem) vk->FreeMemory(vk->dev, big[i]->mem, NULL); free(big[i]); }
+    return n != 0 || nb != 0 || nbig != 0;
 }
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t w, uint32_t h) { return rn_vk_image_create3d(vk, format, w, h, 1); }
 static __thread const char *g_image_err = "";
@@ -1063,10 +1159,9 @@ rn_vk_image *rn_vk_image_create_mips(rn_vk *vk, int format, uint32_t w, uint32_t
     for (uint32_t i = 0; i < vk->mp.memoryTypeCount; i++)
         if ((mr.memoryTypeBits & (1u << i)) && (vk->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { mt = (int)i; break; }
     if (mt < 0) { g_image_err = "no device-local memory type"; goto fail; }
-    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
-    { VkResult ir = vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem);
-      if (ir == VK_ERROR_OUT_OF_DEVICE_MEMORY && image_pool_drain(vk)) ir = vk->AllocateMemory(vk->dev, &mai, NULL, &im->mem);
-      if (ir != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the image (out of device memory?)"; goto fail; } }
+    { VkResult ir = image_mem_alloc(vk, mr.size, (uint32_t)mt, &im->mem, &im->memsize);
+      if (ir != VK_SUCCESS) { im->memsize = 0; g_image_err = "vkAllocateMemory of the image (out of device memory?)"; goto fail; }
+      im->memtype = (uint32_t)mt; }
     if (vk->BindImageMemory(vk->dev, im->img, im->mem, 0) != VK_SUCCESS) { g_image_err = "vkBindImageMemory"; goto fail; }
     VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img, .viewType = array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : d > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D, .format = im->fmt,
                                  .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, VK_REMAINING_ARRAY_LAYERS}};
@@ -1280,7 +1375,7 @@ static void image_really_destroy(rn_vk *vk, rn_vk_image *im) {
     if (im->view0 && im->view0 != im->view) vk->DestroyImageView(vk->dev, im->view0, NULL);
     if (im->view) vk->DestroyImageView(vk->dev, im->view, NULL);
     if (im->img) vk->DestroyImage(vk->dev, im->img, NULL);
-    if (im->mem) vk->FreeMemory(vk->dev, im->mem, NULL);
+    if (im->mem && !(im->memsize && image_mem_keep(vk, im->mem, im->memsize, im->memtype))) vk->FreeMemory(vk->dev, im->mem, NULL);
     rn_vk_buffer_destroy(vk, im->stage);
     free(im->rec); free(im->sub); free(im->aft);
     free(im);
