@@ -54,7 +54,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL rn_wait_fences(VkDevice dev, uint32_t n, c
     X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdBindPipeline) X(CmdBindDescriptorSets) \
     X(CmdPushConstants) X(CmdDispatch) X(CmdPipelineBarrier) X(CreateFence) X(DestroyFence) X(WaitForFences) X(QueueSubmit) X(ResetDescriptorPool) X(ResetFences) X(ResetCommandBuffer) \
     X(GetImageSubresourceLayout) X(GetMemoryHostPointerPropertiesEXT) X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
-    X(CmdCopyBuffer) X(CmdFillBuffer) X(CmdCopyBufferToImage) X(CmdCopyImage) X(CmdBlitImage) X(CmdCopyImageToBuffer) X(CmdClearColorImage) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) \
+    X(CmdCopyBuffer) X(CmdFillBuffer) X(CmdCopyBufferToImage) X(CmdCopyImage) X(CmdBlitImage) X(CmdCopyImageToBuffer) X(CmdClearColorImage) X(CmdClearAttachments) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) \
     X(CreateGraphicsPipelines) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdBindVertexBuffers) X(CmdSetBlendConstants) X(CmdBindIndexBuffer) X(CmdDrawIndexed) \
     X(CmdClearDepthStencilImage) X(CmdResolveImage) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) X(CmdSetStencilReference) \
     X(CreateQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
@@ -2634,6 +2634,11 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         }
     }
     const uint32_t W = targets[0].image->w, H = targets[0].image->h;
+    // The render area (renderTargetWidth/Height): QuartzCore draws each level of a blur chain into the top left corner of one texture, in a pass that clears. Metal clears only the
+    // area, so the levels made before survive; a clear of the whole image lost them and the Dock's and the sidebars' glass sampled black. With a smaller area the clear is done inside
+    // the render pass (vkCmdClearAttachments over the area) instead of vkCmdClearColorImage, the render area is the area and a scratch is copied back over the area only.
+    const uint32_t AW = targets[0].area_w && targets[0].area_w < W ? targets[0].area_w : W, AH = targets[0].area_h && targets[0].area_h < H ? targets[0].area_h : H;
+    const int partial = AW < W || AH < H;
     int rc = 2;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkFramebuffer fb = VK_NULL_HANDLE;
@@ -2741,6 +2746,8 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     }
     int clears = 0;
     for (unsigned i = 0; i < nt; i++) clears |= targets[i].clear != 0;
+    const int areaClears = clears && partial;      // cleared inside the render pass, over the area
+    if (areaClears) clears = 0;
     VkMemoryBarrier tt = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
     if (clears) {
         vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &tt, 0, NULL, 0, NULL);
@@ -2757,8 +2764,19 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
                              .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT};   // the vertex and index data the host wrote are read by the vertex fetch, not by a shader load: without these the card's vertex cache can hold older data
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                            0, 1, &toGfx, 0, NULL, 0, NULL);
-    VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = p0->rp, .framebuffer = fbh, .renderArea = {{0, 0}, {W, H}}};
+    VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = p0->rp, .framebuffer = fbh, .renderArea = {{0, 0}, {AW, AH}}};
     vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    if (areaClears) {
+        VkClearAttachment ca[8]; uint32_t nca = 0;
+        for (unsigned i = 0; i < nt; i++) if (targets[i].clear) {          // in the format of the attachment's view: the colour as Metal gave it
+            ca[nca] = (VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = i};
+            memcpy(ca[nca].clearValue.color.float32, targets[i].color, sizeof(ca[nca].clearValue.color.float32));
+            nca++;
+        }
+        const VkClearRect cr = {.rect = {{0, 0}, {AW, AH}}, .baseArrayLayer = 0, .layerCount = 1};
+        vk->CmdClearAttachments(cb, nca, ca, 1, &cr);
+        static int said; if (rn_log && said++ < 8) rn_log("rn_vk: pass with a render area of %ux%u in %ux%u targets: cleared over the area only", AW, AH, W, H);
+    }
     const int snapOn = rn_vk_snap_on && nt && !targets[0].image->base && (targets[0].image->fmt == VK_FORMAT_B8G8R8A8_UNORM || (rn_vk_snap_small && targets[0].image->fmt == VK_FORMAT_R8G8B8A8_UNORM)) && ((unsigned long)W * H >= 200000 && (unsigned long)W * H <= 1500000 || rn_vk_snap_small);   // rn_vk_snap_small: the small passes of the window shadow, every draw
     int prevFeedback = 0;
     for (unsigned d = 0; d < nd; d++) {
@@ -2856,7 +2874,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toCopy, 0, NULL, 0, NULL);
             for (unsigned i = 0; i < nt; i++) {
                 if (!scr[i] || targets[i].discard) continue;
-                VkImageCopy rgn = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {W, H, 1}};
+                VkImageCopy rgn = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {AW, AH, 1}};
                 vk->CmdCopyImage(cb, scr[i]->img, VK_IMAGE_LAYOUT_GENERAL, targets[i].image->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rgn);
             }
             VkMemoryBarrier fromCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,

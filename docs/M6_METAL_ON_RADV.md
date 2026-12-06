@@ -207,3 +207,16 @@ Stale icon caches confound every test. Clear these, then kill the user's iconser
 Credits: darrenintr's Navi 33 tree (`RedNavi_navi33`, `perf/tahoe-rx7600-tested`) applies the descriptor swizzle at texture creation; reading it led to change 4, which is written from scratch here.
 
 Still open: the Dock and the Finder sidebars draw no translucent glass.
+
+## macOS 26 (Tahoe): Liquid Glass (2026-12-06)
+
+The glass of the Dock, the Finder sidebar, System Settings and the widgets is a blur pyramid that QuartzCore draws with `downsample_4_frag_lpf`, `variable_blur_downsample_frag_lpf` and `variable_blur_frag_lpf`, then composites with the `glass_background_*` shaders. Two things were missing, both verified on the desktop (RX 7800 XT):
+
+- **Render pass into a mipmap level.** Each pyramid level is drawn into level n of one mipmapped texture (`colorAttachments[0].level`), and the shader samples level n - 1 with an explicit LOD (its uniform holds the LOD and the texel size of that level). The plug-in ignored `level` and drew every level into level 0, so the level the next pass sampled stayed black: a dark rectangle in the Dock glass, hard-edged blocks in the sidebars and black squares in the widgets. The pass now targets a one-level view of the texture (`viewWithPixelFormat:swizzle:levels:`); `slice` and `depthPlane` are still ignored and logged.
+- **Render area.** Some chains draw into the top left corner of one texture with `renderTargetWidth/Height` smaller than the attachment and loadAction Clear. Metal clears only the render area; the plug-in cleared the whole image and erased what earlier passes left outside it. `rn_vk_target` carries the area: the Vulkan render area is limited to it, a partial clear goes through `vkCmdClearAttachments` over the area, and the scratch copy back covers only the area. A pass with no draws (`clear_targets`) still clears the whole image.
+
+`tools/render_area_test.m` checks a self-sampling chain with render areas (one or several command buffers, `SPLIT=1`).
+
+Diagnostic note: the plug-in's log is off in sandboxed apps (they cannot see `/Users/Shared/rednavi-log`); start them with `open -a <App> --env RN_DIAG=1` and read `sudo log show --predicate 'subsystem == "org.rednavi.metal"'`.
+
+Open: Photos crashes at launch (assert in `PXGMetalRenderer`) because a BC7 texture (pixel format 152) has no Vulkan format here and a fragment shader with a texture array argument (`resource kind TextureArray`) is not translated yet.

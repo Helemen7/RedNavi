@@ -157,7 +157,7 @@ typedef struct { rn_vk_depth *depth; int clear_depth; float depth_value; int cle
 // write, no stencil test (what Metal does when no depth stencil state is set).
 typedef struct { unsigned fail, pass, depth_fail, cmp; uint32_t read_mask, write_mask, ref; } rn_vk_stencil_face;
 typedef struct { int depth_test, depth_write; unsigned depth_cmp; int stencil_test; rn_vk_stencil_face front, back; } rn_vk_ds;
-typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; } rn_vk_target;   // clear: 1 clears to color first, else the contents are loaded; discard: the host copy is not updated afterwards (store action don't care); resolve: a plain image the multisample image is resolved into after the pass (NULL: none)
+typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; uint32_t area_w, area_h; } rn_vk_target;   // clear: 1 clears to color first, else the contents are loaded; discard: the host copy is not updated afterwards (store action don't care); resolve: a plain image the multisample image is resolved into after the pass (NULL: none); area_w/area_h: the render area from the top left corner (MTLRenderPassDescriptor.renderTargetWidth/Height; 0: the whole image), which the clear and the draws stay inside
 typedef struct {
     rn_vk_render *pipe;
     const rn_vk_arg *vargs, *fargs;                    // one per binding of the vertex and fragment module

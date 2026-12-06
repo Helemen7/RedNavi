@@ -1509,6 +1509,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     BOOL clearDepth, clearStencil;
     float depthValue;
     uint32_t stencilValue;
+    uint32_t areaW, areaH;                           // renderTargetWidth/Height when smaller than the attachments (0: the whole attachment): the clear and the draws stay inside
     NSMutableArray<RNDraw *> *draws;
 }
 @end
@@ -2421,7 +2422,7 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                 }
                 fputc('\n', df);
                 const BOOL shadowDraw = d->pso && ((d->pso->names[0] && [d->pso->names[0] containsString:@"Shadow"]) || (d->pso->names[1] && [d->pso->names[1] containsString:@"Shadow"]) || (t->w == t->h && (t->w == 93 || t->w == 137 || t->w == 161 || t->w == 174 || t->w == 249 || t->w == 256)));   // the window shadow: its draws, and every draw into a square target of shadow size
-                if (d->pso && (shadowDraw || (d->pso->names[1] && ([d->pso->names[1] hasPrefix:@"ff"] || [d->pso->names[1] hasPrefix:@"fb"] || [d->pso->names[1] hasPrefix:@"fg"] || [d->pso->names[1] hasPrefix:@"path_"])) || (d->pso->variant[1] && ([d->pso->variant[1] containsString:@"fc_image_function0=0a"] || [d->pso->variant[1] containsString:@"fc_image_function0=0b"] || [d->pso->variant[1] containsString:@"fc_image_function0=a"])))) {
+                if (d->pso && (shadowDraw || (d->pso->names[1] && ([d->pso->names[1] hasPrefix:@"ff"] || [d->pso->names[1] hasPrefix:@"fb"] || [d->pso->names[1] hasPrefix:@"fg"] || [d->pso->names[1] hasPrefix:@"path_"] || [d->pso->names[1] containsString:@"blur"] || [d->pso->names[1] hasPrefix:@"glass_"])) || (d->pso->variant[1] && ([d->pso->variant[1] containsString:@"fc_image_function0=0a"] || [d->pso->variant[1] containsString:@"fc_image_function0=0b"] || [d->pso->variant[1] containsString:@"fc_image_function0=a"])))) {
                     // the analytic (border and disc) draws, whole, for an offline replay: <n>_d<k>.bin = u32 magic RND1, u32 vertices, u32 instances, u32 blend, i32 x0 y0 x1 y1, u32 target w h, u32 buffers,
                     // then per buffer u32 stage, u32 index, u32 length, the bytes (at most 32 KB), then per stage (vertex, fragment) u32 count and per binding u32 binding, kind, Metal index, then the vertex attributes and layouts; and the two SPIR-V modules of the pipeline as <n>_d<k>_v.spv and _f.spv
                     char bpath[256]; snprintf(bpath, sizeof(bpath), "%s/%03u_d%lu.bin", g_pd_dir, g_pd_seq, (unsigned long)k);
@@ -3118,6 +3119,14 @@ static BOOL rn_async_flush(void) { static int v = -1; if (v < 0) v = rn_is_ws() 
         if (!ca.texture) break;
         if (![ca.texture isKindOfClass:[RedNaviMTLTexture class]]) { rn_log("renderCommandEncoder: attachment %lu is not a RedNavi texture", (unsigned long)i); return nil; }
         rp->tex[i] = (RedNaviMTLTexture *)ca.texture;
+        // A pass into a lower mipmap level: QuartzCore's glass on macOS 26 draws each level of its blur pyramid into level n of one texture, sampling level n - 1 with an explicit LOD.
+        // Drawn into level 0 instead, the level the next pass samples stayed black (a dark rectangle in the Dock and the Finder sidebar). The pass targets a view of that one level.
+        if (ca.level) {
+            RedNaviMTLTexture *lt = ca.level < rp->tex[i].mipmapLevelCount ? [rp->tex[i] viewWithPixelFormat:rp->tex[i]->pf swizzle:NULL levels:NSMakeRange(ca.level, 1)] : nil;
+            if (lt) rp->tex[i] = lt;
+            else { static int said; if (said++ < 8) rn_log("renderCommandEncoder: attachment %lu level %lu of a texture with %lu levels: no view, drawn into level 0", (unsigned long)i, (unsigned long)ca.level, (unsigned long)rp->tex[i].mipmapLevelCount); }
+        }
+        if (ca.slice || ca.depthPlane) { static int said; if (said++ < 8) rn_log("renderCommandEncoder: attachment %lu slice %lu depth plane %lu ignored (drawn into the first)", (unsigned long)i, (unsigned long)ca.slice, (unsigned long)ca.depthPlane); }
         rp->clear[i] = ca.loadAction == MTLLoadActionClear;
         rp->store[i] = ca.storeAction != MTLStoreActionDontCare;
         if ((ca.storeAction == MTLStoreActionMultisampleResolve || ca.storeAction == MTLStoreActionStoreAndMultisampleResolve) && ca.resolveTexture) {
@@ -3158,6 +3167,11 @@ static BOOL rn_async_flush(void) { static int v = -1; if (v < 0) v = rn_is_ws() 
         rp->tex[0] = sc; rp->nt = 1;
     }
     if (!rp->nt) { rn_log("renderCommandEncoder: no colour or depth attachment"); return nil; }
+    // The render area: QuartzCore's blur chains draw each level into the top left corner of one texture with loadAction Clear and the pass limited to that corner (macOS 26 glass).
+    if (d.renderTargetWidth && d.renderTargetHeight && (d.renderTargetWidth < rp->tex[0]->w || d.renderTargetHeight < rp->tex[0]->h)) {
+        rp->areaW = (uint32_t)d.renderTargetWidth; rp->areaH = (uint32_t)d.renderTargetHeight;
+        static int said; if (said++ < 12) rn_log("render pass with a render area of %lux%lu in a %lux%lu attachment (clear %d)", (unsigned long)d.renderTargetWidth, (unsigned long)d.renderTargetHeight, (unsigned long)rp->tex[0]->w, (unsigned long)rp->tex[0]->h, rp->clear[0]);
+    }
     return (id)[[RedNaviMTLRenderCommandEncoder alloc] initWithCommandBuffer:self pass:rp];
 }
 - (void)runRenderPass:(RNRenderPass *)rp {
@@ -3166,7 +3180,7 @@ static BOOL rn_async_flush(void) { static int v = -1; if (v < 0) v = rn_is_ws() 
     if (rn_diag && getenv("RN_MAX_DRAWS") && nd > (NSUInteger)atoi(getenv("RN_MAX_DRAWS"))) nd = (NSUInteger)atoi(getenv("RN_MAX_DRAWS"));   // debugging: only the first n draws of every pass
     rn_vk_target tg[8];
     BOOL direct = NO;
-    for (unsigned i = 0; i < rp->nt; i++) { tg[i] = (rn_vk_target){rp->tex[i]->img, rp->clear[i], {rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3]}, !rp->store[i]};
+    for (unsigned i = 0; i < rp->nt; i++) { tg[i] = (rn_vk_target){rp->tex[i]->img, rp->clear[i], {rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3]}, !rp->store[i]}; tg[i].area_w = rp->areaW; tg[i].area_h = rp->areaH;
         if (rp->resolve[i] && rp->resolve[i]->img && rp->tex[i]->img && rn_vk_image_samples(rp->tex[i]->img) > 1) tg[i].resolve = rp->resolve[i]->img;   // resolved on the card after the pass
         RedNaviMTLTexture *rt = rp->tex[i]->parent ? rp->tex[i]->parent : rp->tex[i];
         if (rt->displayScan && rp->tex[i]->texel == rt->texel && rn_scanout_image(vk, rt->w, rt->h)) {
