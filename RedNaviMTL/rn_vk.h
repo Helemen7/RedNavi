@@ -95,7 +95,9 @@ void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
 // translator's threads-dynamic kernels, which also take 48 bytes of push constants (push_bytes) per dispatch region and are run with rn_vk_dispatch_threads.
 #define RN_VK_MAX_BINDINGS 64
 enum { RN_VK_BUFFER = 0, RN_VK_SAMPLED_IMAGE = 1, RN_VK_STORAGE_IMAGE = 2, RN_VK_SAMPLER = 3, RN_VK_STATIC_SAMPLER = 4, RN_VK_INPUT_ATTACHMENT = 6 };    // the numbers of rn_air.h
-typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER
+// sampler: for RN_VK_STATIC_SAMPLER. element, count: one descriptor of an array binding (array<texture2d<float>, count> of the shader), element in 0 ... count - 1; the entries of
+// one array share `binding`, and the layout gets the binding once with count descriptors. count 0 or 1: a plain binding.
+typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; uint32_t element, count; } rn_vk_binding;
 // The global set 2 of sampled images and samplers that argument buffers index (a handle is a slot; 0 is the null handle). The slot of an image or a sampler is made the first time it is asked for
 // and lives as long as the object; 0 means the device cannot do it. rn_vk_bindless_use_image names an image the next dispatch of this thread reaches through an argument buffer, so that it is current
 // on the card.

@@ -44,6 +44,9 @@ typedef struct {
     // 1 opaque black, 2 opaque white.
     uint32_t min_filter, mag_filter, mip_filter, address[3], pixel_coords, border;
     float lod_min, lod_max;
+    // An array of textures (array<texture2d<float>, N> at [[texture(n)]]): one entry per element, metal_index n + array_element, all with the same binding, which holds
+    // array_count descriptors. 0 and 0 for the rest. A translator library from before these fields has a shorter struct and refuses such shaders.
+    uint32_t array_element, array_count;
 } rn_air_binding;
 #define RN_AIR_DIM_MS 16
 #define RN_AIR_DIM_ADDRESS_TABLE 0x100   // a buffer binding (kind RN_AIR_BUFFER, metal_index 0xFFFF) with this dim is the table of GPU addresses of the kernel's buffers: 64-bit entry n is the address of the buffer at Metal index n (plus its offset), 32 + n the same for a buffer the kernel sees as array_ref; the plug-in fills it at each dispatch

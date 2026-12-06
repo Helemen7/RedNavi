@@ -17,6 +17,7 @@
 #include <os/lock.h>
 #include <dlfcn.h>
 #import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <mach/mach_vm.h>
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"   // protocol methods newer than the deployment target are answered when Metal asks
 #import <Metal/Metal.h>
@@ -48,6 +49,14 @@ static BOOL rn_gate(void) {
         struct stat st;
         if (stat("/Users/Shared/rednavi-off", &st) == 0) { on = NO; return; }
         if (getenv("RN_METAL_COMPUTE") != NULL) { on = YES; return; }
+        // /Users/Shared/rednavi-deny: processes kept off the device (one name per line), to find out whether a fault of one program comes from the device
+        FILE *df = fopen("/Users/Shared/rednavi-deny", "r");
+        if (df) {
+            char dl[128]; extern const char *getprogname(void); BOOL denied = NO;
+            while (fgets(dl, sizeof(dl), df)) { dl[strcspn(dl, "\r\n")] = 0; if (dl[0] && !strcmp(dl, getprogname())) denied = YES; }
+            fclose(df);
+            if (denied) { on = NO; return; }
+        }
         // rednavi-on empty: every process; with lines in it: only the processes with these names (one per line), so a test can start with WindowServer alone
         FILE *f = fopen("/Users/Shared/rednavi-on", "r");
         // A sandboxed process (Maps, the icon services) cannot read /Users/Shared: the profile refuses it with EPERM. It cannot see the files, so it takes the default of the project: on.
@@ -309,20 +318,13 @@ static BOOL rn_direct_copy_ok(const void *src, size_t n) {
     static int on = -1;
     if (on < 0) on = rn_is_ws() && access("/Users/Shared/rednavi-safecopy", F_OK) != 0;
     if (!on || n < 4096) return NO;
-    // mach_vm_region walks the task's map and cost 1800 of 8500 ms of a sample (WindowServer has thousands of regions): a range that was found readable is trusted for 200 ms.
-    static struct { uintptr_t lo, hi; uint64_t at; } seen[16]; static unsigned next; static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
-    const uint64_t now = mach_absolute_time(); static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-    const uint64_t ttl = 200000000ull * tb.denom / tb.numer;
-    const uintptr_t lo = (uintptr_t)src, hi = lo + n;
-    os_unfair_lock_lock(&lk);
-    for (unsigned i = 0; i < 16; i++) if (seen[i].lo <= lo && hi <= seen[i].hi && now - seen[i].at < ttl) { os_unfair_lock_unlock(&lk); return YES; }
-    os_unfair_lock_unlock(&lk);
+    // The range is looked up every time. A range trusted for 200 ms after one lookup (mach_vm_region cost 1800 of 8500 ms of a sample) crashed WindowServer: CoreAnimation unmapped
+    // the backing store of a window that was being minimized within that time and the copy faulted (2026-12-06, SIGSEGV in rn_copy_from_caller).
     mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)src; mach_vm_size_t sz = 0;
     vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
     if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) return NO;
     // One region must hold the whole range and be readable (a range over two regions takes the kernel copy).
     const BOOL ok = a <= (mach_vm_address_t)(uintptr_t)src && (mach_vm_address_t)(uintptr_t)src + n <= a + sz && (info.protection & VM_PROT_READ);
-    if (ok) { os_unfair_lock_lock(&lk); seen[next++ & 15].lo = (uintptr_t)a; seen[(next - 1) & 15].hi = (uintptr_t)(a + sz); seen[(next - 1) & 15].at = now; os_unfair_lock_unlock(&lk); }
     return ok;
 }
 static BOOL rn_copy_from_caller(void *dst, const void *src, size_t n) {
@@ -581,6 +583,7 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)io plane:(NSUInteger)plane;
 - (void)syncFromSurface;
 - (void)syncFromBuffer;
+- (void)rn_clientMips;
 - (void)rn_bufferToImage:(BOOL)inBatch;
 - (void)rn_imageToBuffer:(BOOL)inBatch;
 - (void)syncToSurface;
@@ -703,13 +706,17 @@ static BOOL rn_zc_gpucopy(void) { static int v = -1; if (v < 0) v = !rn_is_ws() 
         surfPlane = planes ? plane : 0;
         surf = (IOSurfaceRef)CFRetain(io);
         if (!planes) { CFTypeRef nm = IOSurfaceCopyValue(io, CFSTR("IOSurfaceName")); displayScan = nm && CFGetTypeID(nm) == CFStringGetTypeID() && CFStringCompare((CFStringRef)nm, CFSTR("CoreDisplay Scanout"), 0) == kCFCompareEqualTo; if (nm) CFRelease(nm); }
-        // Zero copy when the surface is one linear plane the card can use as it is: the image is made over the surface's own pages (the kext wires them, RADV imports them as host memory).
-        // RN_METAL_NO_ZEROCOPY=1 keeps the copies, for comparison.
-        if (!planes && !getenv("RN_METAL_NO_ZEROCOPY") && access("/Users/Shared/rednavi-nozerocopy", F_OK) != 0 && w == sw && h == sh) {
+        // Zero copy when the surface (or the plane of a planar one) is linear and the card can use it as it is: the image is made over the surface's own pages (the kext wires them, RADV
+        // imports them as host memory). A plane needs a page-aligned start. The planes of the video frames VideoToolbox decodes ('420v', 'x420', 4K for the wallpapers) were copied on the
+        // CPU at every use, about 24 MB a frame under the batch lock, and the lock screen froze after half a second of video (2026-12-06). RN_METAL_NO_ZEROCOPY=1 keeps the copies.
+        if (!getenv("RN_METAL_NO_ZEROCOPY") && access("/Users/Shared/rednavi-nozerocopy", F_OK) != 0 && w == sw && h == sh) {
             rn_vk *zvk = rn_vk_shared();
             const int zf = rn_vk_format_of(pf);
-            void *zbase = IOSurfaceGetBaseAddress(io);
-            rn_vk_image *z = zvk && zf && zbase ? rn_vk_image_from_host(zvk, zf, (uint32_t)w, (uint32_t)h, zbase, IOSurfaceGetBytesPerRow(io), IOSurfaceGetAllocSize(io)) : NULL;
+            uint8_t *sbase = IOSurfaceGetBaseAddress(io), *zbase = planes ? IOSurfaceGetBaseAddressOfPlane(io, plane) : sbase;
+            const size_t zpitch = planes ? IOSurfaceGetBytesPerRowOfPlane(io, plane) : IOSurfaceGetBytesPerRow(io);
+            const size_t zbytes = zbase && sbase && zbase >= sbase ? IOSurfaceGetAllocSize(io) - (size_t)(zbase - sbase) : 0;
+            rn_vk_image *z = zvk && zf && zbase && zbytes && !((uintptr_t)zbase & 4095) ? rn_vk_image_from_host(zvk, zf, (uint32_t)w, (uint32_t)h, zbase, zpitch, zbytes) : NULL;
+            if (planes && !z) { static unsigned psaid; if (psaid++ < 6) rn_log("iosurface %u plane %lu %lux%lu: copies (start %s, %s)", (unsigned)IOSurfaceGetID(io), (unsigned long)plane, (unsigned long)w, (unsigned long)h, ((uintptr_t)zbase & 4095) ? "not page aligned" : "aligned", rn_vk_image_last_error()); }
             static unsigned said;
             if (z && !displayScan && rn_zc_gpucopy()) { shadow = z; if (said++ < 6) rn_log("iosurface %u %lux%lu: copies on the card", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
             else if (z) { rn_vk_image_destroy(zvk, img); img = z; zeroCopy = YES; if (said++ < 6) rn_log("iosurface %u %lux%lu: zero copy", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
@@ -861,6 +868,7 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
             }
             if (changed) rn_vk_image_host_wrote(img);
             rn_vk_host_unlock();
+            if (changed) [self rn_clientMips];
             return;
         }
         // not readable as a whole (the last row may end the mapping, or it vanished): the row loop below skips what cannot be read
@@ -877,10 +885,26 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
             ok = rn_copy_from_caller(d, src + y * srcBpr, w * texel);
             if (ok) changed = YES;
         }
-        if (!ok) { static unsigned said; if (said++ < 20) rn_log("texture over caller memory %p: row %lu cannot be read, skipped", (const void *)src, (unsigned long)y); break; }
+        if (!ok) {
+            static unsigned said;
+            if (said++ < 20) {      // what the memory is: its region (start, size, protection, user tag) or that no region holds it
+                mach_vm_address_t ra = (mach_vm_address_t)(uintptr_t)(src + y * srcBpr); mach_vm_size_t rs = 0; natural_t depth = 99;
+                vm_region_submap_info_data_64_t ri; mach_msg_type_number_t rc = VM_REGION_SUBMAP_INFO_COUNT_64;
+                const kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &ra, &rs, &depth, (vm_region_recurse_info_t)&ri, &rc);
+                rn_log("texture over caller memory %p (%lux%lu, %lu bytes per row): row %lu cannot be read, skipped; region kr %d at 0x%llx size 0x%llx prot %d/%d tag %u share %u",
+                       (const void *)src, (unsigned long)w, (unsigned long)h, (unsigned long)srcBpr, (unsigned long)y, kr, (unsigned long long)ra, (unsigned long long)rs, kr ? -1 : ri.protection, kr ? -1 : ri.max_protection, kr ? 0 : ri.user_tag, kr ? 0 : ri.share_mode);
+            }
+            break;
+        }
     }
     if (changed) rn_vk_image_host_wrote(img);
     rn_vk_host_unlock();
+    if (changed) [self rn_clientMips];
+}
+// Client memory holds level 0 only (QuartzCore's newTiledTextureWithBytesNoCopy: the lock screen's account picture is 144 x 144 with a full mip chain, drawn at 40 x 40 through a sampler
+// with linear mipmaps). The other levels are made from it on the card each time level 0 changes; left empty they sampled as transparent and the picture did not show (2026-12-06).
+- (void)rn_clientMips {
+    if (levels_ > 1 && srcRaw && img) rn_vk_image_gen_mips(rn_vk_shared(), img);
 }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label_; }
@@ -2375,6 +2399,9 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
         }
     } else if (pf == MTLPixelFormatR8Unorm) {
         for (size_t i = 0; i < n; i++) { px[4*i] = px[4*i+1] = px[4*i+2] = src[i]; px[4*i+3] = 255; }
+    } else if (pf == MTLPixelFormatBGR10A2Unorm) {      // the lock screen's surfaces: blue in the low 10 bits, red in bits 20-29
+        const uint32_t *w32 = (const uint32_t *)src;
+        for (size_t i = 0; i < n; i++) { const uint32_t v = w32[i]; px[4*i] = (uint8_t)((v >> 22) & 0xff); px[4*i+1] = (uint8_t)((v >> 12) & 0xff); px[4*i+2] = (uint8_t)((v >> 2) & 0xff); px[4*i+3] = 255; }
     } else ok = NO;
     char path[256]; snprintf(path, sizeof(path), "%s/%03u_%lux%lu.png", g_pd_dir, g_pd_seq, (unsigned long)t->w, (unsigned long)t->h);
     if (ok) {
@@ -3810,6 +3837,7 @@ static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out, uns
     id lib;                                          // the RedNaviMTLLibrary it came from (its visible functions are what its bitcode can refer to statically)
     NSArray *deps;                                   // stitched and DAG functions: the visible functions of the callees' libraries that they call (rn_static_deps)
     NSArray *linkedFns;                              // a kernel linked for a pipeline (rn_linked_kernel): the functions of the pipeline in order; the one at k has the handle word k + 1 (rn_mtl3_functable.inc)
+    uint8_t bcHash[32]; BOOL bcHashed;               // -bitCodeHash: SHA-256 of the bitcode, made on first use
 }
 @end
 static void rn_probe_write_buf(rn_vk *vk, RedNaviMTLBuffer *x, const char *fn) {
@@ -3837,6 +3865,12 @@ static void rn_probe_write_fcs(FILE *mf, id fn) {
 + (void)load { class_addProtocol(self, @protocol(MTLFunction)); }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)name { return sname ?: name; }
+// CoreImage keys its kernel cache on this 32-byte hash (CIKernel kernelWithFunctionName:fromMetalLibraryData:, used by PencilKit in Notes) and reads it without a NULL check: answered
+// zero, Notes crashed on launch (2026-12-06). Metal's own function answers the bitcode's SHA-256; any stable hash of the bitcode serves as a cache key.
+- (const void *)bitCodeHash {
+    @synchronized (self) { if (!bcHashed) { CC_SHA256(bitcode.bytes, (CC_LONG)bitcode.length, bcHash); bcHashed = YES; } }
+    return bcHash;
+}
 - (NSString *)label { return label_; }
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
 - (MTLFunctionType)functionType { return type; }
@@ -4376,7 +4410,7 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
             unsigned n = info.binding_count < RN_VK_MAX_BINDINGS ? info.binding_count : RN_VK_MAX_BINDINGS;
             for (unsigned i = 0; i < n; i++) {
                 const rn_air_binding *ab = &info.bindings[i];
-                binds[i] = (rn_vk_binding){ab->binding, ab->writable, ab->kind, NULL};
+                binds[i] = (rn_vk_binding){ab->binding, ab->writable, ab->kind, NULL, ab->array_element, ab->array_count};
                 if (ab->kind == RN_AIR_STATIC_SAMPLER) {
                     // a pixel-coordinate constexpr sampler: the translator divides the coordinate by the texture size or fetches the texels itself, so the VkSampler is a normalized one
                     sds[i] = (rn_vk_sampler_desc){ab->min_filter, ab->mag_filter, ab->mip_filter, {ab->address[0], ab->address[1], ab->address[2]}, 0, ab->border, ab->lod_min, ab->lod_max};
@@ -4876,7 +4910,7 @@ static id rn_render_pso_from_descriptor_body(id<MTLDevice> dev, MTLRenderPipelin
         }
         for (unsigned i = 0; i < n; i++) {
             const rn_air_binding *ab = &info.bindings[i];
-            p->binds[s][i] = (rn_vk_binding){ab->binding, ab->writable, ab->kind == RN_AIR_NULL_TEXTURE ? RN_VK_SAMPLED_IMAGE : ab->kind, NULL};
+            p->binds[s][i] = (rn_vk_binding){ab->binding, ab->writable, ab->kind == RN_AIR_NULL_TEXTURE ? RN_VK_SAMPLED_IMAGE : ab->kind, NULL, ab->array_element, ab->array_count};
             p->kind[s][i] = (ab->kind == RN_AIR_NULL_TEXTURE ? RN_AIR_NULL_TEXTURE : ab->kind) | (ab->dim << 8);   // the dimension of a texture rides in the upper bits (a placeholder needs it)
             p->mi[s][i] = ab->metal_index;
             if (ab->kind == RN_AIR_STATIC_SAMPLER) {
