@@ -50,7 +50,7 @@ void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b);
 // This is the first version of Metal textures (docs/M6_METAL_ON_RADV.md): an IOSurface or any host memory cannot be imported by RADV yet (the kext has no userptr).
 typedef struct rn_vk_image rn_vk_image;
 typedef struct rn_vk_sampler rn_vk_sampler;
-enum { RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F, RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U, RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F, RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8, RN_VK_D16, RN_VK_D32, RN_VK_D32S8 };   // the last three are depth formats: rn_vk_depth only, never an rn_vk_image
+enum { RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F, RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U, RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F, RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8, RN_VK_D16, RN_VK_D32, RN_VK_D32S8, RN_VK_RG16U };   // D16, D32 and D32S8 are depth formats: rn_vk_depth only, never an rn_vk_image
 unsigned rn_vk_format_texel_bytes(int format);                      // 0: unknown format
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t width, uint32_t height);   // NULL: format not supported by the card or no memory
 rn_vk_image *rn_vk_image_create3d(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth);   // depth > 1: a 3D image (sampled only); staging is depth slices of width * height texels
@@ -68,11 +68,13 @@ void rn_vk_image_host_wrote(rn_vk_image *img);
 // memory and its host copy with `base`, which must outlive it; destroy it with rn_vk_image_destroy. NULL: sizes differ or the card cannot sample that format.
 rn_vk_image *rn_vk_image_view(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4]);
 rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count);   // levels first .. first + count - 1; NULL outside the image
+int rn_vk_image_set_swizzle(rn_vk *vk, rn_vk_image *im, const unsigned swizzle[4]);   // a descriptor swizzle: sampling only, attachments keep the identity
 void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *img);
 // Multisampling. rn_vk_sample_counts: the sample counts (VkSampleCountFlags: 1, 2, 4, 8 ...) a multisample image can have here (rendered into with colour and depth, and sampled).
 // A multisample image is a 2D render target and sampled texture (texture2d_ms) that the host never reads or writes: it starts at zero and reaches a plain image only through a resolve (rn_vk_target).
 uint32_t rn_vk_sample_counts(const rn_vk *vk);
 rn_vk_image *rn_vk_image_create_ms(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t samples);   // NULL: count or format not supported (rn_vk_image_last_error)
+int rn_vk_image_rnfmt(const rn_vk_image *img);                     // the RN_VK_ format of an image (0: none), to make a render pipeline for the format a pass really draws into
 uint32_t rn_vk_image_samples(rn_vk_image *img);                    // 1 for a plain image
 
 // Sampler state as the translator reports it for a sampler written in the shader (RedNaviMTL/rn_air.h) and as MTLSamplerDescriptor has it.

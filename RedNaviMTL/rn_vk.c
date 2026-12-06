@@ -96,6 +96,7 @@ struct rn_vk {
     unsigned nsnap;   // pass-capture snapshots waiting for the batch to run (rn_vk_snap_on)
     int bda;                                   // VK_KHR_buffer_device_address is enabled: every buffer has a 64-bit GPU address (rn_vk_buffer_address) and its memory is allocated for it
     int hostimport;                            // the device has VK_EXT_external_memory_host: host memory (an IOSurface's) can back an image
+    struct rn_vk_image *clrScratch[8]; unsigned clrScratchNext;   // attachments that stand in for a cleared target its own first draw samples (scratch_for_cleared_target)
 #define X(n) PFN_vk##n n;
     FUNCS(X)
     DFUNCS(X)
@@ -103,7 +104,7 @@ struct rn_vk {
 };
 
 struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
-struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; };   // memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
+struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; };   // memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 #define RN_IMG_MS(im) ((im)->samples > 1)
 // A 2D array keeps its layers in d like the depth of a 3D image (the host copy is the same: slice after slice), but Vulkan wants them as array layers.
 #define RN_IMG_LAYERS(im) ((im)->array ? (im)->d : 1u)
@@ -319,7 +320,8 @@ fail:
 
 void rn_vk_close(rn_vk *vk) {
     if (!vk) return;
-    if (vk->dev && vk->pcache) vk->DestroyPipelineCache(vk->dev, vk->pcache, NULL);
+    for (unsigned i = 0; i < 8; i++) if (vk->clrScratch[i]) rn_vk_image_destroy(vk, vk->clrScratch[i]);
+    if (vk->dev && vk->pcache)vk->DestroyPipelineCache(vk->dev, vk->pcache, NULL);
     if (vk->dev && vk->pool) vk->DestroyCommandPool(vk->dev, vk->pool, NULL);
     if (vk->dev) vk->DestroyDevice(vk->dev, NULL);
     if (vk->inst) vk->DestroyInstance(vk->inst, NULL);
@@ -979,7 +981,7 @@ unsigned rn_vk_format_texel_bytes(int f) {
     switch (f) {
     case RN_VK_R8: case RN_VK_A8: return 1;
     case RN_VK_RG8: case RN_VK_R16F: case RN_VK_R16: return 2;
-    case RN_VK_RGBA8: case RN_VK_BGRA8: case RN_VK_RGBA8_SRGB: case RN_VK_BGRA8_SRGB: case RN_VK_RGB10A2: case RN_VK_BGR10A2: case RN_VK_RG16F: case RN_VK_RG16: case RN_VK_R32F: case RN_VK_R32U: case RN_VK_R32I: case RN_VK_RGBA8U: return 4;
+    case RN_VK_RGBA8: case RN_VK_BGRA8: case RN_VK_RGBA8_SRGB: case RN_VK_BGRA8_SRGB: case RN_VK_RGB10A2: case RN_VK_BGR10A2: case RN_VK_RG16F: case RN_VK_RG16: case RN_VK_R32F: case RN_VK_R32U: case RN_VK_R32I: case RN_VK_RGBA8U: case RN_VK_RG16U: return 4;
     case RN_VK_RGBA16F: case RN_VK_RG32F: case RN_VK_RGBA16: return 8;
     case RN_VK_RGBA32F: return 16;
     default: return 0;
@@ -1007,6 +1009,7 @@ static VkFormat vk_format(int f) {
     case RN_VK_R32U: return VK_FORMAT_R32_UINT;
     case RN_VK_R32I: return VK_FORMAT_R32_SINT;
     case RN_VK_RGBA8U: return VK_FORMAT_R8G8B8A8_UINT;
+    case RN_VK_RG16U: return VK_FORMAT_R16G16_UINT;
     default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -1269,6 +1272,19 @@ rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, c
     if (count > 1) { vci.subresourceRange.levelCount = 1; if (vk->CreateImageView(vk->dev, &vci, NULL, &v->view0) != VK_SUCCESS) { vk->DestroyImageView(vk->dev, v->view, NULL); free(v); return NULL; } }
     return v;
 }
+// The swizzle of a texture descriptor (MTLTextureDescriptor.swizzle): only sampling sees it, so `view` (sampling) is remade with the components and `view0` (attachments and
+// storage, which must not swizzle) keeps the identity. RenderBox makes its two-channel glyph masks this way (RG8Unorm); ignoring it lost the App Store glyph. A swizzled image is
+// not pooled (a reuse would sample through the old swizzle). Returns 0 when the view cannot be made; the image is then unchanged.
+int rn_vk_image_set_swizzle(rn_vk *vk, rn_vk_image *im, const unsigned swizzle[4]) {
+    if (!im || im->base || !im->view || im->rnfmt == RN_VK_A8) return 0;
+    VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img, .viewType = im->array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : im->d > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D, .format = im->fmt,
+                                 .components = {swizzle[0], swizzle[1], swizzle[2], swizzle[3]}, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels ? im->levels : 1, 0, VK_REMAINING_ARRAY_LAYERS}};
+    VkImageView nv;
+    if (vk->CreateImageView(vk->dev, &vci, NULL, &nv) != VK_SUCCESS) return 0;
+    if (im->view0 != im->view) vk->DestroyImageView(vk->dev, im->view, NULL);
+    im->view = nv; im->swizzled = 1;
+    return 1;
+}
 // An image over host memory the caller owns (an IOSurface's pixels): linear, in the pages the kext wires for the GPU (RN_UC_BO_USERPTR through VK_EXT_external_memory_host), so the GPU
 // samples and renders in them and nothing is copied. `pitch` is the surface's bytes per row and must be the one the driver gives the linear image; `bytes` its size. NULL (and
 // rn_vk_image_last_error says why): the caller keeps copying.
@@ -1352,7 +1368,7 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
         return;
     }
     if (im->storeProxy) { rn_vk_image_destroy(vk, im->storeProxy); im->storeProxy = NULL; }
-    if (!im->hostmem && !RN_IMG_MS(im) && im->img && im->stage && im->view && im->texel && !rn_switch(&g_sw_nopool, "/Users/Shared/rednavi-nopool")) {          // kept for reuse
+    if (!im->hostmem && !im->swizzled && !RN_IMG_MS(im) && im->img && im->stage && im->view && im->texel && !rn_switch(&g_sw_nopool, "/Users/Shared/rednavi-nopool")) {          // kept for reuse
         const unsigned long long bytes = im->hbytes;
         rn_vk_image *evict[RN_IMG_POOL_MAX]; unsigned ne = 0; int kept = 0;
         pthread_mutex_lock(&g_img_pool_lock);
@@ -2164,6 +2180,7 @@ static int make_layout(rn_vk *vk, unsigned n, const rn_vk_binding *binds, VkShad
 }
 
 static VkFormat render_vkformat(int f) { return vk_format(f); }
+int rn_vk_image_rnfmt(const rn_vk_image *img) { if (img) for (int f = 1; f <= RN_VK_RG16U; f++) if (vk_format(f) == img->fmt) return f; return 0; }
 
 
 // A shader of the translator carries no float-controls execution mode, so the driver may assume that no NaN occurs and compile Metal's half-precision clamp (the translator's NClamp)
@@ -2539,6 +2556,45 @@ static int samples_target(const rn_vk_draw *dr, const rn_vk_target *targets, uns
     return 0;
 }
 
+// YES when a draw samples the image (or a view of it).
+static int draw_samples_image(const rn_vk_draw *dr, const rn_vk_image *root) {
+    for (int s = 0; s < 2; s++) {
+        const rn_vk_arg *args = s ? dr->fargs : dr->vargs;
+        if (!args) continue;
+        for (unsigned i = 0; i < dr->pipe->n[s]; i++)
+            if (dr->pipe->kinds[s][i] == RN_VK_SAMPLED_IMAGE && args[i].image && (args[i].image->base ? args[i].image->base : args[i].image) == root) return 1;
+    }
+    return 0;
+}
+// A pass that clears a target and samples that same target from its first draw (macOS 26 QuartzCore: the downsample of a backdrop is drawn into a corner of the texture that holds
+// the backdrop, in a pass that clears it). On Apple's tile GPUs the clear happens in tile memory, so the draw reads the texture as it was before the pass; here the clear is a
+// vkCmdClearColorImage before the pass and the draw read black (the Dock's and the sidebars' glass were black). Such a target is drawn into a scratch image of the same format and size
+// (cleared instead of it), the draws sample the target untouched, and the scratch is copied into the target after the pass. Returns the scratch, or NULL to keep the plain path
+// (a view, an array, a multisample target, a full cache whose images the batch still uses). The scratch images are kept per format and size and reused.
+static rn_vk_image *scratch_for_cleared_target(rn_vk *vk, const rn_vk_target *t, const rn_vk_draw *draws, unsigned nd, rn_vk_image *const *taken, unsigned ntaken) {
+    rn_vk_image *im = t->image;
+    if (!t->clear || t->resolve || im->base || RN_IMG_MS(im) || im->d != 1 || im->array || im->blevel || !nd || !draw_samples_image(&draws[0], im)) return NULL;
+    for (unsigned i = 0; i < 8; i++) {
+        rn_vk_image *s = vk->clrScratch[i];
+        int busy = 0;                                                    // two targets of one pass with the same format and size need two scratch images
+        for (unsigned k = 0; k < ntaken; k++) busy |= taken[k] == s;
+        if (s && !busy && s->rnfmt == im->rnfmt && s->w == im->w && s->h == im->h) return s;
+    }
+    const unsigned slot = vk->clrScratchNext;
+    for (unsigned k = 0; k < ntaken; k++) if (taken[k] && taken[k] == vk->clrScratch[slot]) return NULL;
+    if (vk->clrScratch[slot]) {
+        if (vk->clrScratch[slot]->pending) return NULL;                  // the recorded batch still renders into it
+        rn_vk_image_destroy(vk, vk->clrScratch[slot]);
+        vk->clrScratch[slot] = NULL;
+    }
+    rn_vk_image *s = rn_vk_image_create(vk, im->rnfmt, im->w, im->h);
+    if (!s || !s->color || s->fmt != im->fmt) { if (s) rn_vk_image_destroy(vk, s); return NULL; }
+    vk->clrScratch[slot] = s;
+    vk->clrScratchNext = (slot + 1) % 8;
+    static int said; if (rn_log && said++ < 8) rn_log("rn_vk: a cleared %ux%u target is sampled by its own first draw: drawn into a scratch image, copied after the pass", im->w, im->h);
+    return s;
+}
+
 static void snap_record(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *img, unsigned draw) {
     if (vk->nsnap >= 32) return;
     rn_vk_buffer *b = rn_vk_buffer_create(vk, (size_t)img->w * img->h * 4);
@@ -2568,8 +2624,14 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     if (dt && (dt->depth->samples > 1 ? dt->depth->samples : 1) != ns) return 6;
     for (unsigned d = 0; d < nd; d++) {
         const rn_vk_render *p = draws[d].pipe;
-        if (!p || p->nt != nt || p->samples != ns || p->depth != (dt != NULL) || (dt && p->stencil != dt->depth->stencil)) return 5;
-        for (unsigned i = 0; i < nt; i++) if (p->fmts[i] != targets[i].image->fmt) return 5;
+        if (!p || p->nt != nt || p->samples != ns || p->depth != (dt != NULL) || (dt && p->stencil != dt->depth->stencil)) {
+            static int said; if (rn_log && said++ < 12) rn_log("rn_vk: pass/pipeline mismatch: draw %u of %u, pipeline %p: targets %u (pass %u), samples %u (pass %u), depth %d (pass %d), stencil %d", d, nd, (const void *)p, p ? p->nt : 0, nt, p ? p->samples : 0, ns, p ? (int)p->depth : -1, dt != NULL, p ? (int)p->stencil : -1);
+            return 5;
+        }
+        for (unsigned i = 0; i < nt; i++) if (p->fmts[i] != targets[i].image->fmt) {
+            static int said2; if (rn_log && said2++ < 12) rn_log("rn_vk: pass/pipeline mismatch: target %u format %u, pipeline wants %u", i, (unsigned)targets[i].image->fmt, (unsigned)p->fmts[i]);
+            return 5;
+        }
     }
     const uint32_t W = targets[0].image->w, H = targets[0].image->h;
     int rc = 2;
@@ -2588,6 +2650,8 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     unsigned nin = 0, nout = 0, nw = 0;
     for (unsigned i = 0; i < nt; i++) { in[nin++] = targets[i].image; if (!targets[i].discard) out[nout++] = targets[i].image; }
     for (unsigned i = 0; i < nt; i++) if (targets[i].resolve) { in[nin++] = targets[i].resolve; out[nout++] = targets[i].resolve; }
+    rn_vk_image *scr[8] = {NULL};                // scratch attachment per target, NULL: the target itself (scratch_for_cleared_target)
+    for (unsigned i = 0; i < nt; i++) if ((scr[i] = scratch_for_cleared_target(vk, &targets[i], draws, nd, scr, nt))) in[nin++] = scr[i];   // a scratch never has a resolve: at most 16 entries so far
     // descriptor pool for every set of every draw (a set is written when the commands are recorded, so draws must not share one)
     uint32_t cnt[5] = {0, 0, 0, 0, 0};
     for (unsigned d = 0; d < nd; d++)
@@ -2645,7 +2709,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     }
     if (nw) vk->UpdateDescriptorSets(vk->dev, nw, w, 0, NULL);
     VkImageView views[9];
-    for (unsigned i = 0; i < nt; i++) views[i] = targets[i].image->view0;
+    for (unsigned i = 0; i < nt; i++) views[i] = scr[i] ? scr[i]->view0 : targets[i].image->view0;
     if (dt) views[nt] = dt->depth->view;
     if (dt && (dt->depth->w < W || dt->depth->h < H)) goto done;                // the depth image must cover the colour targets
     VkFramebufferCreateInfo fbi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = p0->rp, .attachmentCount = nt + (dt ? 1 : 0), .pAttachments = views, .width = W, .height = H, .layers = 1};
@@ -2684,8 +2748,8 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             if (!targets[i].clear) continue;
             VkClearColorValue cc;
             clear_value(targets[i].image, targets[i].color, &cc);
-            VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, targets[i].image->blevel, 1, 0, VK_REMAINING_ARRAY_LAYERS};   // a view of a lower level clears that level
-            vk->CmdClearColorImage(cb, targets[i].image->img, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &rg);
+            VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, scr[i] ? 0 : targets[i].image->blevel, 1, 0, VK_REMAINING_ARRAY_LAYERS};   // a view of a lower level clears that level
+            vk->CmdClearColorImage(cb, scr[i] ? scr[i]->img : targets[i].image->img, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &rg);
         }
     }
     if (dt) depth_prepare(vk, cb, dt);
@@ -2778,11 +2842,28 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             vk->CmdDraw(cb, dr->vertex_count, dr->instance_count, dr->first_vertex, dr->first_instance);
         if (snapOn && d + 1 < nd && (d < 6 || d % 16 == 0 || rn_vk_snap_small)) {   // pass capture: the target after this draw (the pass restarts with LOAD, as around a feedback draw)
             vk->CmdEndRenderPass(cb);
-            snap_record(vk, cb, targets[0].image, d);
+            snap_record(vk, cb, scr[0] ? scr[0] : targets[0].image, d);
             vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         }
     }
     vk->CmdEndRenderPass(cb);
+    {   // the scratch attachments go into their targets (scratch_for_cleared_target)
+        int any = 0;
+        for (unsigned i = 0; i < nt; i++) any |= scr[i] && !targets[i].discard;
+        if (any) {
+            VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                                      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};   // the draws have read the targets (write after read) and written the scratch images
+            vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toCopy, 0, NULL, 0, NULL);
+            for (unsigned i = 0; i < nt; i++) {
+                if (!scr[i] || targets[i].discard) continue;
+                VkImageCopy rgn = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {W, H, 1}};
+                vk->CmdCopyImage(cb, scr[i]->img, VK_IMAGE_LAYOUT_GENERAL, targets[i].image->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rgn);
+            }
+            VkMemoryBarrier fromCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};
+            vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &fromCopy, 0, NULL, 0, NULL);
+        }
+    }
     if (snapOn) snap_record(vk, cb, targets[0].image, nd - 1);
     VkMemoryBarrier fromGfx = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};   // the next pass of the batch reads or blends over what this one drew   // host read: a target over an IOSurface's own memory is read by the CPU and by other processes

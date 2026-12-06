@@ -186,3 +186,24 @@ What did not matter, tried and removed or left off: RADV `nobinning`, `nongg`, `
 Out of memory: when `vkAllocateMemory` fails (device or host memory) the plug-in frees the idle images and the small buffers it keeps for reuse and tries once more. This was built but never triggered on hardware, since the kext's `rednavi_bo_budget_mb=4096` leaves room; the per-process cap `RN_BUFFER_BUDGET_MB` still fails an allocation outright.
 
 Credits: none of this uses darrenintr's code. The Simulator pipeline fixes before it (vertex-only pipelines, vertex buffer indices up to 30, pipelines without a fragment function) follow their `RedNavi_navi33` work and are credited in the README.
+
+## macOS 26 (Tahoe): Dock and Finder icons (2026-12-06)
+
+Symptom on the desktop (RX 7800 XT, macOS 26.7.3 25G342): several Dock icons were wrong. Finder was a plain blue square and Brave a shield with no lion. The App Store was a washed-out light blue tile. The same icons drawn on the CPU were right. On macOS 26, iconservicesagent and `com.apple.dock.extra` compose each icon with RenderBox (`primitive_image`, `primitive_custom_fragment` with linked visible functions, `alpha_effect`, blur filters) and Core Image stitched kernels. Four changes in `RedNaviMTL/`. The result was checked by eye on the desktop and in the pass dumps of iconservicesagent; it has not been run on other cards.
+
+1. **Visible functions.** RenderBox's `custom_effect_fragment` and `primitive_custom_fragment` call functions by `@<name>.MTL_VISIBLE_FN_REF`. The functions the pipeline names in `MTLLinkedFunctions` are now linked into the stage's module before it is translated.
+2. **Pipelines for the pass's formats.** SkyLight's pipelines name a 10-bit target and draw into 8-bit BGRA surfaces. Metal on Apple GPUs does not mind; a Vulkan render pass does. A pipeline is made again for the formats the pass has (`renderForPrimitive:...targets:count:`).
+3. **A pass that clears a target and samples it.** On Apple's tile GPUs the clear happens in tile memory, so a draw that samples the same texture reads it as it was before the pass. Here the clear went into the image first and the draw read black. That lost the icon glyphs and blackened the downsample pass of the glass backdrop. `scratch_for_cleared_target` in `rn_vk.c` gives such a target a scratch image: the scratch is cleared and drawn into, the draws sample the untouched target, and the scratch is copied into the target after the pass. This fixed Finder, Brave, Settings and the others.
+4. **The descriptor swizzle.** RenderBox makes its glyph masks as RG8Unorm textures with `MTLTextureDescriptor.swizzle` set to R, R, R, G (luminance and alpha). The plug-in ignored the descriptor's swizzle (views already handled theirs), so the App Store's "A" was sampled with the wrong channels. `rn_vk_image_set_swizzle` now remakes the image's sampling view with the swizzle. The attachment and storage view (`view0`) keeps the identity, since an attachment view must not swizzle. A swizzled image does not go back into the image pool.
+
+Tools:
+- `tools/ci_icon_test.m` renders Core Image graphs like the icon services' (source over, source in, blur, scaled layers) on the RedNavi device and on Core Image's CPU renderer, then compares them. All cases matched, which pointed away from Core Image and towards RenderBox.
+- A build with `-DRN_ICON_DEBUG` dumps the first passes of iconservicesagent into its own temporary folder (`confstr(_CS_DARWIN_USER_TEMP_DIR)`/`rnpass-<pid>`). The agent is sandboxed and cannot read `/Users/Shared` or write `/private/var/tmp`.
+
+Stale icon caches confound every test. Clear these, then kill the user's iconservicesagent and the Dock:
+- `/Library/Caches/com.apple.iconservices.store`
+- `com.apple.dock.iconcache`, `com.apple.iconservices` and `com.apple.iconservicesagent` in the user's `C/` folder under `/private/var/folders`
+
+Credits: darrenintr's Navi 33 tree (`RedNavi_navi33`, `perf/tahoe-rx7600-tested`) applies the descriptor swizzle at texture creation; reading it led to change 4, which is written from scratch here.
+
+Still open: the Dock and the Finder sidebars draw no translucent glass.
