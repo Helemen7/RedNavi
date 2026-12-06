@@ -153,6 +153,8 @@ void rn_compute_dispatch_test(struct rn_device *adev, u64 va_base, u64 ring_vram
 // before[0..2] receive DOORBELL_APER_EN, S2A_DOORBELL_ENTRY_0_CTRL and _3_CTRL as they were; APER_EN is only written if it was 0, and the
 // two S2A entries (nbio_v4_3_gc_doorbell_init) only if write_s2a is set.
 void rn_doorbell_aperture_enable(struct rn_device *adev, int write_s2a, u32 before[3]);
+// nbio_v4_3_vcn_doorbell_range for VCN instance 0: S2A entry 4 routes the 8 doorbells from dword index `index` to the VCN. Returns the entry as written.
+u32 rn_vcn_doorbell_range(struct rn_device *adev, u32 index);
 void rn_set_doorbell(volatile void *base, u32 dword_index);
 
 // msi: IH_RB_CNTL.RPTR_REARM, the ring re-arms the message-signalled interrupt when the read pointer is written.

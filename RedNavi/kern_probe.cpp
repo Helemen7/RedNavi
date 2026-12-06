@@ -111,6 +111,7 @@
 #define RN_SMU_FW_H "smu_fw.h"
 #define RN_GC_FW_H "gc_fw.h"
 #define RN_DMUB_FW_H "dmub_fw.h"
+#define RN_VCN_FW_H "vcn_fw.h"
 #endif
 #ifndef RN_FW_ASIC
 #define RN_FW_ASIC "Navi 32"
@@ -123,6 +124,9 @@
 #endif
 #ifdef RN_HAVE_GC_FW
 #include RN_GC_FW_H
+#endif
+#ifdef RN_HAVE_VCN_FW
+#include RN_VCN_FW_H
 #endif
 #ifdef RN_HAVE_DMUB_FW
 #include RN_DMUB_FW_H
@@ -189,6 +193,7 @@ extern const struct rn_asic kRNAsicNavi33;
 #define kRNPspFwTypeSmu       18u              // GFX_FW_TYPE_SMU
 #define kRNPspCmdAutoloadRlc  0x21u            // GFX_CMD_ID_AUTOLOAD_RLC
 #define kRNHwIdGc             11
+#define kRNHwIdVcn            12               // UVD_HWID: VCN 4.0.0 on Navi 32
 #define kRNDmubGpintStopFw    0x10020000u      // status 1, command DMUB_GPINT__STOP_FW (2)
 #define kRNDmubStopResponse   0xDEADDEADu
 #define kRNDmubCw0Base        0x60000000u
@@ -482,6 +487,7 @@ private:
     void loadSmuFw();
     void loadGcFw();
     void sdmaTest();
+    void vcnInit();
     struct rn_device gpu;          // register access in the amdgpu style, filled in start()
     void gcStatus(OSDictionary *out, const char *prefix, uint32_t timeoutMs);
     void probeAux();
@@ -3382,6 +3388,203 @@ void RedNaviProbe::loadGcFw() {
 #endif
 }
 
+// VCN 4.0 bring-up, stage 1 (docs/VCN_BRINGUP.md). Opt-in with rednavi_vcn=1; needs RedNavi/vcn_fw.h (tools/gen_vcn_fw_header.py) and the SMU features enabled
+// (rednavi_smu_enable=1). Follows Linux's vcn_v4_0.c for one instance without dynamic power gating (DPG): the firmware goes to the PSP (LOAD_IP_FW, GFX_FW_TYPE_VCN), the SMU
+// powers the block up (PowerUpVcn), vcn_v4_0_start programs the cache windows and the unified ring, and the ring test of amdgpu_vcn_enc_ring_test_ring writes one END command
+// and waits for the read pointer to move. Linux runs this card in DPG mode; the plain mode is a Linux path too (pg_flags without VCN_DPG) but has not run on this card.
+// The ring is driven through UVD_RB_WPTR, without a doorbell. Everything read is published in the vcn-init property.
+void RedNaviProbe::vcnInit() {
+#ifdef RN_HAVE_VCN_FW
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_vcn", &arg, sizeof(arg)) || arg == 0) return;
+    if (!smuEnabled) { setProperty("vcn-skip", "the SMU features are not enabled (rednavi_smu_enable=1)"); return; }
+    uint32_t vb = 0;
+    if (!ipBase(kRNHwIdVcn, &vb, 1)) { setProperty("vcn-skip", "no VCN base in the discovery table"); return; }
+    OSDictionary *out = OSDictionary::withCapacity(48);
+    if (!out) return;
+    auto R = [&](uint32_t o) { return rd((vb + o) * 4); };
+    auto W = [&](uint32_t o, uint32_t v) { wr((vb + o) * 4, v); };
+    auto P = [&](uint32_t o, uint32_t v, uint32_t keep) { W(o, (R(o) & keep) | (v & ~keep)); };   // WREG32_P: the bits in keep stay, the others come from v
+    auto waitFor = [&](uint32_t o, uint32_t want, uint32_t mask, uint32_t ms) { for (uint32_t i = 0; i < ms * 10; i++) { if ((R(o) & mask) == want) return true; IODelay(100); } return false; };
+    // registers of vcn_4_0_0_offset.h (base index 1)
+    enum : uint32_t { PGFSM_CONFIG = 0x0000, PGFSM_STATUS = 0x0001, POWER_STATUS = 0x0002, GFX10_ADDR_CONFIG = 0x0042, RB_ENABLE = 0x0085, RB_RPTR = 0x00ac, RB_WPTR = 0x00ad,
+                      MASTINT_EN = 0x00e1, RB_BASE_LO = 0x00ea, RB_BASE_HI = 0x00eb, RB_SIZE = 0x00ec, RB_ARB_CTRL = 0x0106, STATUS = 0x0143, SOFT_RESET = 0x0147,
+                      CACHE_OFFSET0 = 0x0180, CACHE_SIZE0 = 0x0181, CACHE_OFFSET1 = 0x0182, CACHE_SIZE1 = 0x0183, CACHE_OFFSET2 = 0x0184, CACHE_SIZE2 = 0x0185,
+                      NONCACHE_OFFSET0 = 0x0192, NONCACHE_SIZE0 = 0x0193, VCPU_CNTL = 0x0196, MPC_CNTL = 0x01d4, MPC_SET_MUXA0 = 0x01d6, MPC_SET_MUXB0 = 0x01d8, MPC_SET_MUX = 0x01da,
+                      NC0_BAR_LOW = 0x0240, NC0_BAR_HIGH = 0x0241, CACHE_BAR_LOW = 0x0244, CACHE_BAR_HIGH = 0x0245, CACHE1_BAR_LOW = 0x0270, CACHE1_BAR_HIGH = 0x0271,
+                      CACHE2_BAR_LOW = 0x0274, CACHE2_BAR_HIGH = 0x0275, LMI_CTRL2 = 0x02ae, LMI_CTRL = 0x02b0 };
+    rnPublishOne(out, "base", vb);
+    rnPublishOne(out, "status_before", R(STATUS));
+    rnPublishOne(out, "power_status_before", R(POWER_STATUS));
+    rnPublishOne(out, "pgfsm_status_before", R(PGFSM_STATUS));
+
+    // 1. The firmware to the PSP. Its answer holds the address the PSP put it at (the TMR), which cache window 0 points at.
+    if (kRNVcnFwSize > kRNPspBufSize) { setProperty("vcn-skip", "the firmware does not fit the PSP staging buffer"); out->release(); return; }
+    for (uint32_t off = 0; off < kRNVcnFwSize; off += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4 && off + k < kRNVcnFwSize; k++) v |= static_cast<uint32_t>(kRNVcnFw[off + k]) << (8 * k);
+        vramWrite(kRNPspBufVramOffset + off, v);
+    }
+    const uint64_t stage = kRNVramMcBase + kRNPspBufVramOffset;
+    uint32_t args[4] = {static_cast<uint32_t>(stage), static_cast<uint32_t>(stage >> 32), kRNVcnFwSize, 13u};      // GFX_FW_TYPE_VCN
+    uint32_t resp[4] = {};
+    const bool fenced = pspSubmit(kRNPspCmdLoadIpFw, args, 4, resp, 4);
+    rnPublishOne(out, "psp_fence", fenced);
+    rnPublishOne(out, "psp_status", resp[0]);
+    rnPublishOne(out, "tmr_lo", resp[2]);
+    rnPublishOne(out, "tmr_hi", resp[3]);
+    IOLog("RedNavi: VCN firmware to the PSP: fence %d, status 0x%x, at 0x%08x%08x\n", fenced, resp[0], resp[3], resp[2]);
+    if (!fenced || resp[0] != 0) { setProperty("vcn-init", out); out->release(); return; }
+
+    // 2. Power: the SMU's PowerUpVcn (smu_v13_0_set_vcn_enable, instance in the upper half of the argument).
+    {
+        uint32_t result = 0, smuResp = 0;
+        const int rc = rn_smu13_send(&gpu, 0x2A, 0, &result, &smuResp, 1000000);     // PPSMC_MSG_PowerUpVcn
+        rnPublishOne(out, "smu_powerup_rc", static_cast<uint32_t>(rc));
+        rnPublishOne(out, "smu_powerup_resp", smuResp);
+        if (rc) { setProperty("vcn-init", out); out->release(); return; }
+    }
+    rnPublishOne(out, "pgfsm_status_powered", R(PGFSM_STATUS));
+
+    // 3. Memory in VRAM: stack (128 KB) and context (512 KB) for cache windows 1 and 2, the shared page of the firmware (non-cache window) and the ring.
+    const uint64_t memOff = 0x58000000ull, sharedOff = memOff + 0xA0000, ringOff = memOff + 0xA1000;
+    const uint64_t mem = kRNVramMcBase + memOff, shared = kRNVramMcBase + sharedOff, ring = kRNVramMcBase + ringOff;
+    for (uint64_t off = 0; off < 0xA2000; off += 4) vramWrite(memOff + off, 0);
+    // amdgpu_vcn4_fw_shared: present_flag_0 = UNIFIED_QUEUE | SMU_DPM_INTERFACE; sq.is_enabled (byte 16) = 1; smu_dpm_interface.smu_interface_type (byte 120) = 0, a dGPU
+    vramWrite(sharedOff + 0, (1u << 2) | (1u << 11));
+    vramWrite(sharedOff + 16, 1);
+
+    const uint32_t fwWin = (kRNVcnFwSize + 8 + 4095) & ~4095u;
+    if (arg == 2 || arg == 3) {
+        // 4. vcn_v4_0_start_dpg_mode, the mode Linux runs this card in, with direct writes (indirect = false): each register goes through UVD_DPG_LMA_DATA and
+        // UVD_DPG_LMA_CTL at its internal address (SOC15_DPG_MODE_OFFSET: the AON window at byte 0x1f800 maps to 0x30000, the video window at 0x1fb00 to 0, video first).
+        enum : uint32_t { DPG_LMA_CTL = 0x0011, DPG_LMA_DATA = 0x0012 };
+        auto internal = [&](uint32_t o) {
+            const uint32_t a = ((vb + o) * 4) & 0xFFFFF;
+            if (a >= 0x1fb00 && a < 0x1fb00 + 0x2600) return (a - 0x1fb00) >> 2;
+            if (a >= 0x1f800 && a < 0x1f800 + 0x600) return (a - 0x1f800 + 0x30000) >> 2;
+            return a >> 2;
+        };
+        // rednavi_vcn=3 is Linux's indirect mode (indirect_sram, the default with PSP loading): the writes are collected as (internal offset, value) pairs in a
+        // VRAM table that the PSP applies (amdgpu_vcn_psp_update_sram, LOAD_IP_FW GFX_FW_TYPE_VCN0_RAM); the firmware and stack windows are then left to the PSP.
+        const bool ind = arg == 3;
+        const uint64_t sramOff = memOff + 0xA2000;
+        uint32_t sramBytes = 0;
+        auto D = [&](uint32_t o, uint32_t v) {
+            if (ind) { vramWrite(sramOff + sramBytes, internal(o)); vramWrite(sramOff + sramBytes + 4, v); sramBytes += 8; }
+            else { W(DPG_LMA_DATA, v); W(DPG_LMA_CTL, 1u | (internal(o) << 16)); }
+        };
+        P(POWER_STATUS, 1, ~0x3u);                                           // anti-hang off
+        W(POWER_STATUS, R(POWER_STATUS) | 0x4u | 0x100u);                    // PG_MODE, PG_EN: dynamic power gating
+        // clock gating: Linux skips vcn_v4_0_disable_clock_gating_dpg_mode on this card (medium grain clock gating)
+        D(VCPU_CNTL, (0xFFu << 20) | 0x200u | 0x10000000u);                  // PRB_TIMEOUT_VAL, CLK_EN, BLK_RST
+        D(MASTINT_EN, 0);
+        D(LMI_CTRL, 0x100u | 0x200u | 0x4000u | 0x1000u | 0x2000u | 0x200000u | 8u | 0x00100000u);
+        D(MPC_CNTL, 0x2u << 3);
+        D(MPC_SET_MUXA0, (1u << 6) | (2u << 12) | (3u << 18) | (4u << 24));
+        D(MPC_SET_MUXB0, (1u << 6) | (2u << 12) | (3u << 18) | (4u << 24));
+        D(MPC_SET_MUX, (0u << 0) | (1u << 3) | (2u << 6));
+        if (ind) { D(CACHE_BAR_LOW, 0); D(CACHE_BAR_HIGH, 0); D(CACHE_OFFSET0, 0); D(CACHE_SIZE0, 0); D(CACHE1_BAR_LOW, 0); D(CACHE1_BAR_HIGH, 0); }
+        else { D(CACHE_BAR_LOW, resp[2]); D(CACHE_BAR_HIGH, resp[3]); D(CACHE_OFFSET0, 0); D(CACHE_SIZE0, fwWin);
+               D(CACHE1_BAR_LOW, static_cast<uint32_t>(mem)); D(CACHE1_BAR_HIGH, static_cast<uint32_t>(mem >> 32)); }
+        D(CACHE_OFFSET1, 0); D(CACHE_SIZE1, 128u * 1024);
+        D(CACHE2_BAR_LOW, static_cast<uint32_t>(mem + 0x20000)); D(CACHE2_BAR_HIGH, static_cast<uint32_t>((mem + 0x20000) >> 32)); D(CACHE_OFFSET2, 0); D(CACHE_SIZE2, 512u * 1024);
+        D(NC0_BAR_LOW, static_cast<uint32_t>(shared)); D(NC0_BAR_HIGH, static_cast<uint32_t>(shared >> 32)); D(NONCACHE_OFFSET0, 0); D(NONCACHE_SIZE0, 4096);
+        D(GFX10_ADDR_CONFIG, 0x444);
+        D(VCPU_CNTL, (0xFFu << 20) | 0x200u);                                // out of reset
+        D(LMI_CTRL2, 0x1fu << 17);                                           // RE_OFLD_MIF_WR_REQ_NUM
+        // vcn_v4_0_enable_ras: only with RAS support for VCN, which Linux does not report for this card
+        D(MASTINT_EN, 0x2u);
+        if (ind) {
+            const uint64_t sram = kRNVramMcBase + sramOff;
+            uint32_t a2[4] = {static_cast<uint32_t>(sram), static_cast<uint32_t>(sram >> 32), sramBytes, 49u};   // GFX_FW_TYPE_VCN0_RAM
+            uint32_t r2[4] = {};
+            const bool f2 = pspSubmit(kRNPspCmdLoadIpFw, a2, 4, r2, 4);
+            rnPublishOne(out, "sram_bytes", sramBytes);
+            rnPublishOne(out, "sram_psp_fence", f2);
+            rnPublishOne(out, "sram_psp_status", r2[0]);
+            if (!f2 || r2[0] != 0) { setProperty("vcn-init", out); out->release(); return; }
+        }
+        IOSleep(10);
+        rnPublishOne(out, "mode_dpg", 1);
+        rnPublishOne(out, "status_boot", R(STATUS));
+        rnPublishOne(out, "power_status_boot", R(POWER_STATUS));
+    } else {
+        // 4. vcn_v4_0_start for one instance, without DPG. Static power gating off with the PG configuration Linux uses when the block supports power gating.
+        const uint32_t pg = (1u << 0) | (1u << 2) | (1u << 12) | (2u << 4) | (2u << 6) | (2u << 8) | (2u << 10) | (2u << 14) | (2u << 16) | (2u << 18) | (2u << 20) | (2u << 24) | (2u << 26) | (2u << 28);
+        W(PGFSM_CONFIG, pg);
+        rnPublishOne(out, "pgfsm_wait_ok", waitFor(PGFSM_STATUS, 0x2A2A8AA0u, 0x3F3FFFFFu, 100));
+        rnPublishOne(out, "pgfsm_status", R(PGFSM_STATUS));
+        { uint32_t d = R(POWER_STATUS) & ~0x103u; d |= 0x2u | 0x100u; W(POWER_STATUS, d); }
+        W(STATUS, R(STATUS) | 0x4u);                                             // UVD_BUSY
+        // clock gating: Linux skips vcn_v4_0_disable_clock_gating on this card (medium grain clock gating is supported)
+        P(VCPU_CNTL, 0x200u, ~0x200u);                                           // CLK_EN
+        P(MASTINT_EN, 0, ~0x2u);                                                 // master interrupt off
+        P(LMI_CTRL2, 0, ~0x100u);                                                // STALL_ARB_UMC off
+        W(SOFT_RESET, R(SOFT_RESET) & ~(0x4u | 0x2000u));                         // LMI and LMI_UMC out of reset
+        W(LMI_CTRL, R(LMI_CTRL) | 0x100u | 0x1000u | 0x2000u | 0x200000u);
+        W(MPC_CNTL, (R(MPC_CNTL) & ~0x38u) | (0x2u << 3));
+        W(MPC_SET_MUXA0, (1u << 6) | (2u << 12) | (3u << 18) | (4u << 24));
+        W(MPC_SET_MUXB0, (1u << 6) | (2u << 12) | (3u << 18) | (4u << 24));
+        W(MPC_SET_MUX, (0u << 0) | (1u << 3) | (2u << 6));
+        // vcn_v4_0_mc_resume: window 0 is the firmware where the PSP put it, 1 the stack, 2 the context, the non-cache window the shared page
+        W(CACHE_BAR_LOW, resp[2]); W(CACHE_BAR_HIGH, resp[3]); W(CACHE_OFFSET0, 0); W(CACHE_SIZE0, fwWin);
+        W(CACHE1_BAR_LOW, static_cast<uint32_t>(mem)); W(CACHE1_BAR_HIGH, static_cast<uint32_t>(mem >> 32)); W(CACHE_OFFSET1, 0); W(CACHE_SIZE1, 128u * 1024);
+        W(CACHE2_BAR_LOW, static_cast<uint32_t>(mem + 0x20000)); W(CACHE2_BAR_HIGH, static_cast<uint32_t>((mem + 0x20000) >> 32)); W(CACHE_OFFSET2, 0); W(CACHE_SIZE2, 512u * 1024);
+        W(NC0_BAR_LOW, static_cast<uint32_t>(shared)); W(NC0_BAR_HIGH, static_cast<uint32_t>(shared >> 32)); W(NONCACHE_OFFSET0, 0); W(NONCACHE_SIZE0, 4096);
+        W(GFX10_ADDR_CONFIG, 0x444);                                             // GB_ADDR_CONFIG of this card (what Linux reads)
+        P(RB_ARB_CTRL, 0, ~0x8u);                                                // VCPU register access unblocked
+        P(VCPU_CNTL, 0, ~0x10000000u);                                           // VCPU out of reset: the firmware boots
+        bool up = false; uint32_t tries = 0, st = 0;
+        for (; tries < 10 && !up; tries++) {
+            for (uint32_t k = 0; k < 100; k++) { st = R(STATUS); if (st & 2) { up = true; break; } IOSleep(10); }
+            if (!up) { P(VCPU_CNTL, 0x10000000u, ~0x10000000u); IOSleep(10); P(VCPU_CNTL, 0, ~0x10000000u); IOSleep(10); }
+        }
+        rnPublishOne(out, "vcpu_up", up);
+        rnPublishOne(out, "vcpu_tries", tries);
+        rnPublishOne(out, "status_boot", st);
+        IOLog("RedNavi: VCN VCPU %s after %u tries, UVD_STATUS 0x%x\n", up ? "up" : "not responding", tries, st);
+        if (!up) { setProperty("vcn-init", out); out->release(); return; }
+        P(MASTINT_EN, 0x2u, ~0x2u);
+        P(STATUS, 0, ~(2u << 1));
+    }
+    // the unified ring (ring_enc[0]): 4 KB
+    W(RB_BASE_LO, static_cast<uint32_t>(ring)); W(RB_BASE_HI, static_cast<uint32_t>(ring >> 32)); W(RB_SIZE, 4096 / 4);
+    W(RB_ENABLE, R(RB_ENABLE) & ~0x4u);
+    vramWrite(sharedOff + 16, 1u | (1u << 8));                                // sq.queue_mode |= FW_QUEUE_RING_RESET
+    W(RB_RPTR, 0); W(RB_WPTR, 0);
+    W(RB_WPTR, R(RB_RPTR));
+    W(RB_ENABLE, R(RB_ENABLE) | 0x4u);
+    vramWrite(sharedOff + 16, 1u);                                            // queue_mode &= ~(RING_RESET | DPG_HOLD_OFF)
+    // the doorbell (vcn_v4_0_sw_init, vcn_v4_0_hw_init): ring 0 of instance 0 is dword (AMDGPU_NAVI10_DOORBELL64_VCN0_1 0x188 << 1) + 2; the S2A range starts at 0x310.
+    // In DPG mode the block wakes on a doorbell, not on a register write.
+    const uint32_t dbIndex = (0x188u << 1) + 2;
+    volatile uint32_t *db = nullptr;
+    if (doorbellKeep && doorbellKeep->getLength() > (dbIndex + 1) * 4) {
+        rnPublishOne(out, "s2a_entry4", rn_vcn_doorbell_range(&gpu, 0x188u << 1));
+        W(0x0072, (dbIndex << 2) | 0x40000000u);                             // VCN_RB1_DB_CTRL: OFFSET, EN
+        db = reinterpret_cast<volatile uint32_t *>(doorbellKeep->getVirtualAddress()) + dbIndex;
+    }
+    rnPublishOne(out, "doorbell", db != nullptr);
+
+    // 5. Ring test: one VCN_ENC_CMD_END, padded with NOPs (0) to the ring's 64-dword alignment, then the write pointer; the read pointer must follow.
+    const uint32_t rptr0 = R(RB_RPTR);
+    vramWrite(ringOff + rptr0 * 4, 0x1u);
+    for (uint32_t i = 1; i < 64; i++) vramWrite(ringOff + (rptr0 + i) * 4, 0);
+    if (db) *db = rptr0 + 64; else W(RB_WPTR, rptr0 + 64);
+    uint32_t rptr = rptr0, ms = 0;
+    for (; ms < 1000; ms++) { rptr = R(RB_RPTR); if (rptr != rptr0) break; IOSleep(1); }
+    rnPublishOne(out, "ring_rptr_before", rptr0);
+    rnPublishOne(out, "ring_rptr_after", rptr);
+    rnPublishOne(out, "ring_ms", ms);
+    rnPublishOne(out, "ring_ok", rptr != rptr0);
+    rnPublishOne(out, "status_after", R(STATUS));
+    IOLog("RedNavi: VCN ring test: rptr 0x%x -> 0x%x after %u ms\n", rptr0, rptr, ms);
+    setProperty("vcn-init", out);
+    out->release();
+#endif
+}
+
 // First command on the graphics engines (boot-arg rednavi_sdma_test=1, needs the GC firmware and the SMU features enabled so the RLC has
 // booted): enable the GC memory hub on VRAM, start SDMA0 on a ring in VRAM and have it write a magic value that the CPU then reads.
 // The GPU's interrupt: ack the IH ring (which re-arms the next one) and count it.
@@ -5782,6 +5985,8 @@ bool RedNaviProbe::start(IOService *provider) {
     }
     trace("start: sdma test");
     sdmaTest();
+    trace("start: vcn");
+    vcnInit();
     trace("start: publish fb");
     publishFramebuffer();
     trace("start: hpd");

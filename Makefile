@@ -35,7 +35,7 @@ CXXFLAGS := $(ARCH) $(OPT) -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fn
 RN_FW_DIR ?= RedNavi
 RN_FW_ASIC ?= Navi 32
 ifneq ($(RN_FW_DIR),RedNavi)
-CXXFLAGS += -DRN_PSP_FW_H='"$(abspath $(RN_FW_DIR))/psp_fw.h"' -DRN_SMU_FW_H='"$(abspath $(RN_FW_DIR))/smu_fw.h"' -DRN_GC_FW_H='"$(abspath $(RN_FW_DIR))/gc_fw.h"' -DRN_DMUB_FW_H='"$(abspath $(RN_FW_DIR))/dmub_fw.h"'
+CXXFLAGS += -DRN_PSP_FW_H='"$(abspath $(RN_FW_DIR))/psp_fw.h"' -DRN_SMU_FW_H='"$(abspath $(RN_FW_DIR))/smu_fw.h"' -DRN_GC_FW_H='"$(abspath $(RN_FW_DIR))/gc_fw.h"' -DRN_DMUB_FW_H='"$(abspath $(RN_FW_DIR))/dmub_fw.h"' -DRN_VCN_FW_H='"$(abspath $(RN_FW_DIR))/vcn_fw.h"'
 endif
 CXXFLAGS += -DRN_FW_ASIC='"$(RN_FW_ASIC)"'
 ifneq ($(wildcard $(RN_FW_DIR)/psp_fw.h),)
@@ -49,6 +49,9 @@ CXXFLAGS += -DRN_HAVE_GC_FW
 endif
 ifneq ($(wildcard $(RN_FW_DIR)/dmub_fw.h),)
 CXXFLAGS += -DRN_HAVE_DMUB_FW
+endif
+ifneq ($(wildcard $(RN_FW_DIR)/vcn_fw.h),)
+CXXFLAGS += -DRN_HAVE_VCN_FW
 endif
 LDFLAGS := $(ARCH) -Xlinker -kext -nostdlib -lkmod -L$(SDK)/Library -lkmodc++ -lcc_kext \
 	-Xlinker -object_path_lto -Xlinker /dev/null -mmacosx-version-min=12.0
