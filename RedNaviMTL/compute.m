@@ -284,6 +284,25 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
 // The buffers made over the caller's memory: what the caller wrote goes into the RADV buffer before a command buffer runs, what the GPU wrote comes back after it.
 // Copies to and from memory the caller owns. The caller can unmap or truncate it while the command buffer is being committed (it was the crash of 2026-11-07: SIGSEGV and SIGBUS in
 // memmove under -commitBody), so the copy goes through the kernel, which answers an error where memmove would fault.
+// Do two byte ranges differ? libsystem's memcmp took 1600 of the 8700 ms of a WindowServer animation sample (the surface sync compares every row with the host copy at every use); this one reads
+// 64 bytes a step with SSE2 and stops at the first difference. Same answer as memcmp(a, b, n) != 0.
+#if defined(__SSE2__)
+#include <emmintrin.h>
+static inline BOOL rn_differs(const void *pa, const void *pb, size_t n) {
+    const uint8_t *a = pa, *b = pb;
+    while (n >= 64) {
+        __m128i e0 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)a), _mm_loadu_si128((const __m128i *)b));
+        __m128i e1 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 16)), _mm_loadu_si128((const __m128i *)(b + 16)));
+        __m128i e2 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 32)), _mm_loadu_si128((const __m128i *)(b + 32)));
+        __m128i e3 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(a + 48)), _mm_loadu_si128((const __m128i *)(b + 48)));
+        if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(e0, e1), _mm_and_si128(e2, e3))) != 0xffff) return YES;
+        a += 64; b += 64; n -= 64;
+    }
+    return n ? memcmp(a, b, n) != 0 : NO;
+}
+#else
+static inline BOOL rn_differs(const void *a, const void *b, size_t n) { return memcmp(a, b, n) != 0; }
+#endif
 // In WindowServer the memory is its own (CoreAnimation's backing stores), and the kernel copy cost a mach message and an extra pass over the data on every commit (45% of the commit body in a
 // 12 s sample of an animation, 2026-12-06). There the range is checked with one region query and copied directly. The switch /Users/Shared/rednavi-safecopy goes back to the kernel copy.
 static BOOL rn_direct_copy_ok(const void *src, size_t n) {
@@ -708,7 +727,10 @@ static BOOL rn_zc_gpucopy(void) { static int v = -1; if (v < 0) v = !rn_is_ws() 
     BOOL changed = NO;      // rows that are the same are not written, and an image that did not change is not uploaded to the card again
     for (NSUInteger y = 0; y < h; y++) {
         uint8_t *d = dst + y * w * texel; const uint8_t *r = src + y * pitch;
-        if (changed || memcmp(d, r, w * texel)) { memcpy(d, r, w * texel); changed = YES; }
+        if (!changed && !rn_differs(d, r, w * texel)) continue;
+        changed = YES;
+        if (pitch == w * texel) { memcpy(d, r, (h - y) * w * texel); break; }      // packed rows: everything from the first difference on is one copy
+        memcpy(d, r, w * texel);
     }
     IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
     surfSeed = IOSurfaceGetSeed(surf);
@@ -812,7 +834,7 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
             for (NSUInteger y = 0; y < h; y++) {
                 const uint8_t *s = scratch + y * srcBpr;
                 uint8_t *d = dst + y * w * texel;
-                if (memcmp(d, s, w * texel)) { memcpy(d, s, w * texel); changed = YES; }
+                if (rn_differs(d, s, w * texel)) { memcpy(d, s, w * texel); changed = YES; }
             }
             if (changed) rn_vk_image_host_wrote(img);
             rn_vk_host_unlock();
@@ -827,7 +849,7 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
         BOOL ok;
         if (small && !changed) {
             ok = rn_copy_from_caller(rowbuf, src + y * srcBpr, w * texel);
-            if (ok && memcmp(d, rowbuf, w * texel)) { memcpy(d, rowbuf, w * texel); changed = YES; }
+            if (ok && rn_differs(d, rowbuf, w * texel)) { memcpy(d, rowbuf, w * texel); changed = YES; }
         } else {
             ok = rn_copy_from_caller(d, src + y * srcBpr, w * texel);
             if (ok) changed = YES;
