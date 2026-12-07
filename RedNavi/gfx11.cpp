@@ -378,6 +378,12 @@ void rn_mmhub_enable(struct rn_device *adev, const struct rn_gmc *gmc) {
 }
 
 // The registers rn_mmhub_enable changes, for a before/after look: context 0 control, TLB control, L2 control, page table base, start and end.
+void rn_mmhub_fault(struct rn_device *adev, u32 out[3]) {
+    out[0] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_STATUS);
+    out[1] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_ADDR_LO32);
+    out[2] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_ADDR_HI32);
+}
+
 void rn_mmhub_state(struct rn_device *adev, u32 out[8]) {
     out[0] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_CNTL);
     out[1] = RREG32_SOC15(RN_MMHUB, 0, regMMMC_VM_MX_L1_TLB_CNTL);

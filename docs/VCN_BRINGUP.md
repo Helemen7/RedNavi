@@ -38,3 +38,12 @@ In DPG mode `UVD_STATUS` reads 0xDEADBEEF while the block is gated; that is norm
 - Decode messages on the ring (session create, decode, destroy) from a user-space test, then RADV's `VK_KHR_video_decode_*` through the bridge.
 - A VideoToolbox decoder plug-in on top of that.
 - Interrupts: the ring test polls; decode fences will need the VCN's IH source.
+
+## Stage 2: IB test in the kext (not working, 2026-12-07)
+
+After the ring test the kext writes a fence, an encoder session create IB (engine 2) and two decode IBs (create and destroy messages), each followed by a fence. Results on the RX 7800 XT:
+
+- With VRAM MC addresses, the fence before the first IB lands; the IB never finishes: the read pointer stays at the job's start, `UVD_STATUS` reads busy (0x46), no MMHUB protection fault. Same with and without a TRAP after each fence and with an END after the job.
+- With GART addresses (the same pages mapped into the GART), not even the first fence lands: the MMHUB does not reach these GART pages as set up.
+
+The IBs here are written by hand from the Linux IB test. Darren's driver for the RX 7600 never builds IBs in the kext: they come from RADV through the user client, and its job emits TRAP only when an interrupt handler owns the VCN interrupt. The next step follows that route: the VCN submit path in the user client, and RADV video on top.

@@ -3580,6 +3580,97 @@ void RedNaviProbe::vcnInit() {
     rnPublishOne(out, "ring_ok", rptr != rptr0);
     rnPublishOne(out, "status_after", R(STATUS));
     IOLog("RedNavi: VCN ring test: rptr 0x%x -> 0x%x after %u ms\n", rptr0, rptr, ms);
+
+    // 6. IB test (amdgpu_vcn_dec_sw_ring_test_ib on the unified queue): a decoder session create message and a destroy message, each in its own page, each sent by
+    // an IB with the unified queue header (checksum and engine info, engine 3 = decode) and a decode buffer that points at the message; then FENCE and TRAP.
+    // The IBs run in VMID 0, so their addresses are VRAM MC addresses (system aperture). Passes when the fence value lands in VRAM.
+    if (rptr != rptr0) {
+        const uint64_t fenceOff = memOff + 0xA3000, ibOff = memOff + 0xA4000, msgOff = memOff + 0xA6000;
+        for (uint64_t off = 0; off < 0x5000; off += 4) vramWrite(fenceOff + off, 0);
+        // the VCN sees the test area through the GART (VMID 0), as Linux's IB pool: 0x2E pages from fenceOff, mapped onto the VRAM
+        const uint32_t gartPages = 0x2E;
+        uint64_t gartBase = 0;
+        if (gmcLive.gart_start && gartNextPage + gartPages <= 16384) {
+            gartBase = gmcLive.gart_start + static_cast<uint64_t>(gartNextPage) * 4096;
+            for (uint32_t p = 0; p < gartPages; p++) rn_gart_map_vram_page(&gpu, &gmcLive, gartNextPage + p, kRNVramMcBase + fenceOff + p * 4096ull);
+            gartNextPage += gartPages;
+            rn_gart_flush(&gpu);
+        }
+        rnPublishOne(out, "ib_gart", gartBase != 0);
+        (void)gartBase;   // the GART path was tried: through the MMHUB no fence landed (2026-12-07)
+        auto va = [&](uint64_t off) { return kRNVramMcBase + off; };
+        // the messages (amdgpu_vcn_dec_get_create_msg / _destroy_msg, handle 1, 1920x1088)
+        const uint32_t create[14] = {0x28, 0x38, 1, 0, 1, 0, 1, 0x28, 0x10, 0, 7, 0, 0x780, 0x440};
+        const uint32_t destroy[6] = {0x28, 0x18, 0, 2, 1, 0};
+        for (uint32_t i = 0; i < 14; i++) vramWrite(msgOff + i * 4, create[i]);
+        for (uint32_t i = 0; i < 6; i++) vramWrite(msgOff + 0x1000 + i * 4, destroy[i]);
+        const uint32_t ibDw = 72, pack = 33 + 4 + 2;
+        for (uint32_t k = 0; k < 2; k++) {
+            const uint64_t msg = va(msgOff + k * 0x1000);
+            uint32_t ib[72] = {};
+            uint32_t n = 0;
+            ib[n++] = 0x10; ib[n++] = 0x30000002; n++; ib[n++] = pack;              // single queue checksum (filled below)
+            ib[n++] = 0x10; ib[n++] = 0x30000001; ib[n++] = 3; ib[n++] = pack * 4;   // engine info: decode
+            ib[n++] = 33 * 4 + 8; ib[n++] = 1;                                     // AMDGPU_VCN_IB_FLAG_DECODE_BUFFER
+            ib[n++] = 1;                                                            // valid_buf_flag: AMDGPU_VCN_CMD_FLAG_MSG_BUFFER
+            ib[n++] = static_cast<uint32_t>(msg >> 32); ib[n++] = static_cast<uint32_t>(msg);
+            uint32_t sum = 0;
+            for (uint32_t i = 0; i < pack; i++) sum += ib[4 + i];
+            ib[2] = sum;
+            for (uint32_t i = 0; i < ibDw; i++) vramWrite(ibOff + k * 0x1000 + i * 4, ib[i]);
+        }
+        uint32_t w = rptr0 + 64;
+        auto put = [&](uint32_t v) { vramWrite(ringOff + (w % 1024) * 4, v); w++; };
+        // a fence before, between and after the two IBs (values 1, 2, 3) shows how far the ring got
+        const uint64_t fva = va(fenceOff);
+        auto fenceCmd = [&](uint32_t v) { put(0x3); put(static_cast<uint32_t>(fva)); put(static_cast<uint32_t>(fva >> 32)); put(v); };   // FENCE; no TRAP: with no interrupt handler the firmware stopped after the first one (Darren's driver emits it only with an IH owner)
+        // first an encoder session create (amdgpu_vcn_enc_get_create_msg, handle 1, engine 2), as Linux's unified IB test does before the decode one;
+        // its session buffer is 128 KB at encOff
+        const uint64_t encOff = memOff + 0xB0000, encIbOff = memOff + 0xA9000;
+        for (uint64_t off = 0; off < 0x21000; off += 4) vramWrite(encOff + off, 0);
+        {
+            const uint64_t sb = va(encOff);
+            uint32_t e[24] = {0x10, 0x30000002, 0, 0x11, 0x10, 0x30000001, 2, 0x11 * 4,
+                              0x18, 1, 1, static_cast<uint32_t>(sb >> 32), static_cast<uint32_t>(sb), 0,
+                              0x14, 2, 0x1c, 0, 0,
+                              0x8, 0x08000001, 0, 0, 0};
+            uint32_t sum = 0;
+            for (uint32_t i = 0; i < 0x11; i++) sum += e[4 + i];
+            e[2] = sum;
+            for (uint32_t i = 0; i < 24; i++) vramWrite(encIbOff + i * 4, e[i]);
+        }
+        fenceCmd(1);
+        { const uint64_t ibva = va(encIbOff); put(0x2); put(0); put(static_cast<uint32_t>(ibva)); put(static_cast<uint32_t>(ibva >> 32)); put(24); }
+        fenceCmd(10);
+        for (uint32_t k = 0; k < 2; k++) {
+            const uint64_t ibva = va(ibOff + k * 0x1000);
+            put(0x2); put(0); put(static_cast<uint32_t>(ibva)); put(static_cast<uint32_t>(ibva >> 32)); put(ibDw);   // VCN_ENC_CMD_IB, vmid 0
+            fenceCmd(k + 2);
+        }
+        put(0x1);   // VCN_ENC_CMD_END, as Darren's buildUnifiedJob ends each job
+        while (w % 64) put(0);
+        if (db) *db = w; else W(RB_WPTR, w);
+        uint32_t fence = 0, fms = 0;
+        bool regKick = false;
+        for (; fms < 2000; fms++) {
+            fence = vramRead(fenceOff); if (fence == 3) break;
+            if (fms == 1000 && R(RB_RPTR) == rptr0 + 64) { W(RB_WPTR, w); regKick = true; }   // the doorbell did not wake it: try the register too
+            IOSleep(1);
+        }
+        rnPublishOne(out, "ib_reg_kick", regKick);
+        rnPublishOne(out, "ib_fence", fence);
+        rnPublishOne(out, "ib_ms", fms);
+        rnPublishOne(out, "ib_ok", fence == 3);
+        rnPublishOne(out, "ib_rptr", R(RB_RPTR));
+        rnPublishOne(out, "ib_status", R(STATUS));
+        rnPublishOne(out, "ib_power_status", R(POWER_STATUS));
+        u32 mf[3] = {};
+        rn_mmhub_fault(&gpu, mf);
+        rnPublishOne(out, "mmhub_fault_status", mf[0]);
+        rnPublishOne(out, "mmhub_fault_addr_lo", mf[1]);
+        rnPublishOne(out, "mmhub_fault_addr_hi", mf[2]);
+        IOLog("RedNavi: VCN IB test: fence %u after %u ms\n", fence, fms);
+    }
     setProperty("vcn-init", out);
     out->release();
 #endif
