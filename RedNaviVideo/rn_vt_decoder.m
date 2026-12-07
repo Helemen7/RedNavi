@@ -117,8 +117,6 @@ typedef struct {
     os_unfair_lock lock;
     CFMutableSetRef pending;                                        // frames handed to the bridge and not emitted yet: VideoToolbox waits for every one
     unsigned emitted, dropped;
-    CMBaseObjectRef self;
-    _Atomic uint64_t lastDecode;                                    // mach_absolute_time of the last decodeFrame
 } rn_decoder;
 
 static rn_decoder *rn_decoder_of(VTVideoDecoderRef d) { return (rn_decoder *)CMBaseObjectGetDerivedStorage((CMBaseObjectRef)d); }
@@ -183,25 +181,6 @@ static OSStatus rn_start_session(VTVideoDecoderRef d, VTVideoDecoderSession vt, 
     return st;
 }
 
-// VideoToolbox calls finishDelayedFrames only for clients that ask for temporal processing; for everyone else it expects each frame back without further input
-// and VTDecompressionSessionWaitForAsynchronousFrames blocks until then. FFmpeg keeps the last frames of its reorder queue until more input arrives, so when no input
-// has come for a while (the end of a clip, a pause) the frames still held are emitted as dropped; the pictures, when they come, are discarded by rn_emit.
-#define RN_IDLE_FLUSH_MS 250
-static void rn_arm_idle_flush(rn_decoder *dec) {
-    const uint64_t now = mach_absolute_time();
-    atomic_store(&dec->lastDecode, now);
-    CMBaseObjectRef o = dec->self;
-    CFRetain(o);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, RN_IDLE_FLUSH_MS * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        rn_decoder *d = CMBaseObjectGetDerivedStorage(o);
-        if (atomic_load(&d->lastDecode) == now && d->rn) {         // no decode since this one
-            rn_vt_direct_wait(d->rn);                               // let the frames the bridge does output arrive first
-            if (atomic_load(&d->lastDecode) == now) rn_emit_leftovers(d);
-        }
-        CFRelease(o);
-    });
-}
-
 static OSStatus rn_decode_frame(VTVideoDecoderRef d, VTVideoDecoderFrame frame, CMSampleBufferRef sample, VTDecodeFrameFlags flags, VTDecodeInfoFlags *info) {
     rn_decoder *dec = rn_decoder_of(d);
     if (!dec->rn) return kVTInvalidSessionErr;
@@ -209,7 +188,6 @@ static OSStatus rn_decode_frame(VTVideoDecoderRef d, VTVideoDecoderFrame frame, 
     CFSetAddValue(dec->pending, frame);
     os_unfair_lock_unlock(&dec->lock);
     OSStatus st = rn_vt_direct_decode(dec->rn, sample, flags, frame, info);
-    if (!st) rn_arm_idle_flush(dec);
     if (st) {                                                       // VideoToolbox emits nothing for a frame whose decode call failed
         os_unfair_lock_lock(&dec->lock);
         CFSetRemoveValue(dec->pending, frame);
@@ -246,7 +224,6 @@ __attribute__((visibility("default"))) OSStatus RedNaviVTDecoder_CreateInstance(
     rn_decoder *dec = CMBaseObjectGetDerivedStorage(o);
     memset(dec, 0, sizeof(*dec));
     dec->codec = codec;
-    dec->self = o;
     dec->lock = OS_UNFAIR_LOCK_INIT;
     dec->pending = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
     *out = (VTVideoDecoderRef)o;
