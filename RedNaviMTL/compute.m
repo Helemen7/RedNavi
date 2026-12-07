@@ -3118,12 +3118,18 @@ static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSe
 // In WindowServer, with the file /Users/Shared/rednavi-asyncflush, "submitted" and "scheduled" no longer wait for the card: the body runs on the serial commit queue in order, and a host access
 // to a texture waits for the buffers that use it (rn_tex_wait_idle). WindowServer's main thread then goes on with the next frame while the previous one is recorded and drawn.
 // Whether the display can flip before the body has run is not known: off by default, to be tried on its own.
-static BOOL rn_async_flush(void) { static int v = -1; if (v < 0) v = rn_is_ws() && access("/Users/Shared/rednavi-asyncflush", F_OK) == 0; return v; }
+// Looked at again every 64 flushes, so that the switch can be turned on and off while WindowServer runs (a restart logs the user out).
+static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++ & 63) == 0) v = rn_is_ws() && access("/Users/Shared/rednavi-asyncflush", F_OK) == 0; return v; }
 // Not unbounded: the first try let WindowServer run ahead of the card until the animation played in slow motion (the display showed frames that were many frames old). Before each flush
 // the one from two flushes back has to be complete, so at most two are in flight (the one being drawn and the one being recorded).
 - (void)rn_asyncFlush {
     static NSLock *lk; static __strong RedNaviMTLCommandBuffer *ring[2]; static unsigned n; static dispatch_once_t once;
     dispatch_once(&once, ^{ lk = [NSLock new]; });
+    // A buffer that draws into an IOSurface another process reads (the capture of a window for the Dock's minimized preview, a Mission Control thumbnail) must have run when the call returns:
+    // WindowServer answers the client right after the flush. Only the display's own surfaces may be left to run behind the caller.
+    __block BOOL foreign = NO;
+    [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) { if (written && t && t->surf && !t->displayScan) foreign = YES; }];
+    if (foreign) { [self commitAsync:YES]; return; }
     RedNaviMTLCommandBuffer *old;
     [lk lock]; old = ring[n & 1]; ring[n & 1] = self; n++; [lk unlock];
     [self commitAsync:NO];
