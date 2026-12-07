@@ -3418,7 +3418,18 @@ void RedNaviProbe::vcnInit() {
     rnPublishOne(out, "power_status_before", R(POWER_STATUS));
     rnPublishOne(out, "pgfsm_status_before", R(PGFSM_STATUS));
 
-    // 1. The firmware to the PSP. Its answer holds the address the PSP put it at (the TMR), which cache window 0 points at.
+    // 1. Power first: the SMU's PowerUpVcn (smu_v13_0_set_vcn_enable, instance in the upper half of the argument), before the PSP loads the
+    // firmware, in the order of Darren's RX 7600 driver (with the load first the ring ran but no IB ever finished, 2026-12-07).
+    {
+        uint32_t result = 0, smuResp = 0;
+        const int rc = rn_smu13_send(&gpu, 0x2A, 0, &result, &smuResp, 1000000);     // PPSMC_MSG_PowerUpVcn
+        uint32_t r1 = 0, s1 = 0;   // the second instance too: Navi 32 has two and Linux powers both (smu_v13_0_set_vcn_enable loops over them)
+        rnPublishOne(out, "smu_powerup1_rc", static_cast<uint32_t>(rn_smu13_send(&gpu, 0x2A, 1u << 16, &r1, &s1, 1000000)));
+        rnPublishOne(out, "smu_powerup_rc", static_cast<uint32_t>(rc));
+        rnPublishOne(out, "smu_powerup_resp", smuResp);
+        if (rc) { setProperty("vcn-init", out); out->release(); return; }
+    }
+    // 2. The firmware to the PSP. Its answer holds the address the PSP put it at (the TMR), which cache window 0 points at.
     if (kRNVcnFwSize > kRNPspBufSize) { setProperty("vcn-skip", "the firmware does not fit the PSP staging buffer"); out->release(); return; }
     for (uint32_t off = 0; off < kRNVcnFwSize; off += 4) {
         uint32_t v = 0;
@@ -3435,24 +3446,46 @@ void RedNaviProbe::vcnInit() {
     rnPublishOne(out, "tmr_hi", resp[3]);
     IOLog("RedNavi: VCN firmware to the PSP: fence %d, status 0x%x, at 0x%08x%08x\n", fenced, resp[0], resp[3], resp[2]);
     if (!fenced || resp[0] != 0) { setProperty("vcn-init", out); out->release(); return; }
-
-    // 2. Power: the SMU's PowerUpVcn (smu_v13_0_set_vcn_enable, instance in the upper half of the argument).
-    {
-        uint32_t result = 0, smuResp = 0;
-        const int rc = rn_smu13_send(&gpu, 0x2A, 0, &result, &smuResp, 1000000);     // PPSMC_MSG_PowerUpVcn
-        rnPublishOne(out, "smu_powerup_rc", static_cast<uint32_t>(rc));
-        rnPublishOne(out, "smu_powerup_resp", smuResp);
-        if (rc) { setProperty("vcn-init", out); out->release(); return; }
+    {   // the same image for instance 1 (GFX_FW_TYPE_VCN1, 58), as Linux loads AMDGPU_UCODE_ID_VCN1 for a second instance
+        uint32_t a1[4] = {static_cast<uint32_t>(stage), static_cast<uint32_t>(stage >> 32), kRNVcnFwSize, 58u}, r1[4] = {};
+        const bool f1 = pspSubmit(kRNPspCmdLoadIpFw, a1, 4, r1, 4);
+        rnPublishOne(out, "psp1_fence", f1);
+        rnPublishOne(out, "psp1_status", r1[0]);
     }
+
     rnPublishOne(out, "pgfsm_status_powered", R(PGFSM_STATUS));
 
     // 3. Memory in VRAM: stack (128 KB) and context (512 KB) for cache windows 1 and 2, the shared page of the firmware (non-cache window) and the ring.
     const uint64_t memOff = 0x58000000ull, sharedOff = memOff + 0xA0000, ringOff = memOff + 0xA1000;
-    const uint64_t mem = kRNVramMcBase + memOff, shared = kRNVramMcBase + sharedOff, ring = kRNVramMcBase + ringOff;
+    // The VCN's own memory (stack, context, shared page, ring, log) in system memory behind the GART, as Darren's RX 7600 driver keeps it
+    // (boot-arg rednavi_vcn_host, default 1; 0 keeps it in VRAM). The PSP's register table stays in VRAM. Offsets stay relative to memOff;
+    // vramWrite/vramRead/mcOf below route the memOff window to the host copy.
+    const uint64_t kWin = 0xE0000, sramWin = memOff + 0xA2000;
+    uint32_t hostArg = 1; PE_parse_boot_argn("rednavi_vcn_host", &hostArg, sizeof(hostArg));
+    uint8_t *vhost = nullptr; uint64_t vhostVa = 0;
+    if (hostArg) {
+        const int bo = createHostBo(static_cast<uint32_t>(kWin), false, true, nullptr);
+        if (bo >= 0) {
+            vhost = static_cast<uint8_t *>(bos[bo].md->getBytesNoCopy()); vhostVa = bos[bo].gpuVa;
+            rn_mmhub_prepare_invalidation(&gpu);
+            rn_mmhub_flush(&gpu, 0);
+        }
+    }
+    auto inHost = [&](uint64_t off) { return vhost && off >= memOff && off < memOff + kWin && !(off >= sramWin && off < sramWin + 0x1000); };
+    auto vramWrite = [&](uint64_t off, uint32_t v) { if (inHost(off)) { *reinterpret_cast<volatile uint32_t *>(vhost + (off - memOff)) = v; __sync_synchronize(); } else this->vramWrite(off, v); };
+    auto vramRead = [&](uint64_t off) -> uint32_t { if (inHost(off)) { __sync_synchronize(); return *reinterpret_cast<volatile uint32_t *>(vhost + (off - memOff)); } return this->vramRead(off); };
+    auto mcOf = [&](uint64_t off) { return inHost(off) ? vhostVa + (off - memOff) : kRNVramMcBase + off; };
+    const uint64_t mem = mcOf(memOff), shared = mcOf(sharedOff), ring = mcOf(ringOff);
     for (uint64_t off = 0; off < 0xA2000; off += 4) vramWrite(memOff + off, 0);
     // amdgpu_vcn4_fw_shared: present_flag_0 = UNIFIED_QUEUE | SMU_DPM_INTERFACE; sq.is_enabled (byte 16) = 1; smu_dpm_interface.smu_interface_type (byte 120) = 0, a dGPU
-    vramWrite(sharedOff + 0, (1u << 2) | (1u << 11));
+    vramWrite(sharedOff + 0, (1u << 2) | (1u << 11) | (1u << 10));   // | AMDGPU_VCN_FW_LOGGING_FLAG
     vramWrite(sharedOff + 16, 1);
+    // The firmware log (amdgpu_vcn_fwlog_init): fw_log at byte 32 of the shared page (is_enabled, addr_lo, addr_hi, size), a 32 KB ring with a
+    // 20-byte header (rptr, wptr, buffer_size, header_size, wrapped). Ours sits at memOff + 0xD8000, addressed by its MC address.
+    const uint64_t logOff = memOff + 0xD8000, logMc = mcOf(logOff);
+    for (uint64_t off = 0; off < 0x8000; off += 4) vramWrite(logOff + off, 0);
+    vramWrite(sharedOff + 32, 1); vramWrite(sharedOff + 36, static_cast<uint32_t>(logMc)); vramWrite(sharedOff + 40, static_cast<uint32_t>(logMc >> 32)); vramWrite(sharedOff + 44, 0x8000);
+    vramWrite(logOff + 0, 20); vramWrite(logOff + 4, 20); vramWrite(logOff + 8, 0x8000); vramWrite(logOff + 12, 20);
 
     const uint32_t fwWin = (kRNVcnFwSize + 8 + 4095) & ~4095u;
     if (arg == 2 || arg == 3) {
@@ -3586,24 +3619,28 @@ void RedNaviProbe::vcnInit() {
     // The IBs run in VMID 0, so their addresses are VRAM MC addresses (system aperture). Passes when the fence value lands in VRAM.
     if (rptr != rptr0) {
         const uint64_t fenceOff = memOff + 0xA3000, ibOff = memOff + 0xA4000, msgOff = memOff + 0xA6000;
-        for (uint64_t off = 0; off < 0x5000; off += 4) vramWrite(fenceOff + off, 0);
-        // the VCN sees the test area through the GART (VMID 0), as Linux's IB pool: 0x2E pages from fenceOff, mapped onto the VRAM
-        const uint32_t gartPages = 0x2E;
+        // The test area lives in system memory behind the GART, as Linux's IB pool and Darren's driver have it (with VRAM pages, GART or MC
+        // addresses alike, every IB hung, 2026-12-07). Offsets below stay relative to memOff; tw/tr reach the host copy.
+        const uint32_t gartPages = 0x3E;
         uint64_t gartBase = 0;
-        if (gmcLive.gart_start && gartNextPage + gartPages <= 16384) {
-            gartBase = gmcLive.gart_start + static_cast<uint64_t>(gartNextPage) * 4096;
-            for (uint32_t p = 0; p < gartPages; p++) rn_gart_map_vram_page(&gpu, &gmcLive, gartNextPage + p, kRNVramMcBase + fenceOff + p * 4096ull);
-            gartNextPage += gartPages;
-            rn_gart_flush(&gpu);
+        uint8_t *host = nullptr;
+        const int hostBo = createHostBo(gartPages * 4096, false, true, nullptr);
+        if (hostBo >= 0) {
+            host = static_cast<uint8_t *>(bos[hostBo].md->getBytesNoCopy());
+            gartBase = bos[hostBo].gpuVa;
+            rn_mmhub_prepare_invalidation(&gpu);
+            rnPublishOne(out, "ib_mmhub_flush", static_cast<uint32_t>(-rn_mmhub_flush(&gpu, 0)));   // 0 ok
         }
-        rnPublishOne(out, "ib_gart", gartBase != 0);
-        (void)gartBase;   // the GART path was tried: through the MMHUB no fence landed (2026-12-07)
-        auto va = [&](uint64_t off) { return kRNVramMcBase + off; };
+        auto tw = [&](uint64_t off, uint32_t v) { if (host) { *reinterpret_cast<volatile uint32_t *>(host + (off - fenceOff)) = v; __sync_synchronize(); } else vramWrite(off, v); };
+        auto tr = [&](uint64_t off) -> uint32_t { __sync_synchronize(); return host ? *reinterpret_cast<volatile uint32_t *>(host + (off - fenceOff)) : vramRead(off); };
+        rnPublishOne(out, "ib_gart", gartBase != 0);   // 1: host memory behind the GART
+        // GART addresses, now with the MMHUB flushed (without it no fence landed, 2026-12-07)
+        auto va = [&](uint64_t off) { return gartBase ? gartBase + (off - fenceOff) : kRNVramMcBase + off; };
         // the messages (amdgpu_vcn_dec_get_create_msg / _destroy_msg, handle 1, 1920x1088)
         const uint32_t create[14] = {0x28, 0x38, 1, 0, 1, 0, 1, 0x28, 0x10, 0, 7, 0, 0x780, 0x440};
         const uint32_t destroy[6] = {0x28, 0x18, 0, 2, 1, 0};
-        for (uint32_t i = 0; i < 14; i++) vramWrite(msgOff + i * 4, create[i]);
-        for (uint32_t i = 0; i < 6; i++) vramWrite(msgOff + 0x1000 + i * 4, destroy[i]);
+        for (uint32_t i = 0; i < 14; i++) tw(msgOff + i * 4, create[i]);
+        for (uint32_t i = 0; i < 6; i++) tw(msgOff + 0x1000 + i * 4, destroy[i]);
         const uint32_t ibDw = 72, pack = 33 + 4 + 2;
         for (uint32_t k = 0; k < 2; k++) {
             const uint64_t msg = va(msgOff + k * 0x1000);
@@ -3617,7 +3654,7 @@ void RedNaviProbe::vcnInit() {
             uint32_t sum = 0;
             for (uint32_t i = 0; i < pack; i++) sum += ib[4 + i];
             ib[2] = sum;
-            for (uint32_t i = 0; i < ibDw; i++) vramWrite(ibOff + k * 0x1000 + i * 4, ib[i]);
+            for (uint32_t i = 0; i < ibDw; i++) tw(ibOff + k * 0x1000 + i * 4, ib[i]);
         }
         uint32_t w = rptr0 + 64;
         auto put = [&](uint32_t v) { vramWrite(ringOff + (w % 1024) * 4, v); w++; };
@@ -3627,7 +3664,7 @@ void RedNaviProbe::vcnInit() {
         // first an encoder session create (amdgpu_vcn_enc_get_create_msg, handle 1, engine 2), as Linux's unified IB test does before the decode one;
         // its session buffer is 128 KB at encOff
         const uint64_t encOff = memOff + 0xB0000, encIbOff = memOff + 0xA9000;
-        for (uint64_t off = 0; off < 0x21000; off += 4) vramWrite(encOff + off, 0);
+        for (uint64_t off = 0; off < 0x21000; off += 4) tw(encOff + off, 0);
         {
             const uint64_t sb = va(encOff);
             uint32_t e[24] = {0x10, 0x30000002, 0, 0x11, 0x10, 0x30000001, 2, 0x11 * 4,
@@ -3637,10 +3674,11 @@ void RedNaviProbe::vcnInit() {
             uint32_t sum = 0;
             for (uint32_t i = 0; i < 0x11; i++) sum += e[4 + i];
             e[2] = sum;
-            for (uint32_t i = 0; i < 24; i++) vramWrite(encIbOff + i * 4, e[i]);
+            for (uint32_t i = 0; i < 24; i++) tw(encIbOff + i * 4, e[i]);
         }
         fenceCmd(1);
-        { const uint64_t ibva = va(encIbOff); put(0x2); put(0); put(static_cast<uint32_t>(ibva)); put(static_cast<uint32_t>(ibva >> 32)); put(24); }
+        uint32_t encIb = 0; PE_parse_boot_argn("rednavi_vcn_enc_ib", &encIb, sizeof(encIb));   // the encoder create IB hung the queue; off unless asked
+        if (encIb) { const uint64_t ibva = va(encIbOff); put(0x2); put(0); put(static_cast<uint32_t>(ibva)); put(static_cast<uint32_t>(ibva >> 32)); put(24); }
         fenceCmd(10);
         for (uint32_t k = 0; k < 2; k++) {
             const uint64_t ibva = va(ibOff + k * 0x1000);
@@ -3653,7 +3691,7 @@ void RedNaviProbe::vcnInit() {
         uint32_t fence = 0, fms = 0;
         bool regKick = false;
         for (; fms < 2000; fms++) {
-            fence = vramRead(fenceOff); if (fence == 3) break;
+            fence = tr(fenceOff); if (fence == 3) break;
             if (fms == 1000 && R(RB_RPTR) == rptr0 + 64) { W(RB_WPTR, w); regKick = true; }   // the doorbell did not wake it: try the register too
             IOSleep(1);
         }
@@ -3670,6 +3708,13 @@ void RedNaviProbe::vcnInit() {
         rnPublishOne(out, "mmhub_fault_addr_lo", mf[1]);
         rnPublishOne(out, "mmhub_fault_addr_hi", mf[2]);
         IOLog("RedNavi: VCN IB test: fence %u after %u ms\n", fence, fms);
+    }
+    {   // what the firmware logged: write pointer and the first 4 KB of the log ring
+        const uint64_t logOff = memOff + 0xD8000;
+        rnPublishOne(out, "fwlog_wptr", vramRead(logOff + 4));
+        static uint32_t logBuf[1024];
+        for (uint32_t i = 0; i < 1024; i++) logBuf[i] = vramRead(logOff + i * 4);
+        if (OSData *d = OSData::withBytes(logBuf, sizeof(logBuf))) { setProperty("vcn-fwlog", d); d->release(); }
     }
     setProperty("vcn-init", out);
     out->release();

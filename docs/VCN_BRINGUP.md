@@ -47,3 +47,11 @@ After the ring test the kext writes a fence, an encoder session create IB (engin
 - With GART addresses (the same pages mapped into the GART), not even the first fence lands: the MMHUB does not reach these GART pages as set up.
 
 The IBs here are written by hand from the Linux IB test. Darren's driver for the RX 7600 never builds IBs in the kext: they come from RADV through the user client, and its job emits TRAP only when an interrupt handler owns the VCN interrupt. The next step follows that route: the VCN submit path in the user client, and RADV video on top.
+
+Later the same day, following Darren's RX 7600 driver (darrenintr/RedNavi_navi33):
+
+- MMHUB TLB flush through invalidation engine 17 under its semaphore, and the user VM contexts on the MMHUB (`rn_mmhub_flush`, `rn_mmhub_enable_user_contexts`, ported from his `gfx11.cpp`). `rn_gart_flush` only flushes the GC hub. Verified: the flush is acknowledged.
+- A GART PTE for a VRAM page takes the offset into VRAM, not the MC address. With the MC address the VCN ran the whole ring and no write landed. Verified: with the offset, fences land at GART addresses.
+- The VCN's memory (stack, context, shared page, ring) and the test buffers in system memory behind the GART (`rednavi_vcn_host`, default 1), PowerUpVcn before the firmware load, and instance 1 powered and loaded as well (`GFX_FW_TYPE_VCN1`): all accepted, none of them changes the result.
+
+Every IB still hangs (decode or encode, `UVD_STATUS` 0x46, no fault), with the IB bytes the same as Linux's. The firmware log in the shared page stays empty. Next: a Linux capture on this card (`tools/linux_vcn_capture.sh`: IB test, ring contents, registers) to compare against.
