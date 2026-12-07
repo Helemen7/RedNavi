@@ -131,7 +131,29 @@ void rn_gart_map_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page
 
 // The user VMIDs (1 and up, the ones the MES does not own): a page table each in VRAM. Linux's setup_vmid_config (gmc_v11_0: amdgpu_vm_adjust_size(256 TB, 9, 3, 48))
 // gives them PAGE_TABLE_DEPTH 3 and PAGE_TABLE_BLOCK_SIZE 0 over the 48-bit space: three directory levels of 512 entries (PDB2, PDB1, PDB0) above 512-entry page tables.
+// The VCN reaches memory through the MMHUB, which has a context of its own for every VMID: once the VCN runs, the user contexts and
+// their page tables are mirrored there, so that an IB of a process VMID translates the same on both hubs (Darren's RX 7600 driver does
+// the same, checkpoint 0.0.92 there). Without the VCN nothing on the MMHUB changes.
+static bool gMmhubMirror, gGcContexts;
+static u64 gCtxStart, gCtxEnd;
+static u32 gCtxDepth, gCtxFirst, gCtxLast;
+
+void rn_vm_mirror_mmhub(struct rn_device *adev) {
+    if (gMmhubMirror) return;
+    gMmhubMirror = true;
+    if (!gGcContexts) return;
+    rn_mmhub_enable_user_contexts(adev, gCtxStart, gCtxEnd, gCtxDepth, gCtxFirst, gCtxLast);
+    for (u32 vmid = gCtxFirst; vmid <= gCtxLast; vmid++) {                   // the spaces bound before the VCN came up
+        const u32 a = 2 * (vmid - 1);
+        const u64 base = rn_rreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a)) | ((u64)rn_rreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a)) << 32);
+        rn_mmhub_set_vm_base(adev, vmid, base);
+        rn_mmhub_flush(adev, vmid);
+    }
+}
+
 void rn_vm_enable_contexts(struct rn_device *adev, u64 startVa, u64 endVa, u32 depth, u32 firstVmid, u32 lastVmid) {
+    gGcContexts = true; gCtxStart = startVa; gCtxEnd = endVa; gCtxDepth = depth; gCtxFirst = firstVmid; gCtxLast = lastVmid;
+    if (gMmhubMirror) rn_mmhub_enable_user_contexts(adev, startVa, endVa, depth, firstVmid, lastVmid);
     u32 tmp = RREG32_SOC15(RN_GC, 0, regCP_DEBUG);                           // gfxhub_v3_0_set_fault_enable_default(true): the CP keeps going after a fault, faults go to the default page
     tmp = REG_SET_FIELD(tmp, CP_DEBUG, CPG_UTCL1_ERROR_HALT_DISABLE, 1);
     WREG32_SOC15(RN_GC, 0, regCP_DEBUG, tmp);
@@ -182,6 +204,7 @@ int rn_vm_bind(struct rn_device *adev, u32 vmid, u64 tableVramOffset) {
     const u64 base = tableVramOffset ? (tableVramOffset | 1ull) : 0;
     rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
     rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(base));
+    if (gMmhubMirror) { rn_mmhub_set_vm_base(adev, vmid, base); rn_mmhub_flush(adev, vmid); }
     return flushVmids(adev, 1u << vmid);
 }
 
@@ -190,7 +213,10 @@ void rn_vm_write_pte(struct rn_device *adev, u64 tableVramOffset, u32 index, u64
     rn_vram_wr32(adev, tableVramOffset + (u64)index * 8 + 4, upper_32_bits(pte));
 }
 
-int rn_vm_flush(struct rn_device *adev, u32 vmid) { return flushVmids(adev, 1u << vmid); }
+int rn_vm_flush(struct rn_device *adev, u32 vmid) {
+    if (gMmhubMirror) rn_mmhub_flush(adev, vmid);
+    return flushVmids(adev, 1u << vmid);
+}
 
 void rn_vm_flush_stats(u32 out[2]) { out[0] = gFlushFailures; out[1] = gFlushLastAck; }
 

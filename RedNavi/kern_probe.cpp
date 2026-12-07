@@ -488,6 +488,12 @@ private:
     void loadGcFw();
     void sdmaTest();
     void vcnInit();
+    // The VCN unified queue after vcnInit's IB test passed: the ring in host memory, its write pointer (dwords, below 1024) and doorbell.
+    volatile uint32_t *vcnRingCpu {nullptr};
+    volatile uint32_t *vcnDb {nullptr};
+    uint32_t vcnWptr {0}, vcnBase {0};
+    bool vcnLive {false};
+    int vcnSubmit(uint64_t ibVa, uint32_t ibDwords, uint32_t vmid, uint64_t fenceVa, uint32_t seq);   // with queueLock held; -EAGAIN when the ring does not drain
     struct rn_device gpu;          // register access in the amdgpu style, filled in start()
     void gcStatus(OSDictionary *out, const char *prefix, uint32_t timeoutMs);
     void probeAux();
@@ -3715,6 +3721,12 @@ void RedNaviProbe::vcnInit() {
         rnPublishOne(out, "ib_fence", fence);
         rnPublishOne(out, "ib_ms", fms);
         rnPublishOne(out, "ib_ok", fence == 3);
+        if (fence == 3 && vhost) {   // the queue works: keep it for the user client (RN_SUBMIT_VCN)
+            vcnRingCpu = reinterpret_cast<volatile uint32_t *>(vhost + (ringOff - memOff));
+            vcnDb = db; vcnWptr = w % 1024; vcnBase = vb;
+            rn_vm_mirror_mmhub(&gpu);
+            vcnLive = true;
+        }
         rnPublishOne(out, "ib_rptr", R(RB_RPTR));
         rnPublishOne(out, "ib_status", R(STATUS));
         rnPublishOne(out, "ib_power_status", R(POWER_STATUS));
@@ -3737,6 +3749,29 @@ void RedNaviProbe::vcnInit() {
     setProperty("vcn-init", out);
     out->release();
 #endif
+}
+
+// One job on the VCN unified queue, as Linux's ring of vcn_v4_0 has it (tools/linux_vcn_capture.sh): VCN_ENC_CMD_IB with the VMID, the IB's
+// address and its real length, VCN_ENC_CMD_FENCE with the sequence number, VCN_ENC_CMD_END, zero NOPs to the next 64 dwords. Linux also writes
+// the HDP flush register from the ring before the IB; here the CPU flushes the HDP before the doorbell. No TRAP: nothing handles the interrupt.
+int RedNaviProbe::vcnSubmit(uint64_t ibVa, uint32_t ibDwords, uint32_t vmid, uint64_t fenceVa, uint32_t seq) {
+    if (!vcnLive) return -ENODEV;
+    constexpr uint32_t kMask = 1023, kRbRptr = 0x00ac, kRbWptr = 0x00ad;
+    for (uint32_t us = 0;; us += 50) {                                       // a job takes 64 dwords; keep one slot free so that full and empty differ
+        const uint32_t rptr = rd((vcnBase + kRbRptr) * 4) & kMask;
+        if (((vcnWptr - rptr) & kMask) <= 1024 - 128) break;
+        if (us >= 2000000) return -EAGAIN;
+        IODelay(50);
+    }
+    auto put = [&](uint32_t v) { vcnRingCpu[vcnWptr] = v; vcnWptr = (vcnWptr + 1) & kMask; };
+    put(0x2); put(vmid); put(static_cast<uint32_t>(ibVa)); put(static_cast<uint32_t>(ibVa >> 32)); put(ibDwords);
+    put(0x3); put(static_cast<uint32_t>(fenceVa)); put(static_cast<uint32_t>(fenceVa >> 32)); put(seq);
+    put(0x1);
+    while (vcnWptr % 64) put(0);
+    __sync_synchronize();
+    rn_hdp_flush(&gpu);
+    if (vcnDb) *vcnDb = vcnWptr; else wr((vcnBase + kRbWptr) * 4, vcnWptr);
+    return 0;
 }
 
 // First command on the graphics engines (boot-arg rednavi_sdma_test=1, needs the GC firmware and the SMU features enabled so the RLC has
@@ -3782,6 +3817,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     uint32_t gfxSeqSubmitted {0};                  // the graphics queue's: bit 31 set once something was submitted
     uint32_t lostFrom {1}, lostTo {0};             // sequence numbers dropped by the last queue reset (none when lostFrom > lostTo)
     uint32_t gfxLostFrom {1}, gfxLostTo {0};       // the same for the graphics queue (numbers with bit 31 set)
+    uint32_t vcnSeqSubmitted {0};                  // the VCN queue's: bits 31 and 30 set
     friend class RedNaviProbe;
 
     // Synchronisation objects (rn_uapi.h): the binary state and a timeline per object. Work that signals one is attached as a number of this connection's
@@ -3901,10 +3937,17 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
     // Nothing submitted by this connection is still in a queue (a VMID bound to its space may be taken over).
     bool idle() const {
-        return fenceIdx < 0 || ((!seqSubmitted || reached(seqSubmitted)) && (!gfxSeqSubmitted || reached(gfxSeqSubmitted)));
+        return fenceIdx < 0 || ((!seqSubmitted || reached(seqSubmitted)) && (!gfxSeqSubmitted || reached(gfxSeqSubmitted)) && (!vcnSeqSubmitted || reached(vcnSeqSubmitted)));
     }
-    static bool seqDone(uint32_t fenceValue, uint32_t seq) { return ((fenceValue - seq) & 0x7fffffffu) < 0x40000000u; }
-    bool reached(uint32_t seq) const { return seqDone(fenceWord(seq >> 31), seq); }
+    // Compute numbers have 31 bits; graphics and VCN numbers 30 (their top two bits name the queue). A fence that never got a number of its
+    // queue (0) must not count as ahead of the first one: with a 31-bit compare, 0 passed for 0xc0000001.
+    static bool seqDone(uint32_t fenceValue, uint32_t seq) {
+        if (!(seq >> 31)) return ((fenceValue - seq) & 0x7fffffffu) < 0x40000000u;
+        return (fenceValue >> 30) == (seq >> 30) && ((fenceValue - seq) & 0x3fffffffu) < 0x20000000u;
+    }
+    // bit 31 clear: compute; 10: graphics; 11: the VCN (fence at dword 4)
+    static uint32_t ringOf(uint32_t seq) { return seq >> 31 ? ((seq >> 30) & 1 ? 2 : 1) : 0; }
+    bool reached(uint32_t seq) const { return seqDone(fenceWord(ringOf(seq)), seq); }
     Syncobj *findSync(uint32_t h) { return (h == 0 || h > kMaxSync || !sync[h - 1].used) ? nullptr : &sync[h - 1]; }
     // The timeline value: the highest point whose work is done. Done work leaves the pending list.
     uint64_t tlNow(Syncobj &s) {
@@ -4203,8 +4246,8 @@ public:
                 const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);   // the first member of rn_uc_submit_chain
                 const rn_uc_submit_chain *more = args->structureInputSize == sizeof(rn_uc_submit_chain) ? static_cast<const rn_uc_submit_chain *>(args->structureInput) : nullptr;
                 uint64_t ibVa = 0;
-                const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0;
-                if ((in->flags & ~RN_SUBMIT_GFX) != 0 || (gfx && !gpuOwner->gfxQueueOk) || in->ib_dwords == 0 || in->ib_dwords > 0xFFFFF || (in->ib_va & 3) || !canonical(in->ib_va, in->ib_dwords * 4ull, &ibVa) || !inMap(ibVa, in->ib_dwords * 4ull)) break;
+                const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0, vcn = (in->flags & RN_SUBMIT_VCN) != 0;
+                if ((in->flags & ~(RN_SUBMIT_GFX | RN_SUBMIT_VCN)) != 0 || (gfx && vcn) || (gfx && !gpuOwner->gfxQueueOk) || (vcn && !gpuOwner->vcnLive) || in->ib_dwords == 0 || in->ib_dwords > 0xFFFFF || (in->ib_va & 3) || !canonical(in->ib_va, in->ib_dwords * 4ull, &ibVa) || !inMap(ibVa, in->ib_dwords * 4ull)) break;
                 // A command buffer in the upper half of the address space hangs the compute queue (docs/COMPAT.md): the command processor does not run it and later
                 // dispatches of every connection stay dead until the next boot, a reset does not bring them back. Data and shaders up there work, so only this is refused.
                 if (ibVa >= (1ull << 47)) { rc = kIOReturnUnsupported; break; }
@@ -4233,7 +4276,22 @@ public:
                 if (hw < 0) { rc = kIOReturnBusy; break; }
                 IOLockLock(gpuOwner->queueLock);
                 uint32_t seq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
-                if (gfx) seq = ((gfxSeqSubmitted + 1) & 0x7fffffffu) | 0x80000000u;
+                if (gfx) seq = (((gfxSeqSubmitted + 1) & 0x3fffffffu) ? ((gfxSeqSubmitted + 1) & 0x3fffffffu) : 1) | 0x80000000u;   // 30 bits: bit 30 names the VCN
+                if (vcn) seq = (((vcnSeqSubmitted + 1) & 0x3fffffffu) ? ((vcnSeqSubmitted + 1) & 0x3fffffffu) : 1) | 0xc0000000u;
+                if (vcn) {                                                   // the VCN queue: its own ring, no graphics state, no timestamps
+                    const int r = gpuOwner->vcnSubmit(ibVa, in->ib_dwords, static_cast<uint32_t>(hw), gpuOwner->bos[fenceIdx].gpuVa + 16, seq);
+                    if (r == 0) { vcnSeqSubmitted = seq; lastSubmitNs = uptimeNs(); }
+                    IOLockUnlock(gpuOwner->queueLock);
+                    gpuOwner->vmUnpin(hw);
+                    if (r == 0) {
+                        for (uint32_t i = 0; i < in->out_count; i++) attachWork(*findSync(in->out[i].handle), in->out[i].point, seq);
+                        rn_uc_submit_result *o = static_cast<rn_uc_submit_result *>(args->structureOutput);
+                        memset(o, 0, sizeof(*o));
+                        o->seq = seq;
+                        rc = kIOReturnSuccess;
+                    } else rc = r == -EAGAIN ? kIOReturnBusy : kIOReturnNoSpace;
+                    break;
+                }
                 rn_gc_safe_mode(&gpuOwner->gpu, 1);                  // the graphics block stays awake until the wait returns
                 harvestGpuTime();
                 const uint32_t tsRing = gfx ? 1 : 0, tsSlot = seq % kTsSlots;
@@ -4273,15 +4331,15 @@ public:
         case RN_UC_WAIT_SEQ:
             if (sized(args, sizeof(rn_uc_wait_seq), sizeof(rn_uc_wait_seq_result)) && fenceIdx >= 0) {
                 const rn_uc_wait_seq *in = static_cast<const rn_uc_wait_seq *>(args->structureInput);
-                const uint32_t ring = in->seq >> 31;
-                const uint32_t submitted = ring ? gfxSeqSubmitted : seqSubmitted;
-                if ((in->seq & 0x7fffffffu) == 0 || (ring && !gfxSeqSubmitted) || ((submitted - in->seq) & 0x7fffffffu) >= 0x40000000u) break;   // never submitted
+                const uint32_t ring = ringOf(in->seq);
+                const uint32_t submitted = ring == 2 ? vcnSeqSubmitted : ring ? gfxSeqSubmitted : seqSubmitted;
+                if ((in->seq & (ring ? 0x3fffffffu : 0x7fffffffu)) == 0 || (ring && !submitted) || ((submitted - in->seq) & 0x7fffffffu) >= 0x40000000u) break;   // never submitted
                 const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
                 const uint32_t fence0 = fenceWord(ring);
                 uint32_t ms = 0, spins = 0;
                 while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
                     RN_WAIT_STEP(spins, ms);
-                    if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0) {            // no progress for the whole hang time: the queue is stuck
+                    if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0 && ring != 2) {   // the VCN has no reset yet: the wait times out            // no progress for the whole hang time: the queue is stuck
                         uint32_t info[4];
                         IOLockLock(gpuOwner->queueLock);
                         const int rr = ring ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
@@ -4296,7 +4354,7 @@ public:
                 o->reached = seqDone(o->signaled, in->seq);
                 harvestGpuTime();
                 {
-                    const uint32_t from = ring ? gfxLostFrom : lostFrom, to = ring ? gfxLostTo : lostTo;
+                    const uint32_t from = ring == 2 ? 1 : ring ? gfxLostFrom : lostFrom, to = ring == 2 ? 0 : ring ? gfxLostTo : lostTo;
                     if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
                 }
                 IOLockUnlock(gpuOwner->queueLock);
