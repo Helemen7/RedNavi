@@ -3091,6 +3091,8 @@ static void rn_shadow_load(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *used) {
     }
 }
 static void rn_shadow_store(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *dirty) {
+    static int nostore = -1; if (nostore < 0) nostore = access("/Users/Shared/rednavi-nostore", F_OK) == 0;   // experiment: nothing is copied back to the surfaces
+    if (nostore) return;
     for (RedNaviMTLTexture *t in dirty) if (t->hbuf ? rn_vk_batch_image_buffer(vk, t->img, t->hbuf, 0, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 0) : rn_vk_batch_copy_open(vk, t->img, t->shadow)) { static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy back from the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
 }
 static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSet<RedNaviMTLTexture *> *stored) {
