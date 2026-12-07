@@ -1,9 +1,10 @@
+#import <CoreImage/CoreImage.h>
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
 // Plays a movie through AVPlayer, as the wallpaper extension does, pulls frames from an AVPlayerItemVideoOutput for some seconds and reports how many arrived.
 // Run it while watching the CPU of VTDecoderXPCService to see whether the frames came from the VCN (RedNaviVideo bridge) or Apple's software decoder.
-// Build: clang -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework Metal tools/rn_avplayer_test.m -o rn_avplayer_test
+// Build: clang -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework CoreImage -framework CoreGraphics -framework Metal tools/rn_avplayer_test.m -o rn_avplayer_test
 #import <AVFoundation/AVFoundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -25,7 +26,17 @@ int main(int argc, char **argv) {
             CMTime t = [vo itemTimeForHostTime:CACurrentMediaTime()];
             if ([vo hasNewPixelBufferForItemTime:t]) {
                 CVPixelBufferRef pb = [vo copyPixelBufferForItemTime:t itemTimeForDisplay:NULL];
-                if (pb) { got++; fmt = CVPixelBufferGetPixelFormatType(pb); CVPixelBufferRelease(pb); }
+                if (pb) {
+                    got++; fmt = CVPixelBufferGetPixelFormatType(pb);
+                    if (got == 200 && getenv("RN_FRAME_PNG")) {   // one frame as PNG, to look at what the decoder produced
+                        CIImage *ci = [CIImage imageWithCVPixelBuffer:pb];
+                        CIContext *cx = [CIContext contextWithOptions:nil];
+                        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                        [cx writePNGRepresentationOfImage:ci toURL:[NSURL fileURLWithPath:@(getenv("RN_FRAME_PNG"))] format:kCIFormatRGBA8 colorSpace:cs options:@{} error:nil];
+                        CGColorSpaceRelease(cs);
+                    }
+                    CVPixelBufferRelease(pb);
+                }
             }
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
         }
