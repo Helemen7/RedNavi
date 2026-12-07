@@ -210,6 +210,8 @@ static RedNaviVTSession *rn_vt_lookup_session(CFTypeRef ref) {
             (__bridge NSString *)kCVPixelBufferHeightKey: @(h),
             (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
             (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+            // Each plane starts on a page: WindowServer's Metal plug-in then maps the plane as the card's own image (zero copy) instead of copying 24 MB a frame on the CPU.
+            (__bridge NSString *)kCVPixelBufferPlaneAlignmentKey: @(getpagesize()),
             (__bridge NSString *)kCVPixelBufferExtendedPixelsBottomKey: @(rn_cv_video_padding_rows(w, bd)),
         };
         // Hold enough buffers for B-frame reordering, browser video compositor queues,
@@ -240,6 +242,15 @@ static RedNaviVTSession *rn_vt_lookup_session(CFTypeRef ref) {
     CVPixelBufferRef pb = NULL;
     if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, _pbPool, &pb) != kCVReturnSuccess) {
         return NULL;
+    }
+    static unsigned said;
+    if (pb && said++ < 8) {
+        IOSurfaceRef io = CVPixelBufferGetIOSurface(pb);
+        if (io && IOSurfaceGetPlaneCount(io) == 2) {
+            IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL);
+            rn_log("rn_vt_bridge: output surface %u %ux%u %u-bit, plane offsets in the page: %lu and %lu, alloc %zu", (unsigned)IOSurfaceGetID(io), w, h, bd, (unsigned long)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(io, 0) & 4095), (unsigned long)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(io, 1) & 4095), IOSurfaceGetAllocSize(io));
+            IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
+        }
     }
     return pb;
 }

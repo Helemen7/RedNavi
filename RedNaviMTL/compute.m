@@ -760,6 +760,11 @@ static BOOL rn_zc_gpucopy(void) { static int v = -1; if (v < 0) v = !rn_is_ws() 
         }
     }
     if (!planar && texel == 4 && w >= 256) rn_srcdump(surf, src, pitch, w, h);      // experiment: the surface's own bytes, to compare with what the card holds (only while a pass capture runs)
+    {   // diagnostic: which surfaces are copied on the CPU at every use (the copy is what WindowServer spends its CPU on); logged at the 1st and every 300th use of each
+        static NSMutableDictionary<NSNumber *, NSNumber *> *uses; if (!uses) uses = [NSMutableDictionary new];
+        NSNumber *key = @((uint64_t)IOSurfaceGetID(surf) * 8 + surfPlane); const unsigned n = uses[key].unsignedIntValue + 1; uses[key] = @(n);
+        if ((n == 1 || n % 300 == 0) && uses.count < 400) rn_log("cpu copy of iosurface %u plane %lu (%lux%lu, %u bytes per texel, %zu planes, plane start %s): use %u", (unsigned)IOSurfaceGetID(surf), (unsigned long)surfPlane, (unsigned long)w, (unsigned long)h, texel, IOSurfaceGetPlaneCount(surf), ((uintptr_t)src & 4095) ? "not page aligned" : "aligned", n);
+    }
     BOOL changed = NO;      // rows that are the same are not written, and an image that did not change is not uploaded to the card again
     for (NSUInteger y = 0; y < h; y++) {
         uint8_t *d = dst + y * w * texel; const uint8_t *r = src + y * pitch;

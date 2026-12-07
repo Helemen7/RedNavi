@@ -23,7 +23,7 @@ static size_t g_w, g_h;
 static void cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags f, CVImageBufferRef img, CMTime pts, CMTime dur) {
     (void)ref; (void)src; (void)f; (void)pts; (void)dur;
     if (st || !img) { atomic_fetch_add(&g_err, 1); return; }
-    if (!g_fmt) { IOSurfaceRef io = CVPixelBufferGetIOSurface(img); fprintf(stderr, "surface %p planes %zu bpr %zu/%zu h %zu/%zu alloc %zu\n", io, io ? IOSurfaceGetPlaneCount(io) : 0, io ? IOSurfaceGetBytesPerRowOfPlane(io, 0) : 0, io ? IOSurfaceGetBytesPerRowOfPlane(io, 1) : 0, io ? IOSurfaceGetHeightOfPlane(io, 0) : 0, io ? IOSurfaceGetHeightOfPlane(io, 1) : 0, io ? IOSurfaceGetAllocSize(io) : 0); }
+    if (!g_fmt) { IOSurfaceRef io = CVPixelBufferGetIOSurface(img); fprintf(stderr, "surface %p planes %zu bpr %zu/%zu h %zu/%zu alloc %zu\n", io, io ? IOSurfaceGetPlaneCount(io) : 0, io ? IOSurfaceGetBytesPerRowOfPlane(io, 0) : 0, io ? IOSurfaceGetBytesPerRowOfPlane(io, 1) : 0, io ? IOSurfaceGetHeightOfPlane(io, 0) : 0, io ? IOSurfaceGetHeightOfPlane(io, 1) : 0, io ? IOSurfaceGetAllocSize(io) : 0); if (io) { IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL); fprintf(stderr, "base %% 4096 = %lu, plane 0 %% 4096 = %lu, plane 1 %% 4096 = %lu, plane 1 starts %lu bytes after the base\n", (unsigned long)((uintptr_t)IOSurfaceGetBaseAddress(io) & 4095), (unsigned long)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(io, 0) & 4095), (unsigned long)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(io, 1) & 4095), (unsigned long)((uint8_t *)IOSurfaceGetBaseAddressOfPlane(io, 1) - (uint8_t *)IOSurfaceGetBaseAddress(io))); IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL); } }
     g_fmt = CVPixelBufferGetPixelFormatType(img); g_w = CVPixelBufferGetWidth(img); g_h = CVPixelBufferGetHeight(img);
     atomic_fetch_add(&g_out, 1);
 }
@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
             CMSampleBufferRef sb = [out copyNextSampleBuffer];
             if (!sb) break;
             if (CMSampleBufferGetNumSamples(sb) > 0) {
-                st = VTDecompressionSessionDecodeFrame(s, sb, kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_EnableTemporalProcessing, NULL, NULL);
+                st = VTDecompressionSessionDecodeFrame(s, sb, kVTDecodeFrame_EnableAsynchronousDecompression | (getenv("RN_TEMPORAL") ? kVTDecodeFrame_EnableTemporalProcessing : 0), NULL, NULL);
                 if (st) atomic_fetch_add(&g_err, 1);
                 sent++;
             }

@@ -234,6 +234,7 @@ typedef struct {
     void (*av_frame_free)(AVFrame **frame);
     void (*av_frame_unref)(AVFrame *frame);
     void (*av_frame_move_ref)(AVFrame *dst, AVFrame *src);
+    int (*av_frame_ref)(AVFrame *dst, const AVFrame *src);
     AVBufferRef *(*av_buffer_create)(uint8_t *data, size_t size,
                                      void (*free)(void *opaque, uint8_t *data),
                                      void *opaque, int flags);
@@ -250,6 +251,7 @@ typedef struct {
     void (*avcodec_free_context)(AVCodecContext **avctx);
     int (*avcodec_send_packet)(AVCodecContext *avctx, const AVPacket *avpkt);
     int (*avcodec_receive_frame)(AVCodecContext *avctx, AVFrame *frame);
+    int (*avcodec_default_get_buffer2)(AVCodecContext *avctx, AVFrame *frame, int flags);
     void (*avcodec_flush_buffers)(AVCodecContext *avctx);
     AVPacket *(*av_packet_alloc)(void);
     void (*av_packet_free)(AVPacket **pkt);
@@ -334,6 +336,7 @@ struct rn_vk_video_session {
     AVPacket            *pkt;
     AVFrame             *hw_frame;
     AVFrame             *sw_frame;
+    AVFrame             *early_frame;       // the picture FFmpeg allocated for the packet being decoded, output at once (see rn_vk_get_buffer2)
     rn_vk_video_picture_fn picture_output;
     void                *picture_ctx;
     uint8_t             *pkt_buf;
@@ -466,6 +469,7 @@ static bool rn_load_ffmpeg(rn_ff_api_t *ff, const char *av_dir_override) {
     RN_RESOLVE_AV(ff->lavu, av_frame_free);
     RN_RESOLVE_AV(ff->lavu, av_frame_unref);
     RN_RESOLVE_AV(ff->lavu, av_frame_move_ref);
+    RN_RESOLVE_AV(ff->lavu, av_frame_ref);
     RN_RESOLVE_AV(ff->lavu, av_buffer_create);
     RN_RESOLVE_AV(ff->lavu, av_buffer_ref);
     RN_RESOLVE_AV(ff->lavu, av_buffer_unref);
@@ -480,6 +484,7 @@ static bool rn_load_ffmpeg(rn_ff_api_t *ff, const char *av_dir_override) {
     RN_RESOLVE_AV(ff->lavc, avcodec_free_context);
     RN_RESOLVE_AV(ff->lavc, avcodec_send_packet);
     RN_RESOLVE_AV(ff->lavc, avcodec_receive_frame);
+    RN_RESOLVE_AV(ff->lavc, avcodec_default_get_buffer2);
     RN_RESOLVE_AV(ff->lavc, avcodec_flush_buffers);
     RN_RESOLVE_AV(ff->lavc, av_packet_alloc);
     RN_RESOLVE_AV(ff->lavc, av_packet_free);
@@ -1120,6 +1125,16 @@ static enum AVPixelFormat rn_vk_get_format(AVCodecContext *avctx, const enum AVP
     return AV_PIX_FMT_NONE;
 }
 
+// The sessions serve VideoToolbox, whose clients put frames in presentation order themselves. FFmpeg would hold a decoded picture back until enough
+// later ones arrive to know its place (the reorder queue); the last pictures of a clip, or a still picture, would then never come out. So each picture is
+// output as soon as its packet is decoded, in decode order: get_buffer2 runs once per frame, for the packet being decoded, and keeps a reference to it.
+static int rn_vk_get_buffer2(AVCodecContext *avctx, AVFrame *frame, int flags) {
+    rn_vk_video_session_t *s = (rn_vk_video_session_t *)avctx->opaque;
+    int rc = s->ctx->ff.avcodec_default_get_buffer2(avctx, frame, flags);
+    if (rc >= 0 && !s->early_frame->buf[0] && s->ctx->ff.av_frame_ref(s->early_frame, frame) < 0) s->ctx->ff.av_frame_unref(s->early_frame);
+    return rc;
+}
+
 int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_t *cfg,
                                rn_vk_video_session_t **out_session) {
     if (out_session) *out_session = NULL;
@@ -1149,7 +1164,8 @@ int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_
     s->hw_frame = ctx->ff.av_frame_alloc();
     s->sw_frame = ctx->ff.av_frame_alloc();
     s->xfer_sw_frame = ctx->ff.av_frame_alloc();
-    if (!s->avctx || !s->pkt || !s->hw_frame || !s->sw_frame || !s->xfer_sw_frame) {
+    s->early_frame = ctx->ff.av_frame_alloc();
+    if (!s->avctx || !s->pkt || !s->hw_frame || !s->sw_frame || !s->xfer_sw_frame || !s->early_frame) {
         rn_vk_video_session_destroy(s);
         return -ENOMEM;
     }
@@ -1160,6 +1176,8 @@ int rn_vk_video_session_create(rn_vk_video_ctx_t *ctx, const rn_vk_video_config_
     s->avctx->extra_hw_frames = 4;
     s->avctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
     s->avctx->get_format = rn_vk_get_format;
+    s->avctx->get_buffer2 = rn_vk_get_buffer2;
+    s->avctx->opaque = s;
     s->avctx->hw_device_ctx = ctx->ff.av_buffer_ref(ctx->hw_dev_ref);
     if (!s->avctx->hw_device_ctx) {
         rn_vk_video_session_destroy(s);
@@ -1250,6 +1268,7 @@ void rn_vk_video_session_destroy(rn_vk_video_session_t *session) {
         if (session->pkt) ctx->ff.av_packet_free(&session->pkt);
         if (session->hw_frame) ctx->ff.av_frame_free(&session->hw_frame);
         if (session->sw_frame) ctx->ff.av_frame_free(&session->sw_frame);
+        if (session->early_frame) ctx->ff.av_frame_free(&session->early_frame);
     }
     free(session->pkt_buf);
     session->pkt_buf = NULL;
@@ -1906,76 +1925,68 @@ done:
     return rc;
 }
 
+// Outputs one decoded picture (picture callback, or a copy to host memory for the emit callback). The caller unrefs the frame.
+static int rn_output_frame_locked(rn_vk_video_session_t *s, AVFrame *f, rn_vk_video_emit_fn emit_cb, void *user_ctx) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (f->format != AV_PIX_FMT_VULKAN) return -ENOTSUP;
+
+    void *opaque = NULL;
+    if (f->opaque_ref && f->opaque_ref->data) {
+        rn_opaque_box_t *box = (rn_opaque_box_t *)f->opaque_ref->data;
+        opaque = box->frame_opaque;
+    }
+
+    if (s->picture_output) {
+        AVHWFramesContext *frames = (AVHWFramesContext *)f->hw_frames_ctx->data;
+        rn_vk_video_picture_t picture = {s, frames->sw_format, f, false};
+        unsigned depth = frames->sw_format == AV_PIX_FMT_NV12 ? 8 :
+                         frames->sw_format == AV_PIX_FMT_P010LE ? 10 : 0;
+        return depth ? s->picture_output(s->picture_ctx, opaque, &picture, f->width, f->height, depth) : -ENOTSUP;
+    }
+
+    int rc = ctx->ff.av_hwframe_transfer_data(s->sw_frame, f, 0);
+    if (rc < 0) { ctx->ff.av_frame_unref(s->sw_frame); return rc; }
+
+    uint32_t bit_depth = 8;
+    if (s->sw_frame->format == AV_PIX_FMT_P010LE || s->sw_frame->format == AV_PIX_FMT_P010BE) {
+        bit_depth = 10;
+    } else if (s->sw_frame->format != AV_PIX_FMT_NV12) {
+        ctx->ff.av_frame_unref(s->sw_frame);
+        return -ENOTSUP;
+    }
+    if (emit_cb) {
+        emit_cb(user_ctx, opaque, (uint32_t)s->sw_frame->width, (uint32_t)s->sw_frame->height, bit_depth,
+                s->sw_frame->data[0], (size_t)s->sw_frame->linesize[0], s->sw_frame->data[1], (size_t)s->sw_frame->linesize[1]);
+    }
+    ctx->ff.av_frame_unref(s->sw_frame);
+    return 0;
+}
+
+// The picture of the packet just sent, if its decode started (see rn_vk_get_buffer2).
+static int rn_output_early_locked(rn_vk_video_session_t *s, rn_vk_video_emit_fn emit_cb, void *user_ctx) {
+    if (!s->early_frame->buf[0]) return 0;
+    s->early_frame->width = s->avctx->width;                        // the coded size is padded to the macroblock; receive_frame would have cropped it
+    s->early_frame->height = s->avctx->height;
+    int rc = rn_output_frame_locked(s, s->early_frame, emit_cb, user_ctx);
+    s->ctx->ff.av_frame_unref(s->early_frame);
+    return rc;
+}
+
+// Frames FFmpeg returns were output already when their packet was decoded: only receive them, so that it can release its references.
 static int rn_drain_frames_locked(rn_vk_video_session_t *s,
                                   rn_vk_video_emit_fn emit_cb,
                                   void *user_ctx,
                                   int *emitted_out) {
+    (void)emit_cb; (void)user_ctx;
     rn_vk_video_ctx_t *ctx = s->ctx;
-    int emitted = 0;
-
     for (;;) {
         int rc = ctx->ff.avcodec_receive_frame(s->avctx, s->hw_frame);
         if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
-            if (emitted_out) *emitted_out = emitted;
+            if (emitted_out) *emitted_out = 0;
             return 0;
         }
-        if (rc < 0) {
-            ctx->ff.av_frame_unref(s->hw_frame);
-            return rc;
-        }
-        if (s->hw_frame->format != AV_PIX_FMT_VULKAN) {
-            ctx->ff.av_frame_unref(s->hw_frame);
-            return -ENOTSUP;
-        }
-
-        void *opaque = NULL;
-        if (s->hw_frame->opaque_ref && s->hw_frame->opaque_ref->data) {
-            rn_opaque_box_t *box = (rn_opaque_box_t *)s->hw_frame->opaque_ref->data;
-            opaque = box->frame_opaque;
-        }
-
-        if (s->picture_output) {
-            AVHWFramesContext *frames = (AVHWFramesContext *)s->hw_frame->hw_frames_ctx->data;
-            rn_vk_video_picture_t picture = {s, frames->sw_format, s->hw_frame, false};
-            unsigned depth = frames->sw_format == AV_PIX_FMT_NV12 ? 8 :
-                             frames->sw_format == AV_PIX_FMT_P010LE ? 10 : 0;
-            rc = depth ? s->picture_output(s->picture_ctx, opaque, &picture,
-                                           s->hw_frame->width, s->hw_frame->height, depth) : -ENOTSUP;
-            ctx->ff.av_frame_unref(s->hw_frame);
-            if (rc < 0) return rc;
-            emitted++;
-            continue;
-        }
-
-        rc = ctx->ff.av_hwframe_transfer_data(s->sw_frame, s->hw_frame, 0);
-        if (rc < 0) {
-            ctx->ff.av_frame_unref(s->sw_frame);
-            ctx->ff.av_frame_unref(s->hw_frame);
-            return rc;
-        }
-
-        uint32_t bit_depth = 8;
-        if (s->sw_frame->format == AV_PIX_FMT_P010LE || s->sw_frame->format == AV_PIX_FMT_P010BE) {
-            bit_depth = 10;
-        } else if (s->sw_frame->format != AV_PIX_FMT_NV12) {
-            ctx->ff.av_frame_unref(s->sw_frame);
-            ctx->ff.av_frame_unref(s->hw_frame);
-            return -ENOTSUP;
-        }
-
-        if (emit_cb) {
-            emit_cb(user_ctx,
-                    opaque,
-                    (uint32_t)s->sw_frame->width,
-                    (uint32_t)s->sw_frame->height,
-                    bit_depth,
-                    s->sw_frame->data[0], (size_t)s->sw_frame->linesize[0],
-                    s->sw_frame->data[1], (size_t)s->sw_frame->linesize[1]);
-        }
-        emitted++;
-
-        ctx->ff.av_frame_unref(s->sw_frame);
         ctx->ff.av_frame_unref(s->hw_frame);
+        if (rc < 0) return rc;
     }
 }
 
@@ -2046,13 +2057,15 @@ int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
     ctx->ff.av_packet_unref(session->pkt);
 
     if (rc < 0) {
+        ctx->ff.av_frame_unref(session->early_frame);
         pthread_mutex_unlock(&session->lock);
         return rc;
     }
 
-    rc = rn_drain_frames_locked(session, emit_cb, user_ctx, NULL);
+    rc = rn_output_early_locked(session, emit_cb, user_ctx);
+    int rc2 = rn_drain_frames_locked(session, emit_cb, user_ctx, NULL);
     pthread_mutex_unlock(&session->lock);
-    return rc;
+    return rc ? rc : rc2;
 }
 
 int rn_vk_video_decode_flush(rn_vk_video_session_t *session,

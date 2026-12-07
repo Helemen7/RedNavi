@@ -264,7 +264,9 @@ __attribute__((visibility("default"))) OSStatus RedNaviVTDecoder_CreateInstance(
 extern OSStatus VTRegisterVideoDecoderWithInfo(FourCharCode codec, CFDictionaryRef info, OSStatus (*factory)(FourCharCode, CFAllocatorRef, VTVideoDecoderRef *));
 
 static OSStatus rn_register(FourCharCode codec, CFStringRef name) {
-    NSDictionary *info = @{@"VTCodecType": (__bridge NSString *)name, @"VTIsHardwareAccelerated": @YES};
+    // VTRating orders the candidates, highest first: Apple's AVD decoders declare 400, its software H.264 200 and VCP HEVC none. Without a rating, sessions created
+    // through VTDecoderXPCService (AVPlayer and the wallpaper's playback) went to VCP HEVC in software even with this decoder registered in the service.
+    NSDictionary *info = @{@"VTCodecType": (__bridge NSString *)name, @"VTIsHardwareAccelerated": @YES, @"VTRating": @1000};
     return VTRegisterVideoDecoderWithInfo(codec, (__bridge CFDictionaryRef)info, RedNaviVTDecoder_CreateInstance);
 }
 
