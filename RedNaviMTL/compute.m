@@ -2259,6 +2259,7 @@ static void rn_commit_stats(uint64_t ticks) {
           rn_vk_prof_dump(rn_prof_line);
           rn_log("commit time in ms: render passes %.0f (vulkan %.0f, card wait %.0f), surfaces in %.0f, caller buffers %.0f, pipelines %.0f, handlers %.0f", ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[6]); }
         { uint64_t bs[6]; for (int i = 0; i < 5; i++) bs[i] = __atomic_exchange_n(&rn_vk_bufstat[i], 0, __ATOMIC_RELAXED); bs[5] = rn_vk_bufstat[5];
+          { extern uint64_t rn_vk_bytesstat[2]; rn_log("setBytes: %llu copies, %llu bytes", __atomic_exchange_n(&rn_vk_bytesstat[0], 0, __ATOMIC_RELAXED), __atomic_exchange_n(&rn_vk_bytesstat[1], 0, __ATOMIC_RELAXED)); }
           rn_log("buffer cache: %llu hits, %llu small misses, %llu big (largest %llu bytes), %llu kept, %llu dropped", bs[0], bs[1], bs[2], bs[5], bs[3], bs[4]); }
         { uint64_t is[3]; for (int i = 0; i < 3; i++) is[i] = __atomic_exchange_n(&rn_vk_imgstat[i], 0, __ATOMIC_RELAXED);
           rn_log("images: %llu reused from the pool, %llu made, %llu kept on free", is[0], is[1], is[2]); }

@@ -350,6 +350,7 @@ static rn_vk_buffer *g_big_cache[RN_BIG_CACHE_SLOTS]; static unsigned g_big_cach
 static pthread_mutex_t g_big_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static int big_cache_off(void) { static int v = -1; if (v < 0) v = access("/Users/Shared/rednavi-nobigcache", F_OK) == 0; return v; }
 static size_t big_bucket(size_t n) { size_t p = 1; while (p * 2 <= n) p *= 2; const size_t step = p / 8; return (n + step - 1) / step * step; }
+uint64_t rn_vk_bytesstat[2];                                  // setBytes copies and their bytes in 5 s
 uint64_t rn_vk_bufstat[6];                                    // hit, miss (small), big, kept on free, dropped on free (cache full), largest big size; read by the commit statistics
 static __thread char g_buf_err[96];                           // why the last rn_vk_buffer_create failed (the image creation reports it)
 const char *rn_vk_buffer_last_error(void) { return g_buf_err[0] ? g_buf_err : "no reason recorded"; }
@@ -1894,6 +1895,7 @@ int rn_vk_batch_bytes(rn_vk *vk, const void *data, size_t len, rn_vk_buffer **bu
         if (!b) goto out;
         vk->arena[vk->narena].b = b; vk->arena[vk->narena].size = size; vk->acur = vk->narena++; vk->apos = 0;
     }
+    __atomic_fetch_add(&rn_vk_bytesstat[0], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&rn_vk_bytesstat[1], len, __ATOMIC_RELAXED);
     memcpy((uint8_t *)rn_vk_buffer_contents(vk->arena[vk->acur].b) + vk->apos, data, len);
     *buf = vk->arena[vk->acur].b; *off = vk->apos;
     vk->apos = (vk->apos + len + align - 1) / align * align;
