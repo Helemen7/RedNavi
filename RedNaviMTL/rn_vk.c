@@ -1579,11 +1579,11 @@ static void batch_hold(rn_vk *vk, rn_vk_image *im) {
 // Profile of the batched dispatches (/Users/Shared/rednavi-prof): per kernel, the time on the card between two timestamps around each dispatch, and the bytes of the buffers bound
 // to it by where they live (host memory, CPU-visible VRAM, device VRAM). Filled under the batch lock; rn_vk_prof_dump writes the lines and starts over.
 __thread const char *rn_vk_prof_name;
-static struct { char name[56]; uint64_t n, ns, mem[3]; } g_prof[192]; static unsigned g_nprof;
+static struct { char name[56]; uint64_t n, ns, mem[3]; } g_prof[1500]; static unsigned g_nprof;
 static int g_sw_prof = -1;
 static unsigned prof_slot(const char *name) {
     unsigned i = 0; while (i < g_nprof && strncmp(g_prof[i].name, name, sizeof(g_prof[i].name) - 1)) i++;
-    if (i == g_nprof) { if (g_nprof == 192) return 191; snprintf(g_prof[i].name, sizeof(g_prof[i].name), "%s", name); g_nprof++; }
+    if (i == g_nprof) { if (g_nprof == 1500) return 1499; snprintf(g_prof[i].name, sizeof(g_prof[i].name), "%s", name); g_nprof++; }
     return i;
 }
 static void prof_collect(rn_vk *vk, int ok) {
@@ -2861,6 +2861,21 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                            0, 1, &toGfx, 0, NULL, 0, NULL);
     VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = p0->rp, .framebuffer = fbh, .renderArea = {{0, 0}, {AW, AH}}};
+    int rq = -1;      // /Users/Shared/rednavi-prof: the time the card spends on the pass, under the name rn_vk_prof_name (inside an open batch, where the results are read when it has run)
+    if (vk->brec && rn_switch(&g_sw_prof, "/Users/Shared/rednavi-prof") && vk->nq < 256) {
+        if (!vk->qp) {
+            VkQueryPoolCreateInfo qpi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 512};
+            if (vk->CreateQueryPool(vk->dev, &qpi, NULL, &vk->qp) != VK_SUCCESS) vk->qp = VK_NULL_HANDLE;
+            VkPhysicalDeviceProperties pr; vk->GetPhysicalDeviceProperties(vk->pd, &pr); vk->tsPeriod = pr.limits.timestampPeriod;
+        }
+        if (vk->qp) {
+            rq = (int)vk->nq++;
+            vk->qrec[rq].kernel = prof_slot(rn_vk_prof_name ? rn_vk_prof_name : "pass");
+            memset(vk->qrec[rq].mem, 0, sizeof(vk->qrec[rq].mem));
+            vk->CmdResetQueryPool(cb, vk->qp, 2 * (uint32_t)rq, 2);
+            vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->qp, 2 * (uint32_t)rq);
+        }
+    }
     vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     if (areaClears) {
         VkClearAttachment ca[8]; uint32_t nca = 0;
@@ -2961,6 +2976,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         }
     }
     vk->CmdEndRenderPass(cb);
+    if (rq >= 0) vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->qp, 2 * (uint32_t)rq + 1);
     {   // the scratch attachments go into their targets (scratch_for_cleared_target)
         int any = 0;
         for (unsigned i = 0; i < nt; i++) any |= scr[i] && !targets[i].discard;
