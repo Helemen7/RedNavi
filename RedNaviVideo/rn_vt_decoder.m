@@ -117,6 +117,8 @@ typedef struct {
     os_unfair_lock lock;
     CFMutableSetRef pending;                                        // frames handed to the bridge and not emitted yet: VideoToolbox waits for every one
     unsigned emitted, dropped;
+    VTPixelTransferSessionRef xfer;                                 // set when the client wants a pixel format the bridge does not write (RGhA for the lock screen)
+    CVPixelBufferPoolRef outPool;
 } rn_decoder;
 
 static rn_decoder *rn_decoder_of(VTVideoDecoderRef d) { return (rn_decoder *)CMBaseObjectGetDerivedStorage((CMBaseObjectRef)d); }
@@ -129,7 +131,14 @@ static void rn_emit(void *ref, void *frame, OSStatus status, VTDecodeInfoFlags f
     if (known) { CFSetRemoveValue(dec->pending, frame); dec->emitted++; }
     os_unfair_lock_unlock(&dec->lock);
     if (!known) return;                                             // emitted already, as dropped
+    CVPixelBufferRef conv = NULL;
+    if (image && dec->xfer && dec->outPool && CVPixelBufferPoolCreatePixelBuffer(NULL, dec->outPool, &conv) == kCVReturnSuccess) {
+        CVBufferPropagateAttachments(image, conv);
+        if (VTPixelTransferSessionTransferImage(dec->xfer, image, conv) == noErr) image = conv;
+        else status = kVTVideoDecoderBadDataErr, image = NULL;
+    }
     VTDecoderSessionEmitDecodedFrame(dec->vt, (VTVideoDecoderFrame)frame, status, flags, image);
+    if (conv) CVPixelBufferRelease(conv);
 }
 
 // The bridge holds back frames it never outputs (the tail of the reorder queue); VideoToolbox waits for each, so they are emitted as dropped.
@@ -141,6 +150,11 @@ static void rn_emit_leftovers(rn_decoder *dec) {
     os_unfair_lock_unlock(&dec->lock);
     for (CFIndex i = 0; i < n; i++) VTDecoderSessionEmitDecodedFrame(dec->vt, (VTVideoDecoderFrame)left[i], noErr, kVTDecodeInfo_FrameDropped, NULL);
     free(left);
+}
+
+static void rn_drop_converter(rn_decoder *dec) {
+    if (dec->xfer) { VTPixelTransferSessionInvalidate(dec->xfer); CFRelease(dec->xfer); dec->xfer = NULL; }
+    if (dec->outPool) { CVPixelBufferPoolRelease(dec->outPool); dec->outPool = NULL; }
 }
 
 static void rn_drop_session(rn_decoder *dec) {
@@ -156,6 +170,7 @@ static OSStatus rn_invalidate(CMBaseObjectRef o) { rn_drop_session(CMBaseObjectG
 static void rn_finalize(CMBaseObjectRef o) {
     rn_decoder *dec = CMBaseObjectGetDerivedStorage(o);
     rn_drop_session(dec);
+    rn_drop_converter(dec);
     if (dec->pending) CFRelease(dec->pending);
 }
 static CFStringRef rn_describe(CMBaseObjectRef o) { (void)o; return CFSTR("RedNavi VCN decoder"); }
@@ -173,11 +188,25 @@ static OSStatus rn_start_session(VTVideoDecoderRef d, VTVideoDecoderSession vt, 
     rn_decoder *dec = rn_decoder_of(d);
     dec->vt = vt;
     rn_drop_session(dec);
+    rn_drop_converter(dec);
     VTDecompressionOutputCallbackRecord cb = {(VTDecompressionOutputCallback)rn_emit, dec};
-    OSStatus st = rn_vt_direct_create(fmt, VTDecoderSessionGetDestinationPixelBufferAttributes(vt), &cb, &dec->rn);
+    CFDictionaryRef attrs = VTDecoderSessionGetDestinationPixelBufferAttributes(vt);
+    OSStatus st = rn_vt_direct_create(fmt, attrs, &cb, &dec->rn);
+    if (st && attrs && CFDictionaryContainsKey(attrs, kCVPixelBufferPixelFormatTypeKey)) {
+        // A pixel format the bridge does not write: decode to its own format and convert each frame (VTPixelTransferSession) to what the client asked for.
+        NSMutableDictionary *out = [(__bridge NSDictionary *)attrs mutableCopy];
+        if (!out[(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey]) out[(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey] = @{};
+        if (!out[(__bridge NSString *)kCVPixelBufferWidthKey]) out[(__bridge NSString *)kCVPixelBufferWidthKey] = @(CMVideoFormatDescriptionGetDimensions(fmt).width);
+        if (!out[(__bridge NSString *)kCVPixelBufferHeightKey]) out[(__bridge NSString *)kCVPixelBufferHeightKey] = @(CMVideoFormatDescriptionGetDimensions(fmt).height);
+        if (CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)out, &dec->outPool) == kCVReturnSuccess && VTPixelTransferSessionCreate(NULL, &dec->xfer) == noErr)
+            st = rn_vt_direct_create(fmt, NULL, &cb, &dec->rn);
+        if (st) rn_drop_converter(dec);
+    }
     CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
     FourCharCode c = CMFormatDescriptionGetMediaSubType(fmt);
-    rn_log("RedNaviVTDecoder: session %c%c%c%c %dx%d in %s: %d", (char)(c >> 24), (char)(c >> 16), (char)(c >> 8), (char)c, dim.width, dim.height, getprogname(), (int)st);
+    CFDictionaryRef want = VTDecoderSessionGetDestinationPixelBufferAttributes(vt);
+    rn_log("RedNaviVTDecoder: session %c%c%c%c %dx%d in %s: %d, client wants %s", (char)(c >> 24), (char)(c >> 16), (char)(c >> 8), (char)c, dim.width, dim.height, getprogname(), (int)st,
+           want ? [[[(__bridge NSDictionary *)want description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] UTF8String] : "nothing");
     return st;
 }
 

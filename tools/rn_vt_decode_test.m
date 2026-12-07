@@ -23,6 +23,7 @@ static size_t g_w, g_h;
 static void cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags f, CVImageBufferRef img, CMTime pts, CMTime dur) {
     (void)ref; (void)src; (void)f; (void)pts; (void)dur;
     if (st || !img) { atomic_fetch_add(&g_err, 1); return; }
+    if (!g_fmt) { IOSurfaceRef io = CVPixelBufferGetIOSurface(img); fprintf(stderr, "surface %p planes %zu bpr %zu/%zu h %zu/%zu alloc %zu\n", io, io ? IOSurfaceGetPlaneCount(io) : 0, io ? IOSurfaceGetBytesPerRowOfPlane(io, 0) : 0, io ? IOSurfaceGetBytesPerRowOfPlane(io, 1) : 0, io ? IOSurfaceGetHeightOfPlane(io, 0) : 0, io ? IOSurfaceGetHeightOfPlane(io, 1) : 0, io ? IOSurfaceGetAllocSize(io) : 0); }
     g_fmt = CVPixelBufferGetPixelFormatType(img); g_w = CVPixelBufferGetWidth(img); g_h = CVPixelBufferGetHeight(img);
     atomic_fetch_add(&g_out, 1);
 }
@@ -50,7 +51,8 @@ int main(int argc, char **argv) {
         CMFormatDescriptionRef fd = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
         VTDecompressionOutputCallbackRecord rec = {cb, NULL};
         VTDecompressionSessionRef s = NULL;
-        OSStatus st = VTDecompressionSessionCreate(NULL, fd, getenv("RN_REQUIRE_HW") ? (__bridge CFDictionaryRef)@{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES} : NULL, NULL, &rec, &s);
+        OSStatus st = VTDecompressionSessionCreate(NULL, fd, getenv("RN_REQUIRE_HW") ? (__bridge CFDictionaryRef)@{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES} : NULL,
+            getenv("RN_CA_COMPAT") ? (__bridge CFDictionaryRef)@{@"IOSurfaceCoreAnimationCompatibility": @YES} : NULL, &rec, &s);
         printf("VTDecompressionSessionCreate %d, hardware decode supported for HEVC: %d\n", (int)st, VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC));
         if (st) return 1;
         CFBooleanRef hw = NULL;
@@ -62,7 +64,7 @@ int main(int argc, char **argv) {
             CMSampleBufferRef sb = [out copyNextSampleBuffer];
             if (!sb) break;
             if (CMSampleBufferGetNumSamples(sb) > 0) {
-                st = VTDecompressionSessionDecodeFrame(s, sb, kVTDecodeFrame_EnableAsynchronousDecompression, NULL, NULL);
+                st = VTDecompressionSessionDecodeFrame(s, sb, kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_EnableTemporalProcessing, NULL, NULL);
                 if (st) atomic_fetch_add(&g_err, 1);
                 sent++;
             }
