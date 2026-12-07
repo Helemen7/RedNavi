@@ -3478,7 +3478,10 @@ void RedNaviProbe::vcnInit() {
     const uint64_t mem = mcOf(memOff), shared = mcOf(sharedOff), ring = mcOf(ringOff);
     for (uint64_t off = 0; off < 0xA2000; off += 4) vramWrite(memOff + off, 0);
     // amdgpu_vcn4_fw_shared: present_flag_0 = UNIFIED_QUEUE | SMU_DPM_INTERFACE; sq.is_enabled (byte 16) = 1; smu_dpm_interface.smu_interface_type (byte 120) = 0, a dGPU
-    vramWrite(sharedOff + 0, (1u << 2) | (1u << 11) | (1u << 10));   // | AMDGPU_VCN_FW_LOGGING_FLAG
+    // rednavi_vcn_smudpm (default 1, as Linux; 0 made no difference to the IB hang): AMDGPU_VCN_SMU_DPM_INTERFACE_FLAG, the firmware then asks the SMU for its clocks itself
+    uint32_t smuDpm = 1; PE_parse_boot_argn("rednavi_vcn_smudpm", &smuDpm, sizeof(smuDpm));
+    vramWrite(sharedOff + 0, (1u << 2) | (smuDpm ? (1u << 11) : 0u) | (1u << 10));   // UNIFIED_QUEUE | SMU_DPM | FW_LOGGING
+    rnPublishOne(out, "smu_dpm_flag", smuDpm != 0);
     vramWrite(sharedOff + 16, 1);
     // The firmware log (amdgpu_vcn_fwlog_init): fw_log at byte 32 of the shared page (is_enabled, addr_lo, addr_hi, size), a 32 KB ring with a
     // 20-byte header (rptr, wptr, buffer_size, header_size, wrapped). Ours sits at memOff + 0xD8000, addressed by its MC address.

@@ -55,3 +55,4 @@ Later the same day, following Darren's RX 7600 driver (darrenintr/RedNavi_navi33
 - The VCN's memory (stack, context, shared page, ring) and the test buffers in system memory behind the GART (`rednavi_vcn_host`, default 1), PowerUpVcn before the firmware load, and instance 1 powered and loaded as well (`GFX_FW_TYPE_VCN1`): all accepted, none of them changes the result.
 
 Every IB still hangs (decode or encode, `UVD_STATUS` 0x46, no fault), with the IB bytes the same as Linux's. The firmware log in the shared page stays empty. Next: a Linux capture on this card (`tools/linux_vcn_capture.sh`: IB test, ring contents, registers) to compare against.
+- Without `AMDGPU_VCN_SMU_DPM_INTERFACE_FLAG` in the shared page (`rednavi_vcn_smudpm=0`): same hang. Every register of the DPG list and of the ring setup was checked against `vcn_v4_0_start_dpg_mode` and the vcn_4_0_0 masks; they match.
