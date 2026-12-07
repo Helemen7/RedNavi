@@ -27,6 +27,7 @@ const char *rn_vk_device_name(const rn_vk *vk);
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
 int rn_vk_buffer_is_vram(const rn_vk_buffer *b);   // made by rn_vk_buffer_create_vram (a heap's range: its parent's placement is not known here)
+rn_vk_buffer *rn_vk_buffer_from_host(rn_vk *vk, void *ptr, size_t bytes);   // card-side view of page-aligned host memory (an IOSurface's), for rn_vk_batch_image_buffer; no CPU mapping; NULL: not possible
 rn_vk_buffer *rn_vk_buffer_create_vram(rn_vk *vk, size_t bytes);   // CPU-visible VRAM within a small per-process budget; NULL when it does not fit (take rn_vk_buffer_create)
 rn_vk_buffer *rn_vk_buffer_create_in(rn_vk *vk, rn_vk_buffer *parent, size_t offset, size_t bytes);   // bytes of parent's memory (a heap's buffer); NULL if offset is misaligned
 void *rn_vk_buffer_contents(rn_vk_buffer *b);

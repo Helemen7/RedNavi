@@ -408,6 +408,35 @@ fail:
     rn_vk_buffer_destroy(vk, b);
     return NULL;
 }
+// A buffer over host memory the caller owns (an IOSurface's pages, page aligned): the kext wires them (RN_UC_BO_USERPTR through VK_EXT_external_memory_host) and the card copies between them and
+// an image with any row pitch (rn_vk_batch_image_buffer), which a linear image over the same pages cannot do when the surface's pitch is not the driver's. No CPU mapping is made. NULL: not possible.
+static __thread const char *g_image_err;
+rn_vk_buffer *rn_vk_buffer_from_host(rn_vk *vk, void *ptr, size_t bytes) {
+    g_image_err = "bad size";
+    if (!vk || !vk->hostimport || !ptr || ((uintptr_t)ptr & 4095) || !bytes) return NULL;
+    bytes = (bytes + 4095) & ~(size_t)4095;
+    rn_vk_buffer *b = calloc(1, sizeof(*b));
+    if (!b) return NULL;
+    b->size = bytes;
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    if (vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf) != VK_SUCCESS) { g_image_err = "vkCreateBuffer (host)"; goto fail; }
+    VkMemoryRequirements mr;
+    vk->GetBufferMemoryRequirements(vk->dev, b->buf, &mr);
+    VkMemoryHostPointerPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    if (vk->GetMemoryHostPointerPropertiesEXT(vk->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &hp) != VK_SUCCESS) { g_image_err = "vkGetMemoryHostPointerPropertiesEXT (buffer)"; goto fail; }
+    int mt = -1;
+    for (uint32_t i = 0; i < vk->mp.memoryTypeCount; i++)
+        if ((mr.memoryTypeBits & hp.memoryTypeBits & (1u << i)) && (vk->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) { mt = (int)i; break; }
+    if (mt < 0 || mr.size > bytes) { g_image_err = mt < 0 ? "no memory type for the host pointer (buffer)" : "the buffer is larger than the surface"; goto fail; }
+    VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = ptr};
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = bytes, .memoryTypeIndex = (uint32_t)mt};
+    if (vk->AllocateMemory(vk->dev, &mai, NULL, &b->mem) != VK_SUCCESS) { g_image_err = "vkAllocateMemory of the host pointer (buffer)"; goto fail; }
+    if (vk->BindBufferMemory(vk->dev, b->buf, b->mem, 0) != VK_SUCCESS) { g_image_err = "vkBindBufferMemory (host)"; goto fail; }
+    return b;
+fail:
+    rn_vk_buffer_destroy(vk, b);
+    return NULL;
+}
 // A buffer in CPU-visible VRAM, for the small device-only buffers that shader atomics work on: an atomic on host memory crosses PCIe as an AtomicOp (about 10 million a second
 // on the RX 7800 XT, against thousands of millions in VRAM). The visible part of VRAM is small (about 78 MB, shared with every process), so a process keeps at most
 // RN_VK_VRAM_BUDGET bytes there; NULL when the budget or VRAM is full, and the caller then takes host memory (rn_vk_buffer_create).

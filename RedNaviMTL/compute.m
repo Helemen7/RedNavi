@@ -579,6 +579,10 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
     uint32_t surfSeed;                            // the surface's seed when the image and the surface last agreed: an unchanged surface is not copied again
     BOOL displayScan;                             // one of CoreDisplay's scanout surfaces (IOSurfaceName "CoreDisplay Scanout"): its render passes go straight into the display's own memory
     BOOL zeroCopy;                                // the image is the IOSurface's own memory (rn_vk_image_from_host): no copy in either direction
+    uint32_t cardSeed;                            // shadow textures: the surface's seed when the card's image last matched the surface (after a copy in, or after our own copy back and seed bump)
+    rn_vk_buffer *hbuf;                           // outside WindowServer, a surface whose pitch the card cannot use as an image: the card copies between its pages (this buffer) and img, rows of hpitch bytes
+    size_t hpitch;
+    BOOL cardValid;                               // cardSeed means something: the card's image is the surface's content as of that seed
     rn_vk_image *shadow;                          // see rn_zc_gpucopy: the image over the surface's pages; img stays in VRAM and the card copies between the two around a command buffer
     NSUInteger surfPlane;                         // the plane of a multi-planar surface this texture shows (0 for the others)                               // set for a texture made from an IOSurface: copied in and out at the borders of a command buffer
     RedNaviMTLTexture *parent;                       // a texture view: the texture it is a view of (it shares its image, memory and host copy)
@@ -695,7 +699,7 @@ static BOOL rn_zc_gpucopy(void) { static int v = -1; if (v < 0) v = !rn_is_ws() 
     }
     return self;
 }
-- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (shadow) rn_vk_image_destroy(rn_vk_shared(), shadow); if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
+- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (shadow) rn_vk_image_destroy(rn_vk_shared(), shadow); if (hbuf) { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
 // IOSurface-backed textures (no host memory import in the kext, so a copy): the surface's rows are copied into the host copy of the image before the command buffer runs and, for
 // what the command buffer wrote, back afterwards. The surface's row pitch is its own; the host copy is packed.
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)io plane:(NSUInteger)plane {
@@ -725,10 +729,13 @@ static BOOL rn_zc_gpucopy(void) { static int v = -1; if (v < 0) v = !rn_is_ws() 
             if (planes && !z) { static unsigned psaid; if (psaid++ < 6) rn_log("iosurface %u plane %lu %lux%lu: copies (start %s, %s)", (unsigned)IOSurfaceGetID(io), (unsigned long)plane, (unsigned long)w, (unsigned long)h, ((uintptr_t)zbase & 4095) ? "not page aligned" : "aligned", rn_vk_image_last_error()); }
             static unsigned said;
             if (z && !displayScan && rn_zc_gpucopy()) { shadow = z; if (said++ < 6) rn_log("iosurface %u %lux%lu: copies on the card", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
+            else if (!z && !displayScan && rn_zc_gpucopy() && zvk && zbase && zbytes && !((uintptr_t)zbase & 4095) && !(zpitch % texel) && (hbuf = rn_vk_buffer_from_host(zvk, zbase, zbytes))) {
+                hpitch = zpitch; static unsigned hsaid; if (w >= 128 && hsaid++ < 10) rn_log("iosurface %u %lux%lu: copies on the card (pitch %zu, buffer over the pages)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, zpitch);
+            }
             else if (z) { rn_vk_image_destroy(zvk, img); img = z; zeroCopy = YES; if (said++ < 6) rn_log("iosurface %u %lux%lu: zero copy", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
-            else if (w >= 256 && said++ < 6) rn_log("iosurface %u %lux%lu: copies (%s)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, rn_vk_image_last_error());
+            else if (w >= 128 && said++ < 30) rn_log("iosurface %u %lux%lu: copies (%s)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, rn_vk_image_last_error());
         }
-        [self syncFromSurface];
+        if (!hbuf) [self syncFromSurface];
     }
     return self;
 }
@@ -1461,11 +1468,13 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 @interface RNDraw : NSObject {
 @public
     RedNaviMTLRenderPipelineState *pso;
-    RedNaviMTLBuffer *bufs[2][RN_MTL_SLOTS];
+    // The bindings are kept alive by hand, only the slots that are set (rn_draw_keep, -dealloc): as strong arrays of 4 x 62 slots the compiler retained, released and destroyed every slot of every
+    // draw, 250 to 750 calls for the 2000 draws of a stress-test frame. __unsafe_unretained: the owner is this object.
+    __unsafe_unretained RedNaviMTLBuffer *bufs[2][RN_MTL_SLOTS];
     uint64_t offs[2][RN_MTL_SLOTS];
-    NSData *bytesAt[2][RN_MTL_SLOTS];
-    RedNaviMTLTexture *texs[2][RN_MTL_SLOTS];
-    RedNaviMTLSamplerState *samps[2][RN_MTL_SLOTS];
+    __unsafe_unretained NSData *bytesAt[2][RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLTexture *texs[2][RN_MTL_SLOTS];
+    __unsafe_unretained RedNaviMTLSamplerState *samps[2][RN_MTL_SLOTS];
     BOOL hasViewport, hasScissor, hasBlendColor;
     float blendColor[4];
     double viewport[6];
@@ -1481,6 +1490,14 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 }
 @end
 @implementation RNDraw
+- (void)dealloc {
+    for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
+        if (bufs[st][i]) CFRelease((__bridge CFTypeRef)bufs[st][i]);
+        if (bytesAt[st][i]) CFRelease((__bridge CFTypeRef)bytesAt[st][i]);
+        if (texs[st][i]) CFRelease((__bridge CFTypeRef)texs[st][i]);
+        if (samps[st][i]) CFRelease((__bridge CFTypeRef)samps[st][i]);
+    }
+}
 @end
 
 // A depth stencil state: the compare functions and stencil operations in Vulkan's numbers (they are Metal's). The stencil reference values are the encoder's, put in when a draw is recorded.
@@ -1597,6 +1614,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     NSString *label_;
     NSString *shmName;
     _Atomic uint64_t *val;
+    _Atomic uint64_t committed;                  // the highest value a command buffer committed on this process's commit queue will signal: a wait up to it is satisfied by the queue's order
     BOOL owner;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d shmName:(NSString *)name create:(BOOL)create;
@@ -1807,6 +1825,9 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 
 static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL create);
 // A texture whose pixels are only its own image (and the host copy of it): not over a buffer or caller memory, not a view, not a surface or a depth texture.
+// A surface texture whose pixels live in its image on the card and are copied to and from the surface around the command buffer (rn_shadow_load, rn_shadow_store): the card can copy between
+// such images like between plain ones, the copy back to the surface is made at the end of the command buffer. Only outside WindowServer (rn_zc_gpucopy).
+static inline BOOL rn_card_surface_image(RedNaviMTLTexture *t) { return t && t->img && !t->parent && !t->srcBuf && !t->srcRaw && !t->dep && !t->displayScan && t->surf && (t->shadow || t->hbuf); }
 static BOOL rn_plain_image(RedNaviMTLTexture *t) { return t && t->img && !t->parent && !t->srcBuf && !t->srcRaw && !t->surf && !t->dep && !t->displayScan; }
 static NSString *rn_run_blit(RNBlit *b) {
     // The work before a blit is only recorded in the open batch. A copy the card can do is recorded after it (rn_vk_batch_*); one made on the host runs now, so the batch runs first (rn_vk_batch_sync).
@@ -1899,7 +1920,7 @@ static NSString *rn_run_blit(RNBlit *b) {
                 }
             }
         }
-        if (s2->pf == d2->pf && rn_plain_image(s2) && rn_plain_image(d2) && !rn_display_vram_peek((__bridge void *)s2) &&
+        if (s2->pf == d2->pf && (rn_plain_image(s2) || rn_card_surface_image(s2)) && (rn_plain_image(d2) || rn_card_surface_image(d2)) && !rn_display_vram_peek((__bridge void *)s2) &&
             !rn_vk_batch_image_region(bvk, s2->img, d2->img, (uint32_t)b->so.x, (uint32_t)b->so.y, (uint32_t)b->dorg.x, (uint32_t)b->dorg.y, (uint32_t)b->sz.width, (uint32_t)b->sz.height)) return nil;
         rn_vk_image *scard = rn_display_vram_peek((__bridge void *)s2);
         const uint8_t *sp = rn_vk_image_staging(scard ? scard : s2->img);
@@ -2130,7 +2151,13 @@ static NSString *rn_run_blit(RNBlit *b) {
     if (pso->discard) return;
     RNDraw *d = [RNDraw new];
     d->pso = pso;
-    for (int s = 0; s < 2; s++) for (int i = 0; i < RN_MTL_SLOTS; i++) { d->bufs[s][i] = bufs[s][i]; d->offs[s][i] = offs[s][i]; d->bytesAt[s][i] = bytesAt[s][i]; d->texs[s][i] = texs[s][i]; d->samps[s][i] = samps[s][i]; }
+    for (int s = 0; s < 2; s++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
+        d->offs[s][i] = offs[s][i];
+        __unsafe_unretained RedNaviMTLBuffer *b = bufs[s][i]; if (b) d->bufs[s][i] = (__bridge RedNaviMTLBuffer *)CFRetain((__bridge CFTypeRef)b);
+        __unsafe_unretained NSData *y = bytesAt[s][i]; if (y) d->bytesAt[s][i] = (__bridge NSData *)CFRetain((__bridge CFTypeRef)y);
+        __unsafe_unretained RedNaviMTLTexture *t = texs[s][i]; if (t) d->texs[s][i] = (__bridge RedNaviMTLTexture *)CFRetain((__bridge CFTypeRef)t);
+        __unsafe_unretained RedNaviMTLSamplerState *m = samps[s][i]; if (m) d->samps[s][i] = (__bridge RedNaviMTLSamplerState *)CFRetain((__bridge CFTypeRef)m);
+    }
     d->hasViewport = hasViewport; memcpy(d->viewport, viewport, sizeof(viewport));
     d->hasScissor = hasScissor; memcpy(d->scissor, scissor, sizeof(scissor));
     d->hasBlendColor = hasBlendColor; memcpy(d->blendColor, blendColor, sizeof(blendColor));
@@ -3049,16 +3076,27 @@ static void rn_log_failed_records(NSArray *records) {
 }
 
 // The card-side copies between a surface and its VRAM image (inside the open batch), and the seed moves of the surfaces so written (an empty write lock, as the CPU copy does).
+static inline BOOL rn_cardcopy(RedNaviMTLTexture *t) { return t->shadow || t->hbuf; }
 static void rn_shadow_load(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *used) {
-    for (RedNaviMTLTexture *t in used) if (t->shadow && rn_vk_batch_copy_open(vk, t->shadow, t->img)) { static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy into the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
+    // The copy in is skipped when the surface has not changed since the card's image last matched it: every writer bumps the seed (our own copy back does, see rn_seed_bump; the CPU does when it
+    // unlocks a write lock; the video decoder does after each frame). A browser's render target is rewritten by the card alone, so after its first use it is never copied in again.
+    // Switch /Users/Shared/rednavi-noseedskip copies in every time, as before.
+    static int off = -1; if (off < 0) off = access("/Users/Shared/rednavi-noseedskip", F_OK) == 0;
+    for (RedNaviMTLTexture *t in used) {
+        if (!rn_cardcopy(t)) continue;
+        const uint32_t seed = IOSurfaceGetSeed(t->surf);
+        if (!off && t->cardValid && t->cardSeed == seed) continue;
+        if (t->hbuf ? rn_vk_batch_image_buffer(vk, t->img, t->hbuf, 0, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1) : rn_vk_batch_copy_open(vk, t->shadow, t->img)) { t->cardValid = NO; static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy into the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
+        else { t->cardSeed = seed; t->cardValid = YES; }
+    }
 }
 static void rn_shadow_store(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *dirty) {
-    for (RedNaviMTLTexture *t in dirty) if (rn_vk_batch_copy_open(vk, t->img, t->shadow)) { static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy back from the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
+    for (RedNaviMTLTexture *t in dirty) if (t->hbuf ? rn_vk_batch_image_buffer(vk, t->img, t->hbuf, 0, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 0) : rn_vk_batch_copy_open(vk, t->img, t->shadow)) { static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy back from the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
 }
 static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSet<RedNaviMTLTexture *> *stored) {
     for (RedNaviMTLTexture *t in written)
-        if (t->shadow && [stored containsObject:t])
-            if (IOSurfaceLock(t->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(t->surf, 0, NULL);
+        if (rn_cardcopy(t) && [stored containsObject:t])
+            { if (IOSurfaceLock(t->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(t->surf, 0, NULL); t->cardSeed = IOSurfaceGetSeed(t->surf); t->cardValid = YES; }   // the surface now holds what the card has
 }
 
 @implementation RedNaviMTLCommandBuffer
@@ -3419,7 +3457,17 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     if (st >= MTLCommandBufferStatusCommitted) return;
     const BOOL onQueue = dispatch_get_specific(g_commit_key) == g_commit_key;
     BOOL waits = NO;
-    for (id rec in records) if ([rec isKindOfClass:[RNEventOp class]] && ((RNEventOp *)rec)->wait) { waits = YES; break; }
+    // A wait that an earlier signal on this queue (or the CPU) already covers cannot block the queue: the command buffer goes on the queue like any other and the CPU does not wait for the card
+    // to be idle (ANGLE's Metal backend waits on an event in nearly every command buffer; run inline each of them kept the browser's main thread idle during the card's work). Switch
+    // /Users/Shared/rednavi-syncwaits brings back the inline run.
+    static int syncWaits = -1; if (syncWaits < 0) syncWaits = rn_is_ws() || access("/Users/Shared/rednavi-syncwaits", F_OK) == 0;   // WindowServer keeps the inline run until it has been tested there
+    for (id rec in records) if ([rec isKindOfClass:[RNEventOp class]]) {
+        RNEventOp *o = rec;
+        if (![o->event isKindOfClass:[RedNaviMTLSharedEvent class]]) { if (o->wait) waits = YES; continue; }
+        RedNaviMTLSharedEvent *ev = (RedNaviMTLSharedEvent *)o->event;
+        if (!o->wait) { uint64_t c = atomic_load(&ev->committed); while (c < o->value && !atomic_compare_exchange_weak(&ev->committed, &c, o->value)) {} }
+        else if (syncWaits || (o->value > atomic_load(&ev->committed) && o->value > ev.signaledValue)) waits = YES;
+    }
     void (^run)(void) = ^{
         static NSRecursiveLock *lock; static dispatch_once_t o2;
         dispatch_once(&o2, ^{ lock = [NSRecursiveLock new]; });
@@ -3427,6 +3475,12 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         [lock lock];
         [self commitBody];
         [lock unlock];
+        {   // The recorded passes and draws (some thousand objects for a busy frame) are freed on a queue of their own: freeing them was a seventh of this thread's time in a browser's stress test.
+            // Nothing reads the records after the body. Switch /Users/Shared/rednavi-syncfree frees them here as before.
+            static int inl = -1; static dispatch_queue_t fq; static dispatch_once_t fo;
+            dispatch_once(&fo, ^{ inl = access("/Users/Shared/rednavi-syncfree", F_OK) == 0; fq = dispatch_queue_create("rednavi.recfree", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
+            if (!inl && records.count) { NSMutableArray *dead = records; records = [NSMutableArray new]; dispatch_async(fq, ^{ [dead removeAllObjects]; }); }
+        }
         rn_commit_stats(mach_absolute_time() - t0);
     };
     if (onQueue) { run(); return; }
@@ -3502,7 +3556,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     };
     [self eachTexture:note];
     if (rn_is_ws() || !surfWritten.count) [self publishScheduled];     // WindowServer composes and shows by itself: it keeps the early publication
-    { const uint64_t ph3 = mach_absolute_time(); for (RedNaviMTLTexture *t in surfUsed) { if (!t->shadow) [t syncFromSurface]; if (!t->srcBuf) [t syncFromBuffer]; } rn_ph(3, ph3); }
+    { const uint64_t ph3 = mach_absolute_time(); for (RedNaviMTLTexture *t in surfUsed) { if (!rn_cardcopy(t)) [t syncFromSurface]; if (!t->srcBuf) [t syncFromBuffer]; } rn_ph(3, ph3); }
     {   // /Users/Shared/rednavi-trace: what each command buffer draws (a client such as WindowServer has no environment to set)
         struct stat tst;
         if (rn_diag && stat("/Users/Shared/rednavi-trace", &tst) == 0)
@@ -3563,7 +3617,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     if (vk) rn_shadow_load(vk, surfUsed);
     for (id rec in records) {
         if (st == MTLCommandBufferStatusError) break;
-        [self eachTextureOf:rec note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (written && r && r->shadow) [shadowDirty addObject:r]; }];
+        [self eachTextureOf:rec note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (written && r && rn_cardcopy(r)) [shadowDirty addObject:r]; }];
         if ([rec isKindOfClass:[RNRenderPass class]]) { if (blitRec && vk) { rn_vk_batch_sync(vk); blitRec = NO; } atomic_fetch_add(&g_passes, 1); const uint64_t ph0 = mach_absolute_time(); [self runRenderPass:rec]; rn_ph(0, ph0); continue; }
         if ([rec isKindOfClass:[RNBlit class]] && ((RNBlit *)rec)->kind == 6) { [toSync addObject:((RNBlit *)rec)->db]; continue; }
         if ([rec isKindOfClass:[RNBlit class]]) { NSString *why = rn_run_blit(rec); if (why) [self fail:why]; blitRec = YES; continue; }
@@ -3576,7 +3630,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             if (st != MTLCommandBufferStatusError) { rn_seed_bump(surfWritten, shadowDirty); [shadowDirty removeAllObjects]; }
             for (RedNaviMTLBuffer *x in toSync) [x rn_synchronized];     // before a signal lets the CPU look
             [toSync removeAllObjects];
-            if (!o->wait && st != MTLCommandBufferStatusError) for (RedNaviMTLTexture *t in surfWritten) if (!t->shadow) [t syncToSurface];     // whoever waits for the signal reads the surfaces too
+            if (!o->wait && st != MTLCommandBufferStatusError) for (RedNaviMTLTexture *t in surfWritten) if (!rn_cardcopy(t)) [t syncToSurface];     // whoever waits for the signal reads the surfaces too
             BOOL got = YES;
             if (!o->wait) { if (o->event.signaledValue < o->value) o->event.signaledValue = o->value; }
             else got = [o->event waitFor:o->value timeoutMS:10000];
@@ -3690,7 +3744,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             }
     }
     [rn_batch_keep() removeAllObjects];
-    if (st != MTLCommandBufferStatusError) { rn_seed_bump(surfWritten, shadowDirty); for (RedNaviMTLTexture *t in surfWritten) if (!t->shadow) [t syncToSurface]; }
+    if (st != MTLCommandBufferStatusError) { rn_seed_bump(surfWritten, shadowDirty); for (RedNaviMTLTexture *t in surfWritten) if (!rn_cardcopy(t)) [t syncToSurface]; }
     {   struct stat tst2;
         if (rn_diag && stat("/Users/Shared/rednavi-trace", &tst2) == 0)
             for (id rec in records) if ([rec isKindOfClass:[RNRenderPass class]]) { RNRenderPass *rp = rec; if (rp->nt && rp->tex[0]) rn_trace_dump(rp->tex[0], (unsigned)rp->draws.count); }

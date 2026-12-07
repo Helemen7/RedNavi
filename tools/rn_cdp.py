@@ -46,5 +46,5 @@ def main():
         i += 1; c["id"] = i; send(s, c)
         while True:
             r = recv(s)
-            if r.get("id") == i: print(json.dumps(r.get("result", r.get("error")))[:4000]); break
+            if r.get("id") == i: print(json.dumps(r.get("result", r.get("error")))[:int(__import__("os").environ.get("RN_CDP_MAX","4000"))]); break
 main()
