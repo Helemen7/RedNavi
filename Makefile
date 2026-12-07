@@ -158,9 +158,14 @@ $(ACCEL2KEXT): $(OUT)/accel2_kern_accel2.o $(OUT)/accel2_kern_info.o RedNaviAcce
 
 # The Metal plug-in stub (user space, docs/M6_ACCELERATOR_STUDY.md) and the program that makes Metal load it.
 MTLBUNDLE := $(OUT)/RedNaviMTLDriver.bundle
-$(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
+# Video decode (RedNaviVideo, darrenintr): FFmpeg's headers from scripts/build_video_ffmpeg.sh; its LGPL libraries are loaded at run time from the bundle's vk folder.
+RN_FFMPEG_DIR ?= build/ffmpeg-video
+RN_VULKAN_HEADERS ?= build/toolchain/vulkan-headers/include
+MTL_VIDEO_CFLAGS := $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),-DRN_HAVE_FFMPEG_HEADERS=1 -I$(RN_FFMPEG_DIR)/include,-DRN_HAVE_FFMPEG_HEADERS=0)
+
+$(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m $(wildcard RedNaviVideo/*.c RedNaviVideo/*.h) $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -fobjc-arc -I/opt/local/include -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c -framework IOSurface -lcompression -framework ImageIO -framework CoreGraphics -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -fobjc-arc -I/opt/local/include $(MTL_VIDEO_CFLAGS) -I$(RN_VULKAN_HEADERS) -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c -framework IOSurface -lcompression -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))

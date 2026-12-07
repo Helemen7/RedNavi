@@ -33,6 +33,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include "rn_vk.h"
+#include "rn_vt_bridge.h"
 #include "rn_air.h"
 #include "metallib.h"
 
@@ -133,6 +134,11 @@ static rn_vk *rn_vk_shared(void) {
         vk = rn_vk_open(NULL, err, sizeof(err));
         if (vk) {
             rn_log("RADV opened: %s", rn_vk_device_name(vk));
+            // VCN video decode for VideoToolbox clients (RedNaviVideo, darrenintr's bridge). Opt-in while it is new: RN_VT_BRIDGE=1 or the file /Users/Shared/rednavi-video.
+            if (getenv("RN_VT_BRIDGE") || access("/Users/Shared/rednavi-video", F_OK) == 0) {
+                const uint32_t ops = rn_vk_video_codec_ops(vk);
+                if (ops) rn_log("VideoToolbox bridge: %s (codec ops 0x%x)", rn_vt_bridge_install_lazy(ops, rn_vk_device_name(vk), rn_vk_shared) ? "armed" : "not armed", ops);
+            }
             { char md[1024]; rn_vk_memory_describe(vk, md, sizeof(md)); rn_log("memory: %s", md); }
             if (getenv("RN_LATENCY_PROBE") || access("/Users/Shared/rednavi-latency", F_OK) == 0) { double mn, av, mx; rn_vk_latency_probe(vk, 200, &mn, &av, &mx); rn_log("empty submit and wait, 200 round trips: min %.0f us, average %.0f us, max %.0f us", mn, av, mx); 
             if (rn_diag) { double up, down; const int f = rn_vk_format_of(MTLPixelFormatBGRA8Unorm); rn_vk_bandwidth_probe(vk, f, 30, &up, &down); rn_log("1920x1080 BGRA copy, 30 each: host to card %.2f ms, card to host %.2f ms", up, down); } }

@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+//
+// Decodes the first N frames of a movie through a public VTDecompressionSession and reports the speed, the CPU time spent and the output pixel format. With the
+// RedNaviVideo VideoToolbox bridge armed (RN_VT_BRIDGE=1 or /Users/Shared/rednavi-video) the frames come from the VCN; otherwise from Apple's software decoder.
+// Build: clang -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Metal tools/rn_vt_decode_test.m -o rn_vt_decode_test
+// Run:   RN_VT_BRIDGE=1 RN_DIAG=1 ./rn_vt_decode_test movie.mov [frames]
+#import <AVFoundation/AVFoundation.h>
+#import <Metal/Metal.h>
+#import <VideoToolbox/VideoToolbox.h>
+#include <stdatomic.h>
+#include <sys/resource.h>
+
+static atomic_int g_out, g_err;
+static OSType g_fmt;
+static size_t g_w, g_h;
+
+static void cb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags f, CVImageBufferRef img, CMTime pts, CMTime dur) {
+    (void)ref; (void)src; (void)f; (void)pts; (void)dur;
+    if (st || !img) { atomic_fetch_add(&g_err, 1); return; }
+    g_fmt = CVPixelBufferGetPixelFormatType(img); g_w = CVPixelBufferGetWidth(img); g_h = CVPixelBufferGetHeight(img);
+    atomic_fetch_add(&g_out, 1);
+}
+
+static double cpu_s(void) { struct rusage u; getrusage(RUSAGE_SELF, &u); return u.ru_utime.tv_sec + u.ru_stime.tv_sec + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6; }
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc < 2) { fprintf(stderr, "usage: %s movie [frames]\n", argv[0]); return 2; }
+        const int want = argc > 2 ? atoi(argv[2]) : 240;
+        (void)MTLCreateSystemDefaultDevice();                     // loads the Metal plug-in, which arms the bridge
+        AVURLAsset *asset = [AVURLAsset assetWithURL:[NSURL fileURLWithPath:@(argv[1])]];
+        AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        if (!track) { fprintf(stderr, "no video track\n"); return 1; }
+        NSError *e = nil;
+        AVAssetReader *rd = [AVAssetReader assetReaderWithAsset:asset error:&e];
+        AVAssetReaderTrackOutput *out = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:nil];   // compressed samples
+        [rd addOutput:out];
+        [rd startReading];
+        CMFormatDescriptionRef fd = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
+        VTDecompressionOutputCallbackRecord rec = {cb, NULL};
+        VTDecompressionSessionRef s = NULL;
+        OSStatus st = VTDecompressionSessionCreate(NULL, fd, NULL, NULL, &rec, &s);
+        printf("VTDecompressionSessionCreate %d, hardware decode supported for HEVC: %d\n", (int)st, VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC));
+        if (st) return 1;
+        CFBooleanRef hw = NULL;
+        VTSessionCopyProperty(s, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
+        printf("session reports hardware decoder: %s\n", hw == kCFBooleanTrue ? "yes" : hw ? "no" : "unknown");
+        const double c0 = cpu_s(), t0 = CFAbsoluteTimeGetCurrent();
+        int sent = 0;
+        while (sent < want) {
+            CMSampleBufferRef sb = [out copyNextSampleBuffer];
+            if (!sb) break;
+            if (CMSampleBufferGetNumSamples(sb) > 0) {
+                st = VTDecompressionSessionDecodeFrame(s, sb, kVTDecodeFrame_EnableAsynchronousDecompression, NULL, NULL);
+                if (st) atomic_fetch_add(&g_err, 1);
+                sent++;
+            }
+            CFRelease(sb);
+        }
+        VTDecompressionSessionWaitForAsynchronousFrames(s);
+        const double t = CFAbsoluteTimeGetCurrent() - t0, c = cpu_s() - c0;
+        printf("%d sent, %d frames out, %d errors, %.2f s, %.0f fps, CPU %.2f s (%.0f%% of one core), output %c%c%c%c %zux%zu\n", sent, atomic_load(&g_out), atomic_load(&g_err), t,
+               atomic_load(&g_out) / t, c, 100 * c / t, (char)(g_fmt >> 24), (char)(g_fmt >> 16), (char)(g_fmt >> 8), (char)g_fmt, g_w, g_h);
+        VTDecompressionSessionInvalidate(s);
+        CFRelease(s);
+    }
+    return 0;
+}

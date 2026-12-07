@@ -208,6 +208,23 @@ int rn_vk_render_pass(rn_vk *vk, const rn_vk_target *targets, unsigned ntargets,
 int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned ntargets, const rn_vk_depth_target *depth, const rn_vk_draw *draws, unsigned ndraws);   // depth: NULL for none
 
 // The test of tools/mtl_init_harness: the compute shader of mesa-bridge/test/vk_dispatch.comp (v[i] = i * 3 + 7, 64 invocations per group). Prints to stderr, returns 0 when every value is right.
+// Video decode (RedNaviVideo, after darrenintr's port). The shared device here has no video queue, so rn_vk_get_video_device_info answers 0 and the VideoToolbox
+// bridge opens a decode device of its own on the same RADV.
+typedef struct {
+    void *instance;                 // VkInstance
+    void *physical_device;          // VkPhysicalDevice
+    void *device;                   // VkDevice
+    void *gipa;                     // PFN_vkGetInstanceProcAddr
+    int   tx_queue_family;          // compute and transfer family for the video transfers
+    int   decode_queue_family;      // VK_QUEUE_VIDEO_DECODE_BIT_KHR family (-1 if none)
+    uint32_t video_codec_ops;       // VkVideoCodecOperationFlagsKHR
+    const char *const *enabled_dev_extensions;
+    uint32_t enabled_dev_extension_count;
+    const void *device_features2;   // const VkPhysicalDeviceFeatures2 *
+} rn_vk_video_device_info;
+int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out);
+int rn_vk_video_client_allowed(void);             // not WindowServer, and RN_VIDEO_DISABLE unset
+uint32_t rn_vk_video_codec_ops(const rn_vk *vk);  // the decode codec operations of the GPU's video decode queue family (0: none)
 int rn_vk_selftest(const char *dir);
 
 #ifdef __cplusplus

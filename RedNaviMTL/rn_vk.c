@@ -3119,3 +3119,33 @@ done:
     batch_unlock();
     return rc;
 }
+
+int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out) {
+    (void)vk; (void)out;
+    return 0;                                       // the shared device is opened without a video queue
+}
+
+int rn_vk_video_client_allowed(void) {
+    const char *prog = getprogname();
+    return !(prog && strcmp(prog, "WindowServer") == 0) && !getenv("RN_VIDEO_DISABLE");
+}
+
+uint32_t rn_vk_video_codec_ops(const rn_vk *vk) {
+    if (!vk || !vk->gipa) return 0;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 qfp2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)vk->gipa(vk->inst, "vkGetPhysicalDeviceQueueFamilyProperties2");
+    if (!qfp2) return 0;
+    uint32_t n = 0;
+    qfp2(vk->pd, &n, NULL);
+    if (n > 16) n = 16;
+    VkQueueFamilyProperties2 qp[16];
+    VkQueueFamilyVideoPropertiesKHR vp[16];
+    for (uint32_t i = 0; i < n; i++) {
+        vp[i] = (VkQueueFamilyVideoPropertiesKHR){.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR};
+        qp[i] = (VkQueueFamilyProperties2){.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2, .pNext = &vp[i]};
+    }
+    qfp2(vk->pd, &n, qp);
+    uint32_t ops = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (qp[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) ops |= vp[i].videoCodecOperations;
+    return ops;
+}
