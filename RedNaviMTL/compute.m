@@ -2225,6 +2225,7 @@ static void rn_cbatch_said(const char *prog, int on) { rn_log("compute batching 
 __attribute__((constructor)) static void rn_cbatch_hook_set(void) { rn_vk_cbatch_hook = rn_cbatch_said; }
 static _Atomic uint64_t g_ph[8];
 static inline void rn_ph(int i, uint64_t t0) { atomic_fetch_add(&g_ph[i], mach_absolute_time() - t0); }
+static _Atomic uint64_t g_pfail, g_pfailbad, g_pscan, g_pfill, g_pnodirect;   // measurement: passes that failed (rc, and of them those with an error text), into scanout surfaces, only fills, scanout surface without a card image
 static _Atomic uint64_t g_frames, g_framegapmax, g_framelast, g_framelong, g_passes;   // frames that reached the scanout, the longest gap between two (ticks), gaps over 12 ms, render passes
 // Measurement: a frame that comes from the same card copy as the one before it. CoreDisplay goes round its ring, so two in a row from one surface mean that one frame of the
 // compositor was spread over two command buffers, and the first copy put an unfinished picture on the screen. Counted in all, and those less than 4 ms after the one before.
@@ -2242,6 +2243,33 @@ static void rn_frame_note(void *src) {
     uint64_t m = atomic_load(&g_framegapmax);
     while (gap > m && !atomic_compare_exchange_weak(&g_framegapmax, &m, gap)) {}
     if (gap > 12000000ull) atomic_fetch_add(&g_framelong, 1);
+}
+// Measurement: which kinds of render pass there are (target size, first fragment function, scanout or not), how many and how much time they took in 5 s; the biggest few are logged with the statistics.
+typedef struct { char key[96]; uint64_t n, ticks; } RNPassKind;
+static RNPassKind g_pk[48]; static unsigned g_pkn; static pthread_mutex_t g_pkmu = PTHREAD_MUTEX_INITIALIZER;
+static void rn_passkind_note(RNRenderPass *rp, uint64_t ticks) {
+    if (!rn_diag || !rp->nt || !rp->tex[0]) return;
+    RedNaviMTLTexture *t = rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0];
+    char key[96]; RNDraw *d0 = rp->draws.count ? rp->draws[0] : nil;
+    snprintf(key, sizeof key, "%lux%lu pf%lu%s %lu draws, %s", (unsigned long)t->w, (unsigned long)t->h, (unsigned long)rp->tex[0]->pf, t->displayScan ? " SCAN" : "", (unsigned long)rp->draws.count, d0 && d0->pso && d0->pso->names[1] ? d0->pso->names[1].UTF8String : "-");
+    pthread_mutex_lock(&g_pkmu);
+    unsigned i = 0; while (i < g_pkn && strcmp(g_pk[i].key, key)) i++;
+    if (i == g_pkn && g_pkn < 48) { strcpy(g_pk[g_pkn].key, key); g_pk[g_pkn].n = g_pk[g_pkn].ticks = 0; g_pkn++; }
+    if (i < g_pkn) { g_pk[i].n++; g_pk[i].ticks += ticks; }
+    pthread_mutex_unlock(&g_pkmu);
+}
+static void rn_passkind_report(void) {
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    pthread_mutex_lock(&g_pkmu);
+    for (int r = 0; r < 6; r++) {
+        unsigned best = g_pkn; for (unsigned i = 0; i < g_pkn; i++) if (g_pk[i].n && (best == g_pkn || g_pk[i].ticks > g_pk[best].ticks)) best = i;
+        if (best == g_pkn) break;
+        rn_log("pass kind: %s: %llu passes, %.1f ms in all", g_pk[best].key, (unsigned long long)g_pk[best].n, (double)g_pk[best].ticks * tb.numer / tb.denom / 1e6);
+        g_pk[best].n = 0;
+    }
+    for (unsigned i = 0; i < g_pkn; i++) g_pk[i].n = g_pk[i].ticks = 0;
+    g_pkn = 0;
+    pthread_mutex_unlock(&g_pkmu);
 }
 static void rn_prof_line(const char *t) { rn_log("%s", t); }
 static void rn_commit_stats(uint64_t ticks) {
@@ -2264,6 +2292,8 @@ static void rn_commit_stats(uint64_t ticks) {
           rn_log("buffer cache: %llu hits, %llu small misses, %llu big (largest %llu bytes), %llu kept, %llu dropped", bs[0], bs[1], bs[2], bs[5], bs[3], bs[4]); }
         { uint64_t is[3]; for (int i = 0; i < 3; i++) is[i] = __atomic_exchange_n(&rn_vk_imgstat[i], 0, __ATOMIC_RELAXED);
           rn_log("images: %llu reused from the pool, %llu made, %llu kept on free", is[0], is[1], is[2]); }
+        rn_passkind_report();
+        rn_log("passes: %llu failed (%llu with an error text), %llu into scanout surfaces (%llu not direct, %llu only a fill)", (unsigned long long)atomic_exchange(&g_pfail, 0), (unsigned long long)atomic_exchange(&g_pfailbad, 0), (unsigned long long)atomic_exchange(&g_pscan, 0), (unsigned long long)atomic_exchange(&g_pnodirect, 0), (unsigned long long)atomic_exchange(&g_pfill, 0));
         rn_log("frames: %llu reached the scanout in 5 s, longest gap %.1f ms, %llu gaps over 12 ms, %llu render passes, %llu from the same surface as the frame before (%llu of them within 4 ms)", (unsigned long long)atomic_exchange(&g_frames, 0), (double)atomic_exchange(&g_framegapmax, 0) / 1e6, (unsigned long long)atomic_exchange(&g_framelong, 0), (unsigned long long)atomic_exchange(&g_passes, 0), (unsigned long long)atomic_exchange(&g_framesame, 0), (unsigned long long)atomic_exchange(&g_framesamefast, 0));
         rn_log("heaps: %ld with memory alive (%ld MB), buffers %ld MB in all; in 5 s %ld buffers placed, %ld made aliasable, %ld that did not fit", (long)g_hb_live, (long)g_hb_bytes >> 20,
                (long)g_proc_buf_bytes >> 20, (long)atomic_exchange(&g_hb_new, 0), (long)atomic_exchange(&g_hb_alias, 0), (long)atomic_exchange(&g_hb_reuse, 0));
@@ -3274,6 +3304,18 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             if (vr && rp->tex[i]->pf != rt->pf) { @synchronized ([RedNaviMTLTexture class]) { vr = rn_vram_as(vk, vr, rp->tex[i]->pf); } }
             if (vr) { tg[i].image = vr; direct = YES; }
         } }
+    {   // /Users/Shared/rednavi-probe-pass: every 50th pass into a surface of 1 M pixels or more (at most 80 lines): what the target is, to see where a frame goes that does not reach the scanout
+        static unsigned seen, said; static int on = -1;
+        if (on < 0) { struct stat pst; on = rn_diag && stat("/Users/Shared/rednavi-probe-pass", &pst) == 0; }
+        RedNaviMTLTexture *t0 = on && rp->nt ? (rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0]) : NULL;
+        if (t0 && t0->w * t0->h >= 1000000 && (seen++ % 50) == 0 && said < 80) {
+            said++;
+            CFTypeRef nm = t0->surf ? IOSurfaceCopyValue(t0->surf, CFSTR("IOSurfaceName")) : NULL;
+            rn_log("probe pass: %lux%lu pf %lu texel %lu, surface %u '%s', displayScan %d, scanout image %d, %u targets, %lu draws, first %s", (unsigned long)t0->w, (unsigned long)t0->h, (unsigned long)rp->tex[0]->pf, (unsigned long)t0->texel, t0->surf ? (unsigned)IOSurfaceGetID(t0->surf) : 0,
+                   nm && CFGetTypeID(nm) == CFStringGetTypeID() ? [(__bridge NSString *)nm UTF8String] : "-", t0->displayScan, t0->displayScan ? (rn_scanout_image(vk, t0->w, t0->h) != NULL) : -1, rp->nt, (unsigned long)nd, nd ? ((RNDraw *)rp->draws[0])->pso->names[1].UTF8String : "-");
+            if (nm) CFRelease(nm);
+        }
+    }
     if ((rn_diag && getenv("RN_LOG_DRAWS")))
         for (unsigned i = 0; i < rp->nt; i++) rn_log("pass: target %u %lux%lu/%lu %s %s clear (%.2f %.2f %.2f %.2f), %lu draws", i, (unsigned long)rp->tex[i]->w, (unsigned long)rp->tex[i]->h, (unsigned long)rp->tex[i]->pf, rp->tex[i]->parent ? "view" : "texture", rp->clear[i] ? "with" : "no", rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3], (unsigned long)nd);
     {   // /Users/Shared/rednavi-probe-display: what the render passes into display-sized surfaces are (which one CoreDisplay's final pass is), the first few of each kind
@@ -3376,6 +3418,8 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     rn_vk_depth_target dtv = {0};
     if (rp->depthTex) dtv = (rn_vk_depth_target){rp->depthTex->dep, rp->clearDepth, rp->depthValue, rp->clearStencil, rp->stencilValue};
     int rc = bad ? -1 : rn_vk_render_pass_ds(vk, tg, rp->nt, rp->depthTex ? &dtv : NULL, dr, (unsigned)nd);
+    if (rc) { atomic_fetch_add(&g_pfail, 1); if (bad) { atomic_fetch_add(&g_pfailbad, 1); static int sb; if (sb++ < 10) rn_log("pass failed: %s", bad.UTF8String); } }
+    { RedNaviMTLTexture *r0 = rp->nt ? (rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0]) : NULL; if (r0 && r0->displayScan) { atomic_fetch_add(&g_pscan, 1); if (!direct) atomic_fetch_add(&g_pnodirect, 1); } }
     rn_vk_snap_on = 0; rn_vk_snap_small = 0;
     rn_ph(1, phv);
     if (!rc) rn_locator_note(rp, rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0]);
@@ -3397,6 +3441,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         if (noskip < 0) noskip = access("/Users/Shared/rednavi-noframeskip", F_OK) == 0;
         BOOL onlyFills = nd > 0 && !noskip;     // every draw is looked at: a pass that starts with a fill and then draws content is a frame, and one left out stays off the screen until the next change
         for (NSUInteger k = 0; k < nd && onlyFills; k++) { RNDraw *dk = rp->draws[k]; onlyFills = dk->pso && dk->pso->names[1] && [dk->pso->names[1] hasPrefix:@"ColorFill"]; }
+        if (onlyFills) atomic_fetch_add(&g_pfill, 1);
         if (!onlyFills) {
             RedNaviMTLTexture *rt = rp->tex[0]->parent ? rp->tex[0]->parent : rp->tex[0];
             scanSrc = rn_display_vram(vk, rt); scanW = rt->w; scanH = rt->h; scanId = rt->surf ? IOSurfaceGetID(rt->surf) : 0;      // the frame is complete when the command buffer is: one copy into the scanout at its end
@@ -3622,7 +3667,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     for (id rec in records) {
         if (st == MTLCommandBufferStatusError) break;
         [self eachTextureOf:rec note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (written && r && rn_cardcopy(r)) [shadowDirty addObject:r]; }];
-        if ([rec isKindOfClass:[RNRenderPass class]]) { if (blitRec && vk) { rn_vk_batch_sync(vk); blitRec = NO; } atomic_fetch_add(&g_passes, 1); const uint64_t ph0 = mach_absolute_time(); [self runRenderPass:rec]; rn_ph(0, ph0); continue; }
+        if ([rec isKindOfClass:[RNRenderPass class]]) { if (blitRec && vk) { rn_vk_batch_sync(vk); blitRec = NO; } atomic_fetch_add(&g_passes, 1); const uint64_t ph0 = mach_absolute_time(); [self runRenderPass:rec]; rn_ph(0, ph0); rn_passkind_note((RNRenderPass *)rec, mach_absolute_time() - ph0); continue; }
         if ([rec isKindOfClass:[RNBlit class]] && ((RNBlit *)rec)->kind == 6) { [toSync addObject:((RNBlit *)rec)->db]; continue; }
         if ([rec isKindOfClass:[RNBlit class]]) { NSString *why = rn_run_blit(rec); if (why) [self fail:why]; blitRec = YES; continue; }
         if ([rec isKindOfClass:[RNEventOp class]]) {

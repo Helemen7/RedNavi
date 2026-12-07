@@ -2570,22 +2570,9 @@ static unsigned record_resolves(rn_vk *vk, VkCommandBuffer cb, const rn_vk_targe
 }
 
 // A pass without draws: only its clears. They are done outside a render pass (vkCmdClearColorImage) and the images' host copies are brought up to date.
-static int clear_targets(rn_vk *vk, const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *dt) {
-    bsync(vk);
-    rn_vk_image *im[16];
-    unsigned nim = 0;
-    for (unsigned i = 0; i < nt; i++) {
-        if (!targets[i].image || !targets[i].image->color) return 6;
-        im[nim++] = targets[i].image;
-        if (targets[i].resolve) { if (!RN_IMG_MS(targets[i].image) || RN_IMG_MS(targets[i].resolve) || targets[i].resolve->fmt != targets[i].image->fmt) return 6; im[nim++] = targets[i].resolve; }
-    }
-    int rc = 2;
-    VkFence fence = VK_NULL_HANDLE;
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) return 2;
-    VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
+static void record_clear(rn_vk *vk, VkCommandBuffer cb, const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *dt) {
+    rn_vk_image *im[16]; unsigned nim = 0;
+    for (unsigned i = 0; i < nt; i++) { im[nim++] = targets[i].image; if (targets[i].resolve) im[nim++] = targets[i].resolve; }
     images_in(vk, cb, im, nim);
     VkMemoryBarrier tt = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &tt, 0, NULL, 0, NULL);
@@ -2605,6 +2592,39 @@ static int clear_targets(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     if (dt && dt->depth && (dt->clear_depth || dt->clear_stencil || !dt->depth->init)) depth_prepare(vk, cb, dt);
     record_resolves(vk, cb, targets, nt);
     images_mark_gpu(out, cleared);
+}
+static int clear_targets(rn_vk *vk, const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *dt) {
+    {   // Inside an open batch the clear is recorded there, in order with the passes before and after it: a submit of its own with a wait cost 2 ms each and ended the batch before it.
+        int valid = 1;
+        for (unsigned i = 0; i < nt && valid; i++) valid = targets[i].image && targets[i].image->color && (!targets[i].resolve || (RN_IMG_MS(targets[i].image) && !RN_IMG_MS(targets[i].resolve) && targets[i].resolve->fmt == targets[i].image->fmt));
+        if (valid) {
+            batch_lock();
+            VkCommandBuffer bcb = batch_cb(vk);
+            if (bcb) {
+                record_clear(vk, bcb, targets, nt, dt);
+                for (unsigned i = 0; i < nt; i++) { batch_hold(vk, targets[i].image); if (targets[i].resolve) batch_hold(vk, targets[i].resolve); }
+                batch_unlock();
+                return 0;
+            }
+            batch_unlock();
+        }
+    }
+    bsync(vk);
+    rn_vk_image *im[16];
+    unsigned nim = 0;
+    for (unsigned i = 0; i < nt; i++) {
+        if (!targets[i].image || !targets[i].image->color) return 6;
+        im[nim++] = targets[i].image;
+        if (targets[i].resolve) { if (!RN_IMG_MS(targets[i].image) || RN_IMG_MS(targets[i].resolve) || targets[i].resolve->fmt != targets[i].image->fmt) return 6; im[nim++] = targets[i].resolve; }
+    }
+    int rc = 2;
+    VkFence fence = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if (vk->AllocateCommandBuffers(vk->dev, &cba, &cb) != VK_SUCCESS) return 2;
+    VkCommandBufferBeginInfo cbb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (vk->BeginCommandBuffer(cb, &cbb) != VK_SUCCESS) goto done;
+    record_clear(vk, cb, targets, nt, dt);
     if (vk->EndCommandBuffer(cb) != VK_SUCCESS) goto done;
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vk->CreateFence(vk->dev, &fci, NULL, &fence) != VK_SUCCESS) goto done;
