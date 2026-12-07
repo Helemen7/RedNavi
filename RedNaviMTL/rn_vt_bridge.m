@@ -790,6 +790,12 @@ static OSStatus hook_VTDecompressionSessionCreateWithOptions(void *a0, void *a1,
     return orig_VTDecompressionSessionCreateWithOptions(a0, a1, a2, a3, a4, a5, a6, a7);
 }
 
+// Without the GOT hooks (the direct API of a VideoToolbox decoder plug-in) there is no original to fall back to: report no decoder, VideoToolbox tries the next.
+static OSStatus rn_vt_create_fallback(CFAllocatorRef allocator, CMVideoFormatDescriptionRef fmt, CFDictionaryRef spec, CFDictionaryRef dest,
+                                      const VTDecompressionOutputCallbackRecord *cb, VTDecompressionSessionRef *out) {
+    return orig_VTDecompressionSessionCreate ? orig_VTDecompressionSessionCreate(allocator, fmt, spec, dest, cb, out) : kVTCouldNotFindVideoDecoderErr;
+}
+
 static OSStatus hook_VTDecompressionSessionCreate(
     CFAllocatorRef allocator,
     CMVideoFormatDescriptionRef videoFormatDescription,
@@ -808,16 +814,14 @@ static OSStatus hook_VTDecompressionSessionCreate(
 
     CMVideoCodecType codecType = CMFormatDescriptionGetMediaSubType(videoFormatDescription);
     if (!rn_vt_map_codec(codecType, &rnCodec) || !(rn_vt_current_codec_mask() & (1u << rnCodec))) {
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+        return rn_vt_create_fallback(allocator, videoFormatDescription, videoDecoderSpecification,
+                                     destinationImageBufferAttributes, outputCallback, decompressionSessionOut);
     }
 
     rn_vk_video_ctx_t *vctx = rn_vt_ensure_ctx();
     if (!vctx || !(g_vt_caps.codecs_mask & (1u << rnCodec))) {
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+        return rn_vt_create_fallback(allocator, videoFormatDescription, videoDecoderSpecification,
+                                     destinationImageBufferAttributes, outputCallback, decompressionSessionOut);
     }
 
     uint32_t bitDepth = 8u;
@@ -826,9 +830,8 @@ static OSStatus hook_VTDecompressionSessionCreate(
     if (dims.width <= 0 || dims.height <= 0 ||
         (uint32_t)dims.width > g_vt_caps.max_width[rnCodec] ||
         (uint32_t)dims.height > g_vt_caps.max_height[rnCodec]) {
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+        return rn_vt_create_fallback(allocator, videoFormatDescription, videoDecoderSpecification,
+                                     destinationImageBufferAttributes, outputCallback, decompressionSessionOut);
     }
 
     NSData *extradata = rn_vt_extract_extradata(videoFormatDescription, codecType);
@@ -859,9 +862,10 @@ static OSStatus hook_VTDecompressionSessionCreate(
     BOOL supportsDepth = bitDepth == 8 ? g_vt_caps.nv12_supported[rnCodec] :
                          bitDepth == 10 && g_vt_caps.p010_supported[rnCodec];
     if (!supportsDepth || !rn_vt_accepts_pixel_format(destinationImageBufferAttributes, pixelFormat)) {
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+        rn_log("rn_vt_bridge: %u-bit output (format 0x%08x) not supported or not wanted by the client (%s), falling back", bitDepth, (unsigned)pixelFormat,
+               destinationImageBufferAttributes ? [[(__bridge NSDictionary *)destinationImageBufferAttributes description] UTF8String] : "no attributes");
+        return rn_vt_create_fallback(allocator, videoFormatDescription, videoDecoderSpecification,
+                                     destinationImageBufferAttributes, outputCallback, decompressionSessionOut);
     }
 
     rn_vk_video_config_t cfg;
@@ -884,9 +888,8 @@ static OSStatus hook_VTDecompressionSessionCreate(
     if (rc != 0 || !vkSess) {
         rn_log("rn_vt_bridge: session create failed (%d) for 0x%08x %dx%d, falling back",
                rc, (unsigned)codecType, dims.width, dims.height);
-        return orig_VTDecompressionSessionCreate(allocator, videoFormatDescription, videoDecoderSpecification,
-                                                 destinationImageBufferAttributes, outputCallback,
-                                                 decompressionSessionOut);
+        return rn_vt_create_fallback(allocator, videoFormatDescription, videoDecoderSpecification,
+                                     destinationImageBufferAttributes, outputCallback, decompressionSessionOut);
     }
 
     RedNaviVTSession *s = [[RedNaviVTSession alloc] init];
@@ -1817,4 +1820,45 @@ int rn_vt_bridge_install(rn_vk *vk) {
 
 int rn_vt_bridge_active(void) {
     return atomic_load(&g_vt_bridge_on) && !atomic_load_explicit(&g_vt_ctx_failed, memory_order_acquire);
+}
+
+// -----------------------------------------------------------------------------
+// Direct entry points for the VideoToolbox decoder plug-in (RedNaviVideo/rn_vt_decoder.m)
+// -----------------------------------------------------------------------------
+// The registered VideoToolbox decoder runs under VideoToolbox (AVPlayer, the wallpaper), where no GOT slot can be rebound. It calls the bridge's session code directly.
+
+int rn_vt_direct_enable(rn_vt_vk_opener_fn opener, uint32_t codec_mask) {
+    if (!opener || !codec_mask) return 0;
+    pthread_mutex_lock(&g_vt_init_lock);
+    if (!g_vt_vk_opener) g_vt_vk_opener = opener;
+    atomic_store_explicit(&g_vt_probed_codec_mask, codec_mask, memory_order_release);
+    pthread_mutex_unlock(&g_vt_init_lock);
+    atomic_store(&g_vt_bridge_on, 1);
+    return 1;
+}
+
+OSStatus rn_vt_direct_create(CMVideoFormatDescriptionRef fmt, CFDictionaryRef destinationAttributes, const VTDecompressionOutputCallbackRecord *cb,
+                             VTDecompressionSessionRef *out) {
+    rn_vk_video_codec_t c;
+    if (!fmt || !cb || !out) return kVTParameterErr;
+    if (!atomic_load(&g_vt_bridge_on) || !rn_vt_map_codec(CMFormatDescriptionGetMediaSubType(fmt), &c) || !(rn_vt_current_codec_mask() & (1u << c)))
+        return kVTCouldNotFindVideoDecoderErr;
+    return hook_VTDecompressionSessionCreate(NULL, fmt, NULL, destinationAttributes, cb, out);
+}
+
+OSStatus rn_vt_direct_decode(VTDecompressionSessionRef session, CMSampleBufferRef sample, VTDecodeFrameFlags flags, void *refcon, VTDecodeInfoFlags *infoOut) {
+    RedNaviVTSession *s = rn_vt_lookup_session(session);
+    return s ? rn_vt_decode_common(s, sample, flags, refcon, infoOut, nil) : kVTInvalidSessionErr;
+}
+
+OSStatus rn_vt_direct_finish(VTDecompressionSessionRef session) {
+    return rn_vt_lookup_session(session) ? hook_VTDecompressionSessionFinishDelayedFrames(session) : kVTInvalidSessionErr;
+}
+
+OSStatus rn_vt_direct_wait(VTDecompressionSessionRef session) {
+    return rn_vt_lookup_session(session) ? hook_VTDecompressionSessionWaitForAsynchronousFrames(session) : kVTInvalidSessionErr;
+}
+
+void rn_vt_direct_invalidate(VTDecompressionSessionRef session) {
+    if (rn_vt_lookup_session(session)) hook_VTDecompressionSessionInvalidate(session);
 }

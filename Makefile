@@ -163,9 +163,9 @@ RN_FFMPEG_DIR ?= build/ffmpeg-video
 RN_VULKAN_HEADERS ?= build/toolchain/vulkan-headers/include
 MTL_VIDEO_CFLAGS := $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),-DRN_HAVE_FFMPEG_HEADERS=1 -I$(RN_FFMPEG_DIR)/include,-DRN_HAVE_FFMPEG_HEADERS=0)
 
-$(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m $(wildcard RedNaviVideo/*.c RedNaviVideo/*.h) $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
+$(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vt_decoder.m $(wildcard RedNaviVideo/*.c RedNaviVideo/*.h) $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -fobjc-arc -I/opt/local/include $(MTL_VIDEO_CFLAGS) -I$(RN_VULKAN_HEADERS) -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c -framework IOSurface -lcompression -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -fobjc-arc -I/opt/local/include $(MTL_VIDEO_CFLAGS) -I$(RN_VULKAN_HEADERS) -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m -DRN_IN_MTL_PLUGIN RedNaviVideo/rn_vt_decoder.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c -framework IOSurface -lcompression -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
@@ -174,6 +174,17 @@ $(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c Red
 $(OUT)/mtl_probe: RedNaviMTL/mtl_probe.m
 	@mkdir -p $(OUT)
 	clang -arch x86_64 -mmacosx-version-min=12.0 -framework Metal -framework Foundation $< -o $@
+
+# VideoToolbox decoder plug-in (install in /Library/Video/Plug-Ins): H.264 and HEVC on the VCN for AVPlayer and the video wallpaper. It loads RADV and FFmpeg from the
+# installed Metal plug-in's vk folder.
+VTDECBUNDLE := $(OUT)/RedNaviVTDecoder.bundle
+$(VTDECBUNDLE): RedNaviVideo/rn_vt_decoder.m RedNaviVideo/VTDecoder-Info.plist RedNaviMTL/rn_vt_bridge.m RedNaviMTL/rn_vt_bridge.h $(wildcard RedNaviVideo/*.c RedNaviVideo/*.h)
+	@mkdir -p $(VTDECBUNDLE)/Contents/MacOS
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -fobjc-arc $(MTL_VIDEO_CFLAGS) -I$(RN_VULKAN_HEADERS) -IRedNaviVideo -IRedNaviMTL RedNaviVideo/rn_vt_decoder.m RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c -framework Foundation -framework IOSurface -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $(VTDECBUNDLE)/Contents/MacOS/RedNaviVTDecoder
+	cp RedNaviVideo/VTDecoder-Info.plist $(VTDECBUNDLE)/Contents/Info.plist
+	xattr -cr $(VTDECBUNDLE)
+	$(call SIGN,$(VTDECBUNDLE))
+	@echo "built $(VTDECBUNDLE)"
 
 mtl: $(MTLBUNDLE) $(OUT)/mtl_probe
 

@@ -36,6 +36,19 @@ int rn_vt_bridge_install(rn_vk *vk);
 // Returns non-zero if the VideoToolbox bridge is installed and active.
 int rn_vt_bridge_active(void);
 
+// For the VideoToolbox decoder plug-in (RedNaviVideo/rn_vt_decoder.m): the bridge's sessions without the GOT hooks. rn_vt_direct_enable arms it with an opener and a codec
+// mask (RN_VDEC_MASK_*); a session created here calls cb for each frame, with the refcon given to rn_vt_direct_decode.
+#ifdef __OBJC__
+#import <VideoToolbox/VideoToolbox.h>
+int rn_vt_direct_enable(rn_vt_vk_opener_fn opener, uint32_t codec_mask);
+OSStatus rn_vt_direct_create(CMVideoFormatDescriptionRef fmt, CFDictionaryRef destinationAttributes, const VTDecompressionOutputCallbackRecord *cb,
+                             VTDecompressionSessionRef *out);
+OSStatus rn_vt_direct_decode(VTDecompressionSessionRef session, CMSampleBufferRef sample, VTDecodeFrameFlags flags, void *refcon, VTDecodeInfoFlags *infoOut);
+OSStatus rn_vt_direct_finish(VTDecompressionSessionRef session);
+OSStatus rn_vt_direct_wait(VTDecompressionSessionRef session);
+void rn_vt_direct_invalidate(VTDecompressionSessionRef session);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

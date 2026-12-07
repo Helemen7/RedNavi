@@ -5,11 +5,16 @@
 // RedNaviVideo VideoToolbox bridge armed (RN_VT_BRIDGE=1 or /Users/Shared/rednavi-video) the frames come from the VCN; otherwise from Apple's software decoder.
 // Build: clang -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Metal tools/rn_vt_decode_test.m -o rn_vt_decode_test
 // Run:   RN_VT_BRIDGE=1 RN_DIAG=1 ./rn_vt_decode_test movie.mov [frames]
+//        RN_VT_REGISTER=RedNaviVTDecoder.bundle/Contents/MacOS/RedNaviVTDecoder RN_REQUIRE_HW=1 ./rn_vt_decode_test movie.mov   (the registered VideoToolbox decoder)
 #import <AVFoundation/AVFoundation.h>
 #import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <stdatomic.h>
 #include <sys/resource.h>
+#include <dlfcn.h>
+
+extern OSStatus VTRegisterVideoDecoder(FourCharCode, void *);
+extern OSStatus VTRegisterVideoDecoderWithInfo(FourCharCode, CFDictionaryRef, void *);
 
 static atomic_int g_out, g_err;
 static OSType g_fmt;
@@ -28,6 +33,11 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) { fprintf(stderr, "usage: %s movie [frames]\n", argv[0]); return 2; }
         const int want = argc > 2 ? atoi(argv[2]) : 240;
+        if (getenv("RN_VT_REGISTER")) {                           // register RedNaviVTDecoder.bundle's factory in this process
+            void *h = dlopen(getenv("RN_VT_REGISTER"), RTLD_NOW);
+            void *f = h ? dlsym(h, "RedNaviVTDecoder_CreateInstance") : NULL;
+            fprintf(stderr, "register: %p %d %d\n", f, f ? (int)VTRegisterVideoDecoderWithInfo('hvc1', (__bridge CFDictionaryRef)@{@"VTCodecType": @"hvc1", @"VTIsHardwareAccelerated": @YES}, f) : -1, f ? (int)VTRegisterVideoDecoder('avc1', f) : -1);
+        }
         (void)MTLCreateSystemDefaultDevice();                     // loads the Metal plug-in, which arms the bridge
         AVURLAsset *asset = [AVURLAsset assetWithURL:[NSURL fileURLWithPath:@(argv[1])]];
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
@@ -40,7 +50,7 @@ int main(int argc, char **argv) {
         CMFormatDescriptionRef fd = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
         VTDecompressionOutputCallbackRecord rec = {cb, NULL};
         VTDecompressionSessionRef s = NULL;
-        OSStatus st = VTDecompressionSessionCreate(NULL, fd, NULL, NULL, &rec, &s);
+        OSStatus st = VTDecompressionSessionCreate(NULL, fd, getenv("RN_REQUIRE_HW") ? (__bridge CFDictionaryRef)@{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES} : NULL, NULL, &rec, &s);
         printf("VTDecompressionSessionCreate %d, hardware decode supported for HEVC: %d\n", (int)st, VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC));
         if (st) return 1;
         CFBooleanRef hw = NULL;
@@ -58,6 +68,7 @@ int main(int argc, char **argv) {
             }
             CFRelease(sb);
         }
+        VTDecompressionSessionFinishDelayedFrames(s);
         VTDecompressionSessionWaitForAsynchronousFrames(s);
         const double t = CFAbsoluteTimeGetCurrent() - t0, c = cpu_s() - c0;
         printf("%d sent, %d frames out, %d errors, %.2f s, %.0f fps, CPU %.2f s (%.0f%% of one core), output %c%c%c%c %zux%zu\n", sent, atomic_load(&g_out), atomic_load(&g_err), t,
