@@ -554,6 +554,38 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
 }
 
 @class RedNaviMTLBuffer;
+// Zero-copy images parked for the next texture over the same IOSurface. Making one is a kernel call that wires the surface's pages and maps them (about 1 ms or more, on the main thread of
+// WindowServer: Core Animation makes a texture from the same flattened-layer surfaces again and again while a window moves). A texture that goes parks its image with the surface retained,
+// and the next one over the same surface, plane and size takes it. At most 64 entries and 384 MB.
+typedef struct { IOSurfaceRef surf; size_t plane, w, h; int fmt; uint8_t *base; size_t bytes; rn_vk_image *img; uint64_t used; } RNZcPark;
+static RNZcPark g_zcp[64]; static pthread_mutex_t g_zcp_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_zcp_tick; static _Atomic uint64_t g_zcp_hit, g_zcp_miss;
+static size_t g_zcp_bytes;
+static rn_vk_image *rn_zc_take(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fmt, uint8_t *base) {
+    rn_vk_image *r = NULL; IOSurfaceRef rel = NULL;
+    pthread_mutex_lock(&g_zcp_mu);
+    for (int i = 0; i < 64; i++) if (g_zcp[i].img && g_zcp[i].surf == io && g_zcp[i].plane == plane && g_zcp[i].w == w && g_zcp[i].h == h && g_zcp[i].fmt == fmt && g_zcp[i].base == base) {
+        r = g_zcp[i].img; rel = g_zcp[i].surf; g_zcp_bytes -= g_zcp[i].bytes; memset(&g_zcp[i], 0, sizeof g_zcp[i]); break;
+    }
+    pthread_mutex_unlock(&g_zcp_mu);
+    if (rel) CFRelease(rel);
+    atomic_fetch_add(r ? &g_zcp_hit : &g_zcp_miss, 1);
+    return r;
+}
+static void rn_zc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fmt, uint8_t *base, size_t bytes, rn_vk_image *img) {
+    RNZcPark out[64]; unsigned nout = 0;
+    pthread_mutex_lock(&g_zcp_mu);
+    int slot = -1;
+    for (int i = 0; i < 64; i++) if (!g_zcp[i].img) { slot = i; break; }
+    while ((slot < 0 || g_zcp_bytes + bytes > ((size_t)384 << 20)) && nout < 64) {      // the least recently parked goes
+        int old = -1; for (int i = 0; i < 64; i++) if (g_zcp[i].img && (old < 0 || g_zcp[i].used < g_zcp[old].used)) old = i;
+        if (old < 0) break;
+        out[nout++] = g_zcp[old]; g_zcp_bytes -= g_zcp[old].bytes; memset(&g_zcp[old], 0, sizeof g_zcp[old]); if (slot < 0) slot = old;
+    }
+    if (slot >= 0) { CFRetain(io); g_zcp[slot] = (RNZcPark){io, plane, w, h, fmt, base, bytes, img, ++g_zcp_tick}; g_zcp_bytes += bytes; img = NULL; }
+    pthread_mutex_unlock(&g_zcp_mu);
+    for (unsigned i = 0; i < nout; i++) { rn_vk_image_destroy(rn_vk_shared(), out[i].img); CFRelease(out[i].surf); }
+    if (img) rn_vk_image_destroy(rn_vk_shared(), img);
+}
 @interface RedNaviMTLTexture : NSObject {
 @public
     RedNaviMTLBuffer *srcBuf;                        // a texture made inside a buffer (client storage): the buffer's rows are copied into the host copy before each command buffer that uses it
@@ -579,6 +611,9 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
     uint32_t surfSeed;                            // the surface's seed when the image and the surface last agreed: an unchanged surface is not copied again
     BOOL displayScan;                             // one of CoreDisplay's scanout surfaces (IOSurfaceName "CoreDisplay Scanout"): its render passes go straight into the display's own memory
     BOOL zeroCopy;                                // the image is the IOSurface's own memory (rn_vk_image_from_host): no copy in either direction
+    int zfmt_;                                    // zero copy: what the image was made with, to park it when the texture goes (rn_zc_park)
+    uint8_t *zbase_;
+    size_t zbytes_;
     uint32_t cardSeed;                            // shadow textures: the surface's seed when the card's image last matched the surface (after a copy in, or after our own copy back and seed bump)
     rn_vk_buffer *hbuf;                           // outside WindowServer, a surface whose pitch the card cannot use as an image: the card copies between its pages (this buffer) and img, rows of hpitch bytes
     size_t hpitch;
@@ -700,7 +735,7 @@ static BOOL rn_zc_gpucopy(void) { static int v = -1; if (v < 0) v = !rn_is_ws() 
     }
     return self;
 }
-- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) rn_vk_image_destroy(rn_vk_shared(), img); if (shadow) rn_vk_image_destroy(rn_vk_shared(), shadow); if (hbuf) { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
+- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) { if (zeroCopy && !parent && !displayScan && surf && zbase_ && img != shadow) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, img); else rn_vk_image_destroy(rn_vk_shared(), img); } if (shadow) rn_vk_image_destroy(rn_vk_shared(), shadow); if (hbuf) { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
 // IOSurface-backed textures (no host memory import in the kext, so a copy): the surface's rows are copied into the host copy of the image before the command buffer runs and, for
 // what the command buffer wrote, back afterwards. The surface's row pitch is its own; the host copy is packed.
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)io plane:(NSUInteger)plane {
@@ -726,7 +761,9 @@ static BOOL rn_zc_gpucopy(void) { static int v = -1; if (v < 0) v = !rn_is_ws() 
             uint8_t *sbase = IOSurfaceGetBaseAddress(io), *zbase = planes ? IOSurfaceGetBaseAddressOfPlane(io, plane) : sbase;
             const size_t zpitch = planes ? IOSurfaceGetBytesPerRowOfPlane(io, plane) : IOSurfaceGetBytesPerRow(io);
             const size_t zbytes = zbase && sbase && zbase >= sbase ? IOSurfaceGetAllocSize(io) - (size_t)(zbase - sbase) : 0;
-            rn_vk_image *z = zvk && zf && zbase && zbytes && !((uintptr_t)zbase & 4095) ? rn_vk_image_from_host(zvk, zf, (uint32_t)w, (uint32_t)h, zbase, zpitch, zbytes) : NULL;
+            rn_vk_image *z = zvk && zf && zbase && zbytes && !((uintptr_t)zbase & 4095) ? rn_zc_take(io, planes ? plane : 0, w, h, zf, zbase) : NULL;
+            if (!z && zvk && zf && zbase && zbytes && !((uintptr_t)zbase & 4095)) z = rn_vk_image_from_host(zvk, zf, (uint32_t)w, (uint32_t)h, zbase, zpitch, zbytes);
+            if (z) { zfmt_ = zf; zbase_ = zbase; zbytes_ = zbytes; }
             if (planes && !z) { static unsigned psaid; if (psaid++ < 6) rn_log("iosurface %u plane %lu %lux%lu: copies (start %s, %s)", (unsigned)IOSurfaceGetID(io), (unsigned long)plane, (unsigned long)w, (unsigned long)h, ((uintptr_t)zbase & 4095) ? "not page aligned" : "aligned", rn_vk_image_last_error()); }
             static unsigned said;
             if (z && !displayScan && rn_zc_gpucopy()) { shadow = z; if (said++ < 6) rn_log("iosurface %u %lux%lu: copies on the card", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
@@ -2293,6 +2330,7 @@ static void rn_commit_stats(uint64_t ticks) {
         { uint64_t is[3]; for (int i = 0; i < 3; i++) is[i] = __atomic_exchange_n(&rn_vk_imgstat[i], 0, __ATOMIC_RELAXED);
           rn_log("images: %llu reused from the pool, %llu made, %llu kept on free", is[0], is[1], is[2]); }
         rn_passkind_report();
+        rn_log("zero copy images: %llu taken from the parked ones, %llu made", (unsigned long long)atomic_exchange(&g_zcp_hit, 0), (unsigned long long)atomic_exchange(&g_zcp_miss, 0));
         rn_log("passes: %llu failed (%llu with an error text), %llu into scanout surfaces (%llu not direct, %llu only a fill)", (unsigned long long)atomic_exchange(&g_pfail, 0), (unsigned long long)atomic_exchange(&g_pfailbad, 0), (unsigned long long)atomic_exchange(&g_pscan, 0), (unsigned long long)atomic_exchange(&g_pnodirect, 0), (unsigned long long)atomic_exchange(&g_pfill, 0));
         rn_log("frames: %llu reached the scanout in 5 s, longest gap %.1f ms, %llu gaps over 12 ms, %llu render passes, %llu from the same surface as the frame before (%llu of them within 4 ms)", (unsigned long long)atomic_exchange(&g_frames, 0), (double)atomic_exchange(&g_framegapmax, 0) / 1e6, (unsigned long long)atomic_exchange(&g_framelong, 0), (unsigned long long)atomic_exchange(&g_passes, 0), (unsigned long long)atomic_exchange(&g_framesame, 0), (unsigned long long)atomic_exchange(&g_framesamefast, 0));
         rn_log("heaps: %ld with memory alive (%ld MB), buffers %ld MB in all; in 5 s %ld buffers placed, %ld made aliasable, %ld that did not fit", (long)g_hb_live, (long)g_hb_bytes >> 20,
@@ -3521,9 +3559,19 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         static NSRecursiveLock *lock; static dispatch_once_t o2;
         dispatch_once(&o2, ^{ lock = [NSRecursiveLock new]; });
         const uint64_t t0 = mach_absolute_time();
+        uint64_t sp[8], sf = 0, spasses = 0;
+        if (rn_diag) { for (int i = 0; i < 8; i++) sp[i] = atomic_load(&g_ph[i]); sf = __atomic_load_n(&rn_vk_fence_ticks, __ATOMIC_RELAXED); spasses = atomic_load(&g_passes); }
         [lock lock];
         [self commitBody];
         [lock unlock];
+        if (rn_diag) {      // a command buffer that took more than 12 ms: where the time went (render passes, vulkan, card wait, surfaces in, caller buffers, pipelines, handlers), in ms
+            static mach_timebase_info_data_t tb2; static int said; if (!tb2.denom) mach_timebase_info(&tb2);
+            const double tot = (double)(mach_absolute_time() - t0) * tb2.numer / tb2.denom / 1e6;
+            if (tot > 12.0 && said++ < 3000) {
+                double d[8]; for (int i = 0; i < 8; i++) d[i] = (double)(atomic_load(&g_ph[i]) - sp[i]) * tb2.numer / tb2.denom / 1e6;
+                rn_log("slow commit %.1f ms: %llu passes %.1f (vulkan %.1f, card wait %.1f), surfaces in %.1f, caller buffers %.1f, pipelines %.1f, handlers %.1f", tot, (unsigned long long)(atomic_load(&g_passes) - spasses), d[0], d[1], (double)(__atomic_load_n(&rn_vk_fence_ticks, __ATOMIC_RELAXED) - sf) * tb2.numer / tb2.denom / 1e6, d[3], d[4], d[5], d[6]);
+            }
+        }
         {   // The recorded passes and draws (some thousand objects for a busy frame) are freed on a queue of their own: freeing them was a seventh of this thread's time in a browser's stress test.
             // Nothing reads the records after the body. Switch /Users/Shared/rednavi-syncfree frees them here as before.
             static int inl = -1; static dispatch_queue_t fq; static dispatch_once_t fo;
