@@ -16,6 +16,7 @@
 
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <mach/mach_time.h>
@@ -136,6 +137,10 @@ static void rn_emit(void *ref, void *frame, OSStatus status, VTDecodeInfoFlags f
         CVBufferPropagateAttachments(image, conv);
         if (VTPixelTransferSessionTransferImage(dec->xfer, image, conv) == noErr) image = conv;
         else status = kVTVideoDecoderBadDataErr, image = NULL;
+    }
+    if (image) {                                                    // the GPU writes do not bump the IOSurface seed: do it, so the compositor sees a new frame
+        IOSurfaceRef io = CVPixelBufferGetIOSurface(image);
+        if (io && IOSurfaceLock(io, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(io, 0, NULL);
     }
     VTDecoderSessionEmitDecodedFrame(dec->vt, (VTVideoDecoderFrame)frame, status, flags, image);
     if (conv) CVPixelBufferRelease(conv);

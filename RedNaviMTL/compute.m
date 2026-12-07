@@ -582,6 +582,7 @@ static int rn_depth_format_of(MTLPixelFormat pf) {
     uint32_t cardSeed;                            // shadow textures: the surface's seed when the card's image last matched the surface (after a copy in, or after our own copy back and seed bump)
     rn_vk_buffer *hbuf;                           // outside WindowServer, a surface whose pitch the card cannot use as an image: the card copies between its pages (this buffer) and img, rows of hpitch bytes
     size_t hpitch;
+    size_t hoff;                                   // where the surface's rows start in hbuf (a plane need not start on a page)
     BOOL cardValid;                               // cardSeed means something: the card's image is the surface's content as of that seed
     rn_vk_image *shadow;                          // see rn_zc_gpucopy: the image over the surface's pages; img stays in VRAM and the card copies between the two around a command buffer
     NSUInteger surfPlane;                         // the plane of a multi-planar surface this texture shows (0 for the others)                               // set for a texture made from an IOSurface: copied in and out at the borders of a command buffer
@@ -729,8 +730,8 @@ static BOOL rn_zc_gpucopy(void) { static int v = -1; if (v < 0) v = !rn_is_ws() 
             if (planes && !z) { static unsigned psaid; if (psaid++ < 6) rn_log("iosurface %u plane %lu %lux%lu: copies (start %s, %s)", (unsigned)IOSurfaceGetID(io), (unsigned long)plane, (unsigned long)w, (unsigned long)h, ((uintptr_t)zbase & 4095) ? "not page aligned" : "aligned", rn_vk_image_last_error()); }
             static unsigned said;
             if (z && !displayScan && rn_zc_gpucopy()) { shadow = z; if (said++ < 6) rn_log("iosurface %u %lux%lu: copies on the card", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
-            else if (!z && !displayScan && rn_zc_gpucopy() && zvk && zbase && zbytes && !((uintptr_t)zbase & 4095) && !(zpitch % texel) && (hbuf = rn_vk_buffer_from_host(zvk, zbase, zbytes))) {
-                hpitch = zpitch; static unsigned hsaid; if (w >= 128 && hsaid++ < 10) rn_log("iosurface %u %lux%lu: copies on the card (pitch %zu, buffer over the pages)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, zpitch);
+            else if (!z && !displayScan && (rn_zc_gpucopy() || planes) && zvk && zbase && zbytes && !(zpitch % texel) && (hbuf = rn_vk_buffer_from_host(zvk, (void *)((uintptr_t)zbase & ~(uintptr_t)4095), zbytes + ((uintptr_t)zbase & 4095)))) {
+                hpitch = zpitch; hoff = (uintptr_t)zbase & 4095; static unsigned hsaid; if (w >= 128 && hsaid++ < 10) rn_log("iosurface %u %lux%lu: copies on the card (pitch %zu, buffer over the pages)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, zpitch);
             }
             else if (z) { rn_vk_image_destroy(zvk, img); img = z; zeroCopy = YES; if (said++ < 6) rn_log("iosurface %u %lux%lu: zero copy", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
             else if (w >= 128 && said++ < 30) rn_log("iosurface %u %lux%lu: copies (%s)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, rn_vk_image_last_error());
@@ -3086,15 +3087,15 @@ static void rn_shadow_load(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *used) {
     for (RedNaviMTLTexture *t in used) {
         if (!rn_cardcopy(t)) continue;
         const uint32_t seed = IOSurfaceGetSeed(t->surf);
-        if (!off && t->cardValid && t->cardSeed == seed) continue;
-        if (t->hbuf ? rn_vk_batch_image_buffer(vk, t->img, t->hbuf, 0, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1) : rn_vk_batch_copy_open(vk, t->shadow, t->img)) { t->cardValid = NO; static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy into the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
+        if (!off && t->cardValid && t->cardSeed == seed) continue;   // the video decoder bumps the seed after each frame
+        if (t->hbuf ? rn_vk_batch_host_copy(vk, t->img, t->hbuf, t->hoff, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1) : rn_vk_batch_copy_open(vk, t->shadow, t->img)) { t->cardValid = NO; static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy into the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
         else { t->cardSeed = seed; t->cardValid = YES; }
     }
 }
 static void rn_shadow_store(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *dirty) {
     static int nostore = -1; if (nostore < 0) nostore = access("/Users/Shared/rednavi-nostore", F_OK) == 0;   // experiment: nothing is copied back to the surfaces
     if (nostore) return;
-    for (RedNaviMTLTexture *t in dirty) if (t->hbuf ? rn_vk_batch_image_buffer(vk, t->img, t->hbuf, 0, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 0) : rn_vk_batch_copy_open(vk, t->img, t->shadow)) { static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy back from the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
+    for (RedNaviMTLTexture *t in dirty) if (t->hbuf ? rn_vk_batch_host_copy(vk, t->img, t->hbuf, t->hoff, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 0) : rn_vk_batch_copy_open(vk, t->img, t->shadow)) { static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy back from the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
 }
 static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSet<RedNaviMTLTexture *> *stored) {
     for (RedNaviMTLTexture *t in written)

@@ -1804,8 +1804,13 @@ static VkCommandBuffer batch_cb(rn_vk *vk) {
 // A rectangle of an image from or to the rows of a buffer: to_image copies the rows into the image, else the image into the rows (the bytes between rows are left alone).
 // Returns 0 when recorded, else nonzero and the caller takes the host path: no open batch, or a shape a buffer-image copy cannot express.
 // Whether the card can copy between this rectangle and the buffer's rows inside a batch (rn_vk_batch_image_buffer).
+static int image_buffer_fits_any(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 static int image_buffer_fits(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (!vk || !im || !buf || !cbatch_on()) return 0;
+    if (!cbatch_on()) return 0;
+    return image_buffer_fits_any(vk, im, buf, off, bpr, x, y, w, h);
+}
+static int image_buffer_fits_any(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!vk || !im || !buf) return 0;
     if (im->base || im->hostmem || RN_IMG_MS(im) || im->array || im->d > 1 || im->levels > 1 || !im->texel || !im->stage) return 0;
     return w && h && x + w <= im->w && y + h <= im->h && !(off % 4) && !(off % im->texel) && !(bpr % im->texel) && bpr >= (size_t)w * im->texel && off + bpr * (h - 1) + (size_t)w * im->texel <= buf->size;
 }
@@ -1818,6 +1823,28 @@ int rn_vk_image_skip_upload(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint6
 }
 int rn_vk_batch_image_buffer(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int to_image) {
     if (!image_buffer_fits(vk, im, buf, off, bpr, x, y, w, h)) return 1;
+    batch_lock();
+    VkCommandBuffer cb = batch_cb(vk);
+    if (!cb) { batch_unlock(); return 1; }
+    g_readback_vk = vk;
+    batch_hold(vk, im);
+    rn_vk_image *one[1] = {im};
+    images_in(vk, cb, one, 1);                                   // the layout, and host writes not uploaded yet
+    VkMemoryBarrier in = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                          .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &in, 0, NULL, 0, NULL);
+    VkBufferImageCopy bc = level_copy(im, 0);
+    bc.bufferOffset = off; bc.bufferRowLength = (uint32_t)(bpr / im->texel);
+    bc.imageOffset = (VkOffset3D){(int32_t)x, (int32_t)y, 0}; bc.imageExtent = (VkExtent3D){w, h, 1};
+    if (to_image) { vk->CmdCopyBufferToImage(cb, buf->buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc); images_mark_gpu(one, 1); }
+    else vk->CmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, buf->buf, 1, &bc);
+    buf_barrier_out(vk, cb);
+    batch_unlock();
+    return 0;
+}
+// The same for a buffer over host pages (rn_vk_buffer_from_host), also in a process that does not batch its dispatches (WindowServer): the copy is recorded in the open batch.
+int rn_vk_batch_host_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int to_image) {
+    if (!image_buffer_fits_any(vk, im, buf, off, bpr, x, y, w, h)) return 1;
     batch_lock();
     VkCommandBuffer cb = batch_cb(vk);
     if (!cb) { batch_unlock(); return 1; }
