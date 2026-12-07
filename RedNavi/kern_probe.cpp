@@ -3400,6 +3400,10 @@ void RedNaviProbe::vcnInit() {
     if (!smuEnabled) { setProperty("vcn-skip", "the SMU features are not enabled (rednavi_smu_enable=1)"); return; }
     uint32_t vb = 0;
     if (!ipBase(kRNHwIdVcn, &vb, 1)) { setProperty("vcn-skip", "no VCN base in the discovery table"); return; }
+    // rednavi_vcn_inst=1 runs everything on the second instance (VCN 4.0.1, segment-1 base 0x12000 in this card's discovery table,
+    // tools/decode_discovery.py on docs/logs/ioreg-rednavi-747e.txt); ipBase reads only the first instance of a block.
+    uint32_t vinst = 0; PE_parse_boot_argn("rednavi_vcn_inst", &vinst, sizeof(vinst));
+    if (vinst) vb = 0x12000;
     OSDictionary *out = OSDictionary::withCapacity(48);
     if (!out) return;
     auto R = [&](uint32_t o) { return rd((vb + o) * 4); };
@@ -3414,6 +3418,7 @@ void RedNaviProbe::vcnInit() {
                       NC0_BAR_LOW = 0x0240, NC0_BAR_HIGH = 0x0241, CACHE_BAR_LOW = 0x0244, CACHE_BAR_HIGH = 0x0245, CACHE1_BAR_LOW = 0x0270, CACHE1_BAR_HIGH = 0x0271,
                       CACHE2_BAR_LOW = 0x0274, CACHE2_BAR_HIGH = 0x0275, LMI_CTRL2 = 0x02ae, LMI_CTRL = 0x02b0 };
     rnPublishOne(out, "base", vb);
+    rnPublishOne(out, "instance", vinst);
     rnPublishOne(out, "status_before", R(STATUS));
     rnPublishOne(out, "power_status_before", R(POWER_STATUS));
     rnPublishOne(out, "pgfsm_status_before", R(PGFSM_STATUS));
@@ -3499,6 +3504,8 @@ void RedNaviProbe::vcnInit() {
             const uint32_t a = ((vb + o) * 4) & 0xFFFFF;
             if (a >= 0x1fb00 && a < 0x1fb00 + 0x2600) return (a - 0x1fb00) >> 2;
             if (a >= 0x1f800 && a < 0x1f800 + 0x600) return (a - 0x1f800 + 0x30000) >> 2;
+            if (a >= 0x48300 && a < 0x48300 + 0x2600) return (a - 0x48300) >> 2;             // instance 1 (VCN1_VID_SOC_ADDRESS_3_0)
+            if (a >= 0x48000 && a < 0x48000 + 0x600) return (a - 0x48000 + 0x30000) >> 2;     // instance 1 (VCN1_AON_SOC_ADDRESS_3_0)
             return a >> 2;
         };
         // rednavi_vcn=3 is Linux's indirect mode (indirect_sram, the default with PSP loading): the writes are collected as (internal offset, value) pairs in a
@@ -3512,7 +3519,11 @@ void RedNaviProbe::vcnInit() {
         };
         P(POWER_STATUS, 1, ~0x3u);                                           // anti-hang off
         W(POWER_STATUS, R(POWER_STATUS) | 0x4u | 0x100u);                    // PG_MODE, PG_EN: dynamic power gating
-        // clock gating: Linux skips vcn_v4_0_disable_clock_gating_dpg_mode on this card (medium grain clock gating)
+        // clock gating: Linux skips vcn_v4_0_disable_clock_gating_dpg_mode on this card (medium grain clock gating).
+        // rednavi_vcn_ungate=1 writes it anyway (every IB hung without it, 2026-12-07): software clock control with every clock on.
+        uint32_t ungate = 0; PE_parse_boot_argn("rednavi_vcn_ungate", &ungate, sizeof(ungate));
+        if (ungate) { D(0x00c2, (1u << 2) | (4u << 6)); D(0x00c1, 0); D(0x00c4, 1); D(0x00c6, 0); }   // UVD_CGC_CTRL, UVD_CGC_GATE, UVD_SUVD_CGC_GATE, UVD_SUVD_CGC_CTRL
+        rnPublishOne(out, "ungate", ungate);
         D(VCPU_CNTL, (0xFFu << 20) | 0x200u | 0x10000000u);                  // PRB_TIMEOUT_VAL, CLK_EN, BLK_RST
         D(MASTINT_EN, 0);
         D(LMI_CTRL, 0x100u | 0x200u | 0x4000u | 0x1000u | 0x2000u | 0x200000u | 8u | 0x00100000u);
@@ -3533,7 +3544,7 @@ void RedNaviProbe::vcnInit() {
         D(MASTINT_EN, 0x2u);
         if (ind) {
             const uint64_t sram = kRNVramMcBase + sramOff;
-            uint32_t a2[4] = {static_cast<uint32_t>(sram), static_cast<uint32_t>(sram >> 32), sramBytes, 49u};   // GFX_FW_TYPE_VCN0_RAM
+            uint32_t a2[4] = {static_cast<uint32_t>(sram), static_cast<uint32_t>(sram >> 32), sramBytes, vinst ? 50u : 49u};   // GFX_FW_TYPE_VCN0_RAM / VCN1_RAM
             uint32_t r2[4] = {};
             const bool f2 = pspSubmit(kRNPspCmdLoadIpFw, a2, 4, r2, 4);
             rnPublishOne(out, "sram_bytes", sramBytes);
@@ -3594,10 +3605,10 @@ void RedNaviProbe::vcnInit() {
     vramWrite(sharedOff + 16, 1u);                                            // queue_mode &= ~(RING_RESET | DPG_HOLD_OFF)
     // the doorbell (vcn_v4_0_sw_init, vcn_v4_0_hw_init): ring 0 of instance 0 is dword (AMDGPU_NAVI10_DOORBELL64_VCN0_1 0x188 << 1) + 2; the S2A range starts at 0x310.
     // In DPG mode the block wakes on a doorbell, not on a register write.
-    const uint32_t dbIndex = (0x188u << 1) + 2;
+    const uint32_t dbIndex = (0x188u << 1) + 2 + 8 * vinst;
     volatile uint32_t *db = nullptr;
     if (doorbellKeep && doorbellKeep->getLength() > (dbIndex + 1) * 4) {
-        rnPublishOne(out, "s2a_entry4", rn_vcn_doorbell_range(&gpu, 0x188u << 1));
+        rnPublishOne(out, "s2a_entry4", rn_vcn_doorbell_range(&gpu, (0x188u << 1) + 8 * vinst, vinst));
         W(0x0072, (dbIndex << 2) | 0x40000000u);                             // VCN_RB1_DB_CTRL: OFFSET, EN
         db = reinterpret_cast<volatile uint32_t *>(doorbellKeep->getVirtualAddress()) + dbIndex;
     }
@@ -3644,7 +3655,9 @@ void RedNaviProbe::vcnInit() {
         const uint32_t destroy[6] = {0x28, 0x18, 0, 2, 1, 0};
         for (uint32_t i = 0; i < 14; i++) tw(msgOff + i * 4, create[i]);
         for (uint32_t i = 0; i < 6; i++) tw(msgOff + 0x1000 + i * 4, destroy[i]);
-        const uint32_t ibDw = 72, pack = 33 + 4 + 2;
+        // ibDw is the real length (8 header + 2 + 33 decode buffer = 43, 0x2b in Linux's ring): with trailing zero dwords counted in, the firmware
+        // reads them as zero-size packets and the queue hangs (every IB hung that way until 2026-12-07; found in tools/linux_vcn_capture.sh ring dumps)
+        const uint32_t ibDw = 43, pack = 33 + 4 + 2;
         for (uint32_t k = 0; k < 2; k++) {
             const uint64_t msg = va(msgOff + k * 0x1000);
             uint32_t ib[72] = {};
@@ -3681,7 +3694,7 @@ void RedNaviProbe::vcnInit() {
         }
         fenceCmd(1);
         uint32_t encIb = 0; PE_parse_boot_argn("rednavi_vcn_enc_ib", &encIb, sizeof(encIb));   // the encoder create IB hung the queue; off unless asked
-        if (encIb) { const uint64_t ibva = va(encIbOff); put(0x2); put(0); put(static_cast<uint32_t>(ibva)); put(static_cast<uint32_t>(ibva >> 32)); put(24); }
+        if (encIb) { const uint64_t ibva = va(encIbOff); put(0x2); put(0); put(static_cast<uint32_t>(ibva)); put(static_cast<uint32_t>(ibva >> 32)); put(21); }   // 8 + 6 + 5 + 2 dwords, 0x15 as in Linux's ring
         fenceCmd(10);
         for (uint32_t k = 0; k < 2; k++) {
             const uint64_t ibva = va(ibOff + k * 0x1000);
@@ -3705,6 +3718,8 @@ void RedNaviProbe::vcnInit() {
         rnPublishOne(out, "ib_rptr", R(RB_RPTR));
         rnPublishOne(out, "ib_status", R(STATUS));
         rnPublishOne(out, "ib_power_status", R(POWER_STATUS));
+        rnPublishOne(out, "ib_cgc_gate", R(0x00c1));
+        rnPublishOne(out, "ib_cgc_ctrl", R(0x00c2));
         u32 mf[3] = {};
         rn_mmhub_fault(&gpu, mf);
         rnPublishOne(out, "mmhub_fault_status", mf[0]);

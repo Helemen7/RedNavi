@@ -767,12 +767,15 @@ void rn_set_doorbell(volatile void *base, u32 dwordIndex) {
     gDoorbellDword = dwordIndex;
 }
 
-u32 rn_vcn_doorbell_range(struct rn_device *adev, u32 index) {
-    // fields of S2A_DOORBELL_ENTRY_4_CTRL (nbio_4_3_0_sh_mask.h): ENABLE bit 0, AWID bits 1-5, RANGE_OFFSET bits 7-16, RANGE_SIZE bits 17-24, AWADDR_31_28 bits 28-31
-    u32 v = RREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_4_CTRL);
+u32 rn_vcn_doorbell_range(struct rn_device *adev, u32 index, u32 instance) {
+    // fields of S2A_DOORBELL_ENTRY_4_CTRL (nbio_4_3_0_sh_mask.h): ENABLE bit 0, AWID bits 1-5, RANGE_OFFSET bits 7-16, RANGE_SIZE bits 17-24, AWADDR_31_28 bits 28-31.
+    // Instance 1 uses entry 5 with AWID and AWADDR 7 (nbio_v4_3_vcn_doorbell_range).
+    const u32 id = instance ? 0x7u : 0x4u;
+    u32 v = instance ? RREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_5_CTRL) : RREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_4_CTRL);
     v &= ~(0x1u | 0x3Eu | 0x1FF80u | 0x1FE0000u | 0xF0000000u);
-    v |= 1u | (0x4u << 1) | ((index & 0x3FFu) << 7) | (8u << 17) | (0x4u << 28);
-    WREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_4_CTRL, v);
+    v |= 1u | (id << 1) | ((index & 0x3FFu) << 7) | (8u << 17) | (id << 28);
+    if (instance) WREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_5_CTRL, v);
+    else WREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_4_CTRL, v);
     return v;
 }
 

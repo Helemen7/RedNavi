@@ -56,3 +56,16 @@ Later the same day, following Darren's RX 7600 driver (darrenintr/RedNavi_navi33
 
 Every IB still hangs (decode or encode, `UVD_STATUS` 0x46, no fault), with the IB bytes the same as Linux's. The firmware log in the shared page stays empty. Next: a Linux capture on this card (`tools/linux_vcn_capture.sh`: IB test, ring contents, registers) to compare against.
 - Without `AMDGPU_VCN_SMU_DPM_INTERFACE_FLAG` in the shared page (`rednavi_vcn_smudpm=0`): same hang. Every register of the DPG list and of the ring setup was checked against `vcn_v4_0_start_dpg_mode` and the vcn_4_0_0 masks; they match.
+
+## IBs work (2026-12-07)
+
+Every IB hung (decoder and encoder, instance 0 and 1, with clock gating on or off) because the IB length counted zero padding:
+72 dwords for the decoder message IB and 24 for the encoder one. The firmware reads the trailing zero dwords as packets of size 0
+and the queue stops. The ring of Linux's own IB test, recorded with `tools/linux_vcn_capture.sh`, shows lengths 0x2b (43) and 0x15 (21).
+With those lengths the encoder session create and the decoder create and destroy messages complete (fence 3 after 1 ms, `ib_ok` 1),
+verified on the desktop. Linux also puts an HDP flush (`REG_WRITE` of byte offset 0x7F000, value 0) before each IB; the test does not
+need it with the IBs in host memory.
+
+Other findings of the same session: the kernel truncates boot-args at 1024 characters (a test boot-arg past the limit is silently
+ignored; read `sysctl kern.bootargs`), and instance 1 runs with base 0x12000, DPG windows 0x48300 and 0x48000, PSP types 58 and 50
+and NBIO doorbell entry 5 (`rednavi_vcn_inst=1`).
