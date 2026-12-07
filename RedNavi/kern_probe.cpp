@@ -4001,7 +4001,8 @@ class IOAccelRedNaviClient : public IOUserClient {
         case AMDGPU_INFO_ACCEL_WORKING: { const uint32_t v = 1; putOut(out, outSize, &v, sizeof(v)); return kIOReturnSuccess; }
         case AMDGPU_INFO_DEV_INFO: putOut(out, outSize, li->dev_info, li->dev_info_size); return kIOReturnSuccess;
         case AMDGPU_INFO_HW_IP_COUNT: {                                      // only what the kext can submit to: one compute queue (Linux says 4 compute, 1 graphics, 2 SDMA)
-            const uint32_t v = r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE ? 1 : (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk) ? 1 : 0;
+            const uint32_t v = r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE ? 1 : (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk) ? 1
+                             : (r->query_hw_ip.type == AMDGPU_HW_IP_VCN_ENC && gpuOwner->vcnLive) ? 1 : 0;   // the VCN unified queue answers as VCN_ENC, as on Linux
             putOut(out, outSize, &v, sizeof(v));
             return kIOReturnSuccess;
         }
@@ -4014,6 +4015,9 @@ class IOAccelRedNaviClient : public IOUserClient {
             }
             if (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && r->query_hw_ip.ip_instance == 0 && gpuOwner->gfxQueueOk) {
                 memcpy(ip, li->hw_ip_info[AMDGPU_HW_IP_GFX], sizeof(ip));                 // one graphics ring, as Linux (available_rings 1)
+            }
+            if (r->query_hw_ip.type == AMDGPU_HW_IP_VCN_ENC && r->query_hw_ip.ip_instance == 0 && gpuOwner->vcnLive) {
+                memcpy(ip, li->hw_ip_info[AMDGPU_HW_IP_VCN_ENC], sizeof(ip));             // VCN 4.0, one unified ring (Linux answered the same)
             }
             putOut(out, outSize, ip, sizeof(ip));
             return kIOReturnSuccess;
@@ -4072,10 +4076,28 @@ class IOAccelRedNaviClient : public IOUserClient {
             return kIOReturnSuccess;
         }
         case AMDGPU_INFO_GTT_USAGE: putOut(out, outSize, &gttUsed, sizeof(gttUsed)); return kIOReturnSuccess;
+        case AMDGPU_INFO_VIDEO_CAPS: {                                       // the codecs of VCN 4.0.0 instance 0 (soc21.c, vcn_4_0_0_video_codecs_*_array_vcn0)
+            if (!gpuOwner->vcnLive) return kIOReturnUnsupported;
+            struct Codec { uint32_t idx, w, h, level; };
+            static const Codec dec[] = {{AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC, 4096, 4096, 52}, {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC, 8192, 4352, 186},
+                                        {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_JPEG, 16384, 16384, 0}, {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_VP9, 8192, 4352, 0},
+                                        {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1, 8192, 4352, 0}};
+            static const Codec enc[] = {{AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_MPEG4_AVC, 4096, 4096, 0}, {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_HEVC, 8192, 4352, 0},
+                                        {AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_AV1, 8192, 4352, 0}};
+            const uint32_t type = r->video_cap.type;
+            if (type > 1) return kIOReturnBadArgument;                       // AMDGPU_INFO_VIDEO_CAPS_DECODE 0, _ENCODE 1
+            uint32_t caps[AMDGPU_INFO_VIDEO_CAPS_CODEC_IDX_COUNT][6];          // drm_amdgpu_info_video_codec_info: valid, max_width, max_height, max_pixels_per_frame, max_level, pad
+            memset(caps, 0, sizeof(caps));
+            const Codec *t = type ? enc : dec;
+            const uint32_t n = type ? 3 : 5;
+            for (uint32_t i = 0; i < n; i++) { uint32_t *c = caps[t[i].idx]; c[0] = 1; c[1] = t[i].w; c[2] = t[i].h; c[3] = t[i].w * t[i].h; c[4] = t[i].level; }
+            putOut(out, outSize, caps, sizeof(caps));
+            return kIOReturnSuccess;
+        }
         case AMDGPU_INFO_MAX_IBS: {                                          // IBs per submit, one value per IP type: a submit of the kext takes one IB (Linux: 192, 125, 49, ...)
             uint32_t v[16];
             const uint32_t nIbs = li->max_ibs_count < 16 ? li->max_ibs_count : 16;
-            for (uint32_t i = 0; i < nIbs; i++) v[i] = (i == AMDGPU_HW_IP_COMPUTE || (i == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk)) ? 1 : 0;
+            for (uint32_t i = 0; i < nIbs; i++) v[i] = (i == AMDGPU_HW_IP_COMPUTE || (i == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk) || (i == AMDGPU_HW_IP_VCN_ENC && gpuOwner->vcnLive)) ? 1 : 0;
             putOut(out, outSize, v, nIbs * sizeof(v[0]));
             return kIOReturnSuccess;
         }
