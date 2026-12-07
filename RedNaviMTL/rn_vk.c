@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <dispatch/dispatch.h>
 #include <sys/stat.h>
 #include <mach/mach_time.h>
 #include <vulkan/vulkan.h>
@@ -1391,7 +1392,20 @@ void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *im) {
     }
     image_really_destroy(vk, im);
 }
+// Freeing the memory of an image unmaps its GPU address range through the kernel (about 1 ms each; a Genie minimize frees dozens per frame, 7% of WindowServer's main thread in a sample):
+// the caller is the thread that composes the next frame, so the free runs on a queue of its own. Nothing touches the image after the call.
+static void image_destroy_now(rn_vk *vk, rn_vk_image *im);
+typedef struct { rn_vk *vk; rn_vk_image *im; } image_destroy_job;
+static void image_destroy_job_run(void *ctx) { image_destroy_job *j = ctx; image_destroy_now(j->vk, j->im); free(j); }
 static void image_really_destroy(rn_vk *vk, rn_vk_image *im) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.imagefree", DISPATCH_QUEUE_SERIAL); });
+    image_destroy_job *j = malloc(sizeof(*j));
+    if (!j) { image_destroy_now(vk, im); return; }
+    j->vk = vk; j->im = im;
+    dispatch_async_f(q, j, image_destroy_job_run);
+}
+static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
     if (im->view0 && im->view0 != im->view) vk->DestroyImageView(vk->dev, im->view0, NULL);
     if (im->view) vk->DestroyImageView(vk->dev, im->view, NULL);
     if (im->img) vk->DestroyImage(vk->dev, im->img, NULL);
