@@ -69,3 +69,26 @@ need it with the IBs in host memory.
 Other findings of the same session: the kernel truncates boot-args at 1024 characters (a test boot-arg past the limit is silently
 ignored; read `sysctl kern.bootargs`), and instance 1 runs with base 0x12000, DPG windows 0x48300 and 0x48000, PSP types 58 and 50
 and NBIO doorbell entry 5 (`rednavi_vcn_inst=1`).
+
+## Video decode from user space and VideoToolbox (2026-12-07)
+
+The kext takes VCN IBs from user space (`RN_SUBMIT_VCN` in `rn_uc_submit.flags`, the unified queue; sequence numbers carry 0xc0000000) and answers
+`AMDGPU_INFO_VIDEO_CAPS` and the VCN entries of `AMDGPU_INFO_HW_IP_INFO`. In the Mesa bridge (`mesa-bridge/patches/0001-radv-darwin-iokit.patch`):
+VCN submits go to `RN_SUBMIT_VCN`; the video caps query is forwarded; a submit with more than 8 syncobjs waits on the extra ones from the CPU before it and
+signals the extra ones after it with `RN_UC_SYNCOBJ_TRANSFER`. Mesa must be configured with `-Dvideo-codecs=all`, or the codecs are compiled out.
+RADV then shows a decode queue family (H.264, H.265, VP9, AV1) and an encode one. Verified: FFmpeg's Vulkan hwaccel decodes the 4K HEVC Main10
+wallpaper clip at 235 fps, and a downloaded frame is correct.
+
+On top of that, darrenintr's VideoToolbox bridge (`RedNaviVideo/`, `RedNaviMTL/rn_vt_bridge.m`, from darrenintr/RedNavi_navi33, credited in the files and
+the README) decodes through FFmpeg's Vulkan Video. Its GOT hooks reach programs that call VideoToolbox themselves, not AVPlayer: MediaToolbox sits
+in the shared cache and binds its calls directly. VideoToolbox also ignores third-party decoder bundles in `/Library/Video/Plug-Ins` for H.264
+and HEVC. What works is a decoder registered at runtime with `VTRegisterVideoDecoderWithInfo` and the matching info `{VTIsHardwareAccelerated: true}`:
+`VTIsHardwareDecodeSupported` turns true and sessions that want hardware decode get it. The Metal plug-in registers one
+(`RedNaviVideo/rn_vt_decoder.m`) in every process it loads into, except WindowServer, when the file `/Users/Shared/rednavi-vtdec` exists.
+VideoToolbox waits for every frame it hands to a decoder and calls `finishDelayedFrames` only for clients that ask for temporal processing, so frames
+still in FFmpeg's reorder queue are emitted as dropped after 250 ms without input (the last 4 of a clip).
+
+Verified on the desktop (branch `feat/metal3-metal4`): a public `VTDecompressionSession` decodes the clip at 152 fps with 13% of one core; AVPlayer at
+148 fps with `VTDecoderXPCService` idle (Apple's software decoder: about 100 fps at 600 to 700%), and its frame 200 is a clean picture;
+`WallpaperAerialsExtension` creates VCN sessions while the aerial plays, with `VTDecoderXPCService` at 0%. The aerial on the screen itself was not
+seen from SSH (screencapture has no permission there). Not done: Brave, other codecs through VideoToolbox (VP9, AV1), interrupts.
