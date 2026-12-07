@@ -203,6 +203,8 @@ typedef struct drm_amdgpu_cs_chunk_syncobj_ref rn_uc_sync_ref;
 // (a connection's fence page holds the compute fence in its first dword and the graphics fence in the third). Work on the two queues is not ordered: wait for the sequence number
 // (or a syncobj it signals) before depending on it.
 #define RN_SUBMIT_GFX 1u
+// RN_SUBMIT_VCN: the VCN 4.0 unified video queue (sequence numbers carry 0xc0000000, fence at dword 4; graphics numbers then use 30 bits). Needs boot-arg rednavi_vcn=3.
+#define RN_SUBMIT_VCN 2u
 
 struct rn_uc_submit {
     uint64_t ib_va;            // inside one mapping of this connection

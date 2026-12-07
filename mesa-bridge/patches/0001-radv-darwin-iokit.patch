@@ -41,10 +41,10 @@ index 9741b41..8e830c8 100644
     info->scratch_wavesize_granularity_shift = info->gfx_level >= GFX11 ? 8 : 10;
 diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_apple_iokit.c
 new file mode 100644
-index 0000000..f99c820
+index 0000000..937ebe2
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1467 @@
+@@ -0,0 +1,1493 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -125,8 +125,8 @@ index 0000000..f99c820
 +   struct util_sync_provider sync;
 +   struct { uint32_t handle; uint64_t va, size, mapped, when; struct rn_trace map_by, unmap_by; } unmapped[256];  /* the last ranges unmapped, for the hang report */
 +   uint32_t nunmapped;
-+   uint32_t last_seq[2];                                      /* the last sequence this device submitted to the compute (0) and graphics (1) queue, for the hang check */
-+   uint64_t submitted_at[2][64];                              /* when sequence n of a queue was submitted, at n % 64 */
++   uint32_t last_seq[3];                                      /* the last sequence this device submitted to the compute (0), graphics (1) and VCN (2) queue, for the hang check */
++   uint64_t submitted_at[3][64];                              /* when sequence n of a queue was submitted, at n % 64 */
 +   int trace;                                                 /* RN_BRIDGE_TRACE */
 +};
 +
@@ -334,6 +334,9 @@ index 0000000..f99c820
 +      fprintf(stderr, "rn bridge:   nothing of this process is mapped near that page (%u mappings, %u unmaps)\n", dev->nmaps, dev->nunmapped);
 +   pthread_mutex_unlock(&dev->lock);
 +}
++
++/* The queue a sequence number belongs to: bit 31 clear compute (0), 10 graphics (1), 11 the VCN (2). */
++static inline uint32_t seq_ring(uint32_t seq) { return seq >> 31 ? ((seq >> 30) & 1 ? 2u : 1u) : 0u; }
 +
 +struct hang_watch { uint32_t word[2]; uint64_t since[2]; int seen[2], reset[2]; };
 +static void hang_check(struct ac_drm_device *dev, struct hang_watch *w)
@@ -746,8 +749,10 @@ index 0000000..f99c820
 +
 +int ac_drm_query_video_caps_info(ac_drm_device *dev, unsigned cap_type, unsigned size, void *value)
 +{
-+   (void)dev; (void)cap_type; (void)size; (void)value;
-+   return -EOPNOTSUPP;
++   struct drm_amdgpu_info req;                                /* the kext answers with the VCN 4.0 codec table (needs rednavi_vcn=3) */
++   memset(&req, 0, sizeof(req));
++   req.video_cap.type = cap_type;
++   return info_query(dev, AMDGPU_INFO_VIDEO_CAPS, size, value, &req);
 +}
 +
 +int ac_drm_query_gpuvm_fault_info(ac_drm_device *dev, unsigned size, void *value)
@@ -1280,7 +1285,8 @@ index 0000000..f99c820
 +                                 uint64_t timeout_ns, uint64_t flags, uint32_t *expired)
 +{
 +   (void)ctx_id; (void)ip_instance; (void)ring;
-+   if ((ip_type != AMDGPU_HW_IP_COMPUTE && ip_type != AMDGPU_HW_IP_GFX) || fence_seq_no == 0 || fence_seq_no > 0xffffffffull)   /* the queue is in bit 31 of the number */
++   if ((ip_type != AMDGPU_HW_IP_COMPUTE && ip_type != AMDGPU_HW_IP_GFX && ip_type != AMDGPU_HW_IP_VCN_ENC && ip_type != AMDGPU_HW_IP_VCN_DEC) ||
++       fence_seq_no == 0 || fence_seq_no > 0xffffffffull)   /* the queue is in the top bits of the number */
 +      return -EINVAL;
 +   uint64_t deadline;                                          /* libdrm: relative unless AMDGPU_QUERY_FENCE_TIMEOUT_IS_ABSOLUTE, AMDGPU_TIMEOUT_INFINITE for ever */
 +   if (timeout_ns == AMDGPU_TIMEOUT_INFINITE)
@@ -1314,8 +1320,9 @@ index 0000000..f99c820
 +            last_progress = now_ns();
 +         }
 +      }
-+      if (!out.reached && !reset_done && have_signaled && out.signaled == last_signaled && now_ns() - last_progress >= (uint64_t)RN_HANG_RESET_MS * 1000000) {
-+         uint32_t which = (uint32_t)(fence_seq_no >> 31);      /* 1 graphics queue, 0 compute */
++      if (!out.reached && !reset_done && have_signaled && out.signaled == last_signaled && now_ns() - last_progress >= (uint64_t)RN_HANG_RESET_MS * 1000000 &&
++          seq_ring((uint32_t)fence_seq_no) != 2) {             /* the kext has no reset for the VCN queue: the wait runs out instead */
++         uint32_t which = seq_ring((uint32_t)fence_seq_no);    /* 1 graphics queue, 0 compute */
 +         struct rn_uc_reset_result rr;
 +         memset(&rr, 0, sizeof(rr));
 +         int rc = call(dev, RN_UC_QUEUE_RESET, &which, sizeof(which), &rr, sizeof(rr));
@@ -1373,7 +1380,11 @@ index 0000000..f99c820
 +   (void)ctx_id; (void)bo_list_handle;
 +   const struct drm_amdgpu_cs_chunk_ib *ibs[8];
 +   unsigned n_ibs = 0, n_in = 0, n_out = 0;
-+   rn_uc_sync_ref in[RN_UC_SUBMIT_SYNC_MAX], out[RN_UC_SUBMIT_SYNC_MAX];
++   /* The kext takes RN_UC_SUBMIT_SYNC_MAX of each per submit. FFmpeg's video decode signals one semaphore per reference picture (up to 16 for HEVC), so more are taken
++    * here: the waits beyond the limit are waited for on the CPU before the submit, the signals beyond it follow the first signal (RN_UC_SYNCOBJ_TRANSFER attaches the
++    * same sequence number). */
++   enum { SYNC_MAX = 4 * RN_UC_SUBMIT_SYNC_MAX };
++   rn_uc_sync_ref in[SYNC_MAX], out[SYNC_MAX];
 +
 +   for (int i = 0; i < num_chunks; i++) {
 +      const struct drm_amdgpu_cs_chunk *c = &chunks[i];
@@ -1405,7 +1416,7 @@ index 0000000..f99c820
 +         unsigned *n = c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_IN ? &n_in : &n_out;
 +         rn_uc_sync_ref *a = c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_IN ? in : out;
 +         for (uint32_t k = 0; k < c->length_dw * 4 / sizeof(*sem); k++) {
-+            if (*n == RN_UC_SUBMIT_SYNC_MAX)
++            if (*n == SYNC_MAX)
 +               return -EINVAL;
 +            a[(*n)++] = (rn_uc_sync_ref){sem[k].handle, 0, 0};
 +         }
@@ -1417,7 +1428,7 @@ index 0000000..f99c820
 +         unsigned *n = c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT ? &n_in : &n_out;
 +         rn_uc_sync_ref *a = c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT ? in : out;
 +         for (uint32_t k = 0; k < c->length_dw * 4 / sizeof(*so); k++) {
-+            if (*n == RN_UC_SUBMIT_SYNC_MAX)
++            if (*n == SYNC_MAX)
 +               return -EINVAL;
 +            a[(*n)++] = (rn_uc_sync_ref){so[k].handle, 0, so[k].point};
 +         }
@@ -1471,25 +1482,34 @@ index 0000000..f99c820
 +      }
 +   }
 +   for (unsigned i = 0; i < n_ibs; i++) {
-+      if ((ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX) || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
++      const int vcn = ibs[i]->ip_type == AMDGPU_HW_IP_VCN_ENC || ibs[i]->ip_type == AMDGPU_HW_IP_VCN_DEC;   /* VCN 4.0: one unified queue */
++      if ((ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX && !vcn) || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
 +         return -EINVAL;
 +      /* The kext holds at most RN_UC_SUBMIT_SYNC_MAX = 8 of each per submit; more than that is split nowhere, it is refused. */
 +      struct rn_uc_submit sub;
 +      memset(&sub, 0, sizeof(sub));
 +      sub.ib_va = ibs[i]->va_start;
 +      sub.ib_dwords = ibs[i]->ib_bytes / 4;
-+      sub.flags = ibs[i]->ip_type == AMDGPU_HW_IP_GFX ? RN_SUBMIT_GFX : 0;
++      sub.flags = vcn ? RN_SUBMIT_VCN : ibs[i]->ip_type == AMDGPU_HW_IP_GFX ? RN_SUBMIT_GFX : 0;
 +      if (i == 0) {
-+         if (n_in > RN_UC_SUBMIT_SYNC_MAX)
-+            return -EINVAL;
-+         sub.in_count = n_in;
-+         memcpy(sub.in, in, n_in * sizeof(in[0]));
++         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_in; k += RN_UC_SYNC_MAX) {   /* the waits the kext has no room for */
++            uint32_t h[RN_UC_SYNC_MAX];
++            uint64_t pt[RN_UC_SYNC_MAX];
++            unsigned m = n_in - k < RN_UC_SYNC_MAX ? n_in - k : RN_UC_SYNC_MAX;
++            for (unsigned j = 0; j < m; j++) {
++               h[j] = in[k + j].handle;
++               pt[j] = in[k + j].point;
++            }
++            int r = syncobj_wait_points(dev, h, pt, m, INT64_MAX, RN_UC_SYNCOBJ_WAIT_ALL | RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, NULL);
++            if (r)
++               return r;
++         }
++         sub.in_count = MIN2(n_in, RN_UC_SUBMIT_SYNC_MAX);
++         memcpy(sub.in, in, sub.in_count * sizeof(in[0]));
 +      }
 +      if (i == n_ibs - 1) {
-+         if (n_out > RN_UC_SUBMIT_SYNC_MAX)
-+            return -EINVAL;
-+         sub.out_count = n_out;
-+         memcpy(sub.out, out, n_out * sizeof(out[0]));
++         sub.out_count = MIN2(n_out, RN_UC_SUBMIT_SYNC_MAX);
++         memcpy(sub.out, out, sub.out_count * sizeof(out[0]));
 +      }
 +      struct rn_uc_submit_result res;
 +      if (getenv("RN_BRIDGE_DEBUG"))
@@ -1498,8 +1518,14 @@ index 0000000..f99c820
 +      if (r)
 +         return r;
 +      last_seq = res.seq;
-+      __atomic_store_n(&dev->submitted_at[res.seq >> 31][res.seq % 64], now_ns(), __ATOMIC_RELAXED);
-+      __atomic_store_n(&dev->last_seq[res.seq >> 31], res.seq, __ATOMIC_RELAXED);
++      __atomic_store_n(&dev->submitted_at[seq_ring(res.seq)][res.seq % 64], now_ns(), __ATOMIC_RELAXED);
++      __atomic_store_n(&dev->last_seq[seq_ring(res.seq)], res.seq, __ATOMIC_RELAXED);
++      if (i == n_ibs - 1)
++         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_out; k++) {         /* the signals the kext has no room for follow the first one */
++            r = sp_transfer(&dev->sync, out[k].handle, out[k].point, out[0].handle, out[0].point, 0);
++            if (r)
++               return r;
++         }
 +   }
 +   *seq_no = last_seq;
 +   return 0;
@@ -1756,10 +1782,10 @@ index 0000000..70a4648
 +#include "drm-uapi/amdgpu_drm.h"
 diff --git a/src/amd/common/apple/rn_uapi.h b/src/amd/common/apple/rn_uapi.h
 new file mode 100644
-index 0000000..99f3068
+index 0000000..1e8f613
 --- /dev/null
 +++ b/src/amd/common/apple/rn_uapi.h
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,281 @@
 +// The user client interface of RedNaviProbe, shared by the kext and user space programs (tools/rn_test.c, later the Mesa backend).
 +// Every method takes and returns one struct through IOConnectCallStructMethod; the sizes are checked exactly, so a layout change
 +// means a new RN_UAPI_VERSION. Plain C, fixed-width types only. The method set mirrors the DRM_AMDGPU_* commands RADV uses
@@ -1954,6 +1980,8 @@ index 0000000..99f3068
 +// (a connection's fence page holds the compute fence in its first dword and the graphics fence in the third). Work on the two queues is not ordered: wait for the sequence number
 +// (or a syncobj it signals) before depending on it.
 +#define RN_SUBMIT_GFX 1u
++// RN_SUBMIT_VCN: the VCN 4.0 unified video queue (sequence numbers carry 0xc0000000, fence at dword 4; graphics numbers then use 30 bits). Needs boot-arg rednavi_vcn=3.
++#define RN_SUBMIT_VCN 2u
 +
 +struct rn_uc_submit {
 +    uint64_t ib_va;            // inside one mapping of this connection
