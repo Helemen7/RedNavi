@@ -36,7 +36,8 @@
 // plug-in loads, or the process was started for testing (RN_METAL_COMPUTE, RN_LOG_FILE or RN_DIAG in its environment). Without them rn_log returns at once.
 int rn_diag;
 __attribute__((constructor)) static void rn_diag_init(void) {
-    rn_diag = access("/Users/Shared/rednavi-log", F_OK) == 0 || getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL || getenv("RN_DIAG") != NULL;
+    rn_diag = access("/Users/Shared/rednavi-log", F_OK) == 0 || access("/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/rednavi-log", F_OK) == 0 ||   // the second path is readable from a sandboxed process (a browser's GPU process)
+                getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL || getenv("RN_DIAG") != NULL;
 }
 void rn_log(const char *fmt, ...) {
     if (!rn_diag) return;
