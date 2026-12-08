@@ -21,6 +21,8 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 
 **Join the community:** [Discord](https://discord.gg/7G3bVnKgQM) for questions, test results and hardware support (RX 7600, RX 7700 XT, APUs), and the [issues](https://github.com/Helemen7/RedNavi/issues) for the work itself. Testers with a Linux or Hackintosh machine are welcome: the first step, a read-only capture, is in [docs/ADDING_A_GPU.md](docs/ADDING_A_GPU.md).
 
+**Support:** the [RedNavi Discord server](https://discord.gg/7G3bVnKgQM) is the only place where support for this driver is offered, and the only official place to ask for help with it, for any reason. No other Discord server, group or channel is affiliated with RedNavi or supports it.
+
 Goal: a real framebuffer on the card, driven by our own kext (DCN 3.2 display engine), with no GOP, VESA or firmware framebuffer in the way, and then acceleration: RADV (Vulkan) on top of the kext, which runs compute and 3D tests today, and Metal on top of RADV, which has started (the desktop is composed on the GPU on the development machine) and is where we need help.
 
 ## Status
