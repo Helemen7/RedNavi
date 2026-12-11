@@ -67,6 +67,16 @@ const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_
     return nullptr;
 }
 
+bool rn_board_drives_display(uint16_t pci_device, uint32_t vram_mb) {
+    for (const struct rn_asic *profile : kRNAsics)
+        for (const struct rn_asic_board *bd = profile->boards; bd->pci_device; bd++) {
+            if (bd->pci_device != pci_device) continue;
+            if (vram_mb && (vram_mb + 64 < bd->vram_mb || vram_mb > bd->vram_mb + 64)) continue;
+            return bd->write_ok && bd->replay;
+        }
+    return false;
+}
+
 const struct rn_gc_offsets *rn_gc = &kRNGcOffsets_primary;
 
 int rn_gc_select(struct rn_ip_version gc) {
