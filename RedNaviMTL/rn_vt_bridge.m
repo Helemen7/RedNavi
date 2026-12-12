@@ -879,6 +879,14 @@ static OSStatus hook_VTDecompressionSessionCreate(
         if (vp[0] == 1) {
             bitDepth = vp[6] >> 4;
             fullRange = !!(vp[6] & 1u);
+            // vpcC (version 1): profile in byte 4; byte 6 is bitDepth (4 bits), chromaSubsampling (3 bits), videoFullRangeFlag. The VCN decodes
+            // profiles 0 and 2 (4:2:0, 8 and 10 bits); 4:2:2 and 4:4:4 (profiles 1 and 3, chromaSubsampling 2 and 3) go to another decoder.
+            const unsigned profile = vp[4], chroma = (vp[6] >> 1) & 7u;
+            if ((profile != 0 && profile != 2) || chroma > 1) {
+                rn_log("rn_vt_bridge: VP9 profile %u chroma %u not decoded on the VCN, falling back", profile, chroma);
+                return rn_vt_create_fallback(allocator, videoFormatDescription, videoDecoderSpecification,
+                                             destinationImageBufferAttributes, outputCallback, decompressionSessionOut);
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
-// RedNaviVTDecoder: a VideoToolbox decoder that decodes H.264, HEVC and AV1 on the VCN.
+// RedNaviVTDecoder: a VideoToolbox decoder that decodes H.264, HEVC, AV1 and VP9 on the VCN.
 //
 // AVPlayer (the video wallpaper, QuickTime Player, Safari) decodes inside VideoToolbox, where the in-process GOT hooks of the bridge cannot reach (MediaToolbox sits in
 // the shared cache and binds its calls directly). VideoToolbox ignores third-party decoder bundles in /Library/Video/Plug-Ins for the codecs it decodes itself, but a
@@ -234,10 +234,15 @@ static OSStatus rn_decode_frame(VTVideoDecoderRef d, VTVideoDecoderFrame frame, 
     return st;
 }
 
+// VideoToolbox calls finishDelayedFrames only for a decoder class of version 2 or later (darrenintr found this in VTDecompressionSessionFinishDelayedFrames),
+// and then from every WaitForAsynchronousFrames, not only at the end of a stream. Nothing is held back for later here: H.264 and HEVC pictures are output
+// when their packet is decoded, AV1 and VP9 ones as FFmpeg returns them, and decoding is synchronous (one FFmpeg thread). So this waits for the decodes
+// queued so far and emits the frames still pending as dropped (packets without a picture of their own); it does not flush FFmpeg, which would drop its
+// references and break the next frames that are not sync samples.
 static OSStatus rn_finish_delayed(VTVideoDecoderRef d) {
     rn_decoder *dec = rn_decoder_of(d);
     if (!dec->rn) return noErr;
-    OSStatus st = rn_vt_direct_finish(dec->rn);
+    OSStatus st = rn_vt_direct_wait(dec->rn);
     rn_emit_leftovers(dec);
     return st;
 }
@@ -248,16 +253,23 @@ static OSStatus rn_copy_serializable(VTVideoDecoderRef d, CFAllocatorRef a, CFDi
 static Boolean rn_can_accept(VTVideoDecoderRef d, CMVideoFormatDescriptionRef f) { (void)d; (void)f; return true; }
 
 static const rn_padded_base_class kBaseClass = {{0}, {1, sizeof(rn_decoder), NULL, rn_invalidate, rn_finalize, rn_describe, rn_copy_property, NULL, NULL, NULL}};
-static const rn_padded_decoder_class kDecoderClass = {{0}, {1, rn_start_session, rn_decode_frame, rn_copy_supported, rn_set_properties, rn_copy_serializable, rn_can_accept, rn_finish_delayed, {NULL, NULL, NULL}}};
+// Version 2 makes VideoToolbox call rn_finish_delayed. The file /Users/Shared/rednavi-vtdec-v1 keeps version 1 (finishDelayedFrames never called), as before.
+static const rn_padded_decoder_class kDecoderClass = {{0}, {2, rn_start_session, rn_decode_frame, rn_copy_supported, rn_set_properties, rn_copy_serializable, rn_can_accept, rn_finish_delayed, {NULL, NULL, NULL}}};
+static const rn_padded_decoder_class kDecoderClassV1 = {{0}, {1, rn_start_session, rn_decode_frame, rn_copy_supported, rn_set_properties, rn_copy_serializable, rn_can_accept, rn_finish_delayed, {NULL, NULL, NULL}}};
 static const rn_vt_decoder_vtable kVTable = {NULL, &kBaseClass.c, &kDecoderClass.c};
+static const rn_vt_decoder_vtable kVTableV1 = {NULL, &kBaseClass.c, &kDecoderClassV1.c};
 
 // The factory named by CMFactoryFunction in Info.plist.
 __attribute__((visibility("default"))) OSStatus RedNaviVTDecoder_CreateInstance(FourCharCode codec, CFAllocatorRef allocator, VTVideoDecoderRef *out) {
     if (!out) return kVTParameterErr;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ rn_vt_direct_enable(rn_no_shared_device, RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC | RN_VDEC_MASK_AV1); });
+    static const rn_vt_decoder_vtable *vtable;
+    dispatch_once(&once, ^{
+        rn_vt_direct_enable(rn_no_shared_device, RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC | RN_VDEC_MASK_AV1 | RN_VDEC_MASK_VP9);
+        vtable = access("/Users/Shared/rednavi-vtdec-v1", F_OK) == 0 ? &kVTableV1 : &kVTable;
+    });
     CMBaseObjectRef o = NULL;
-    OSStatus st = CMDerivedObjectCreate(allocator, &kVTable, VTVideoDecoderGetClassID(), &o);
+    OSStatus st = CMDerivedObjectCreate(allocator, vtable, VTVideoDecoderGetClassID(), &o);
     if (st) return st;
     rn_decoder *dec = CMBaseObjectGetDerivedStorage(o);
     memset(dec, 0, sizeof(*dec));
@@ -288,9 +300,13 @@ __attribute__((constructor)) static void rn_vt_decoder_register(void) {
     if (!on) return;
     OSStatus h = rn_register('hvc1', CFSTR("hvc1"));
     OSStatus a = rn_register('avc1', CFSTR("avc1"));
-    // AV1 can be turned off on its own (the file /Users/Shared/rednavi-vtdec-av1-off): it is new, and unlike H.264 and HEVC no hardware decoder of the system is behind it.
+    // AV1 and VP9 can be turned off on their own (the files /Users/Shared/rednavi-vtdec-av1-off and -vp9-off): they are new, and no hardware decoder of the
+    // system is behind them on these Macs (VP9 has the system's software decoder).
     const int av1 = access("/Users/Shared/rednavi-vtdec-av1-off", F_OK) != 0;
+    const int vp9 = access("/Users/Shared/rednavi-vtdec-vp9-off", F_OK) != 0;
     OSStatus v = av1 ? rn_register('av01', CFSTR("av01")) : noErr;
-    rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, avc1 %d, av01 %s %d)", getprogname(), (int)h, (int)a, av1 ? "on" : "off", (int)v);
+    OSStatus p = vp9 ? rn_register('vp09', CFSTR("vp09")) : noErr;
+    rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, avc1 %d, av01 %s %d, vp09 %s %d)", getprogname(), (int)h, (int)a, av1 ? "on" : "off", (int)v,
+           vp9 ? "on" : "off", (int)p);
 }
 #endif
