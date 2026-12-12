@@ -252,3 +252,11 @@ The VideoToolbox decoder the Metal plug-in registers (`RedNaviVideo/rn_vt_decode
 - Sandboxed clients that cannot load the plug-in (Safari's GPU process) keep their own decoders, as for H.264 and HEVC.
 
 Not verified: none of this has run on the card yet. To check it, play an AV1 MP4 in QuickTime Player with `/Users/Shared/rednavi-vtdec` present and look for `RedNaviVTDecoder: session av01` in the log (`log stream --predicate 'eventMessage CONTAINS "RedNaviVTDecoder"'`), or run `tools/rn_vt_decode_test` on an AV1 file with `RN_REQUIRE_HW=1`.
+
+## VP9 and the end of delayed frames in the registered decoder (2026-12-12, not run on hardware)
+
+- The registered decoder also takes `vp09` (VP9 in MP4 or WebM through AVFoundation). The bridge reads `vpcC` and keeps profiles 0 and 2 with 4:2:0 chroma (8 and 10 bits); profiles 1 and 3 (4:2:2, 4:4:4) go to another decoder. The file `/Users/Shared/rednavi-vtdec-vp9-off` turns VP9 off on its own.
+- The decoder class is now version 2. darrenintr found in their port that VideoToolbox calls a decoder's `finishDelayedFrames` only from class version 2 on; with version 1 it never ran. It is called on every `VTDecompressionSessionWaitForAsynchronousFrames`, not only at the end of a stream, so it must not flush FFmpeg: that drops the reference pictures and the next frame that is not a sync sample decodes against nothing. Darren's decoder replays the samples since the last sync frame after its flush; ours does not need to, because no picture is held back (H.264 and HEVC are output when their packet is decoded, AV1 and VP9 as FFmpeg returns them). Finish waits for the queued decodes (`rn_vt_direct_wait`) and reports the frames still pending as dropped.
+- The file `/Users/Shared/rednavi-vtdec-v1` brings back class version 1, as before this change.
+
+Not verified: the VP9 path and the version 2 class have not run on the card. Check with `tools/rn_vt_decode_test` on a VP9 MP4 with `RN_REQUIRE_HW=1`, then play an H.264 or HEVC file in QuickTime Player and seek: a corrupted picture after a seek or pause points at the new finish.
