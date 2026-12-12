@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+//
+// RedNaviVideo: GPU colour conversion for the VCN encode path.
+// Packed BGRA8 or ARGB8 -> NV12 (8-bit) or P010 (10-bit), BT.709 or BT.601,
+// limited range, 2x2 box filter for chroma, edge clamp up to the coded size.
+//
+// The CPU reference is cpu_rgb_to_yuv_into_buf() in rn_vk_video_encode.c; the
+// integer coefficients and rounding here must stay identical to it.
+//
+// Regenerate rn_venc_csc_spv.h with scripts/gen_venc_csc_spv.sh.
+//
+// Interface:
+//   one invocation writes a 4x2 pixel tile; local size is 16 x 8.
+//   set 0, binding 0: readonly  uint src[]  (packed RGB, src_stride_px pixels per row)
+//   set 0, binding 1: writeonly uint dst[]  (Y plane, then interleaved UV plane,
+//                                            both with a pitch of img_w samples)
+//   push constants (24 bytes): width, height, img_w, img_h, src_stride_px, flags
+//     flags bit 0: source is ARGB8 (bytes A,R,G,B), else BGRA8 (bytes B,G,R,A)
+//     flags bit 1: output is P010 (16-bit samples, value << 6), else NV12
+//     flags bit 2: BT.601 matrix, else BT.709
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { uint src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint img_w;
+    uint img_h;
+    uint src_stride_px;
+    uint flags;
+} pc;
+
+ivec3 load_rgb(uint x, uint y) {
+    uint cx = min(x, pc.width - 1u);
+    uint cy = min(y, pc.height - 1u);
+    uint v = src[cy * pc.src_stride_px + cx];
+    if ((pc.flags & 1u) != 0u)
+        return ivec3(int((v >> 8) & 255u), int((v >> 16) & 255u), int((v >> 24) & 255u));
+    return ivec3(int((v >> 16) & 255u), int((v >> 8) & 255u), int(v & 255u));
+}
+
+int luma(ivec3 c, bool p010, bool bt601) {
+    int yr = bt601 ? 66 : 47, yg = bt601 ? 129 : 157, yb = bt601 ? 25 : 16;
+    int s = yr * c.r + yg * c.g + yb * c.b;
+    if (!p010)
+        return clamp(((s + 128) >> 8) + 16, 16, 235);
+    return clamp(((s + 32) >> 6) + 64, 64, 940) << 6;
+}
+
+ivec2 chroma(ivec3 c, bool p010, bool bt601) {
+    int ur = bt601 ? -38 : -26, ug = bt601 ? -74 : -87, ub = 112;
+    int vr = 112, vg = bt601 ? -94 : -102, vb = bt601 ? -18 : -10;
+    int su = ur * c.r + ug * c.g + ub * c.b;
+    int sv = vr * c.r + vg * c.g + vb * c.b;
+    if (!p010)
+        return ivec2(clamp(((su + 128) >> 8) + 128, 16, 240),
+                     clamp(((sv + 128) >> 8) + 128, 16, 240));
+    return ivec2(clamp(((su + 32) >> 6) + 512, 64, 960) << 6,
+                 clamp(((sv + 32) >> 6) + 512, 64, 960) << 6);
+}
+
+void main() {
+    uint tx = gl_GlobalInvocationID.x;   // tile column, 4 pixels wide
+    uint ty = gl_GlobalInvocationID.y;   // tile row, 2 pixels high
+    if (tx * 4u >= pc.img_w || ty * 2u >= pc.img_h)
+        return;
+
+    bool p010 = (pc.flags & 2u) != 0u;
+    bool bt601 = (pc.flags & 4u) != 0u;
+    uint x0 = tx * 4u;
+    uint y0 = ty * 2u;
+
+    ivec3 px[2][4];
+    for (uint j = 0u; j < 2u; j++)
+        for (uint i = 0u; i < 4u; i++)
+            px[j][i] = load_rgb(x0 + i, y0 + j);
+
+    // Luma: both rows of the tile.
+    for (uint j = 0u; j < 2u; j++) {
+        uint row = y0 + j;
+        if (!p010) {
+            uint packed = 0u;
+            for (uint i = 0u; i < 4u; i++)
+                packed |= uint(luma(px[j][i], false, bt601)) << (8u * i);
+            dst[(row * pc.img_w + x0) / 4u] = packed;
+        } else {
+            uint base = (row * pc.img_w + x0) / 2u;
+            dst[base]      = uint(luma(px[j][0], true, bt601)) | (uint(luma(px[j][1], true, bt601)) << 16);
+            dst[base + 1u] = uint(luma(px[j][2], true, bt601)) | (uint(luma(px[j][3], true, bt601)) << 16);
+        }
+    }
+
+    // Chroma: two UV pairs per tile, each from a 2x2 box average (rounded).
+    uint uv_base = pc.img_w * pc.img_h * (p010 ? 2u : 1u);
+    uint uv_row = ty;
+    uint pair[2];
+    for (uint k = 0u; k < 2u; k++) {
+        ivec3 s = px[0][2u * k] + px[0][2u * k + 1u] + px[1][2u * k] + px[1][2u * k + 1u];
+        ivec3 avg = (s + ivec3(2)) >> 2;
+        ivec2 uv = chroma(avg, p010, bt601);
+        if (!p010)
+            pair[k] = uint(uv.x) | (uint(uv.y) << 8);
+        else
+            pair[k] = uint(uv.x) | (uint(uv.y) << 16);
+    }
+    if (!p010) {
+        dst[(uv_base + uv_row * pc.img_w + x0) / 4u] = pair[0] | (pair[1] << 16);
+    } else {
+        uint o = (uv_base + (uv_row * pc.img_w + x0) * 2u) / 4u;
+        dst[o]      = pair[0];
+        dst[o + 1u] = pair[1];
+    }
+}
