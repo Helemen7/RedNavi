@@ -240,3 +240,14 @@ Measured on the desktop (RX 7800 XT) with Brave minimizing, Notes dragging and s
 - **Diagnostics** (all file switches in `/Users/Shared/`): `rednavi-log` (log in `/private/var/tmp/rednavi-metal-0.log`: "commit time", "frames:", "passes:", "pass kind:", "zero copy images:", "slow commit" for commits over 12 ms), `rednavi-prof` (GPU timestamps per pass kind), `rednavi-probe-pass`.
 - **Tried and dropped:** copying big WindowServer surfaces on the card (`rednavi-wsgpucopy`, off by default) was slower than letting the GPU read host memory.
 - **Open:** minimize and show desktop still wait about 16 ms on the card per frame (about 42 passes; the GPU rereads window surfaces over PCIe). A lock screen with every app open froze once (0 frames in 5 s, about 13000 passes) and did not repeat. Video wallpaper after a WindowServer restart and on lock with many windows: being fixed.
+
+## AV1 through the registered VideoToolbox decoder (2026-12-12, not run on hardware)
+
+The VideoToolbox decoder the Metal plug-in registers (`RedNaviVideo/rn_vt_decoder.m`, opt-in with the file `/Users/Shared/rednavi-vtdec`) now registers `av01` next to `hvc1` and `avc1`, following darrenintr's registration of the VCN 4.0 decoders in `RedNavi_navi33` (commit 8c14384). These Macs have no hardware AV1 decoder of their own; with the registration VideoToolbox reports AV1 hardware decode, and an AV1 track opened through AVFoundation (AVPlayer, AVAssetReader, QuickTime Player) decodes on the VCN through the FFmpeg Vulkan Video path that the GOT bridge already used for AV1.
+
+- Only 4:2:0 streams with chroma, 8 or 10 bits (`seq_profile` 0) are taken. The bridge reads `av1C` and refuses 4:4:4, 4:2:2, monochrome and 12-bit streams; VideoToolbox then reports no decoder for them.
+- A session that the registered decoder cannot create no longer falls back to the original `VTDecompressionSessionCreate` when the GOT hooks are installed in the same process. That call would have picked the registered decoder again, and the system session it returned was unknown to `rn_vt_direct_decode`.
+- AV1 alone can be turned off with the file `/Users/Shared/rednavi-vtdec-av1-off`.
+- Sandboxed clients that cannot load the plug-in (Safari's GPU process) keep their own decoders, as for H.264 and HEVC.
+
+Not verified: none of this has run on the card yet. To check it, play an AV1 MP4 in QuickTime Player with `/Users/Shared/rednavi-vtdec` present and look for `RedNaviVTDecoder: session av01` in the log (`log stream --predicate 'eventMessage CONTAINS "RedNaviVTDecoder"'`), or run `tools/rn_vt_decode_test` on an AV1 file with `RN_REQUIRE_HW=1`.

@@ -801,9 +801,15 @@ static OSStatus hook_VTDecompressionSessionCreateWithOptions(void *a0, void *a1,
     return orig_VTDecompressionSessionCreateWithOptions(a0, a1, a2, a3, a4, a5, a6, a7);
 }
 
+// Set while rn_vt_direct_create runs on this thread: the registered decoder must not fall back to the system.
+static __thread int t_vt_direct_create;
+
 // Without the GOT hooks (the direct API of a VideoToolbox decoder plug-in) there is no original to fall back to: report no decoder, VideoToolbox tries the next.
+// The direct API reports no decoder even when the hooks are installed in the same process: the original VTDecompressionSessionCreate would pick the registered
+// decoder again and recurse, and the system session it returns is not one rn_vt_direct_decode knows.
 static OSStatus rn_vt_create_fallback(CFAllocatorRef allocator, CMVideoFormatDescriptionRef fmt, CFDictionaryRef spec, CFDictionaryRef dest,
                                       const VTDecompressionOutputCallbackRecord *cb, VTDecompressionSessionRef *out) {
+    if (t_vt_direct_create) return kVTCouldNotFindVideoDecoderErr;
     return orig_VTDecompressionSessionCreate ? orig_VTDecompressionSessionCreate(allocator, fmt, spec, dest, cb, out) : kVTCouldNotFindVideoDecoderErr;
 }
 
@@ -860,6 +866,13 @@ static OSStatus hook_VTDecompressionSessionCreate(
     } else if (rnCodec == RN_VDEC_AV1 && extradata.length >= 3) {
         const uint8_t *ab = (const uint8_t *)extradata.bytes;
         if (ab[2] & 0x40u) bitDepth = (ab[2] & 0x20u) ? 12u : 10u;
+        // av1C byte 2: monochrome (0x10), subsampling_x (0x08), subsampling_y (0x04). The VCN output is NV12/P010, so only 4:2:0 with chroma
+        // (seq_profile 0) is decoded here; 4:4:4, 4:2:2 and monochrome streams go to another decoder.
+        if ((ab[2] & 0x1cu) != 0x0cu) {
+            rn_log("rn_vt_bridge: AV1 stream is not 4:2:0 (av1C 0x%02x), falling back", ab[2]);
+            return rn_vt_create_fallback(allocator, videoFormatDescription, videoDecoderSpecification,
+                                         destinationImageBufferAttributes, outputCallback, decompressionSessionOut);
+        }
     } else if (rnCodec == RN_VDEC_VP9 && extradata.length >= 12) {
         const uint8_t *vp = extradata.bytes;
         if (vp[0] == 1) {
@@ -1854,7 +1867,10 @@ OSStatus rn_vt_direct_create(CMVideoFormatDescriptionRef fmt, CFDictionaryRef de
     if (!fmt || !cb || !out) return kVTParameterErr;
     if (!atomic_load(&g_vt_bridge_on) || !rn_vt_map_codec(CMFormatDescriptionGetMediaSubType(fmt), &c) || !(rn_vt_current_codec_mask() & (1u << c)))
         return kVTCouldNotFindVideoDecoderErr;
-    return hook_VTDecompressionSessionCreate(NULL, fmt, NULL, destinationAttributes, cb, out);
+    t_vt_direct_create = 1;
+    OSStatus st = hook_VTDecompressionSessionCreate(NULL, fmt, NULL, destinationAttributes, cb, out);
+    t_vt_direct_create = 0;
+    return st;
 }
 
 OSStatus rn_vt_direct_decode(VTDecompressionSessionRef session, CMSampleBufferRef sample, VTDecodeFrameFlags flags, void *refcon, VTDecodeInfoFlags *infoOut) {

@@ -40,6 +40,20 @@
 				<key>VTIsHardwareAccelerated</key><true/>
 			</dict>
 		</dict>
+		<dict>
+			<key>CMClassID</key><string>com.apple.videotoolbox.videodecoder</string>
+			<key>CMClassImplementationID</key><string>org.rednavi.videodecoder.av1.vcn</string>
+			<key>CMClassImplementationName</key><string>AV1 (RedNavi VCN)</string>
+			<key>CMClassImplementationVersion</key><integer>1</integer>
+			<key>CMExecutableArchitectures</key><array><string>x86_64</string></array>
+			<key>CMFactoryFunction</key><string>RedNaviVTDecoder_CreateInstance</string>
+			<key>CMManufacturer</key><string>RedNavi</string>
+			<key>CMMatchingInfo</key>
+			<dict>
+				<key>VTCodecType</key><string>av01</string>
+				<key>VTIsHardwareAccelerated</key><true/>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

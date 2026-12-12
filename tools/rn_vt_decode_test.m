@@ -37,7 +37,8 @@ int main(int argc, char **argv) {
         if (getenv("RN_VT_REGISTER")) {                           // register RedNaviVTDecoder.bundle's factory in this process
             void *h = dlopen(getenv("RN_VT_REGISTER"), RTLD_NOW);
             void *f = h ? dlsym(h, "RedNaviVTDecoder_CreateInstance") : NULL;
-            fprintf(stderr, "register: %p %d %d\n", f, f ? (int)VTRegisterVideoDecoderWithInfo('hvc1', (__bridge CFDictionaryRef)@{@"VTCodecType": @"hvc1", @"VTIsHardwareAccelerated": @YES}, f) : -1, f ? (int)VTRegisterVideoDecoder('avc1', f) : -1);
+            fprintf(stderr, "register: %p %d %d %d\n", f, f ? (int)VTRegisterVideoDecoderWithInfo('hvc1', (__bridge CFDictionaryRef)@{@"VTCodecType": @"hvc1", @"VTIsHardwareAccelerated": @YES}, f) : -1, f ? (int)VTRegisterVideoDecoder('avc1', f) : -1,
+                    f ? (int)VTRegisterVideoDecoderWithInfo('av01', (__bridge CFDictionaryRef)@{@"VTCodecType": @"av01", @"VTIsHardwareAccelerated": @YES}, f) : -1);
         }
         (void)MTLCreateSystemDefaultDevice();                     // loads the Metal plug-in, which arms the bridge
         AVURLAsset *asset = [AVURLAsset assetWithURL:[NSURL fileURLWithPath:@(argv[1])]];
