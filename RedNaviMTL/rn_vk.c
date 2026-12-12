@@ -319,9 +319,18 @@ fail:
     return NULL;
 }
 
+// The queue image_really_destroy frees images on. rn_vk_close drains it: a queued job uses the device and the rn_vk it belongs to.
+static dispatch_queue_t image_free_queue(void) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.imagefree", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+static void image_free_drained(void *ctx) { (void)ctx; }
+
 void rn_vk_close(rn_vk *vk) {
     if (!vk) return;
     for (unsigned i = 0; i < 8; i++) if (vk->clrScratch[i]) rn_vk_image_destroy(vk, vk->clrScratch[i]);
+    dispatch_sync_f(image_free_queue(), NULL, image_free_drained);  // the frees queued so far (the scratch images above among them) run before the device goes
     if (vk->dev && vk->pcache)vk->DestroyPipelineCache(vk->dev, vk->pcache, NULL);
     if (vk->dev && vk->pool) vk->DestroyCommandPool(vk->dev, vk->pool, NULL);
     if (vk->dev) vk->DestroyDevice(vk->dev, NULL);
@@ -1428,12 +1437,10 @@ static void image_destroy_now(rn_vk *vk, rn_vk_image *im);
 typedef struct { rn_vk *vk; rn_vk_image *im; } image_destroy_job;
 static void image_destroy_job_run(void *ctx) { image_destroy_job *j = ctx; image_destroy_now(j->vk, j->im); free(j); }
 static void image_really_destroy(rn_vk *vk, rn_vk_image *im) {
-    static dispatch_queue_t q; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.imagefree", DISPATCH_QUEUE_SERIAL); });
     image_destroy_job *j = malloc(sizeof(*j));
     if (!j) { image_destroy_now(vk, im); return; }
     j->vk = vk; j->im = im;
-    dispatch_async_f(q, j, image_destroy_job_run);
+    dispatch_async_f(image_free_queue(), j, image_destroy_job_run);
 }
 static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
     if (im->view0 && im->view0 != im->view) vk->DestroyImageView(vk->dev, im->view0, NULL);

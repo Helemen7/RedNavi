@@ -866,10 +866,11 @@ static OSStatus hook_VTDecompressionSessionCreate(
     } else if (rnCodec == RN_VDEC_AV1 && extradata.length >= 3) {
         const uint8_t *ab = (const uint8_t *)extradata.bytes;
         if (ab[2] & 0x40u) bitDepth = (ab[2] & 0x20u) ? 12u : 10u;
-        // av1C byte 2: monochrome (0x10), subsampling_x (0x08), subsampling_y (0x04). The VCN output is NV12/P010, so only 4:2:0 with chroma
-        // (seq_profile 0) is decoded here; 4:4:4, 4:2:2 and monochrome streams go to another decoder.
-        if ((ab[2] & 0x1cu) != 0x0cu) {
-            rn_log("rn_vt_bridge: AV1 stream is not 4:2:0 (av1C 0x%02x), falling back", ab[2]);
+        // av1C byte 1: seq_profile in bits 7-5; byte 2: monochrome (0x10), subsampling_x (0x08), subsampling_y (0x04). The Vulkan session is the Main
+        // profile and the VCN output is NV12/P010, so only seq_profile 0, 4:2:0 with chroma, is decoded here; the High and Professional profiles
+        // (4:4:4, 4:2:2) and monochrome streams go to another decoder.
+        if ((ab[1] >> 5) != 0 || (ab[2] & 0x1cu) != 0x0cu) {
+            rn_log("rn_vt_bridge: AV1 stream is not Main profile 4:2:0 (av1C 0x%02x 0x%02x), falling back", ab[1], ab[2]);
             return rn_vt_create_fallback(allocator, videoFormatDescription, videoDecoderSpecification,
                                          destinationImageBufferAttributes, outputCallback, decompressionSessionOut);
         }

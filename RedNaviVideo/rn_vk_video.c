@@ -1128,10 +1128,18 @@ static enum AVPixelFormat rn_vk_get_format(AVCodecContext *avctx, const enum AVP
 // The sessions serve VideoToolbox, whose clients put frames in presentation order themselves. FFmpeg would hold a decoded picture back until enough
 // later ones arrive to know its place (the reorder queue); the last pictures of a clip, or a still picture, would then never come out. So each picture is
 // output as soon as its packet is decoded, in decode order: get_buffer2 runs once per frame, for the packet being decoded, and keeps a reference to it.
+// Only H.264 and HEVC have that queue. AV1 and VP9 output each shown frame for its packet without delay, and get_buffer2 does not match their output: a
+// packet can carry a hidden frame (an alternate reference, allocated first) next to the shown one, and show_existing_frame shows a reference picture
+// without allocating one. Their frames are output from avcodec_receive_frame instead (rn_drain_frames_locked).
+static bool rn_early_output(const rn_vk_video_session_t *s) {
+    return s->cfg.codec == RN_VDEC_H264 || s->cfg.codec == RN_VDEC_HEVC;
+}
+
 static int rn_vk_get_buffer2(AVCodecContext *avctx, AVFrame *frame, int flags) {
     rn_vk_video_session_t *s = (rn_vk_video_session_t *)avctx->opaque;
     int rc = s->ctx->ff.avcodec_default_get_buffer2(avctx, frame, flags);
-    if (rc >= 0 && !s->early_frame->buf[0] && s->ctx->ff.av_frame_ref(s->early_frame, frame) < 0) s->ctx->ff.av_frame_unref(s->early_frame);
+    if (rc >= 0 && rn_early_output(s) && !s->early_frame->buf[0] && s->ctx->ff.av_frame_ref(s->early_frame, frame) < 0)
+        s->ctx->ff.av_frame_unref(s->early_frame);
     return rc;
 }
 
@@ -1972,18 +1980,26 @@ static int rn_output_early_locked(rn_vk_video_session_t *s, rn_vk_video_emit_fn 
     return rc;
 }
 
-// Frames FFmpeg returns were output already when their packet was decoded: only receive them, so that it can release its references.
+// H.264 and HEVC: the frames FFmpeg returns were output already when their packet was decoded; only receive them, so that it can release its
+// references. AV1 and VP9: output each frame received (its opaque token is the packet's; for an AV1 show_existing_frame through
+// ffmpeg-av1-output-opaque.patch).
 static int rn_drain_frames_locked(rn_vk_video_session_t *s,
                                   rn_vk_video_emit_fn emit_cb,
                                   void *user_ctx,
                                   int *emitted_out) {
-    (void)emit_cb; (void)user_ctx;
     rn_vk_video_ctx_t *ctx = s->ctx;
+    const bool output = !rn_early_output(s);
+    int emitted = 0, out_rc = 0;
     for (;;) {
         int rc = ctx->ff.avcodec_receive_frame(s->avctx, s->hw_frame);
         if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
-            if (emitted_out) *emitted_out = 0;
-            return 0;
+            if (emitted_out) *emitted_out = emitted;
+            return out_rc;
+        }
+        if (rc >= 0 && output) {
+            int orc = rn_output_frame_locked(s, s->hw_frame, emit_cb, user_ctx);
+            if (orc < 0 && !out_rc) out_rc = orc;
+            else if (orc >= 0) emitted++;
         }
         ctx->ff.av_frame_unref(s->hw_frame);
         if (rc < 0) return rc;

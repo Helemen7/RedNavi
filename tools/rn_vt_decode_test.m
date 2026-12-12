@@ -54,7 +54,9 @@ int main(int argc, char **argv) {
         VTDecompressionSessionRef s = NULL;
         OSStatus st = VTDecompressionSessionCreate(NULL, fd, getenv("RN_REQUIRE_HW") ? (__bridge CFDictionaryRef)@{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES} : NULL,
             getenv("RN_CA_COMPAT") ? (__bridge CFDictionaryRef)@{@"IOSurfaceCoreAnimationCompatibility": @YES} : NULL, &rec, &s);
-        printf("VTDecompressionSessionCreate %d, hardware decode supported for HEVC: %d\n", (int)st, VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC));
+        const FourCharCode codec = CMFormatDescriptionGetMediaSubType(fd);
+        printf("VTDecompressionSessionCreate %d, hardware decode supported for %c%c%c%c: %d\n", (int)st, (char)(codec >> 24), (char)(codec >> 16), (char)(codec >> 8), (char)codec,
+               VTIsHardwareDecodeSupported(codec));
         if (st) return 1;
         CFBooleanRef hw = NULL;
         VTSessionCopyProperty(s, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
