@@ -66,6 +66,9 @@ struct rn_asic_board {
     // 1: the register offsets, firmware and layout constants compiled into the kext are those of this board, and the write stages may run on it (verified on the board).
     // 0: the board is known (it is named in the "asic" property and its Linux data is kept in the row) and the probe stays read-only on it.
     uint8_t write_ok;
+    // 1: the kext takes over the display pipe the GOP lit at boot (read-only: timing and surface are read from the live pipe, nothing is programmed)
+    // and publishes that surface as the framebuffer. Used for boards with no display replay of their own. 0 (the default): it does not.
+    uint8_t inherit_gop;
 };
 
 struct rn_asic {
@@ -96,9 +99,11 @@ bool rn_disc_ip_version(const uint8_t *table, uint32_t len, uint16_t hw_id, stru
 // *board, when not NULL, receives the matching board.
 const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_t pci_device, const struct rn_asic_board **board, uint32_t vram_mb = 0);
 
-// Whether the kext drives the display of a board: a row with write_ok and a display replay matches the PCI device ID and the memory size (as in rn_asic_lookup).
-// It decides which personality takes the card (RedNaviProbe::probe), before the IP discovery table is read, so the IP versions are not compared. A memory size of 0 (unread) is false.
-bool rn_board_drives_display(uint16_t pci_device, uint32_t vram_mb);
+// How the kext drives the display of a board, found by the PCI device ID and the memory size (as in rn_asic_lookup): RN_DISPLAY_OWN for a row with write_ok and a display replay
+// (the kext programs the pipe), RN_DISPLAY_INHERIT for a row with inherit_gop (the kext takes over the pipe the GOP lit), RN_DISPLAY_NONE otherwise.
+// It decides which personality takes the card (RedNaviProbe::probe), before the IP discovery table is read, so the IP versions are not compared. A memory size of 0 (unread) is RN_DISPLAY_NONE.
+enum rn_display_path { RN_DISPLAY_NONE, RN_DISPLAY_OWN, RN_DISPLAY_INHERIT };
+enum rn_display_path rn_board_display(uint16_t pci_device, uint32_t vram_mb);
 
 // Select the GC register offsets (gc_regs.h, read through rn_gc) for a GC version: 11.0.3 has its own memory hub offsets; 11.0.0 to 11.0.2 use the gc_11_0_0 ones
 // (Linux has no gc_11_0_2 headers). Returns 0 for a version without a table. Until it is called rn_gc points at the 11.0.3 table.

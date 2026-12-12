@@ -87,6 +87,7 @@
 #include "dcn_reglist.h"
 #include "dcn_replay.h"
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOPlatformExpert.h>
 #include "edid.h"
 #include "mode_regs.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
@@ -102,6 +103,8 @@
 #include "splash_1920x1080.h"
 #include "gc_regs.h"
 #include "asic.h"
+#include "navi33_dcn321.h"
+#include "rn/hooks.h"
 
 // The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
 // second die does not touch the headers of the first; start() refuses the write stages when the card's die is not the one the headers were made for.
@@ -346,7 +349,10 @@ class RedNaviProbe : public IOService {
     int createScanoutBo(uint32_t surface);
     uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
     uint64_t scanoutStride() const;
-    uint64_t scanoutOff(uint32_t surface) const { return kRNScanoutVramOff + static_cast<uint64_t>(surface) * scanoutStride(); }
+    uint64_t scanoutOff(uint32_t surface) const { return scanoutBase + static_cast<uint64_t>(surface) * scanoutStride(); }
+    uint64_t scanoutBase {kRNScanoutVramOff};     // VRAM offset of surface 0: ours, or the surface the GOP left on the inherited pipe
+    bool inheritPipe {false};                      // the display is the pipe the GOP lit (inherit_gop): read, never programmed; one surface, no flips, no mode changes
+    bool inheritGopPipe();
     uint32_t frontSurface {0};                     // the one the display was last told to scan out
     int present(uint32_t surface, bool wait);      // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
@@ -517,6 +523,17 @@ OSDefineMetaClassAndStructors(RedNaviProbe, IOService)
 // Info.plist has two personalities of this class for the same device IDs: one in the IOFramebuffer category (score 30000, it replaces the boot framebuffer)
 // and one in a category of its own (the boot framebuffer stays). Only the one that fits the board accepts: a board the kext drives the display of takes the
 // framebuffer slot; any other board keeps the GOP framebuffer, because without an iGPU WindowServer would otherwise have no framebuffer at all.
+// A board that inherits the GOP's pipe takes the slot only when the boot console (the GOP framebuffer macOS was handed) lies in this card's VRAM aperture: on a machine
+// whose monitor hangs off another GPU the card's display engine is clock-gated, and inheritGopPipe() would read registers that can hang the machine.
+static bool rnBootConsoleOn(IOPCIDevice *dev) {
+    PE_Video v {};
+    IOPlatformExpert *pe = IOService::getPlatform();
+    IODeviceMemory *bar0 = dev->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    if (!pe || !bar0 || pe->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr) return false;
+    const uint64_t base = static_cast<uint64_t>(bar0->getPhysicalAddress()), at = static_cast<uint64_t>(v.v_baseAddr);
+    return at >= base && at < base + bar0->getLength();
+}
+
 IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || !IOService::probe(provider, score)) return nullptr;
@@ -527,7 +544,8 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
             vramMB = *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + kRNRccConfigMemsize);
         map->release();
     }
-    const bool display = rn_board_drives_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
+    const enum rn_display_path path = rn_board_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
+    const bool display = path == RN_DISPLAY_OWN || (path == RN_DISPLAY_INHERIT && rnBootConsoleOn(dev));
     OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
     const bool fbSlot = category && category->isEqualTo("IOFramebuffer");
     return display == fbSlot ? this : nullptr;
@@ -1144,6 +1162,9 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
 
 // Opt-in (rednavi_fb=1): tell the RedNaviFB kext (a separate bundle, see RedNaviFB/kern_fb.cpp) where the lit
 // scanout surface is. It matches on rednavi-fb-ready, so that property has to be set last.
+// One entry of the "fb-modes" property, the layout RedNaviFB reads (ModeEntry there): probeIndex is what the platform function rednavi-set-mode takes.
+struct RNFbMode { uint32_t w, h, refresh, probeIndex; };
+
 void RedNaviProbe::publishFramebuffer() {
     uint32_t arg = 0, replay = 0;
     if (!PE_parse_boot_argn("rednavi_fb", &arg, sizeof(arg)) || arg != 1) {
@@ -1161,7 +1182,7 @@ void RedNaviProbe::publishFramebuffer() {
     IOLog("RedNavi: framebuffer: BAR0 phys 0x%llx, %llu MB\n", phys, len >> 20);
     uint64_t need = static_cast<uint64_t>(selPitch) * 4 * selMode.vactive;
     if (kRNScanoutVramOff + need > len) { IOLog("RedNavi: framebuffer: mode does not fit in BAR0\n"); return; }
-    struct FbMode { uint32_t w, h, refresh, probeIndex; } list[RN_EDID_MAX_MODES];
+    RNFbMode list[RN_EDID_MAX_MODES];
     unsigned nModes = 0;
     for (unsigned i = 0; i < edidInfo.mode_count; i++) {                        // modes the link can carry and that fit the scanout area
         const rn_mode &m = edidInfo.modes[i];
@@ -1171,7 +1192,7 @@ void RedNaviProbe::publishFramebuffer() {
         list[nModes++] = {m.hactive, m.vactive, m.refresh_hz, i};
     }
     if (nModes) {
-        OSData *d = OSData::withBytes(list, nModes * sizeof(FbMode));
+        OSData *d = OSData::withBytes(list, nModes * sizeof(RNFbMode));
         if (d) { setProperty("fb-modes", d); d->release(); }
     }
     setProperty("fb-current-mode", static_cast<uint64_t>(selIndex < 0 ? 0 : selIndex), 32);
@@ -1189,6 +1210,107 @@ void RedNaviProbe::publishFramebuffer() {
     }
     fbReady = true;
     setProperty("rednavi-fb-ready", kOSBooleanTrue);
+}
+
+// The display of a board with no display path of its own (inherit_gop in its ASIC row, the RX 7600 so far): the pipe the GOP lit at boot keeps running untouched, and the
+// surface it scans out becomes the framebuffer RedNaviFB hands to WindowServer. Nothing is programmed. The timing and the surface are read from the live pipe with the
+// DCN 3.2.1 snapshot (navi33_dcn321.h, after darrenintr's fork), and only once the timing generator of pipe 0 reads as clocked and enabled: a read of a power-gated DCN
+// register can hang the machine. The pixel clock is not readable (DENTIST holds a divider of a clock the display engine does not report), so it is worked out from the
+// frame period measured on the frame counter. False when any check fails: start() then gives the IOFramebuffer slot back and the boot framebuffer stays.
+// Unverified on hardware in this form; darrenintr's fork publishes the same properties on an RX 7600 the same way.
+bool RedNaviProbe::inheritGopPipe() {
+    namespace dcn = rn_navi33::dcn321;
+    const auto fail = [this](const char *why) { IOLog("RedNavi: GOP pipe: %s, the boot framebuffer stays\n", why); setProperty("fb-inherit", why); return false; };
+    uint32_t b2 = 0, arg = 1;
+    if (PE_parse_boot_argn("rednavi_fb", &arg, sizeof(arg)) && arg == 0) return fail("turned off with rednavi_fb=0");
+    if (!asic || !regs || !ipBase(kRNHwIdDmu, &b2, 2)) return fail("no DMU base 2 in the discovery table");
+    dcn::Device dev;
+    dev.dcnVersion = (static_cast<uint32_t>(asic->dcn.major) << 16) | (static_cast<uint32_t>(asic->dcn.minor) << 8) | asic->dcn.rev;
+    dev.segment2Dwords = b2;
+    dev.barDwords = regs->getLength() / 4;
+    dcn::Reader reader;
+    reader.context = this;
+    reader.read32 = [](void *ctx, uint64_t off, uint32_t *v) -> bool {
+        RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+        if (off + 4 > self->regs->getLength()) return false;
+        *v = self->rd(static_cast<uint32_t>(off));
+        return true;
+    };
+    // The liveness gate, two registers that are safe to read while the DCN is up: OTG_CLOCK_CONTROL (OTG_CLOCK_ON, bit 8) first, then OTG_CONTROL (OTG_MASTER_EN, bit 0).
+    uint64_t clkAt = 0, ctlAt = 0;
+    if (dcn::offset(dev, 0, dcn::kOtgClock, clkAt) != dcn::Error::Ok || dcn::offset(dev, 0, dcn::kOtgControl, ctlAt) != dcn::Error::Ok)
+        return fail("display engine is not DCN 3.2.1");
+    const uint32_t clk = rd(static_cast<uint32_t>(clkAt));
+    if (clk == 0xFFFFFFFFu || !(clk & 0x100u)) return fail("timing generator 0 is not clocked");
+    const uint32_t ctl = rd(static_cast<uint32_t>(ctlAt));
+    if (ctl == 0xFFFFFFFFu || !(ctl & 1u)) return fail("timing generator 0 is not enabled");
+    dev.livePipeKnown = dev.safeReadConfirmed = true;
+    dcn::Snapshot s;
+    if (dcn::snapshot(dev, reader, 0, s) != dcn::Error::Ok) return fail("snapshot of pipe 0 failed");
+    {
+        const char *const n[] = {"h_total", "v_total", "h_active", "v_active", "viewport_w", "viewport_h", "pitch_px", "format", "swizzle", "dcc", "surface_lo", "surface_hi", "timing_agrees"};
+        const uint32_t v[] = {s.hTotal, s.vTotal, s.hActive, s.vActive, s.viewportWidth, s.viewportHeight, s.pitchPixels, s.pixelFormat, s.swizzle, s.dccEnabled,
+                              static_cast<uint32_t>(s.surfaceMcAddress), static_cast<uint32_t>(s.surfaceMcAddress >> 32), s.timingAgrees};
+        rnPublish(this, "gop-pipe", n, v, sizeof(v) / sizeof(v[0]));
+    }
+    // A surface WindowServer can draw into as it reads it back: ARGB8888 (format 8), linear, no DCC, no TMZ, no rotation, the whole picture in the viewport.
+    if (!s.timingAgrees || s.hActive != s.viewportWidth || s.vActive != s.viewportHeight) return fail("timing of pipe 0 does not decode");
+    if (s.pixelFormat != 8u || s.swizzle || s.rotated || s.dccEnabled || s.tmzEnabled) return fail("surface of pipe 0 is not linear ARGB8888");
+    if (!s.viewportWidth || !s.viewportHeight || s.pitchPixels < s.viewportWidth) return fail("viewport of pipe 0 is empty");
+    if (s.surfaceMcAddress < kRNVramMcBase) return fail("surface of pipe 0 is not in VRAM");
+    const uint64_t off = s.surfaceMcAddress - kRNVramMcBase;
+    const uint64_t bytes = (static_cast<uint64_t>(s.pitchPixels) * 4 * s.viewportHeight + 4095) & ~4095ull;
+    // The kext's own VRAM starts at 0x02000000 (kRNPspTmrVramOffset, then the scanout, cursor and pools): a surface below it is never handed out again.
+    if (off + bytes > kRNPspTmrVramOffset) return fail("surface of pipe 0 overlaps the kext's VRAM");
+    IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    if (!bar0 || off + bytes > bar0->getLength()) return fail("surface of pipe 0 is outside BAR0");
+    // The frame period, timed over four frames from an edge of the frame counter; at most about 0.3 s at 24 Hz.
+    uint64_t periodNs = 0;
+    {
+        uint32_t f0 = 0, f = 0;
+        if (dcn::readFrameCounter(dev, reader, 0, &f0) != dcn::Error::Ok) return fail("frame counter unreadable");
+        uint64_t t0 = 0, limit = rn_now_ns() + 100000000ull;
+        do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (f == f0 && rn_now_ns() < limit);
+        if (f == f0) return fail("frame counter does not advance");
+        t0 = rn_now_ns(); f0 = f;
+        limit = t0 + 250000000ull;
+        do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (((f - f0) & dcn::kFrameMask) < 4 && rn_now_ns() < limit);
+        const uint32_t frames = (f - f0) & dcn::kFrameMask;
+        if (!frames) return fail("frame counter stopped");
+        periodNs = (rn_now_ns() - t0) / frames;
+    }
+    if (periodNs < 2000000ull || periodNs > 50000000ull) return fail("frame period out of range (20 to 500 Hz)");
+    rn_mode m {};
+    m.pclk_khz = static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs);
+    m.hactive = static_cast<uint16_t>(s.hActive); m.hfp = static_cast<uint16_t>(s.hFrontPorch); m.hsync = static_cast<uint16_t>(s.hSyncWidth);
+    m.hbp = static_cast<uint16_t>(s.hBackPorch); m.htotal = static_cast<uint16_t>(s.hTotal);
+    m.vactive = static_cast<uint16_t>(s.vActive); m.vfp = static_cast<uint16_t>(s.vFrontPorch); m.vsync = static_cast<uint16_t>(s.vSyncWidth);
+    m.vbp = static_cast<uint16_t>(s.vBackPorch); m.vtotal = static_cast<uint16_t>(s.vTotal);
+    m.hsync_pos = s.hSyncPositive; m.vsync_pos = s.vSyncPositive; m.preferred = 1;
+    m.refresh_hz = static_cast<uint16_t>((1000000000ull + periodNs / 2) / periodNs);
+    selMode = m;
+    selPitch = s.pitchPixels;
+    selIndex = -1;
+    scanoutBase = off;
+    inheritPipe = true;
+    const RNFbMode one = {m.hactive, m.vactive, m.refresh_hz, 0};
+    if (OSData *d = OSData::withBytes(&one, sizeof(one))) { setProperty("fb-modes", d); d->release(); }
+    setProperty("fb-current-mode", 0ull, 32);
+    setProperty("fb-width", m.hactive, 32);
+    setProperty("fb-height", m.vactive, 32);
+    setProperty("fb-pitch", selPitch * 4, 32);
+    setProperty("fb-refresh", m.refresh_hz, 32);
+    if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
+    setProperty("fb-scanout-phys", static_cast<uint64_t>(bar0->getPhysicalAddress()) + off, 64);
+    setProperty("fb-inherit", "GOP pipe 0");
+    {   // for the report: the boot console macOS was handed should be this surface (probe() already found it inside BAR0)
+        PE_Video v {};
+        if (IOPlatformExpert *pe = getPlatform()) if (pe->getConsoleInfo(&v) == kIOReturnSuccess) setProperty("boot-console-phys", static_cast<uint64_t>(v.v_baseAddr), 64);
+    }
+    IOLog("RedNavi: GOP pipe: %ux%u@%u, pitch %u, VRAM 0x%llx (%llu bytes), pixel clock %u kHz\n", m.hactive, m.vactive, m.refresh_hz, selPitch * 4, off, bytes, m.pclk_khz);
+    fbReady = true;
+    setProperty("rednavi-fb-ready", kOSBooleanTrue);    // last: RedNaviFB matches on it
+    return true;
 }
 
 void RedNaviProbe::dcnReplay() {
@@ -1493,6 +1615,7 @@ bool RedNaviProbe::programLive(const rn_mode &m) {
 
 // Live mode change for RedNaviFB (platform function "rednavi-set-mode", argument: index into the EDID mode list).
 IOReturn RedNaviProbe::setModeLive(uint32_t index) {
+    if (inheritPipe) return kIOReturnUnsupported;      // the GOP's timing is the only one: the pipe is not programmed
     if (!pipeReady || !modeLock) return kIOReturnNotReady;
     if (index >= edidInfo.mode_count) return kIOReturnBadArgument;
     const rn_mode m = edidInfo.modes[index];
@@ -3000,6 +3123,7 @@ uint64_t RedNaviProbe::scanoutStride() const {
     return ((static_cast<uint64_t>(selPitch) * 4 * selMode.vactive) + 0xFFFFFull) & ~0xFFFFFull;
 }
 uint32_t RedNaviProbe::scanoutSurfaces() const {
+    if (inheritPipe) return 1;
     const uint64_t n = 0x02200000ull / scanoutStride();
     return n > 3 ? 3 : static_cast<uint32_t>(n);
 }
@@ -3009,6 +3133,7 @@ uint32_t RedNaviProbe::scanoutSurfaces() const {
 // (hubp1_is_flip_pending). The pitch, size and format of the surface are those of the mode, which is why only surfaces of the current mode exist.
 int RedNaviProbe::present(uint32_t surface, bool wait) {
     uint32_t b2 = 0;
+    if (inheritPipe) return fbReady && surface == 0 ? 0 : -EINVAL;     // the GOP's pipe scans out surface 0 and nothing else; it is not written
     if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
     const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
     const uint32_t flipCtl = (b2 + 0x61b) * 4, addr = (b2 + 0x60a) * 4, addrHi = (b2 + 0x60b) * 4, earliest = (b2 + 0x624) * 4, earliestHi = (b2 + 0x625) * 4;
@@ -3915,6 +4040,23 @@ bool RedNaviProbe::start(IOService *provider) {
     if (!asic) board = nullptr;
     if (asic) rn_gc_select(asic->gc);                 // the GC register offsets of this ASIC's GC version (gc_regs.h)
     publishAsic();
+    {   // probe() put this instance in the IOFramebuffer slot when the board's row says the kext drives its display (rn_board_display). A board that does it by
+        // inheriting the GOP's pipe gets that here, before any stage writes to the card; when the table and the card disagree or the pipe cannot be inherited, the
+        // slot goes back to the boot framebuffer (IOKit starts the next candidate of the category).
+        OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
+        const bool fbSlot = category && category->isEqualTo("IOFramebuffer");
+        const bool ownPath = board && board->write_ok && board->replay;
+        if (fbSlot && !ownPath && (!board || !board->inherit_gop || !inheritGopPipe())) {
+            IOLog("RedNavi: no display for device 0x%04x, leaving the IOFramebuffer slot to the boot framebuffer\n", pciDevice);
+            stop(provider);
+            return false;
+        }
+        if (!fbSlot && board && board->inherit_gop) {   // probe() found the boot console outside this card's BAR0: say where it was, for the report
+            PE_Video v {};
+            if (IOPlatformExpert *pe = getPlatform()) if (pe->getConsoleInfo(&v) == kIOReturnSuccess) setProperty("boot-console-phys", static_cast<uint64_t>(v.v_baseAddr), 64);
+            setProperty("fb-inherit", "boot console is not on this card: the boot framebuffer stays");
+        }
+    }
     if (!asic) {
         IOLog("RedNavi: device 0x%04x with %u MB of VRAM is not in the ASIC table, read-only: IP discovery and VBIOS only\n", pciDevice, vramMbytes);
         dumpVbios();
