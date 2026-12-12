@@ -91,6 +91,7 @@
 #include "mode_regs.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
 #include "smu13.h"
+#include "hang_recovery.h"
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOUserClient.h>
@@ -382,8 +383,27 @@ class RedNaviProbe : public IOService {
     uint32_t gfxQueueResets {0};
     uint32_t hangMs {8000};                        // a wait this long without the fence moving resets the queue (rednavi_hang_ms)
     IOAccelRedNaviClient *vmClient[8] {};                 // the connection of each VMID
-    int resetQueue(uint32_t info[4]);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
-    int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
+    // fromHang: the reset answers a detected hang (a stuck fence, a ring that does not drain), so a failure may go on to the ASIC reset (rednavi_reset=1);
+    // false for a reset a client asked for with RN_UC_QUEUE_RESET.
+    int resetQueue(uint32_t info[4], bool fromHang = true);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
+    int resetGfxQueue(uint32_t info[4], bool fromHang = true);           // the same for the graphics queue
+    void fenceSnapshot(bool gfx, uint32_t before[8]);                    // each connection's fence value, to settle against after a reset
+    void fenceSettle(bool gfx, const uint32_t before[8]);                // the work between the snapshot and the last submit is lost; the fence jumps to the last submit
+    // Opt-in ASIC reset (rednavi_reset=1), the step after a queue reset that failed. Mode1 through the SMU, then the PSP, SMU and GC firmware are loaded again with the
+    // boot-time stages. The memory hub, the rings, the VM contexts and the display are not rebuilt: afterwards gpuLost is set and the card only answers reads.
+    // With queueLock held by the caller. Returns 0 when the card answered again after the reset (the queues are still down), else a negative errno.
+    int asicReset(const char *why);
+    rn_hang::State hangState() const { return {resetEnabled, resetMethod, gpuLost, asicResets, 1}; }   // one reset per boot: the engines are not rebuilt after it
+    void publishHang(const char *where, bool gfx, int rc, const uint32_t info[4]);
+    void publishReset(rn_hang::Stage stage, int rc);
+    bool resetEnabled {false};                     // rednavi_reset=1
+    rn_hang::Method resetMethod {rn_hang::Method::None};
+    bool gpuLost {false};                          // an ASIC reset ran: submits are refused, no new connections or buffers
+    uint32_t asicResets {0};
+    uint32_t hangsSeen {0};                        // detected hangs (a queue reset that was needed because nothing moved)
+    uint32_t hangReloadMs {0}, hangWaitMs {0};
+    char resetWhy[40] {};
+    uint32_t resetPre[2] {};                       // CP_STAT and GRBM_STATUS read just before the reset
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
     int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true, IOMemoryDescriptor *umd = nullptr);   // umd: the pages of a caller's memory instead of fresh ones
     void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
@@ -420,8 +440,9 @@ private:
     uint32_t dmubDmu {0};          // DMU base index 2
     uint64_t dmubMailbox {0};      // VRAM offset of the DMUB mailbox window (inbox1 ring)
 
-    uint32_t rd(uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off); }
-    void wr(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off) = v; }
+    // While an ASIC reset runs (asicReset) the card must not be touched: reads give all ones and writes are dropped, as with adev->no_hw_access in amdgpu.
+    uint32_t rd(uint32_t off) { return gpu.no_hw_access ? 0xffffffffu : *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off); }
+    void wr(uint32_t off, uint32_t v) { if (!gpu.no_hw_access) *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off) = v; }
 
     // Read one dword of VRAM through the index/data pair (works regardless of BAR0 size).
     uint32_t vramRead(uint64_t pos) {
@@ -2404,6 +2425,7 @@ public:
                 for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(*findSync(in->in[i].handle), in->in[i].point, 10000, true, false);
                 if (waitRc != kIOReturnSuccess) { rc = waitRc; break; }
                 IOLockLock(gpuOwner->queueLock);
+                if (gpuOwner->gpuLost) { IOLockUnlock(gpuOwner->queueLock); rc = kIOReturnNotReady; break; }   // an ASIC reset ran (rednavi_reset=1): the queues are down until the next boot
                 uint32_t seq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
                 if (gfx) seq = ((gfxSeqSubmitted + 1) & 0x7fffffffu) | 0x80000000u;
                 rn_gc_safe_mode(&gpuOwner->gpu, 1);                  // the graphics block stays awake until the wait returns
@@ -2413,12 +2435,14 @@ public:
                     uint32_t info[4];
                     const int rr = gpuOwner->resetQueue(info);
                     IOLog("RedNavi: ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
+                    if (gpuOwner->gpuLost) r = -ENODEV;
                     if (rr == 0) r = rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(vmid));
                 }
                 if (r == -EAGAIN && gfx) {
                     uint32_t info[4];
                     const int rr = gpuOwner->resetGfxQueue(info);
                     IOLog("RedNavi: graphics ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
+                    if (gpuOwner->gpuLost) r = -ENODEV;
                     if (rr == 0) r = rn_gfx_submit_ib(&gpuOwner->gpu, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(vmid));
                 }
                 if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
@@ -2430,7 +2454,7 @@ public:
                     o->seq = seq;
                     rc = kIOReturnSuccess;
                 } else {
-                    rc = r == -EAGAIN ? kIOReturnBusy : kIOReturnNoSpace;
+                    rc = r == -EAGAIN ? kIOReturnBusy : r == -ENODEV ? kIOReturnNotReady : kIOReturnNoSpace;
                 }
             }
             break;
@@ -2674,7 +2698,7 @@ public:
                 if (gfx && !gpuOwner->gfxQueueOk) break;
                 uint32_t info[4];
                 IOLockLock(gpuOwner->queueLock);
-                const int rr = gfx ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
+                const int rr = gfx ? gpuOwner->resetGfxQueue(info, false) : gpuOwner->resetQueue(info, false);
                 rn_uc_reset_result *o = static_cast<rn_uc_reset_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 o->status = rr == 0 ? 0 : (info[0] ? info[0] : 0xff);
@@ -2715,43 +2739,197 @@ public:
 };
 OSDefineMetaClassAndStructors(IOAccelRedNaviClient, IOUserClient)
 
-// The queue is shared by every connection, so a reset drops everybody's work. Each connection's numbers from the last fence value it saw to the last it
-// submitted are lost; the fence then jumps to the last submitted number so that no wait is left hanging (the work that finished before keeps its result).
-int RedNaviProbe::resetQueue(uint32_t info[4]) {
-    uint32_t before[8];
-    for (int v = 1; v <= 7; v++) before[v] = vmClient[v] ? vmClient[v]->fenceNow() : 0;
-    const int rr = rn_compute_queue_reset(&gpu, info);
-    queueResets++;
-    if (rr != 0) return rr;
+void RedNaviProbe::fenceSnapshot(bool gfx, uint32_t before[8]) {
+    for (int v = 1; v <= 7; v++) before[v] = vmClient[v] ? (gfx ? vmClient[v]->fenceWord(1) : vmClient[v]->fenceNow()) : 0;
+}
+
+void RedNaviProbe::fenceSettle(bool gfx, const uint32_t before[8]) {
     for (int v = 1; v <= 7; v++) {
         IOAccelRedNaviClient *c = vmClient[v];
         if (!c) continue;
-        c->lostFrom = before[v] + 1;
-        c->lostTo = c->seqSubmitted;
-        *reinterpret_cast<volatile uint32_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) = c->seqSubmitted;
+        if (gfx) {
+            c->gfxLostFrom = (before[v] + 1) | 0x80000000u;
+            c->gfxLostTo = c->gfxSeqSubmitted;
+            *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) + 8) = c->gfxSeqSubmitted;
+        } else {
+            c->lostFrom = before[v] + 1;
+            c->lostTo = c->seqSubmitted;
+            *reinterpret_cast<volatile uint32_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) = c->seqSubmitted;
+        }
     }
+}
+
+// The queue is shared by every connection, so a reset drops everybody's work. Each connection's numbers from the last fence value it saw to the last it
+// submitted are lost; the fence then jumps to the last submitted number so that no wait is left hanging (the work that finished before keeps its result).
+int RedNaviProbe::resetQueue(uint32_t info[4], bool fromHang) {
+    uint32_t before[8];
+    fenceSnapshot(false, before);
+    int rr = rn_compute_queue_reset(&gpu, info);
+    queueResets++;
+    if (fromHang) publishHang("compute", false, rr, info);
+    if (rr != 0) {
+        if (fromHang && rn_hang::decide(hangState(), rr) == rn_hang::Verdict::Escalate) {
+            uint32_t beforeGfx[8];
+            fenceSnapshot(true, beforeGfx);
+            rr = asicReset("compute queue reset failed");
+            fenceSettle(false, before);
+            fenceSettle(true, beforeGfx);
+            return rr != 0 ? rr : -ENODEV;       // the queue was not mapped again: a caller must not submit again
+        }
+        return rr;
+    }
+    fenceSettle(false, before);
     return 0;
 }
 
 // The graphics queue's reset: same bookkeeping, with the fence in dword 2 and sequence numbers that carry bit 31.
-int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
+int RedNaviProbe::resetGfxQueue(uint32_t info[4], bool fromHang) {
     uint32_t before[8];
-    for (int v = 1; v <= 7; v++) before[v] = vmClient[v] ? vmClient[v]->fenceWord(1) : 0;
-    const int rr = rn_gfx_queue_reset(&gpu, info);
+    fenceSnapshot(true, before);
+    int rr = rn_gfx_queue_reset(&gpu, info);
     gfxQueueResets++;
-    if (rr != 0) return rr;
-    for (int v = 1; v <= 7; v++) {
-        IOAccelRedNaviClient *c = vmClient[v];
-        if (!c) continue;
-        c->gfxLostFrom = (before[v] + 1) | 0x80000000u;
-        c->gfxLostTo = c->gfxSeqSubmitted;
-        *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) + 8) = c->gfxSeqSubmitted;
+    if (fromHang) publishHang("graphics", true, rr, info);
+    if (rr != 0) {
+        if (fromHang && rn_hang::decide(hangState(), rr) == rn_hang::Verdict::Escalate) {
+            uint32_t beforeCompute[8];
+            fenceSnapshot(false, beforeCompute);
+            rr = asicReset("graphics queue reset failed");
+            fenceSettle(true, before);
+            fenceSettle(false, beforeCompute);
+            return rr != 0 ? rr : -ENODEV;
+        }
+        return rr;
     }
+    fenceSettle(true, before);
+    return 0;
+}
+
+// Detected hangs, for ioreg: which queue, what the queue reset said and where it stopped. Nothing is hidden: a hang that was recovered shows up here too.
+void RedNaviProbe::publishHang(const char *where, bool gfx, int rc, const uint32_t info[4]) {
+    hangsSeen++;
+    OSDictionary *out = OSDictionary::withCapacity(10);
+    if (!out) return;
+    OSString *w = OSString::withCString(where);
+    if (w) { out->setObject("queue", w); w->release(); }
+    rnPublishOne(out, "queue_reset_rc", static_cast<uint32_t>(rc));
+    rnPublishOne(out, "step", info[0]);
+    rnPublishOne(out, "hqd_active_after_dequeue", info[1]);
+    rnPublishOne(out, "api_status", info[2]);
+    rnPublishOne(out, "hqd_active_after_map", info[3]);
+    rnPublishOne(out, "hangs", hangsSeen);
+    rnPublishOne(out, "queue_resets", gfx ? gfxQueueResets : queueResets);
+    rnPublishOne(out, "hang_ms", hangMs);
+    setProperty("hang-last", out);
+    out->release();
+    IOLog("RedNavi: hang %u on the %s queue, queue reset %s (rc %d, step %u)\n", hangsSeen, where, rc == 0 ? "worked" : "FAILED", rc, info[0]);
+}
+
+void RedNaviProbe::publishReset(rn_hang::Stage stage, int rc) {
+    OSDictionary *out = OSDictionary::withCapacity(14);
+    if (!out) return;
+    OSString *st = OSString::withCString(rn_hang::stageName(stage));
+    if (st) { out->setObject("stage", st); st->release(); }
+    OSString *m = OSString::withCString(resetMethod == rn_hang::Method::Mode1Debug ? "mode1-smu-debug-mailbox" : "none");
+    if (m) { out->setObject("method", m); m->release(); }
+    OSString *why = OSString::withCString(resetWhy);
+    if (why) { out->setObject("reason", why); why->release(); }
+    rnPublishOne(out, "enabled", resetEnabled);
+    rnPublishOne(out, "resets", asicResets);
+    rnPublishOne(out, "gpu_lost", gpuLost);
+    rnPublishOne(out, "rc", static_cast<uint32_t>(rc));
+    rnPublishOne(out, "wait_ms", hangWaitMs);
+    rnPublishOne(out, "pre_cp_stat", resetPre[0]);
+    rnPublishOne(out, "pre_grbm_status", resetPre[1]);
+    setProperty("hang-recovery", out);
+    out->release();
+}
+
+// The ASIC reset the Linux driver picks for MP1 13.0.10 (soc21_asic_reset_method: Mode1), written from amdgpu_device_mode1_reset and smu_v13_0_0_mode1_reset
+// (rednavi_reset=1). Not run on hardware. What it does and does not do is in docs/COMPAT.md ("GPU hang recovery").
+int RedNaviProbe::asicReset(const char *why) {
+    using namespace rn_hang;
+    snprintf(resetWhy, sizeof(resetWhy), "%s", why);
+    asicResets++;                                // counted when it starts: a reset that never comes back must not be tried again
+    IOLog("RedNavi: ASIC reset (Mode1 through the SMU debug mailbox): %s\n", why);
+    uint32_t mp0 = 0, gc0 = 0;
+    const bool haveMp0 = ipBase(kRNHwIdMp0, &mp0);
+    if (!haveMp0) { publishReset(Stage::Failed, -ENODEV); return -ENODEV; }
+    // What the compute queue looked like, for the report. Reads of the graphics block give 0 while it is in GFXOFF, so 0 here means nothing by itself.
+    if (ipBase(kRNHwIdGc, &gc0, 0)) { resetPre[0] = rd((gc0 + 0xf40) * 4); resetPre[1] = rd((gc0 + 0xda4) * 4); }   // CP_STAT, GRBM_STATUS
+    const uint32_t sosBefore = rd((mp0 + kRNMp0C2pmsg81) * 4);
+
+    publishReset(Stage::SavePci, 0);
+    uint32_t cfg[sizeof(kCfgRestore)];
+    for (size_t i = 0; i < sizeof(kCfgRestore); i++) cfg[i] = pci->configRead32(kCfgRestore[i]);
+    const uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
+    pci->setBusMasterEnable(false);              // pci_clear_master
+
+    publishReset(Stage::SmuRequest, 0);
+    rn_smu13_send_debug(&gpu, DEBUGSMC_MSG_Mode1Reset, 0);    // parameter 0: no RAS fatal error flag (1 << 16 in Linux when one is pending)
+    gpu.no_hw_access = 1;                        // nothing touches the card while it resets; rd(), wr() and the compat register macros all look at this
+    publishReset(Stage::Wait, 0);
+    IOSleep(kMode1WaitMs);
+
+    publishReset(Stage::RestorePci, 0);
+    for (size_t i = 0; i < sizeof(kCfgRestore); i++) pci->configWrite32(kCfgRestore[i], cfg[i]);
+    pci->configWrite16(kIOPCIConfigCommand, cmd);
+    pci->setMemoryEnable(true);
+    pci->setBusMasterEnable((cmd & 4) != 0);     // as it was before pci_clear_master
+    gpu.no_hw_access = 0;
+
+    publishReset(Stage::WaitAsic, 0);
+    uint32_t waited = 0;
+    const Outcome o = waitForAsic([&] { return rd(kRNRccConfigMemsize); },
+                                  [&] { return rd((mp0 + kRNMp0C2pmsg35) * 4); },
+                                  [&] { return sosBefore ? rd((mp0 + kRNMp0C2pmsg81) * 4) : 0u; },
+                                  [] { IOSleep(1); }, kComeBackMs, &waited);
+    hangWaitMs = waited;
+    if (o == Outcome::NotReset) {
+        // The request was posted and nothing happened: the card is as it was before, queues and all. Not lost, and not tried again (resetsDone is 1).
+        IOLog("RedNavi: ASIC reset: the secure OS is still running after %u ms, the SMU ignored the request\n", waited);
+        publishReset(Stage::Failed, -EIO);
+        return -EIO;
+    }
+    gpuLost = true;                              // from here on the engines are in an unknown state, whatever the reset did
+    gpuLive = false;
+    dmubUp = false;                              // the display microcontroller went with the rest
+    pipeReady = false;
+    if (o != Outcome::Back) {
+        IOLog("RedNavi: ASIC reset: the card did not come back (%s after %u ms)\n", outcomeName(o), waited);
+        publishReset(Stage::Failed, -ETIMEDOUT);
+        return -ETIMEDOUT;
+    }
+    IOLog("RedNavi: ASIC reset: the card answers again after %u ms, loading the firmware\n", waited);
+
+    // The boot-time stages, as start() runs them (each one checks its own boot-arg and the firmware headers of the build). They put their results in the same
+    // properties as at boot, so the boot values are kept under "pre-reset-<name>" first.
+    static const char *const kKeep[] = {"psp-chain-done", "psp-ring-status", "psp-cmd-load-toc", "psp-cmd-setup-tmr", "psp-load-smu", "gc-load"};
+    for (const char *name : kKeep) {
+        OSObject *v = getProperty(name);
+        if (!v) continue;
+        char key[40];
+        snprintf(key, sizeof(key), "pre-reset-%s", name);
+        setProperty(key, v);
+    }
+    publishReset(Stage::ReloadFirmware, 0);
+    loadPspChain();
+    if (createPspRing()) {
+        sendPspBootCfgGet();
+        sendPspLoadToc();
+        sendPspSetupTmr();
+        loadSmuFw();
+        loadGcFw();
+        smuProbe("smu-info-after-reset", true);    // EnableAllSmuFeatures and the rest of the boot-time messages, if rednavi_smu=1
+    } else {
+        IOLog("RedNavi: ASIC reset: no PSP ring after the reset, firmware not loaded\n");
+    }
+    publishReset(Stage::Done, 0);
+    IOLog("RedNavi: ASIC reset done: firmware loaded, engines, memory hub, rings and display are not rebuilt (reboot to get them back)\n");
     return 0;
 }
 
 IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
-    if (!gpuLive || !doorbellKeep || !handler) return kIOReturnNotReady;
+    if (!gpuLive || gpuLost || !doorbellKeep || !handler) return kIOReturnNotReady;
     uint32_t anyone = 0;
     if (!(PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
         IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
@@ -3890,6 +4068,7 @@ bool RedNaviProbe::start(IOService *provider) {
     { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 8192) boBudget = static_cast<uint64_t>(mb) << 20; }
     queueLock = IOLockAlloc();
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_hang_ms", &v, sizeof(v)) && v >= 100 && v <= 9000) hangMs = v; }
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_reset", &v, sizeof(v)) && v == 1) resetEnabled = true; }
     rn_compute_lock_init();
     pci->setMemoryEnable(true);
     dumpPci();
@@ -3951,6 +4130,8 @@ bool RedNaviProbe::start(IOService *provider) {
         return true;
     }
 
+    resetMethod = rn_hang::pickMethod(asic->mp1.major, asic->mp1.minor, asic->mp1.rev);
+    publishReset(rn_hang::Stage::Idle, 0);
     dumpVbios();
     dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
     if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");

@@ -45,6 +45,7 @@ struct rn_device {
     size_t rmmio_size;
     u32 reg_offset[RN_HWIP_MAX][RN_MAX_INST][RN_MAX_SEG];   // dword base of each IP segment (IP discovery)
     spinlock_t mmio_idx_lock;
+    volatile int no_hw_access;      // like amdgpu's adev->no_hw_access: while set, reads return 0xffffffff and writes are dropped (an ASIC reset is running)
 };
 
 #ifdef __cplusplus

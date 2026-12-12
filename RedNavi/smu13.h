@@ -29,6 +29,7 @@
 #define PPSMC_MSG_DisallowGfxOff 0x29
 #define PPSMC_MSG_GetRunningSmuFeaturesLow 0xC
 #define PPSMC_MSG_GetRunningSmuFeaturesHigh 0xD
+#define DEBUGSMC_MSG_Mode1Reset 2            // smu_v13_0_0_ppt.c: SMU 13.0.10 resets through the debug mailbox, not through PPSMC_MSG_Mode1Reset
 
 #define PPSMC_Result_OK 0x1
 #define PPSMC_Result_Failed 0xFF
@@ -37,6 +38,13 @@
 #define PPSMC_Result_CmdRejectedBusy 0xFC
 
 // Register offsets from the Linux headers (dwords, MP1 base index 0).
+// Debug mailbox of smu_v13_0_0_init_msg_ctl (mp_13_0_0_offset.h): parameter in 53, message in 75, 54 is the "response" register that is cleared.
+#define mmMP1_SMN_C2PMSG_53 0x0275
+#define mmMP1_SMN_C2PMSG_53_BASE_IDX 0
+#define mmMP1_SMN_C2PMSG_54 0x0276
+#define mmMP1_SMN_C2PMSG_54_BASE_IDX 0
+#define mmMP1_SMN_C2PMSG_75 0x028b
+#define mmMP1_SMN_C2PMSG_75_BASE_IDX 0
 #define mmMP1_SMN_C2PMSG_66 0x0282
 #define mmMP1_SMN_C2PMSG_66_BASE_IDX 0
 #define mmMP1_SMN_C2PMSG_82 0x0292
@@ -53,6 +61,10 @@ extern "C" {
 // -EREMOTEIO (SMU failed the message), -EOPNOTSUPP (unknown command), -EBUSY / -EAGAIN (rejected).
 // *resp gets the raw response register value when it is not NULL.
 int rn_smu13_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out, u32 *resp, unsigned long timeout_us);
+
+// Posts a message in the debug mailbox, as smu_msg_v1_send_debug_msg does: the parameter, then the message, then the "response" register cleared. The firmware
+// does not answer through this path (nothing to poll), so there is nothing to wait for and it always returns 0.
+int rn_smu13_send_debug(struct rn_device *adev, u32 msg, u32 param);
 
 #ifdef __cplusplus
 }

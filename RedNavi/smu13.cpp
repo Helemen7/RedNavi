@@ -49,3 +49,10 @@ extern "C" int rn_smu13_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out,
     if (rc == 0 && out) *out = RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_82);
     return rc;
 }
+
+extern "C" int rn_smu13_send_debug(struct rn_device *adev, u32 msg, u32 param) {
+    WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_53, param);
+    WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_75, msg);
+    WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_54, 0);
+    return 0;
+}

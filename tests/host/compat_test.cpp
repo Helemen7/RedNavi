@@ -143,6 +143,14 @@ static void testRegisters() {
     // Past the BAR the accesses go through the RSMU index / data pair at byte 0x50 and 0x54.
     WREG32(0x400, 0x1234);
     CHECK(bar[0x14] == 0x1000 && bar[0x15] == 0x1234);      // index = 0x400 * 4, data written
+    // no_hw_access (an ASIC reset is running): reads see all ones, writes go nowhere, then everything works again.
+    adev->no_hw_access = 1;
+    WREG32(0x10, 0x11111111);
+    rn_vram_wr32(adev, 0x40, 0x22222222);
+    CHECK(bar[0x10] == 0xdeadbeef && bar[0] == 0 && RREG32(0x10) == 0xffffffffu && rn_vram_rd32(adev, 0x40) == 0xffffffffu);
+    adev->no_hw_access = 0;
+    WREG32(0x10, 0x33333333);
+    CHECK(RREG32(0x10) == 0x33333333);
 }
 
 int main() {

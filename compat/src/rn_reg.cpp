@@ -17,6 +17,7 @@ void rn_device_init(struct rn_device *adev, const char *name, volatile void *rmm
 // Registers inside the mapped BAR are read directly. Anything past its end goes through the RSMU index/data pair of the NBIO
 // (the indirect register path amdgpu uses for these ASICs); the index is the register's byte address.
 u32 rn_rreg32(struct rn_device *adev, u32 reg) {
+    if (adev->no_hw_access) return 0xffffffffu;
     size_t off = (size_t)reg * 4;
     if (off + 4 <= adev->rmmio_size) return readl(adev->rmmio + off);
     spin_lock(&adev->mmio_idx_lock);
@@ -28,6 +29,7 @@ u32 rn_rreg32(struct rn_device *adev, u32 reg) {
 }
 
 void rn_wreg32(struct rn_device *adev, u32 reg, u32 v) {
+    if (adev->no_hw_access) return;
     size_t off = (size_t)reg * 4;
     if (off + 4 <= adev->rmmio_size) { writel(v, adev->rmmio + off); return; }
     spin_lock(&adev->mmio_idx_lock);
@@ -39,6 +41,7 @@ void rn_wreg32(struct rn_device *adev, u32 reg, u32 v) {
 
 
 u32 rn_vram_rd32(struct rn_device *adev, u64 off) {
+    if (adev->no_hw_access) return 0xffffffffu;
     spin_lock(&adev->mmio_idx_lock);
     writel((u32)off | 0x80000000u, adev->rmmio + RN_MM_INDEX);
     writel((u32)(off >> 31), adev->rmmio + RN_MM_INDEX_HI);
@@ -48,6 +51,7 @@ u32 rn_vram_rd32(struct rn_device *adev, u64 off) {
 }
 
 void rn_vram_wr32(struct rn_device *adev, u64 off, u32 v) {
+    if (adev->no_hw_access) return;
     spin_lock(&adev->mmio_idx_lock);
     writel((u32)off | 0x80000000u, adev->rmmio + RN_MM_INDEX);
     writel((u32)(off >> 31), adev->rmmio + RN_MM_INDEX_HI);

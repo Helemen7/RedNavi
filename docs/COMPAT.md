@@ -440,3 +440,16 @@ Boot-arg `rednavi_gfx_queue=1` (with `rednavi_mes_step=5`) maps the kernel graph
 - **Page flip** (2026-11-02, verified): `RN_UC_PRESENT` flips the display plane to another display surface at the vertical blank; surface 0 stays WindowServer's. Details and results in docs/M6_PLAN.md (step 1a).
 - **Swapchain** (2026-11-02, verified): `VK_KHR_swapchain` on `VK_EXT_headless_surface` presents through the page flip; see docs/M6_PLAN.md, step 1b.
 - **Not done.** The clear state buffer for the RLC (`gfx_v11_0_init_csb`), `gfx_v11_0_constants_init` (SH_MEM_CONFIG for all VMIDs, RB setup), golden registers, the second graphics ring, preemption and the shadow registers, tessellation and geometry-heavy paths, depth, MSAA and image formats beyond RGBA8, and swap-chain style presentation (no WSI, no flip).
+
+## GPU hang recovery (ported, not run on hardware)
+
+Until now a hung queue was reset (`rn_compute_queue_reset`, `rn_gfx_queue_reset`) and a hung card needed a reboot. This adds an opt-in ASIC reset behind the boot-arg `rednavi_reset=1` (off by default; without it nothing changes). Ideas from darrenintr's Navi 33 work (commit 905a311, "Mode1/BACO reset"), rewritten for our code and checked against the Linux sources, not copied.
+
+- **Detection.** The existing paths stay: a ring that does not drain, or a wait longer than `rednavi_hang_ms`, resets the queue. Every such reset now publishes `hang-last` on the `RedNaviProbe` node (queue, reset result, step, counters), so a recovered hang is visible too. A reset a client asked for with `RN_UC_QUEUE_RESET` is not counted as a hang.
+- **Escalation.** If the queue reset fails and `rednavi_reset=1` is set, `RedNaviProbe::asicReset` runs once per boot (policy in `RedNavi/hang_recovery.h`, host test `tests/host/hang_recovery_test.cpp`).
+- **Method.** Linux `soc21_asic_reset_method` picks Mode1 for MP1 13.0.10 (no BACO on this ASIC). `smu_v13_0_0_mode1_reset` posts `DEBUGSMC_MSG_Mode1Reset` (2) through the SMU debug mailbox (`C2PMSG_53` parameter, `C2PMSG_75` message, `C2PMSG_54` cleared; `mp_13_0_0_offset.h`), then no register access for 500 ms. We save and restore the PCI header, wait for `RCC_CONFIG_MEMSIZE` to stop reading all ones and for the PSP bootloader, then reload the PSP chain, ring, TOC, TMR, SMU and GC firmware with the boot-time stages. `gpu.no_hw_access` (like `adev->no_hw_access`) makes every register access a no-op during the window.
+- **What it does not do.** The memory hub, rings, VM contexts, IH and the display are not rebuilt. After the reset `gpuLost` is set: submits fail with `kIOReturnNotReady`, no new user clients. Reboot to get the card back. Making the engines come back live needs the whole boot sequence to be re-entrant.
+- **Observability.** `hang-recovery` on the probe node holds the stage (`idle`, `save-pci`, `smu-request`, `wait`, `restore-pci`, `wait-asic`, `reload-firmware`, `done`, `failed`), reason, rc, wait time and CP_STAT/GRBM_STATUS read before the reset. Boot values of the firmware properties are kept as `pre-reset-*`.
+- **Not run on hardware.** Message numbers and registers are from Linux; none of it has been executed on the card. A wrong reset can hang the desktop. Test steps are in the PR.
+
+Boot-args: `rednavi_reset=1` (enable the escalation), existing `rednavi_hang_ms`.
