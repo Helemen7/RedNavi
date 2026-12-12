@@ -208,6 +208,9 @@ int rn_vk_venc_build_av1c(const uint8_t *seq_obu, size_t seq_obu_size,
 // Runtime Vulkan Video encode context & session lifecycle (shares VkDevice with RedNaviMTL).
 rn_vk_venc_ctx_t *rn_vk_venc_open_shared(const rn_vk_video_shared_device_t *shared,
                                          rn_vk_venc_caps_t *caps_out);
+// Opens an own Vulkan instance and device with the VCN encode queue (RADV from the bundle's vk
+// directory or RN_VK_DIR). For processes without a shared device. Close with rn_vk_venc_close().
+rn_vk_venc_ctx_t *rn_vk_venc_open_standalone(const char *vk_dir_override, rn_vk_venc_caps_t *caps_out);
 void rn_vk_venc_close(rn_vk_venc_ctx_t *ctx);
 const rn_vk_venc_caps_t *rn_vk_venc_caps(const rn_vk_venc_ctx_t *ctx);
 

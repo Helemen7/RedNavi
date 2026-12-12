@@ -1205,7 +1205,19 @@ static void testBFramesMultiRefAndGpuCsc(void) {
     rn_vk_venc_close(ctx);
 }
 
+static void testStandaloneWithoutIcd(void) {
+    rn_vk_venc_caps_t caps;
+    // No ICD in this directory: the opener must fail cleanly with a reason, not crash.
+    rn_vk_venc_ctx_t *c = rn_vk_venc_open_standalone("/nonexistent-rednavi-vk-dir", &caps);
+    if (c) { // a developer machine with RADV installed under the default search path
+        rn_vk_venc_close(c);
+        return;
+    }
+    assert(caps.status_reason[0] != '\0');
+}
+
 int main(void) {
+    testStandaloneWithoutIcd();
     testConfigValidation();
     testGopAndRateControl();
     testBitstreamConversion();

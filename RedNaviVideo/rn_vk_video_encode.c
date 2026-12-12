@@ -8,7 +8,9 @@
 #include "rn_vk_video_encode.h"
 #include "rn_venc_csc_spv.h"
 
+#include <dlfcn.h>
 #include <errno.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -561,6 +563,11 @@ typedef struct {
 } rn_vk_venc_pending_enc_t;
 
 struct rn_vk_venc_ctx {
+    // Set only by rn_vk_venc_open_standalone(): the context then owns the Vulkan device.
+    bool owns_vk;
+    void *vk_lib;
+    PFN_vkDestroyDevice pfnDestroyDevice;
+    PFN_vkDestroyInstance pfnDestroyInstance;
     VkInstance instance;
     VkPhysicalDevice phys;
     VkDevice device;
@@ -1003,7 +1010,222 @@ rn_vk_venc_ctx_t *rn_vk_venc_open_shared(const rn_vk_video_shared_device_t *shar
 }
 
 void rn_vk_venc_close(rn_vk_venc_ctx_t *ctx) {
+    if (!ctx) return;
+    if (ctx->owns_vk) {
+        if (ctx->device && ctx->pfnDestroyDevice) ctx->pfnDestroyDevice(ctx->device, NULL);
+        if (ctx->instance && ctx->pfnDestroyInstance) ctx->pfnDestroyInstance(ctx->instance, NULL);
+        // The ICD stays loaded on purpose: unloading RADV's dylib is not safe once it has run.
+    }
     free(ctx);
+}
+
+// Directory next to the loaded image that holds libvulkan_radeon.dylib (same rule as the decode opener).
+static void venc_self_vk_dir(char *out, size_t out_cap) {
+    out[0] = '\0';
+    Dl_info info;
+    if (!dladdr((const void *)venc_self_vk_dir, &info) || !info.dli_fname) return;
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "%s", info.dli_fname);
+    char *macos = strstr(buf, "/Contents/MacOS/");
+    if (macos) {
+        *macos = '\0';
+        snprintf(out, out_cap, "%s/Contents/Resources/vk", buf);
+        return;
+    }
+    char *slash = strrchr(buf, '/');
+    if (slash) {
+        *slash = '\0';
+        snprintf(out, out_cap, "%s", buf);
+    }
+}
+
+static bool venc_dev_has_ext(const VkExtensionProperties *exts, uint32_t count, const char *name) {
+    for (uint32_t i = 0; i < count; i++)
+        if (strcmp(exts[i].extensionName, name) == 0) return true;
+    return false;
+}
+
+// Own instance and device with a VCN encode queue, for processes that have no shared device
+// (the shared device of the Metal plug-in does not enable the encode extensions).
+rn_vk_venc_ctx_t *rn_vk_venc_open_standalone(const char *vk_dir_override, rn_vk_venc_caps_t *caps_out) {
+    if (caps_out) memset(caps_out, 0, sizeof(*caps_out));
+    const char *dir = vk_dir_override;
+    if (!dir || !dir[0]) dir = getenv("RN_VK_DIR");
+    char bundle_vk[1024];
+    venc_self_vk_dir(bundle_vk, sizeof(bundle_vk));
+    const char *dirs[4];
+    int nd = 0;
+    if (dir && dir[0]) dirs[nd++] = dir;
+    if (bundle_vk[0]) dirs[nd++] = bundle_vk;
+    dirs[nd++] = "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk";
+    dirs[nd++] = "/Library/Application Support/RedNavi/vk";
+
+    void *lib = NULL;
+    for (int i = 0; i < nd && !lib; i++) {
+        char path[1100];
+        snprintf(path, sizeof(path), "%s/libvulkan_radeon.dylib", dirs[i]);
+        if (access(path, R_OK) == 0) lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!lib) {
+        if (caps_out) snprintf(caps_out->status_reason, sizeof(caps_out->status_reason),
+                               "libvulkan_radeon.dylib not found");
+        return NULL;
+    }
+    PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
+    typedef VkResult (*neg_fn_t)(uint32_t *);
+    neg_fn_t neg = (neg_fn_t)dlsym(lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    uint32_t icd_ver = 5;
+    if (neg) neg(&icd_ver);
+    PFN_vkCreateInstance create_inst = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : NULL;
+    if (!create_inst) {
+        if (caps_out) snprintf(caps_out->status_reason, sizeof(caps_out->status_reason),
+                               "ICD entry points missing");
+        return NULL;
+    }
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "RedNaviVideoEncode",
+        .apiVersion = VK_API_VERSION_1_3,
+    };
+    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    VkInstance inst = VK_NULL_HANDLE;
+    if (create_inst(&ici, NULL, &inst) != VK_SUCCESS) {
+        if (caps_out) snprintf(caps_out->status_reason, sizeof(caps_out->status_reason),
+                               "vkCreateInstance failed");
+        return NULL;
+    }
+#define LI(var, name) PFN_##name var = (PFN_##name)gipa(inst, #name)
+    LI(destroy_inst, vkDestroyInstance);
+    LI(enum_pds, vkEnumeratePhysicalDevices);
+    LI(get_qf2, vkGetPhysicalDeviceQueueFamilyProperties2);
+    LI(get_feat2, vkGetPhysicalDeviceFeatures2);
+    LI(enum_dev_ext, vkEnumerateDeviceExtensionProperties);
+    LI(create_dev, vkCreateDevice);
+    LI(get_dpa, vkGetDeviceProcAddr);
+#undef LI
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    uint32_t npd = 1;
+    const char *fail = NULL;
+    VkDevice dev = VK_NULL_HANDLE;
+    static const char *const kWanted[] = {
+        VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME,
+        VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+    };
+    const char *enabled[sizeof(kWanted) / sizeof(kWanted[0])];
+    uint32_t n_enabled = 0;
+    int enc_qf = -1, tx_qf = -1;
+
+    if (!destroy_inst || !enum_pds || !get_qf2 || !get_feat2 || !enum_dev_ext || !create_dev || !get_dpa ||
+        (enum_pds(inst, &npd, &pd) != VK_SUCCESS && npd == 0) || npd == 0) {
+        fail = "no Vulkan physical device";
+        goto out_fail;
+    }
+
+    uint32_t nq = 0;
+    get_qf2(pd, &nq, NULL);
+    if (nq > 16u) nq = 16u;
+    VkQueueFamilyProperties2 qf2[16];
+    VkQueueFamilyVideoPropertiesKHR qfv[16];
+    memset(qf2, 0, sizeof(qf2));
+    memset(qfv, 0, sizeof(qfv));
+    for (uint32_t i = 0; i < nq; i++) {
+        qfv[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR;
+        qf2[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        qf2[i].pNext = &qfv[i];
+    }
+    get_qf2(pd, &nq, qf2);
+    for (uint32_t i = 0; i < nq; i++) {
+        VkQueueFlags fl = qf2[i].queueFamilyProperties.queueFlags;
+        if (enc_qf < 0 && (fl & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) && qfv[i].videoCodecOperations)
+            enc_qf = (int)i;
+        if ((fl & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) == (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) {
+            if (tx_qf < 0 || !(fl & VK_QUEUE_GRAPHICS_BIT)) tx_qf = (int)i;
+        }
+    }
+    if (enc_qf < 0) {
+        fail = "no VK_QUEUE_VIDEO_ENCODE_BIT_KHR queue family in RADV";
+        goto out_fail;
+    }
+    if (tx_qf < 0) tx_qf = enc_qf;
+
+    uint32_t n_ext = 0;
+    enum_dev_ext(pd, NULL, &n_ext, NULL);
+    VkExtensionProperties *exts = n_ext ? (VkExtensionProperties *)calloc(n_ext, sizeof(*exts)) : NULL;
+    if (!exts) { fail = "device extension query failed"; goto out_fail; }
+    enum_dev_ext(pd, NULL, &n_ext, exts);
+    for (size_t i = 0; i < sizeof(kWanted) / sizeof(kWanted[0]); i++)
+        if (venc_dev_has_ext(exts, n_ext, kWanted[i])) enabled[n_enabled++] = kWanted[i];
+    const bool has_vm1 = venc_dev_has_ext(exts, n_ext, VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME);
+    const bool has_av1 = venc_dev_has_ext(exts, n_ext, VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME);
+    free(exts);
+
+    // Enable only the optional features the encode code uses, and only if the driver has them.
+    VkPhysicalDeviceVideoMaintenance1FeaturesKHR vm1 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR };
+    VkPhysicalDeviceVideoEncodeAV1FeaturesKHR av1f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR };
+    VkPhysicalDeviceFeatures2 feat = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    void *chain = NULL;
+    if (has_vm1) { vm1.pNext = chain; chain = &vm1; }
+    if (has_av1) { av1f.pNext = chain; chain = &av1f; }
+    feat.pNext = chain;
+    get_feat2(pd, &feat);
+    // Keep the queried bits for the extension structs; core features stay off.
+    memset(&feat.features, 0, sizeof(feat.features));
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qcis[2];
+    uint32_t nqc = 0;
+    qcis[nqc++] = (VkDeviceQueueCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = (uint32_t)tx_qf, .queueCount = 1, .pQueuePriorities = &prio };
+    if (enc_qf != tx_qf)
+        qcis[nqc++] = (VkDeviceQueueCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = (uint32_t)enc_qf, .queueCount = 1, .pQueuePriorities = &prio };
+    VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = &feat,
+        .queueCreateInfoCount = nqc,
+        .pQueueCreateInfos = qcis,
+        .enabledExtensionCount = n_enabled,
+        .ppEnabledExtensionNames = enabled,
+    };
+    if (create_dev(pd, &dci, NULL, &dev) != VK_SUCCESS) {
+        fail = "vkCreateDevice for VCN encode failed";
+        goto out_fail;
+    }
+
+    rn_vk_video_shared_device_t sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.instance = inst;
+    sh.physical_device = pd;
+    sh.device = dev;
+    sh.gipa = (void *)gipa;
+    sh.tx_queue_family = tx_qf;
+    sh.decode_queue_family = -1;
+    sh.enabled_dev_extensions = enabled;
+    sh.enabled_dev_extension_count = n_enabled;
+    rn_vk_venc_ctx_t *c = rn_vk_venc_open_shared(&sh, caps_out);
+    if (!c) {
+        PFN_vkDestroyDevice dd = (PFN_vkDestroyDevice)get_dpa(dev, "vkDestroyDevice");
+        if (dd) dd(dev, NULL);
+        destroy_inst(inst, NULL);
+        return NULL;
+    }
+    c->owns_vk = true;
+    c->vk_lib = lib;
+    c->pfnDestroyDevice = (PFN_vkDestroyDevice)get_dpa(dev, "vkDestroyDevice");
+    c->pfnDestroyInstance = destroy_inst;
+    return c;
+
+out_fail:
+    if (caps_out) snprintf(caps_out->status_reason, sizeof(caps_out->status_reason), "%s", fail);
+    if (inst && destroy_inst) destroy_inst(inst, NULL);
+    return NULL;
 }
 
 const rn_vk_venc_caps_t *rn_vk_venc_caps(const rn_vk_venc_ctx_t *ctx) {

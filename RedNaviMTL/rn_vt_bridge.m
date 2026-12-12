@@ -1192,6 +1192,11 @@ static Boolean hook_VTDecompressionSessionCanAcceptFormatDescription(
     size_t                _lpCap;
     BOOL                  _realTime;
     atomic_int            _invalidated;
+    // Opt-in B-frames (RN_VT_ENCODE_BFRAMES): output order differs from input order, so the
+    // source refcon and duration of each frame wait here until its bitstream comes out.
+    uint32_t              _bframes;
+    int32_t               _timescale;
+    struct { int64_t pts; void *ref; CMTime dur; BOOL used; } _pend[16];
 }
 @end
 
@@ -1253,6 +1258,29 @@ static BOOL rn_vt_enc_codec_from_fourcc(CMVideoCodecType ct, rn_vk_venc_codec_t 
     return NO;
 }
 
+// The shared device of the Metal plug-in does not enable the encode extensions, so when it gives
+// no encode context the bridge opens its own device with the VCN encode queue (once per process).
+static int rn_vt_ensure_enc_ctx(void) {
+    static BOOL tried = NO;
+    pthread_mutex_lock(&g_vt_init_lock);
+    if (!g_vt_venc_ctx && !tried) {
+        tried = YES;
+        rn_vk_venc_caps_t ecaps;
+        memset(&ecaps, 0, sizeof(ecaps));
+        g_vt_venc_ctx = rn_vk_venc_open_standalone(NULL, &ecaps);
+        if (g_vt_venc_ctx) {
+            g_vt_venc_caps = ecaps;
+            rn_log("rn_vt_bridge: hardware encode ready on its own device (codecs=0x%x qf_enc=%u gpu_csc=%d)",
+                   ecaps.codecs_mask, ecaps.encode_queue_family, (int)ecaps.gpu_csc_supported);
+        } else {
+            rn_log("rn_vt_bridge: hardware encode unavailable (%s)", ecaps.status_reason);
+        }
+    }
+    int ok = g_vt_venc_ctx != NULL;
+    pthread_mutex_unlock(&g_vt_init_lock);
+    return ok;
+}
+
 static OSStatus rn_vt_enc_ensure_session(RedNaviVTEncodeSession *s) {
     if (s->_encSession) return noErr;
     if (!g_vt_venc_ctx) return kVTCouldNotFindVideoEncoderErr;
@@ -1265,15 +1293,11 @@ static OSStatus rn_vt_enc_ensure_session(RedNaviVTEncodeSession *s) {
         int boxLen = 0;
         NSString *atomKey = nil;
         if (s->_cfg.codec == RN_VENC_AV1) {
-            if (4u + hdrLen <= sizeof(box)) {
-                box[0] = 0x81u; // marker=1, version=1
-                box[1] = 0x0du; // seq_profile=0 (Main), seq_level_idx_0=13 (5.1)
-                box[2] = (uint8_t)(((s->_cfg.bit_depth == 10u) ? 0x40u : 0x00u) | 0x0cu); // 4:2:0 subsampling_x/y=1
-                box[3] = 0x00u;
-                memcpy(box + 4, hdr, hdrLen);
-                boxLen = (int)(4u + hdrLen);
-                atomKey = @"av1C";
-            }
+            // Profile, level and bit depth come from the encoder, not from fixed values.
+            boxLen = rn_vk_venc_build_av1c(hdr, hdrLen, s->_cfg.bit_depth,
+                                           rn_vk_venc_session_av1_level(s->_encSession),
+                                           box, sizeof(box));
+            atomKey = @"av1C";
         } else {
             boxLen = (s->_cfg.codec == RN_VENC_HEVC)
                 ? rn_vk_venc_build_hvcc_from_annexb(hdr, hdrLen, box, sizeof(box))
@@ -1304,6 +1328,7 @@ static OSStatus hook_VTCompressionSessionCreate(
         compressionSessionOut && width > 0 && height > 0 &&
         rn_vt_enc_codec_from_fourcc(codecType, &encCodec)) {
         (void)rn_vt_ensure_ctx();
+        (void)rn_vt_ensure_enc_ctx();
         if (g_vt_venc_ctx && (g_vt_venc_caps.codecs_mask & (1u << encCodec))) {
             RedNaviVTEncodeSession *s = [[RedNaviVTEncodeSession alloc] init];
             memset(&s->_cfg, 0, sizeof(s->_cfg));
@@ -1318,6 +1343,17 @@ static OSStatus hook_VTCompressionSessionCreate(
             s->_cfg.target_bitrate_bps = 8000000ull;
             s->_cfg.max_bitrate_bps = 12000000ull;
             s->_cfg.constant_qp = 26;
+            // B-frames change the output order and add delay: off unless asked for, 0 to 2.
+            const char *bf = getenv("RN_VT_ENCODE_BFRAMES");
+            if (bf && g_vt_venc_caps.bframes_supported) {
+                int n = atoi(bf);
+                if (n > 2) n = 2;
+                if (n > 0) {
+                    s->_bframes = (uint32_t)n;
+                    s->_cfg.max_b_frames = (uint32_t)n;
+                    s->_cfg.allow_frame_reordering = true;
+                }
+            }
             s->_codecType = codecType;
             s->_outputCallback = outputCallback;
             s->_outputRefCon = outputCallbackRefCon;
@@ -1353,6 +1389,86 @@ static OSStatus hook_VTCompressionSessionPrepareToEncodeFrames(VTCompressionSess
          : kVTInvalidSessionErr;
 }
 
+#define RN_VT_ENC_MAX_OUT 8
+
+typedef struct {
+    CMSampleBufferRef sbuf;
+    void *ref;
+} rn_vt_enc_out_t;
+
+// Wraps one encoded frame in a CMSampleBuffer (length-prefixed NALUs for AVC/HEVC, raw OBUs for AV1).
+static OSStatus rn_vt_enc_make_sample(RedNaviVTEncodeSession *s, const rn_vk_venc_frame_out_t *fout,
+                                      CMTime pts, CMTime dts, CMTime duration, CMSampleBufferRef *out) {
+    const uint8_t *samplePtr = NULL;
+    size_t sampleSize = 0;
+    if (s->_cfg.codec == RN_VENC_AV1) {
+        samplePtr = fout->bitstream;
+        sampleSize = fout->bitstream_size;
+    } else {
+        uint32_t naluCount = 0;
+        int lpLen = rn_vk_venc_annexb_to_length_prefixed(fout->bitstream, fout->bitstream_size,
+                                                         s->_lpBuf, s->_lpCap, &naluCount);
+        if (lpLen <= 0) return kVTVideoEncoderMalfunctionErr;
+        samplePtr = s->_lpBuf;
+        sampleSize = (size_t)lpLen;
+    }
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus berr = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, sampleSize,
+                                                       kCFAllocatorDefault, NULL, 0, sampleSize,
+                                                       kCMBlockBufferAssureMemoryNowFlag, &blockBuf);
+    if (berr != noErr || !blockBuf) return berr ? berr : kVTVideoEncoderMalfunctionErr;
+    CMBlockBufferReplaceDataBytes(samplePtr, blockBuf, 0, sampleSize);
+    CMSampleTimingInfo timing = { .duration = duration, .presentationTimeStamp = pts, .decodeTimeStamp = dts };
+    CMSampleBufferRef sbuf = NULL;
+    OSStatus serr = CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, s->_fmtDesc, 1,
+                                              1, &timing, 1, &sampleSize, &sbuf);
+    CFRelease(blockBuf);
+    if (serr != noErr || !sbuf) return serr ? serr : kVTVideoEncoderMalfunctionErr;
+    if (!fout->is_keyframe) {
+        CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, true);
+        if (atts && CFArrayGetCount(atts) > 0) {
+            CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
+            CFDictionarySetValue(d, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+        }
+    }
+    *out = sbuf;
+    return noErr;
+}
+
+// B-frame mode: turns one library output (already in coding order) into a sample, with the
+// refcon and duration that were stored when its source frame went in. Runs on the encode queue.
+static OSStatus rn_vt_enc_emit_reordered(RedNaviVTEncodeSession *s, const rn_vk_venc_frame_out_t *fout,
+                                         rn_vt_enc_out_t *outs, int *nouts) {
+    if (fout->bitstream_size == 0) return noErr;
+    if (*nouts >= RN_VT_ENC_MAX_OUT) return kVTVideoEncoderMalfunctionErr;
+    void *ref = NULL;
+    CMTime dur = kCMTimeInvalid;
+    for (int i = 0; i < 16; i++) {
+        if (s->_pend[i].used && s->_pend[i].pts == fout->pts) {
+            ref = s->_pend[i].ref;
+            dur = s->_pend[i].dur;
+            s->_pend[i].used = NO;
+            break;
+        }
+    }
+    CMSampleBufferRef sbuf = NULL;
+    OSStatus st = rn_vt_enc_make_sample(s, fout, CMTimeMake(fout->pts, s->_timescale),
+                                        CMTimeMake(fout->dts, s->_timescale), dur, &sbuf);
+    if (st != noErr) return st;
+    outs[*nouts].sbuf = sbuf;
+    outs[*nouts].ref = ref;
+    (*nouts)++;
+    return noErr;
+}
+
+static void rn_vt_enc_deliver(RedNaviVTEncodeSession *s, VTCompressionOutputCallback cb, void *cbRef,
+                              rn_vt_enc_out_t *outs, int nouts) {
+    for (int i = 0; i < nouts; i++) {
+        if (cb) cb(cbRef, outs[i].ref, noErr, 0, outs[i].sbuf);
+        CFRelease(outs[i].sbuf);
+    }
+}
+
 static OSStatus hook_VTCompressionSessionEncodeFrame(
     VTCompressionSessionRef session, CVImageBufferRef imageBuffer,
     CMTime presentationTimeStamp, CMTime duration,
@@ -1368,16 +1484,21 @@ static OSStatus hook_VTCompressionSessionEncodeFrame(
     if (atomic_load(&s->_invalidated) || !imageBuffer) return kVTInvalidSessionErr;
     const OSType pf = CVPixelBufferGetPixelFormatType(imageBuffer);
     uint32_t bd = 0;
+    BOOL rgb = NO;
     if (pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
         pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
         bd = 8u;
     } else if (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
                pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
         bd = 10u;
+    } else if (pf == kCVPixelFormatType_32BGRA || pf == kCVPixelFormatType_32ARGB) {
+        // Packed RGB (what most system frameworks hand over) is converted to NV12 on the GPU.
+        bd = 8u;
+        rgb = YES;
     } else {
         return kVTPixelTransferNotSupportedErr;
     }
-    if (CVPixelBufferGetPlaneCount(imageBuffer) != 2) return kVTPixelTransferNotSupportedErr;
+    if (!rgb && CVPixelBufferGetPlaneCount(imageBuffer) != 2) return kVTPixelTransferNotSupportedErr;
     BOOL forceKey = NO;
     if (frameProperties) {
         CFTypeRef fk = CFDictionaryGetValue(frameProperties, kVTEncodeFrameOptionKey_ForceKeyFrame);
@@ -1385,7 +1506,9 @@ static OSStatus hook_VTCompressionSessionEncodeFrame(
     }
     CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
     __block OSStatus st = noErr;
-    __block CMSampleBufferRef outSbuf = NULL;
+    rn_vt_enc_out_t outs[RN_VT_ENC_MAX_OUT];
+    rn_vt_enc_out_t *outp = outs;   // blocks cannot capture an array, only a pointer to it
+    __block int nouts = 0;
     __block VTCompressionOutputCallback outCb = NULL;
     __block void *outRef = NULL;
     dispatch_sync(s->_encodeQueue, ^{
@@ -1401,69 +1524,84 @@ static OSStatus hook_VTCompressionSessionEncodeFrame(
             if (st != noErr) return;
         }
         if (!s->_fmtDesc) { st = kVTVideoEncoderMalfunctionErr; return; }
-        rn_vk_venc_frame_in_t fin;
-        memset(&fin, 0, sizeof(fin));
-        fin.width = (uint32_t)CVPixelBufferGetWidth(imageBuffer);
-        fin.height = (uint32_t)CVPixelBufferGetHeight(imageBuffer);
-        fin.bit_depth = bd;
-        fin.y_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0);
-        fin.y_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
-        fin.uv_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1);
-        fin.uv_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1);
-        fin.pts = presentationTimeStamp.value;
-        fin.force_keyframe = forceKey ? true : false;
 
         rn_vk_venc_frame_out_t fout;
         memset(&fout, 0, sizeof(fout));
         fout.bitstream = s->_annexbBuf;
         fout.bitstream_cap = s->_annexbCap;
-        if (rn_vk_venc_encode_frame(s->_encSession, &fin, &fout) != 0 || fout.bitstream_size == 0) {
-            st = kVTVideoEncoderMalfunctionErr;
-            return;
-        }
-        const uint8_t *samplePtr = NULL;
-        size_t sampleSize = 0;
-        if (s->_cfg.codec == RN_VENC_AV1) {
-            samplePtr = fout.bitstream;
-            sampleSize = fout.bitstream_size;
+        int rc;
+        if (rgb) {
+            rn_vk_venc_rgb_frame_in_t rin;
+            memset(&rin, 0, sizeof(rin));
+            rin.width = (uint32_t)CVPixelBufferGetWidth(imageBuffer);
+            rin.height = (uint32_t)CVPixelBufferGetHeight(imageBuffer);
+            rin.format = (pf == kCVPixelFormatType_32ARGB) ? RN_VENC_RGB_ARGB8 : RN_VENC_RGB_BGRA8;
+            rin.rgb_plane = (const uint8_t *)CVPixelBufferGetBaseAddress(imageBuffer);
+            rin.rgb_stride = CVPixelBufferGetBytesPerRow(imageBuffer);
+            rin.pts = presentationTimeStamp.value;
+            rin.force_keyframe = forceKey ? true : false;
+            rc = rn_vk_venc_encode_frame_rgb(s->_encSession, &rin, &fout);
         } else {
-            uint32_t naluCount = 0;
-            int lpLen = rn_vk_venc_annexb_to_length_prefixed(fout.bitstream, fout.bitstream_size,
-                                                             s->_lpBuf, s->_lpCap, &naluCount);
-            if (lpLen <= 0) { st = kVTVideoEncoderMalfunctionErr; return; }
-            samplePtr = s->_lpBuf;
-            sampleSize = (size_t)lpLen;
+            rn_vk_venc_frame_in_t fin;
+            memset(&fin, 0, sizeof(fin));
+            fin.width = (uint32_t)CVPixelBufferGetWidth(imageBuffer);
+            fin.height = (uint32_t)CVPixelBufferGetHeight(imageBuffer);
+            fin.bit_depth = bd;
+            fin.y_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0);
+            fin.y_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
+            fin.uv_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1);
+            fin.uv_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1);
+            fin.pts = presentationTimeStamp.value;
+            fin.force_keyframe = forceKey ? true : false;
+            rc = rn_vk_venc_encode_frame(s->_encSession, &fin, &fout);
         }
-        CMBlockBufferRef blockBuf = NULL;
-        OSStatus berr = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, sampleSize,
-                                                           kCFAllocatorDefault, NULL, 0, sampleSize,
-                                                           kCMBlockBufferAssureMemoryNowFlag, &blockBuf);
-        if (berr != noErr || !blockBuf) { st = berr ? berr : kVTVideoEncoderMalfunctionErr; return; }
-        CMBlockBufferReplaceDataBytes(samplePtr, blockBuf, 0, sampleSize);
-        CMSampleTimingInfo timing = { .duration = duration, .presentationTimeStamp = presentationTimeStamp, .decodeTimeStamp = presentationTimeStamp };
-        CMSampleBufferRef sbuf = NULL;
-        OSStatus serr = CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, s->_fmtDesc, 1,
-                                                  1, &timing, 1, &sampleSize, &sbuf);
-        CFRelease(blockBuf);
-        if (serr != noErr || !sbuf) { st = serr ? serr : kVTVideoEncoderMalfunctionErr; return; }
-        if (!fout.is_keyframe) {
-            CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, true);
-            if (atts && CFArrayGetCount(atts) > 0) {
-                CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
-                CFDictionarySetValue(d, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
-            }
-        }
-        outSbuf = sbuf;
+        if (rc != 0) { st = kVTVideoEncoderMalfunctionErr; return; }
         outCb = s->_outputCallback;
         outRef = s->_outputRefCon;
+
+        if (s->_bframes == 0) {
+            // Default path: one frame in, one frame out, decode time equals presentation time.
+            if (fout.bitstream_size == 0) { st = kVTVideoEncoderMalfunctionErr; return; }
+            CMSampleBufferRef sbuf = NULL;
+            st = rn_vt_enc_make_sample(s, &fout, presentationTimeStamp, presentationTimeStamp, duration, &sbuf);
+            if (st != noErr) return;
+            outp[0].sbuf = sbuf;
+            outp[0].ref = sourceFrameRefCon;
+            nouts = 1;
+            return;
+        }
+
+        // B-frame path: remember the source refcon, then emit whatever the encoder released.
+        s->_timescale = presentationTimeStamp.timescale;
+        BOOL stored = NO;
+        for (int i = 0; i < 16 && !stored; i++) {
+            if (!s->_pend[i].used) {
+                s->_pend[i].used = YES;
+                s->_pend[i].pts = presentationTimeStamp.value;
+                s->_pend[i].ref = sourceFrameRefCon;
+                s->_pend[i].dur = duration;
+                stored = YES;
+            }
+        }
+        if (!stored) { st = kVTVideoEncoderMalfunctionErr; return; }
+        st = rn_vt_enc_emit_reordered(s, &fout, outp, &nouts);
+        while (st == noErr) {
+            memset(&fout, 0, sizeof(fout));
+            fout.bitstream = s->_annexbBuf;
+            fout.bitstream_cap = s->_annexbCap;
+            int got = rn_vk_venc_flush_next(s->_encSession, false, &fout);
+            if (got <= 0) { if (got < 0) st = kVTVideoEncoderMalfunctionErr; break; }
+            st = rn_vt_enc_emit_reordered(s, &fout, outp, &nouts);
+        }
     });
     CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
-    if (st == noErr && outSbuf) {
-        if (infoFlagsOut) *infoFlagsOut = 0;
-        if (outCb) outCb(outRef, sourceFrameRefCon, noErr, 0, outSbuf);
-        CFRelease(outSbuf);
+    if (st != noErr) {
+        for (int i = 0; i < nouts; i++) CFRelease(outs[i].sbuf);
+        return st;
     }
-    return st;
+    if (infoFlagsOut) *infoFlagsOut = 0;
+    rn_vt_enc_deliver(s, outCb, outRef, outs, nouts);
+    return noErr;
 }
 
 static OSStatus hook_VTCompressionSessionCompleteFrames(VTCompressionSessionRef session, CMTime completeUntilPTS) {
@@ -1471,7 +1609,33 @@ static OSStatus hook_VTCompressionSessionCompleteFrames(VTCompressionSessionRef 
     RedNaviVTEncodeSession *s = rn_vt_lookup_enc_session(session);
     if (s) {
         if (atomic_load(&s->_invalidated)) return kVTInvalidSessionErr;
-        dispatch_sync(s->_encodeQueue, ^{});
+        __block OSStatus st = noErr;
+        rn_vt_enc_out_t outs[RN_VT_ENC_MAX_OUT];
+        rn_vt_enc_out_t *outp = outs;
+        __block int nouts = 0;
+        __block VTCompressionOutputCallback outCb = NULL;
+        __block void *outRef = NULL;
+        dispatch_sync(s->_encodeQueue, ^{
+            if (s->_bframes == 0 || !s->_encSession) return;
+            // End of stream: release the frames the reorder buffer is still holding.
+            outCb = s->_outputCallback;
+            outRef = s->_outputRefCon;
+            for (;;) {
+                rn_vk_venc_frame_out_t fout;
+                memset(&fout, 0, sizeof(fout));
+                fout.bitstream = s->_annexbBuf;
+                fout.bitstream_cap = s->_annexbCap;
+                int got = rn_vk_venc_flush_next(s->_encSession, true, &fout);
+                if (got <= 0) { if (got < 0) st = kVTVideoEncoderMalfunctionErr; break; }
+                st = rn_vt_enc_emit_reordered(s, &fout, outp, &nouts);
+                if (st != noErr) break;
+            }
+        });
+        if (st != noErr) {
+            for (int i = 0; i < nouts; i++) CFRelease(outs[i].sbuf);
+            return st;
+        }
+        rn_vt_enc_deliver(s, outCb, outRef, outs, nouts);
         return noErr;
     }
     return orig_VTCompressionSessionCompleteFrames
