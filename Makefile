@@ -191,6 +191,10 @@ test:
 	./build/asic_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
 	./build/navi33_dcn321_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/smu13_governor_test.cpp -o build/smu13_governor_test
+	./build/smu13_governor_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/smu13_metrics_test.cpp -o build/smu13_metrics_test
+	./build/smu13_metrics_test
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
 

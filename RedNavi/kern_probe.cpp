@@ -91,6 +91,7 @@
 #include "mode_regs.h"
 #define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
 #include "smu13.h"
+#include "smu13_metrics.h"
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOUserClient.h>
@@ -430,6 +431,9 @@ private:
         uint32_t v = rd(kRNMmData);
         return v;
     }
+
+    // A dword of the SMU driver table in VRAM (0x0C300000, where the SMU puts the table a TransferTableSmu2Dram asked for), for rn_smu::Reader.
+    static uint32_t smuDriverTableDword(void *ctx, uint32_t off) { return static_cast<RedNaviProbe *>(ctx)->vramRead(0x0C300000ull + off); }
 
     void vramWrite(uint64_t pos, uint32_t v) {
         wr(kRNMmIndex, static_cast<uint32_t>(pos) | 0x80000000u);
@@ -1099,6 +1103,51 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
                 snprintf(key, sizeof(key), "setup_%s_rc", st.name); rnPublishOne(out, key, static_cast<uint64_t>(static_cast<uint32_t>(rc)));
                 snprintf(key, sizeof(key), "setup_%s_arg", st.name); rnPublishOne(out, key, result);
                 if (rc == -ETIMEDOUT) break;
+            }
+            // Opt-in (rednavi_smu_metrics=1): read-only telemetry. The combo pptable the transfer above left in the driver table is decoded (power, temperature and fan limits), then the
+            // SMU metrics table is transferred once and decoded (clocks, activity, power, temperatures, fan, throttlers). Layouts from smu13_driver_if_v13_0_0.h; see
+            // RedNavi/smu13_metrics.h. The decoders check plausibility, because the firmware reports interface version 0x40 and the header has 0x3D. Published as smu-metrics.
+            uint32_t metrics = 0;
+            if (PE_parse_boot_argn("rednavi_smu_metrics", &metrics, sizeof(metrics)) && metrics == 1) {
+                rn_smu::Reader rdr; rdr.ctx = this; rdr.dword = &RedNaviProbe::smuDriverTableDword;
+                const rn_smu::Pptable pp = rn_smu::decodePptable(rdr);
+                rnPublishOne(out, "metrics_pptable_valid", pp.valid ? 1 : 0);
+                rnPublishOne(out, "metrics_pptable_format", (static_cast<uint64_t>(pp.formatRevision) << 16) | pp.formatId);
+                rnPublishOne(out, "metrics_pptable_size", pp.tableSize);
+                rnPublishOne(out, "metrics_pptable_w0", rdr.dword(this, 0));
+                rnPublishOne(out, "metrics_pptable_w1", rdr.dword(this, 4));
+                rnPublishOne(out, "metrics_ppt_limit_w", pp.pptLimitAcW);
+                rnPublishOne(out, "metrics_temp_limit_hotspot_c", pp.tempLimitHotspotC);
+                rnPublishOne(out, "metrics_temp_limit_edge_c", pp.tempLimitEdgeC);
+                rnPublishOne(out, "metrics_fan_target_hotspot_c", pp.fanTargetHotspotC);
+                rnPublishOne(out, "metrics_fan_max_rpm", pp.fanMaxRpm);
+                uint32_t result = 0, resp = 0;
+                int rc = rn_smu13_send(adev, PPSMC_MSG_TransferTableSmu2Dram, rn_smu::kTableSmuMetrics, &result, &resp, 3000000);
+                rnPublishOne(out, "metrics_transfer_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc)));
+                if (rc == 0) {
+                    uint8_t img[rn_smu::kMetricsImageBytes];
+                    if (rn_smu::readImage(rdr, img, sizeof(img))) {
+                        const rn_smu::Snapshot sn = rn_smu::decodeMetrics(img);
+                        rnPublishOne(out, "metrics_plausible", sn.plausible ? 1 : 0);
+                        rnPublishOne(out, "metrics_counter", sn.metricsCounter);
+                        rnPublishOne(out, "metrics_gfxclk_mhz", sn.currClockMhz[rn_smu::kClkGfx]);
+                        rnPublishOne(out, "metrics_uclk_mhz", sn.currClockMhz[rn_smu::kClkUclk]);
+                        rnPublishOne(out, "metrics_fclk_mhz", sn.currClockMhz[rn_smu::kClkFclk]);
+                        rnPublishOne(out, "metrics_soc_clk_mhz", sn.currClockMhz[rn_smu::kClkSoc]);
+                        rnPublishOne(out, "metrics_gfx_activity_pct", sn.gfxActivityPct);
+                        rnPublishOne(out, "metrics_uclk_activity_pct", sn.uclkActivityPct);
+                        rnPublishOne(out, "metrics_socket_power_w", sn.socketPowerW);
+                        rnPublishOne(out, "metrics_temp_edge_c", sn.tempC[rn_smu::kTempEdge]);
+                        rnPublishOne(out, "metrics_temp_hotspot_c", sn.tempC[rn_smu::kTempHotspot]);
+                        rnPublishOne(out, "metrics_temp_mem_c", sn.tempC[rn_smu::kTempMem]);
+                        rnPublishOne(out, "metrics_fan_rpm", sn.fanRpm);
+                        rnPublishOne(out, "metrics_throttler_mask", sn.throttlerMask);
+                        rnPublishOne(out, "metrics_pcie_rate", sn.pcieRate);
+                        rnPublishOne(out, "metrics_pcie_width", sn.pcieWidth);
+                        rnPublishOne(out, "metrics_w0", rn_smu::le32(img));
+                        rnPublishOne(out, "metrics_w13", rn_smu::le32(img + 13 * 4));
+                    }
+                }
             }
             // PPCLK_e: GFX 0, SOC 1, UCLK 2, FCLK 3, DCLK_0 4, VCLK_0 5, DCFCLK 11. GetDpmFreqByIndex with level 0xff is the level count.
             static const struct { const char *name; uint32_t id; } clks[] = {
