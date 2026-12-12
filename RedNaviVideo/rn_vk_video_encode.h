@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
-// RedNaviVideo: Vulkan Video (RADV VCN 4.0.4) hardware video encode backend
+// RedNaviVideo: Vulkan Video (RADV, VCN 4.0.0 on the RX 7800 XT) hardware video encode backend
 // supporting VK_KHR_video_encode_queue, VK_KHR_video_encode_h264,
 // VK_KHR_video_encode_h265, and VK_KHR_video_encode_av1.
 #ifndef REDNAVI_RN_VK_VIDEO_ENCODE_H
