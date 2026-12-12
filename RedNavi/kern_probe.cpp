@@ -1264,6 +1264,16 @@ bool RedNaviProbe::inheritGopPipe() {
     if (off + bytes > kRNPspTmrVramOffset) return fail("surface of pipe 0 overlaps the kext's VRAM");
     IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
     if (!bar0 || off + bytes > bar0->getLength()) return fail("surface of pipe 0 is outside BAR0");
+    // The surface pipe 0 scans out must be the one macOS was handed as the boot console, and the pipe must be scanning it out now (no flip pending, the earliest address
+    // in use is the programmed one): otherwise WindowServer would draw into memory the display does not show.
+    {
+        PE_Video v {};
+        IOPlatformExpert *pe = getPlatform();
+        if (!pe || pe->getConsoleInfo(&v) != kIOReturnSuccess) return fail("no boot console information");
+        setProperty("boot-console-phys", static_cast<uint64_t>(v.v_baseAddr), 64);
+        if (static_cast<uint64_t>(v.v_baseAddr) != static_cast<uint64_t>(bar0->getPhysicalAddress()) + off) return fail("surface of pipe 0 is not the boot console");
+    }
+    if (s.flipPending || s.earliestMcAddress != s.surfaceMcAddress) return fail("pipe 0 is not scanning out its programmed surface");
     // The frame period, timed over four frames from an edge of the frame counter; at most about 0.3 s at 24 Hz.
     uint64_t periodNs = 0;
     {
@@ -1303,10 +1313,6 @@ bool RedNaviProbe::inheritGopPipe() {
     if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
     setProperty("fb-scanout-phys", static_cast<uint64_t>(bar0->getPhysicalAddress()) + off, 64);
     setProperty("fb-inherit", "GOP pipe 0");
-    {   // for the report: the boot console macOS was handed should be this surface (probe() already found it inside BAR0)
-        PE_Video v {};
-        if (IOPlatformExpert *pe = getPlatform()) if (pe->getConsoleInfo(&v) == kIOReturnSuccess) setProperty("boot-console-phys", static_cast<uint64_t>(v.v_baseAddr), 64);
-    }
     IOLog("RedNavi: GOP pipe: %ux%u@%u, pitch %u, VRAM 0x%llx (%llu bytes), pixel clock %u kHz\n", m.hactive, m.vactive, m.refresh_hz, selPitch * 4, off, bytes, m.pclk_khz);
     fbReady = true;
     setProperty("rednavi-fb-ready", kOSBooleanTrue);    // last: RedNaviFB matches on it

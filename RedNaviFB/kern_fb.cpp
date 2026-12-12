@@ -711,7 +711,7 @@ public:
         pi->componentCount = 3;
         pi->bitsPerComponent = 8;
         pi->bitsPerPixel = 32;
-        pi->bytesPerRow = pitchBytes(m.w);
+        pi->bytesPerRow = static_cast<uint32_t>(mode - 1) == curMode ? fbPitch : pitchBytes(m.w);   // the current mode's pitch is the probe's (fb-pitch): an inherited GOP surface keeps its own
         pi->activeWidth = m.w;
         pi->activeHeight = m.h;
         pi->componentMasks[0] = 0x00ff0000;

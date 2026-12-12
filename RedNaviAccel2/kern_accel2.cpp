@@ -761,12 +761,24 @@ IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
 // IOAccelDisplayPipeCapabilities and AccelCaps. The reference driver publishes them only after the heads are registered and the transactions can be served; start() used to do it, before
 // any pipe existed (bit 5 of rednavi_accel2_exp moves it to the end of the display bring-up).
 static bool provNumber(IOService *prov, const char *key, uint64_t *out);
+// Whether the card drives a display here: boot-arg rednavi_fb=1 (the kext programs the pipe), or the registered probe published a framebuffer (rednavi-fb-ready, set
+// before its registerService; a board that inherits the GOP's pipe does that without the boot-arg).
+static bool rnHasDisplay() {
+    uint32_t fbArg = 0;
+    if (PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg)) && fbArg == 1) return true;
+    OSDictionary *match = IOService::serviceMatching("RedNaviProbe");
+    IOService *probeSvc = match ? IOService::copyMatchingService(match) : nullptr;
+    if (match) match->release();
+    const bool ready = probeSvc && probeSvc->getProperty("rednavi-fb-ready") == kOSBooleanTrue;
+    if (probeSvc) probeSvc->release();
+    return ready;
+}
+static bool rnHeadless() { return !rnHasDisplay(); }
+
 static void rnPublishCaps(IOService *a) {
     // A card that drives no display here (no boot-arg rednavi_fb=1: the tester's display is on another GPU) must not say it has a display pipe: WindowServer opens one for every
     // accelerator that does, and there is no framebuffer, scanout or timing behind it on such a card (the first run on a Navi 33 froze when the desktop appeared).
-    uint32_t fbArg = 0;
-    PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg));
-    if (fbArg != 1) { rnNote("no rednavi_fb=1: no display pipe capabilities published (headless card)"); return; }
+    if (!rnHasDisplay()) { rnNote("no framebuffer (no rednavi_fb=1, no rednavi-fb-ready on the probe): no display pipe capabilities published (headless card)"); return; }
     OSDictionary *caps = OSDictionary::withCapacity(2);
     if (caps) {
         caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
@@ -851,11 +863,6 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
         if (accelExp() & 32) rnPublishCaps(gSelf);
 }
 
-static bool rnHeadless() {
-    uint32_t fbArg = 0;
-    PE_parse_boot_argn("rednavi_fb", &fbArg, sizeof(fbArg));
-    return fbArg != 1;
-}
 
 // Starts the bring-up once, when the accelerator has started and the framebuffer has a display pipe (or there is no framebuffer to wait for).
 static void rnMaybeBringUp() {
