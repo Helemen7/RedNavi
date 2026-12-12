@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
-// RedNaviVTDecoder: a VideoToolbox decoder that decodes H.264 and HEVC on the VCN.
+// RedNaviVTDecoder: a VideoToolbox decoder that decodes H.264, HEVC and AV1 on the VCN.
 //
 // AVPlayer (the video wallpaper, QuickTime Player, Safari) decodes inside VideoToolbox, where the in-process GOT hooks of the bridge cannot reach (MediaToolbox sits in
 // the shared cache and binds its calls directly). VideoToolbox ignores third-party decoder bundles in /Library/Video/Plug-Ins for the codecs it decodes itself, but a
@@ -9,6 +9,10 @@
 // does. The Metal plug-in links this file and registers the decoder in every process it is loaded into (rn_vt_decoder_register); each session goes to darrenintr's
 // bridge (rn_vt_bridge.m, rn_vt_direct_*), which decodes through FFmpeg's Vulkan Video on RADV. Built on its own (RedNaviVTDecoder.bundle) it serves the in-process
 // test: RN_VT_REGISTER=<its binary> RN_REQUIRE_HW=1 rn_vt_decode_test movie.
+//
+// AV1 (av01) follows darrenintr's registration of the VCN decoders in RedNavi_navi33 (commit 8c14384). These Macs have no hardware AV1 decoder of their own, so
+// with this registration VideoToolbox reports AV1 hardware decode and an AV1 track in AVFoundation (AVPlayer, AVAssetReader) decodes on the VCN. Only 4:2:0 streams of 8 or 10 bits are taken (seq_profile 0,
+// which is what YouTube and the streaming services send); the bridge refuses the others and VideoToolbox reports no decoder for them.
 //
 // The decoder interface (CMBaseClass, VTVideoDecoderClass, VTDecoderSessionEmitDecodedFrame) is private. Its layout is the one WebKit declares for its own VP9 decoder
 // (Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/CMBaseObjectSPI.h and VTVideoDecoderSPI.h, BSD-2-Clause): written from those declarations, not copied.
@@ -251,7 +255,7 @@ static const rn_vt_decoder_vtable kVTable = {NULL, &kBaseClass.c, &kDecoderClass
 __attribute__((visibility("default"))) OSStatus RedNaviVTDecoder_CreateInstance(FourCharCode codec, CFAllocatorRef allocator, VTVideoDecoderRef *out) {
     if (!out) return kVTParameterErr;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ rn_vt_direct_enable(rn_no_shared_device, RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC); });
+    dispatch_once(&once, ^{ rn_vt_direct_enable(rn_no_shared_device, RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC | RN_VDEC_MASK_AV1); });
     CMBaseObjectRef o = NULL;
     OSStatus st = CMDerivedObjectCreate(allocator, &kVTable, VTVideoDecoderGetClassID(), &o);
     if (st) return st;
@@ -284,6 +288,9 @@ __attribute__((constructor)) static void rn_vt_decoder_register(void) {
     if (!on) return;
     OSStatus h = rn_register('hvc1', CFSTR("hvc1"));
     OSStatus a = rn_register('avc1', CFSTR("avc1"));
-    rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, avc1 %d)", getprogname(), (int)h, (int)a);
+    // AV1 can be turned off on its own (the file /Users/Shared/rednavi-vtdec-av1-off): it is new, and unlike H.264 and HEVC no hardware decoder of the system is behind it.
+    const int av1 = access("/Users/Shared/rednavi-vtdec-av1-off", F_OK) != 0;
+    OSStatus v = av1 ? rn_register('av01', CFSTR("av01")) : noErr;
+    rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, avc1 %d, av01 %s %d)", getprogname(), (int)h, (int)a, av1 ? "on" : "off", (int)v);
 }
 #endif

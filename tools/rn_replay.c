@@ -100,7 +100,7 @@ static int one(char **argv, const char *name, int blend, int last) {
             if (!a->buffer) { fprintf(stderr, "no buffer for stage %d index %u\n", s, mi[s][i]); return 3; }
         } else if (kind == RN_VK_SAMPLED_IMAGE && getenv("RN_TEX") && (!getenv("RN_TEXIDX") || (uint32_t)atoi(getenv("RN_TEXIDX")) == mi[s][i])) {   // RN_TEX=<raw file of one byte per texel>, RN_TEXW x RN_TEXH, bound as an A8 texture
             static rn_vk_image *timg; size_t tn; uint8_t *tb = timg ? NULL : slurp(getenv("RN_TEX"), &tn);
-            if (!timg) { const uint32_t w_ = (uint32_t)atoi(getenv("RN_TEXW")), h_ = (uint32_t)atoi(getenv("RN_TEXH")); const int bpp = getenv("RN_TEXBPP") ? atoi(getenv("RN_TEXBPP")) : 1; timg = rn_vk_image_create(vk, bpp == 4 ? RN_VK_BGRA8 : RN_VK_A8, w_, h_); if (tb) memcpy(rn_vk_image_staging(timg), tb, (size_t)w_ * h_ * bpp); rn_vk_image_host_wrote(timg); }
+            if (!timg) { const uint32_t w_ = (uint32_t)atoi(getenv("RN_TEXW")), h_ = (uint32_t)atoi(getenv("RN_TEXH")); const int bpp = getenv("RN_TEXBPP") && atoi(getenv("RN_TEXBPP")) == 4 ? 4 : 1; timg = rn_vk_image_create(vk, bpp == 4 ? RN_VK_BGRA8 : RN_VK_A8, w_, h_); const size_t tsz = (size_t)w_ * h_ * bpp; if (tb) memcpy(rn_vk_image_staging(timg), tb, tn < tsz ? tn : tsz); rn_vk_image_host_wrote(timg); }
             a->image = timg;
         } else if (kind == RN_VK_SAMPLED_IMAGE || kind == RN_VK_STORAGE_IMAGE) a->image = zero;
         else if (kind == RN_VK_SAMPLER) a->sampler = smp;

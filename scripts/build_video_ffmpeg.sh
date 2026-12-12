@@ -14,6 +14,7 @@ if [ ! -f "$archive" ]; then
     mv "$archive.tmp" "$archive"
 fi
 echo "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3  $archive" | shasum -a 256 -c -
+rm -rf "ffmpeg-$version"                   # a fresh tree each run: the patch below is applied once
 tar xf "$archive"
 cd "ffmpeg-$version"
 patch -p1 < "$root/RedNaviVideo/ffmpeg-av1-output-opaque.patch"

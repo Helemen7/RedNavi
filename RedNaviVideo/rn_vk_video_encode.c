@@ -1198,6 +1198,7 @@ int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
     const size_t bpp = (s->cfg.bit_depth == 10u) ? 2u : 1u;
     const size_t y_row_bytes = (size_t)s->cfg.width * bpp;
     const size_t uv_h = s->cfg.height / 2u;
+    if (in_frame->y_stride < y_row_bytes || in_frame->uv_stride < y_row_bytes) return -EINVAL;   // each row is read whole
     uint8_t *dst_y = (uint8_t *)s->upload_ptr;
     uint8_t *dst_uv = dst_y + y_row_bytes * s->cfg.height;
     for (uint32_t y = 0; y < s->cfg.height; y++)

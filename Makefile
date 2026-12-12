@@ -159,6 +159,9 @@ $(ACCEL2KEXT): $(OUT)/accel2_kern_accel2.o $(OUT)/accel2_kern_info.o RedNaviAcce
 # The Metal plug-in stub (user space, docs/M6_ACCELERATOR_STUDY.md) and the program that makes Metal load it.
 MTLBUNDLE := $(OUT)/RedNaviMTLDriver.bundle
 # Video decode (RedNaviVideo, darrenintr): FFmpeg's headers from scripts/build_video_ffmpeg.sh; its LGPL libraries are loaded at run time from the bundle's vk folder.
+# The bundle is built without them, like without RADV: install $(RN_FFMPEG_DIR)/lib/libavcodec.<major>.dylib and libavutil.<major>.dylib into
+# Contents/Resources/vk of the installed bundle next to RADV's dylib, signed as those are (an unsigned dylib there makes WindowServer abort at boot).
+# Without them the plug-in runs and video decode stays off (rn_load_ffmpeg logs "libavcodec.N / libavutil.N not found").
 RN_FFMPEG_DIR ?= build/ffmpeg-video
 RN_VULKAN_HEADERS ?= build/toolchain/vulkan-headers/include
 MTL_VIDEO_CFLAGS := $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),-DRN_HAVE_FFMPEG_HEADERS=1 -I$(RN_FFMPEG_DIR)/include,-DRN_HAVE_FFMPEG_HEADERS=0)
