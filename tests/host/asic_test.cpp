@@ -104,13 +104,14 @@ static void testLookup() {
 
 // Which boards take the IOFramebuffer slot (RedNaviProbe::probe): only a board with write_ok and a replay, matched by device ID and memory size.
 static void testDrivesDisplay() {
-    CHECK(rn_board_drives_display(0x747E, 16368));    // RX 7800 XT, RCC_CONFIG_MEMSIZE as read on the card
-    CHECK(!rn_board_drives_display(0x747E, 12272));   // RX 7700 XT: replay, but write_ok 0
-    CHECK(!rn_board_drives_display(0x7480, 8176));    // RX 7600: no display path
-    CHECK(!rn_board_drives_display(0x744C, 24560));   // Navi 31: not in the table
-    CHECK(!rn_board_drives_display(0x747E, 8176));    // a size that is no board of the ID
-    CHECK(!rn_board_drives_display(0x747E, 0));       // unread size: not a wildcard
-    CHECK(!rn_board_drives_display(0x747E, 0xFFFFFFFF));   // a dead read of the register
+    CHECK(rn_board_display(0x747E, 16368) == RN_DISPLAY_OWN);       // RX 7800 XT, RCC_CONFIG_MEMSIZE as read on the card
+    CHECK(rn_board_display(0x747E, 12272) == RN_DISPLAY_NONE);      // RX 7700 XT: replay, but write_ok 0
+    CHECK(rn_board_display(0x7480, 8176) == RN_DISPLAY_INHERIT);    // RX 7600: no replay, inherits the pipe the GOP lit
+    CHECK(rn_board_display(0x7480, 0) == RN_DISPLAY_NONE);          // unread size: keep the boot framebuffer
+    CHECK(rn_board_display(0x744C, 24560) == RN_DISPLAY_NONE);      // Navi 31: not in the table
+    CHECK(rn_board_display(0x747E, 8176) == RN_DISPLAY_NONE);       // a size that is no board of the ID
+    CHECK(rn_board_display(0x747E, 0) == RN_DISPLAY_NONE);          // unread size: not a wildcard
+    CHECK(rn_board_display(0x747E, 0xFFFFFFFF) == RN_DISPLAY_NONE); // a dead read of the register
 }
 
 static void testBad() {
