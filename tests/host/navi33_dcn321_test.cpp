@@ -62,6 +62,9 @@ static void dcnTests() {
     assign(bar,d,dc::kHubpreqFlip,pipe,0u);
     assign(bar,d,dc::kHubpreqHigh,pipe,static_cast<uint32_t>(mc >> 32u));
     assign(bar,d,dc::kHubpreqLow,pipe,static_cast<uint32_t>(mc));
+    // The hardware has caught up with the programmed address: the earliest surface in use is the programmed one.
+    assign(bar,d,dc::kHubpreqEarliest,pipe,static_cast<uint32_t>(mc));
+    assign(bar,d,dc::kHubpreqEarliestHigh,pipe,static_cast<uint32_t>(mc >> 32u));
     // The timing of the pipe: the totals, the blanking and the sync, as the timing generator of this card holds them for 1920x1080 at 60 hertz. The totals are one less than the real one,
     // the line begins with the sync, then the back porch, then the picture and then the front porch.
     assign(bar,d,dc::kOtgHTotal,pipe,2199u);
@@ -80,6 +83,7 @@ static void dcnTests() {
     assert(output.pitchPixels == 1920u);
     assert(output.viewportWidth == 1920u && output.viewportHeight == 1080u);
     assert(output.surfaceMcAddress == mc);
+    assert(output.earliestMcAddress == mc);
     assert(output.hTotal == 2200u && output.vTotal == 1125u);
     assert(output.hActive == 1920u && output.vActive == 1080u);
     assert(output.hFrontPorch == 88u && output.hSyncWidth == 44u && output.hBackPorch == 148u);
@@ -120,6 +124,14 @@ static void dcnTests() {
     assert(dc::planFlip(d,pipe,changed,s).error == dc::Error::UnsupportedLayout);
     changed=output; changed.flipPending=true;
     assert(dc::planFlip(d,pipe,changed,s).error == dc::Error::NotReady);
+    // The earliest surface in use lags the programmed address: Linux treats that as a flip in flight (hubp2_is_flip_pending).
+    changed=output; changed.earliestMcAddress=mc-0x100000ull;
+    assert(dc::planFlip(d,pipe,changed,s).error == dc::Error::NotReady);
+    changed=output; changed.earliestMcAddress=mc | (1ull<<48u);   // only the 48 address bits of the registers count
+    assert(dc::planFlip(d,pipe,changed,s).error == dc::Error::Ok);
+    // A snapshot whose timing decode fails its own self-check never produces a plan.
+    changed=output; changed.timingAgrees=false;
+    assert(dc::planFlip(d,pipe,changed,s).error == dc::Error::InconsistentTiming);
     assert(dc::planFlip(d,pipe+1u,output,s).error == dc::Error::BadAddress);
     // A raw read is forbidden unless the external caller separately proves
     // the target pipe is powered and safe to sample.

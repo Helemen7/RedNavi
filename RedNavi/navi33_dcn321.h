@@ -56,7 +56,8 @@ constexpr uint32_t kHubpreqFlip2[4] = {0x061cu,0x06f8u,0x07d4u,0x08b0u};
 
 enum class Error : uint8_t {
     Ok, UnsupportedDcn, NotKnownLive, BadAddress, OutOfBAR,
-    ReadFailure, NotReady, NoOwnership, UnsupportedLayout, OutOfVram
+    ReadFailure, NotReady, NoOwnership, UnsupportedLayout, OutOfVram,
+    InconsistentTiming
 };
 struct Device {
     uint32_t dcnVersion = 0;
@@ -271,6 +272,15 @@ inline FlipPlan planFlip(const Device &d, unsigned pipe,
         { plan.error = Error::BadAddress; return plan; }
     if (!s.otgEnabled || !s.clockOn || s.updateLocked || s.flipPending)
         { plan.error = Error::NotReady; return plan; }
+    // Linux's hubp2_is_flip_pending (dcn20_hubp.c) also counts a flip as pending while SURFACE_EARLIEST_INUSE has not
+    // caught up with the address that was programmed (the primary surface address). The registers hold 16 bits of high
+    // address, so only 48 bits are compared.
+    constexpr uint64_t kSurfaceAddressMask = 0x0000ffffffffffffull;
+    if ((s.earliestMcAddress & kSurfaceAddressMask) != (s.surfaceMcAddress & kSurfaceAddressMask))
+        { plan.error = Error::NotReady; return plan; }
+    // A snapshot that fails its own timing self-check never produces a write plan.
+    if (!s.timingAgrees)
+        { plan.error = Error::InconsistentTiming; return plan; }
     if ((s.pixelFormat != 8u && s.pixelFormat != 10u) || s.swizzle || s.rotated ||
         s.dccEnabled || s.tmzEnabled || !s.viewportWidth ||
         !s.viewportHeight || s.viewportWidth > s.pitchPixels)
