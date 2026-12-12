@@ -68,6 +68,8 @@ const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_
 }
 
 bool rn_board_drives_display(uint16_t pci_device, uint32_t vram_mb) {
+    // An unread memory size (0) cannot tell boards of one ID apart (the RX 7800 XT and the RX 7700 XT are both 1002:747E): keep the boot framebuffer.
+    if (!vram_mb) return false;
     for (const struct rn_asic *profile : kRNAsics)
         for (const struct rn_asic_board *bd = profile->boards; bd->pci_device; bd++) {
             if (bd->pci_device != pci_device) continue;

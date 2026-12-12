@@ -97,7 +97,7 @@ bool rn_disc_ip_version(const uint8_t *table, uint32_t len, uint16_t hw_id, stru
 const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_t pci_device, const struct rn_asic_board **board, uint32_t vram_mb = 0);
 
 // Whether the kext drives the display of a board: a row with write_ok and a display replay matches the PCI device ID and the memory size (as in rn_asic_lookup).
-// It decides which personality takes the card (RedNaviProbe::probe), before the IP discovery table is read, so the IP versions are not compared.
+// It decides which personality takes the card (RedNaviProbe::probe), before the IP discovery table is read, so the IP versions are not compared. A memory size of 0 (unread) is false.
 bool rn_board_drives_display(uint16_t pci_device, uint32_t vram_mb);
 
 // Select the GC register offsets (gc_regs.h, read through rn_gc) for a GC version: 11.0.3 has its own memory hub offsets; 11.0.0 to 11.0.2 use the gc_11_0_0 ones
