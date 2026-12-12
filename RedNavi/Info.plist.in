@@ -35,6 +35,21 @@
 			<key>IOMatchCategory</key>
 			<string>IOFramebuffer</string>
 		</dict>
+		<key>RedNaviProbeReadOnly</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.rednavi.RedNavi</string>
+			<key>IOClass</key>
+			<string>RedNaviProbe</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x747e1002 0x74801002 0x744c1002</string>
+			<key>IOProbeScore</key>
+			<integer>0</integer>
+			<key>IOMatchCategory</key>
+			<string>RedNaviProbe</string>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
