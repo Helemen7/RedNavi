@@ -974,10 +974,10 @@ bool RedNaviAccel2::start(IOService *provider) {
         if (doReg) { rnTrace("accel2 start: registerService"); registerService(); rnNote("registerService called"); }
     } else if (!delayArg) {
         if (gUpLock) IOLockLock(gUpLock);
-        if (!gBusyHeld && provider) { provider->adjustBusy(1); gBusyHeld = true; }
+        // The provider is not held busy: with the hold the family never called createDisplayPipe (tested on an RX 7600, 2026-12-13), so the bring-up that registers waited for the 90 s fallback.
         if (gUpLock) IOLockUnlock(gUpLock);
         rnTrace("accel2 start: waiting for bring-up");
-        rnNote("registration deferred until display bring-up (provider busy held)");
+        rnNote("registration deferred until display bring-up");
         // Safety fallback: release busy and register if the framebuffer never arrives within 90 s.
         if (thread_call_t wd = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
             bool doReg = false, dropBusy = false;
