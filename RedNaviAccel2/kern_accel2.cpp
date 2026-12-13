@@ -811,8 +811,10 @@ static void rnPublishCaps(IOService *a) {
 
 // The display bring-up, in a thread: not in start() or createDisplayPipe, which hold the family's locks while they run.
 static void rnBringUp(thread_call_param_t, thread_call_param_t) {
+        rnTrace("bring-up: enter");
         rnNote("display bring-up");
         attachGraphicsControl();
+        rnTrace("bring-up: graphics control attached");
         // The family made the display pipe when the framebuffer appeared (createDisplayPipe in the log) but the pipe is inactive ("isFramebufferActive" false) while the framebuffer
         // has not told the display machine it is powered on, and WindowServer's request for the pipe (client type 4) is refused until it is. RedNaviFB stays at power state 0
         // (no MaxPowerState in its IOPowerManagement: it never registers a power driver), so the notification is made here (rednavi_accel2_pipe=0 skips it).
@@ -828,17 +830,22 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
             self->dumpWords("machine before", gMachine, 376);
             if (IOAccelDisplayPipe *p0 = gMachine->getDisplayPipe(0)) self->dumpWords("pipe before", p0, 792);
             if (gMachine->getFramebufferCount() == 0 && gFb) {
+                rnTrace("bring-up: found_framebuffer");
                 gMachine->found_framebuffer(gFb);
                 rnNote("found_framebuffer(%p) told to the display machine: framebuffers %u, active(0) %d", (void *)gFb, gMachine->getFramebufferCount(), gMachine->isFramebufferActive(0));
             }
             // Experiment 1: the family's own order after a head appears is display_mode_will_change, display_mode_did_change, then enableAccelerator (also after registerService).
             rnFlags("before mode change", self, gMachine);
+            rnTrace("bring-up: display_mode_will_change");
             gMachine->display_mode_will_change(0);
             rnFlags("after display_mode_will_change", self, gMachine);
+            rnTrace("bring-up: display_mode_did_change");
             gMachine->display_mode_did_change(0);
             rnFlags("after display_mode_did_change", self, gMachine);
+            rnTrace("bring-up: enableAccelerator");
             static_cast<IOGraphicsAccelerator2 *>(gSelf)->enableAccelerator();
             rnFlags("after enableAccelerator", self, gMachine);
+            rnTrace("bring-up: framebuffer_did_power_on");
             gMachine->framebuffer_did_power_on(0);
             rnFlags("after framebuffer_did_power_on", self, gMachine);
             rnNote("framebuffer_did_power_on(0) told to the display machine %p", (void *)gMachine);
@@ -860,8 +867,10 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
             rnNote("display pipe %p: machine active(0) %d", (void *)p, gMachine->isFramebufferActive(0));
             if (p) {
                 void **vt = *reinterpret_cast<void ***>(p);
+                rnTrace("bring-up: pipe framebuffer_did_power_on");
                 reinterpret_cast<void (*)(void *)>(vt[304])(p);
                 rnNote("after pipe framebuffer_did_power_on: machine active(0) %d", gMachine->isFramebufferActive(0));
+                rnTrace("bring-up: pipe didPowerOn");
                 reinterpret_cast<void (*)(void *)>(vt[292])(p);
                 rnNote("after pipe didPowerOn: machine active(0) %d", gMachine->isFramebufferActive(0));
                 self->dumpWords("machine after", gMachine, 376);
