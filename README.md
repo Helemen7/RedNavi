@@ -10,7 +10,7 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 [![Licence](https://img.shields.io/badge/LICENCE-BSD--3--Clause-a8123a?style=for-the-badge&labelColor=555)](LICENSE)
 [![Status](https://img.shields.io/badge/STATUS-EXPERIMENTAL-a8123a?style=for-the-badge&labelColor=555)](#)
 [![Discord](https://img.shields.io/badge/DISCORD-JOIN-d9072d?style=for-the-badge&logo=discord&logoColor=white&labelColor=555)](https://discord.gg/7G3bVnKgQM)
-[![Support](https://img.shields.io/badge/SUPPORT-BETA%20ACCESS-d9072d?style=for-the-badge&labelColor=555)](#support--beta-access)
+[![Support](https://img.shields.io/badge/SUPPORT-BETA%20ACCESS-d9072d?style=for-the-badge&labelColor=555)](SUPPORTING.md)
 
 *Research first, hardware claims backed by evidence.*
 
@@ -21,6 +21,8 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 > **For developers only.** This is a research prototype, not a driver you can install and use. It needs OpenCore, SIP turned off and boot-args, it writes to the GPU from the kernel, and it can hang or crash your machine. Run it only on a system whose display does not depend on this card, with a backup EFI. Vulkan (Mesa's RADV, through a bridge to the kext) runs on the card in test programs. Metal is at an early stage: on the development machine WindowServer composes the desktop on the GPU through our plug-in, and since 2026-11-21 without the visual glitches it had.
 
 **Join the community:** [Discord](https://discord.gg/7G3bVnKgQM) for questions, test results and hardware support (RX 7600, RX 7700 XT, APUs), and the [issues](https://github.com/Helemen7/RedNavi/issues) for the work itself. Testers with a Linux or Hackintosh machine are welcome: the first step, a read-only capture, is in [docs/ADDING_A_GPU.md](docs/ADDING_A_GPU.md).
+
+**Support the project:** supporters get early experimental builds and priority hardware debugging; see [SUPPORTING.md](SUPPORTING.md).
 
 **Support:** the [RedNavi Discord server](https://discord.gg/7G3bVnKgQM) is the only place where support for this driver is offered, and the only official place to ask for help with it, for any reason. No other Discord server, group or channel is affiliated with RedNavi or supports it.
 
@@ -113,39 +115,6 @@ Please post decoded output in an issue, together with your board and BIOS settin
 - **darrenintr** — The AIR to SPIR-V translator library the Metal plug-in loads, the Navi 33 (RX 7600) desktop work, the diagnosis of the boot hang on machines without an iGPU (the probe took the IOFramebuffer slot on boards it drives no display on), and the find that ended the glitches of the GPU-composed desktop: blended draws in one pass need an explicit colour barrier on this stack, found with an offscreen CoreAnimation test checked pixel by pixel against Core Graphics. Also the cause of the trails of the minimize animation: RADV set the attribute ring's BIG_PAGE although our page tables use 4 KB pages, which corrupts draws that span more than one NGG workgroup (gone on the RX 7800 XT as well). And the fix for the graphics queue hang that blocked WebGL: the preamble and the command stream of a frame are submitted as one job, so another process's job cannot run between them (their commit of 2026-11-19, "Submit the preamble and the command stream of a frame as one job", ported to the RX 7800 XT on 2026-11-28). Their SMU telemetry, clock control and display P-state work on Navi 33 was the reference for the power management on the RX 7800 XT. HDMI on the RX 7800 XT is built on their Navi 33 port ([RedNavi_navi33](https://github.com/darrenintr/RedNavi_navi33)): the I2C read of the EDID is ported from it, and the mode change and replug on the firmware's pipe (the DMUB commands and the order of the steps) follow it. For the switch to DisplayPort, their 60-byte transmitter command was a reference next to the Linux trace of this card. For the iOS Simulator (CoreSimulator), the vertex-only pipelines with rasterization off and the vertex buffer indices up to 30 follow their `RedNavi_navi33` code (2026-12-02; not run on hardware yet). GPU video decoding is theirs too: the VideoToolbox bridge (`RedNaviMTL/rn_vt_bridge.m`), the FFmpeg Vulkan Video decoder (`RedNaviVideo/`, `scripts/build_video_ffmpeg.sh`) and the VCN 4.0 user-space submission with the MMHUB mirror of the VM contexts follow their `RedNavi_navi33` work, ported to the RX 7800 XT on 2026-12-07.
 - **porcelainhorse** — RX 7700 XT (Gigabyte, Navi 32) Linux captures: IP discovery, raw DRM info, DisplayPort registers, and linear scanout plane registers from a text console.
 
-
-## Support & Beta Access
-
-RedNavi is built from scratch in my spare time. If this driver saves you time or gets your RDNA 3 GPU running on macOS, consider supporting ongoing development (VCN hardware video, Metal 3/4, RADV performance, and support for additional Navi 3x cards).
-
-Supporters get the **`@Beta Tester`** role on our [Discord server](https://discord.gg/7G3bVnKgQM), which gives:
-
-- **Early builds:** prebuilt experimental `.kext` / `.bundle` builds, before they reach `main` or a public release.
-- **Priority hardware debugging:** your logs, crash reports and test results are looked at first, in a private channel.
-- **A say in what comes next:** early notice of the roadmap, and your hardware gets weight when choosing which cards and features to bring up.
-- **Credit:** your name (or handle) in the [Supporters](#supporters) list below, if you want it there.
-
-Donation addresses:
-
-- **USDC / USDT / ETH (Base, Arbitrum, Polygon, Ethereum ERC-20):**
-
-  `0x4aA37E3E46D701170343AdCA994A3e35E811e8ed`
-- **Bitcoin (BTC — Native SegWit):**
-
-  `bc1q9x2sgt4athxradgsq3fpmflvgjxyn5y3j53t6u`
-- **Solana (SOL):**
-
-  `FdeMwZ7pqbk8bWuJGsxxZ5286cW9qNzy9c1tBzqqbehg`
-
-*To claim your `@Beta Tester` role after donating, DM me your transaction hash (TXID) on Discord (@Helemen7), and tell me whether and how you want to be listed.*
-
-The addresses above, in this README on `github.com/Helemen7/RedNavi`, are the only official ones; nobody from the project will ever send you a different address in a DM. Beta builds are experimental, like the rest of the driver: they can hang or crash your machine, and support does not change that. The source code stays open under the BSD-3-Clause licence for everyone.
-
-### Supporters
-
-Thank you to everyone who supports RedNavi:
-
-- *Your name here.*
 
 ## Contributing
 
