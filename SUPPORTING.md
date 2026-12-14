@@ -23,4 +23,4 @@ Donation addresses:
 
 *To claim your `@Beta Tester` role after donating, DM me your transaction hash (TXID) on Discord (@Helemen7), and tell me whether and how you want to be listed.*
 
-The addresses above, in this README on `github.com/Helemen7/RedNavi`, are the only official ones; nobody from the project will ever send you a different address in a DM. Beta builds are experimental, like the rest of the driver: they can hang or crash your machine, and support does not change that. The source code stays open under the BSD-3-Clause licence for everyone.
+The addresses above, in this file on `github.com/Helemen7/RedNavi`, are the only official ones; nobody from the project will ever send you a different address in a DM. Beta builds are experimental, like the rest of the driver: they can hang or crash your machine, and support does not change that. The source code stays open under the BSD-3-Clause licence for everyone.
