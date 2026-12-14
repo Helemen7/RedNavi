@@ -82,6 +82,9 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
 // 2048 bytes; each listed one is built into the module at its length, so a different length is a different module (rn_air_translate_stage_tg).
 typedef struct { uint32_t index; uint32_t bytes; } rn_air_tg_length;
 int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg_length *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
+// How many translations (cache misses) are running in this process right now. A translation can take hundreds of milliseconds; a frame whose encoding waits for one is not finished
+// although nothing new was drawn meanwhile (the deferred scanout copy in compute.m asks this).
+int rn_air_translations_running(void);
 void rn_air_free(uint32_t *spirv, size_t bytes);
 
 // Function stitching (newLibraryWithStitchedDescriptor:, which CoreImage compiles its filter graphs with). One graph of calls to stitchable functions becomes the LLVM text of one compute kernel
