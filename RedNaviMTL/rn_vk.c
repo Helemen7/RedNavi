@@ -367,15 +367,31 @@ static pthread_mutex_t g_buf_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 // Larger buffers (the host copies of window-sized textures: every image has one, and a window that changes size every frame asks for a new one each time; 2026-12-06 sample: the buffer
 // creates and frees were the main cost of making and dropping a texture). Freed ones are kept by size class (a size rounded up to 1/8 of its power of two, so neighbouring sizes share a
 // buffer), zeroed on reuse, bounded in count and bytes. Off with /Users/Shared/rednavi-nobigcache.
-// RN_BIG_CACHE_MB=N (experiment, off by default so WindowServer keeps its limits): keep freed buffers up to N MB each, and up to 4*N MB in all (Geekbench's Photo Filter makes and drops
+// RN_BIG_CACHE_MB=N (default 256 outside WindowServer, which keeps the limits below): keep freed buffers up to N MB each, and up to 4*N MB in all (Geekbench's Photo Filter makes and drops
 // image host copies larger than 64 MB every iteration; each new one cost an allocation and a GPU mapping in the kext, about 15 ms).
-static size_t big_cache_env(void) { static long v = -1; if (v < 0) { const char *e = getenv("RN_BIG_CACHE_MB"); v = e ? atol(e) : 0; } return (size_t)v; }
+static size_t big_cache_env(void) { static long v = -1; if (v < 0) { const char *e = getenv("RN_BIG_CACHE_MB"); v = e ? atol(e) : strcmp(getprogname(), "WindowServer") ? 256 : 0; } return (size_t)v; }
 #define RN_BIG_CACHE_MAX_BYTES (big_cache_env() ? big_cache_env() << 20 : (64u << 20))
 #define RN_BIG_CACHE_SLOTS 24
 #define RN_BIG_CACHE_BYTES (big_cache_env() ? (unsigned long long)big_cache_env() << 22 : (512ull << 20))
 static rn_vk_buffer *g_big_cache[RN_BIG_CACHE_SLOTS]; static unsigned g_big_cache_n; static unsigned long long g_big_cache_bytes;
 static pthread_mutex_t g_big_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static int big_cache_off(void) { static int v = -1; if (v < 0) v = access("/Users/Shared/rednavi-nobigcache", F_OK) == 0; return v; }
+// Kept big buffers go back to the system after 5 s without a big buffer being kept or reused, so an idle process does not hold up to 4*RN_BIG_CACHE_MB of wired host memory.
+static uint64_t g_big_last; static rn_vk *g_big_vk; static int g_big_trim_armed;
+static void big_cache_trim(void *unused) {
+    (void)unused;
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    rn_vk_buffer *drop[RN_BIG_CACHE_SLOTS]; unsigned nd = 0;
+    pthread_mutex_lock(&g_big_cache_lock);
+    const uint64_t idle_ns = (mach_absolute_time() - g_big_last) * tb.numer / tb.denom;
+    if (idle_ns >= 5000000000ull) {
+        for (unsigned i = 0; i < g_big_cache_n; i++) drop[nd++] = g_big_cache[i];
+        g_big_cache_n = 0; g_big_cache_bytes = 0; g_big_trim_armed = 0;
+    } else dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5000000000ull - idle_ns)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, big_cache_trim);
+    rn_vk *vk = g_big_vk;
+    pthread_mutex_unlock(&g_big_cache_lock);
+    for (unsigned i = 0; i < nd; i++) { if (drop[i]->buf) vk->DestroyBuffer(vk->dev, drop[i]->buf, NULL); if (drop[i]->mem) vk->FreeMemory(vk->dev, drop[i]->mem, NULL); free(drop[i]); }
+}
 static size_t big_bucket(size_t n) { size_t p = 1; while (p * 2 <= n) p *= 2; const size_t step = p / 8; return (n + step - 1) / step * step; }
 uint64_t rn_vk_bytesstat[2];                                  // setBytes copies and their bytes in 5 s
 uint64_t rn_vk_bufstat[6];                                    // hit, miss (small), big, kept on free, dropped on free (cache full), largest big size; read by the commit statistics
@@ -400,7 +416,7 @@ rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes) {
         rn_vk_buffer *hit = NULL;
         pthread_mutex_lock(&g_big_cache_lock);
         for (unsigned i = 0; i < g_big_cache_n; i++)
-            if (g_big_cache[i]->size == bytes) { hit = g_big_cache[i]; g_big_cache[i] = g_big_cache[--g_big_cache_n]; g_big_cache_bytes -= bytes; break; }
+            if (g_big_cache[i]->size == bytes) { hit = g_big_cache[i]; g_big_cache[i] = g_big_cache[--g_big_cache_n]; g_big_cache_bytes -= bytes; g_big_last = mach_absolute_time(); break; }
         pthread_mutex_unlock(&g_big_cache_lock);
         if (hit) { __atomic_fetch_add(&rn_vk_bufstat[0], 1, __ATOMIC_RELAXED); memset(hit->map, 0, bytes); return hit; }
     }
@@ -693,7 +709,10 @@ static void buffer_destroy_now(rn_vk *vk, rn_vk_buffer *b) {
             }
         }
         const int kept = g_big_cache_n < RN_BIG_CACHE_SLOTS && g_big_cache_bytes + b->size <= RN_BIG_CACHE_BYTES;
-        if (kept) { g_big_cache[g_big_cache_n++] = b; g_big_cache_bytes += b->size; }
+        if (kept) {
+            g_big_cache[g_big_cache_n++] = b; g_big_cache_bytes += b->size; g_big_last = mach_absolute_time(); g_big_vk = vk;
+            if (!g_big_trim_armed) { g_big_trim_armed = 1; dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5000000000ll), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, big_cache_trim); }
+        }
         pthread_mutex_unlock(&g_big_cache_lock);
         if (evict) { if (evict->buf) vk->DestroyBuffer(vk->dev, evict->buf, NULL); if (evict->mem) vk->FreeMemory(vk->dev, evict->mem, NULL); free(evict); }
         if (kept) { __atomic_fetch_add(&rn_vk_bufstat[3], 1, __ATOMIC_RELAXED); return; }
@@ -1700,7 +1719,7 @@ static int batch_flush(rn_vk *vk) {
                 // Outside WindowServer the fence is polled for up to 20 ms first: the kext's wait checks every 20 us for 2 ms and then sleeps 1 ms at a time, so a longer
                 // command buffer was reported up to 1 ms late (Geekbench times commit to completion). RN_FENCE_SPIN_US sets the limit (0: off).
                 static int spinUs = -1;
-                if (spinUs < 0) { const char *e = getenv("RN_FENCE_SPIN_US"); spinUs = e ? atoi(e) : 0; }   // off by default: a zero-timeout wait reported the fence done before the card was (every Geekbench workload failed its validation)
+                if (spinUs < 0) { const char *e = getenv("RN_FENCE_SPIN_US"); spinUs = e ? atoi(e) : strcmp(getprogname(), "WindowServer") ? 500 : 0; }   // 500 us outside WindowServer (RN_FENCE_CHECK found no early fence, 2026-12-14; an early version reported fences done too soon)
                 VkResult wr = VK_TIMEOUT;
                 if (spinUs > 0) {
                     mach_timebase_info_data_t tb; mach_timebase_info(&tb);

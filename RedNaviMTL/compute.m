@@ -250,7 +250,8 @@ static _Atomic long g_shTotal;                       // bytes of shadow copies i
             // With RN_MANAGED_SMALL_DEV the ones up to RN_MSD_MIN bytes (default 64 KB) stay here too: counters that a kernel bumps and the CPU reads without synchronizeResource
             // (Geekbench Feature Matching reads 34 buffers of 4 bytes that way, which is enough on unified memory) must be coherent, and a device copy left the CPU's stale (failed validation).
             static long msdMin = -1; if (msdMin < 0) { const char *e = getenv("RN_MSD_MIN"); msdMin = e ? atol(e) : 65536; }
-            const BOOL msd = getenv("RN_MANAGED_SMALL_DEV") && (long)want > msdMin;
+            static int msdOn = -1; if (msdOn < 0) { const char *e = getenv("RN_MANAGED_SMALL_DEV"); msdOn = e ? e[0] == '1' : !rn_is_ws(); }   // on outside WindowServer; RN_MANAGED_SMALL_DEV=0 turns it off
+            const BOOL msd = msdOn && (long)want > msdMin;
             if ((sm == MTLResourceStorageModePrivate || (sm == MTLResourceStorageModeManaged && !getenv("RN_MANAGED_SMALL_HOST") && !msd)) && want <= (2u << 20)) b = rn_vk_buffer_create_vram(vk, want);
             // RN_MANAGED_SMALL_DEV: a small Managed buffer like a large one, in device VRAM with a CPU copy in cached memory (the CPU read the BAR copy at about 44 MB/s; Geekbench
             // Photo Filter and RAW copy out of these between command buffers). Atomics stay in VRAM, unlike RN_MANAGED_SMALL_HOST, which put them in host memory (GPU hangs, 2026-12-14).
@@ -426,8 +427,8 @@ static BOOL rn_copy_to_caller(void *dst, const void *src, size_t n) {
         // (Geekbench Photo Filter announced about 256 MB per iteration; the CPU copy took more of the command buffer's time than the card's work).
         // Only with RN_SHBUF: these copies are wired host memory out of the kext's 2 GB for all processes, and with them Photo Filter ran out of it (image host copies failed,
         // MPS aborted on a nil texture, 2026-12-14). Without it the copy is plain mmap memory, staged through host buffers when it is sent.
-        // RN_SHBUF=N: at most N MB of them in all processes' share of this one (default 512), so that the kext's wired memory is not used up.
-        static long shCap = -1; if (shCap < 0) { const char *e = getenv("RN_SHBUF"); shCap = e ? (atol(e) > 1 ? atol(e) : 512) << 20 : 0; }
+        // RN_SHBUF=N: at most N MB of them in all processes' share of this one (default 512, on outside WindowServer; RN_SHBUF=0 turns it off), so that the kext's wired memory is not used up.
+        static long shCap = -1; if (shCap < 0) { const char *e = getenv("RN_SHBUF"); shCap = e ? (atol(e) > 1 ? atol(e) : atol(e) == 1 ? 512 : 0) << 20 : 512l << 20; }
         const long want = len ? (long)len : 1;
         BOOL shOk = !shadow_ && !rn_is_ws() && shCap > 0;
         if (shOk && atomic_fetch_add(&g_shTotal, want) + want > shCap) { atomic_fetch_sub(&g_shTotal, want); shOk = NO; }
