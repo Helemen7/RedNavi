@@ -219,6 +219,10 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
     NSUInteger heapOffset_;                          // a heap's buffer: its offset in the heap's memory
     BOOL managedDev_;                                // a Managed buffer in VRAM the CPU cannot map (the host budget refused it): the CPU works on shadow_
     void *shadow_;                                   // managedDev_: the CPU's copy, made on the first contents; the card's bytes come into it only on synchronizeResource (rn_synchronized)
+    rn_vk_buffer *shbuf_;                            // shadow_ is the mapping of this host buffer (counted in rn_buf_budget_take): the card copies to and from it directly; else shadow_ is anonymous memory
+    // managedDev_: whether the card may have written the buffer since its last readback (a command buffer named it, or its address went into an argument buffer), and whether it was read back once
+    _Atomic BOOL cardTouched_; BOOL addrTaken_, syncedOnce_;
+    uint64_t shHash_; BOOL shHashed_, declared_, msdSaid_;            // RN_MSD_CHECK: hash of the CPU's copy when it last matched the card's, and whether didModifyRange came since
     NSRange *dirty_; unsigned ndirty_, cdirty_;      // managedDev_: the ranges didModifyRange announced and the card has not got yet (under g_dirty_mu; a buffer with some is in g_dirty)
 }
 + (void)rn_flushDirty:(RedNaviMTLBuffer *)one;
@@ -226,8 +230,11 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
 - (instancetype)initWithDevice:(id<MTLDevice>)d backing:(RNBacking *)k buffer:(rn_vk_buffer *)sub length:(NSUInteger)l options:(NSUInteger)o heap:(id)h;
 @end
 
+static uint64_t rn_fnv64(const void *p, size_t n) { const uint64_t *w = p; uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n / 8; i++) h = (h ^ w[i]) * 1099511628211ull; const uint8_t *c = (const uint8_t *)p + (n & ~(size_t)7); for (size_t i = 0; i < (n & 7); i++) h = (h ^ c[i]) * 1099511628211ull; return h; }
+static int rn_msd_check(void) { static int v = -1; if (v < 0) v = getenv("RN_MSD_CHECK") != NULL; return v; }
+static _Atomic long g_shTotal;                       // bytes of shadow copies in host buffers (RN_SHBUF)
 @implementation RedNaviMTLBuffer
-- (uint64_t)gpuAddress { return b ? rn_vk_buffer_address(rn_vk_shared(), b) : 0; }       // the buffer's address on the card (0 without buffer device addresses): an argument buffer holds it
+- (uint64_t)gpuAddress { addrTaken_ = YES; return b ? rn_vk_buffer_address(rn_vk_shared(), b) : 0; }       // the buffer's address on the card (0 without buffer device addresses): an argument buffer holds it
 - (MTLResourceID)gpuResourceID { MTLResourceID r = {0}; return r; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return 0; }
 + (void)load { class_addProtocol(self, @protocol(MTLBuffer)); class_addProtocol(self, @protocol(MTLResource)); }
@@ -240,7 +247,17 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
         if (vk) {
             // A small Private or Managed buffer (counters, histograms, accumulators: what shader atomics work on) goes to CPU-visible VRAM, where atomics stay on the card
             // (rn_vk_buffer_create_vram); the CPU still reaches it through the BAR. Geekbench's Hough accumulator is a Managed buffer of 1.1 MB.
-            if ((sm == MTLResourceStorageModePrivate || sm == MTLResourceStorageModeManaged) && want <= (2u << 20)) b = rn_vk_buffer_create_vram(vk, want);
+            // With RN_MANAGED_SMALL_DEV the ones up to RN_MSD_MIN bytes (default 64 KB) stay here too: counters that a kernel bumps and the CPU reads without synchronizeResource
+            // (Geekbench Feature Matching reads 34 buffers of 4 bytes that way, which is enough on unified memory) must be coherent, and a device copy left the CPU's stale (failed validation).
+            static long msdMin = -1; if (msdMin < 0) { const char *e = getenv("RN_MSD_MIN"); msdMin = e ? atol(e) : 65536; }
+            const BOOL msd = getenv("RN_MANAGED_SMALL_DEV") && (long)want > msdMin;
+            if ((sm == MTLResourceStorageModePrivate || (sm == MTLResourceStorageModeManaged && !getenv("RN_MANAGED_SMALL_HOST") && !msd)) && want <= (2u << 20)) b = rn_vk_buffer_create_vram(vk, want);
+            // RN_MANAGED_SMALL_DEV: a small Managed buffer like a large one, in device VRAM with a CPU copy in cached memory (the CPU read the BAR copy at about 44 MB/s; Geekbench
+            // Photo Filter and RAW copy out of these between command buffers). Atomics stay in VRAM, unlike RN_MANAGED_SMALL_HOST, which put them in host memory (GPU hangs, 2026-12-14).
+            else if (sm == MTLResourceStorageModeManaged && want <= (2u << 20) && msd && !rn_force_host_ && !rn_is_ws() && (b = rn_vk_buffer_create_device(vk, want))) managedDev_ = YES;
+            // A Shared buffer up to 16 MB goes there too (not in WindowServer): kernels read it at VRAM latency instead of over PCIe. MPS keeps convolution weights in Shared
+            // buffers, and a convolution's few waves wait on each of their loads (Geekbench's ML workloads). The CPU writes it through the BAR and reads it uncached.
+            else if (sm == MTLResourceStorageModeShared && want <= (16u << 20) && !rn_force_host_ && !rn_is_ws() && !getenv("RN_SHARED_HOST")) b = rn_vk_buffer_create_vram(vk, want);
             // A larger Private buffer goes to VRAM the CPU cannot map (contents is NULL, as Metal defines it for Private). Shared and Managed buffers stay in host memory.
             if (!b && sm == MTLResourceStorageModePrivate && !rn_force_host_ && !rn_is_ws()) {
                 b = rn_vk_buffer_create_device(vk, want);
@@ -291,7 +308,8 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
     rn_site_leave(site_);
     if (placed_) [heap_ rn_unplace:(__bridge void *)self at:heapOffset_];
     if (userPtr) { @synchronized([RedNaviMTLBuffer class]) { [[RedNaviMTLBuffer noCopyBuffers] removeObject:self]; } if (userDealloc) userDealloc(userPtr, len); }
-    if (shadow_) munmap(shadow_, len ? len : 1);
+    if (shbuf_) { rn_buf_budget_give(len ? len : 1); atomic_fetch_sub(&g_shTotal, (long)(len ? len : 1)); rn_vk_buffer_destroy(rn_vk_shared(), shbuf_); }
+    else if (shadow_) munmap(shadow_, len ? len : 1);
     free(dirty_);
     if (b) { if (!backing && hostBudget_) rn_buf_budget_give(len ? len : 1); rn_vk_buffer_destroy(rn_vk_shared(), b); }   // a heap's buffer: only its range (the heap's memory is the backing's)
 }
@@ -355,6 +373,12 @@ static BOOL rn_copy_to_caller(void *dst, const void *src, size_t n) {
     rn_vk *vk = rn_vk_shared(); if (!vk || !b || !shadow_) return NO;
     if (off >= len) return YES;
     if (n > len - off) n = len - off;
+    if (shbuf_) {   // straight into the CPU's copy; in an open batch the copy is only recorded, so it is run before the copy is read
+        const BOOL ok = rn_vk_buffer_copy(vk, b, off, shbuf_, off, n) == 0;
+        if (ok) rn_vk_batch_sync(vk);
+        else { static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 20) rn_log("Managed buffer %p in VRAM: copy from the card failed", self); }
+        return ok;
+    }
     // One staging buffer for the process: making one for each call cost an allocation and a mapping in the kernel every time.
     static rn_vk_buffer *t; static pthread_mutex_t tm = PTHREAD_MUTEX_INITIALIZER;
     const size_t chunk = 32u << 20;
@@ -398,20 +422,50 @@ static BOOL rn_copy_to_caller(void *dst, const void *src, size_t n) {
 // into it and has not yet announced with didModifyRange is never overwritten.
 - (void *)rn_shadow {
     @synchronized (self) {
+        // In a host buffer the card can read, when the budget allows: didModifyRange then costs the card's copy only, not a copy of the bytes into staging on the CPU first
+        // (Geekbench Photo Filter announced about 256 MB per iteration; the CPU copy took more of the command buffer's time than the card's work).
+        // Only with RN_SHBUF: these copies are wired host memory out of the kext's 2 GB for all processes, and with them Photo Filter ran out of it (image host copies failed,
+        // MPS aborted on a nil texture, 2026-12-14). Without it the copy is plain mmap memory, staged through host buffers when it is sent.
+        // RN_SHBUF=N: at most N MB of them in all processes' share of this one (default 512), so that the kext's wired memory is not used up.
+        static long shCap = -1; if (shCap < 0) { const char *e = getenv("RN_SHBUF"); shCap = e ? (atol(e) > 1 ? atol(e) : 512) << 20 : 0; }
+        const long want = len ? (long)len : 1;
+        BOOL shOk = !shadow_ && !rn_is_ws() && shCap > 0;
+        if (shOk && atomic_fetch_add(&g_shTotal, want) + want > shCap) { atomic_fetch_sub(&g_shTotal, want); shOk = NO; }
+        if (shOk && !rn_buf_budget_take(want)) { atomic_fetch_sub(&g_shTotal, want); shOk = NO; }
+        if (shOk) {
+            rn_vk_buffer *hb = rn_vk_buffer_create(rn_vk_shared(), len ? len : 1);
+            if (hb && rn_vk_buffer_contents(hb)) { shbuf_ = hb; __atomic_store_n(&shadow_, rn_vk_buffer_contents(hb), __ATOMIC_RELEASE); }
+            else { if (hb) rn_vk_buffer_destroy(rn_vk_shared(), hb); rn_buf_budget_give(want); atomic_fetch_sub(&g_shTotal, want); }
+        }
         if (!shadow_) { void *p = mmap(NULL, len ? len : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); if (p != MAP_FAILED) __atomic_store_n(&shadow_, p, __ATOMIC_RELEASE); }
+        if (shadow_ && !shHashed_ && rn_msd_check() && len <= (2u << 20)) { shHash_ = rn_fnv64(shadow_, len); shHashed_ = YES; }
         return shadow_;
     }
 }
 // synchronizeResource, once the work before it has run: the card's bytes into the CPU's copy. What the CPU announced meanwhile goes to the card first, so the read does not undo it.
 - (void)rn_synchronized {
     if (![self rn_shadow]) return;
+    // Nothing on the card can have changed the buffer since the last readback: the CPU's copy is current (Geekbench Photo Filter syncs 354 MB of buffers that no kernel touched in between).
+    // Switch RN_SYNC_ALWAYS reads back every time.
+    static int always = -1; if (always < 0) always = getenv("RN_SYNC_ALWAYS") != NULL;
+    if (!always && syncedOnce_ && !addrTaken_ && !atomic_exchange(&cardTouched_, NO)) return;
+    atomic_store(&cardTouched_, NO); syncedOnce_ = YES;
     rn_vk_batch_lock();
     [RedNaviMTLBuffer rn_flushDirty:self];
     [self rn_readShadow:0 length:len];
+    if (rn_msd_check() && len <= (2u << 20)) { shHash_ = rn_fnv64(shadow_, len); shHashed_ = YES; declared_ = NO; }
     rn_vk_batch_unlock();
 }
 - (void *)contents {
     if (userPtr) return userPtr;
+    if (managedDev_ && rn_msd_check() && atomic_load(&cardTouched_) && !msdSaid_) {
+        msdSaid_ = YES; static _Atomic unsigned said;
+        if (atomic_fetch_add(&said, 1) < 5000) fprintf(stderr, "rnmsd contents after card write without sync: buffer %p, %lu bytes, synced before %d\n", self, (unsigned long)len, syncedOnce_);
+    }
+    // RN_IMPLICIT_SYNC: a Managed buffer in VRAM the card wrote since its last readback is read back when the CPU asks for its contents, as unified memory would show it
+    // (Geekbench Feature Matching reads two 6 MB results this way without synchronizeResource).
+    static int isync = -1; if (isync < 0) isync = getenv("RN_IMPLICIT_SYNC") != NULL;
+    if (managedDev_ && isync && atomic_load(&cardTouched_)) [self rn_synchronized];
     if (managedDev_) return [self rn_shadow];
     return rn_vk_buffer_contents(b);
 }
@@ -429,6 +483,7 @@ static pthread_mutex_t g_dirty_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray *g_dirty;                      // buffers with noted ranges, held until the copy is recorded
 static _Atomic unsigned g_ndirty;
 - (void)didModifyRange:(NSRange)range {
+    declared_ = YES;
     if (!managedDev_ || !__atomic_load_n(&shadow_, __ATOMIC_ACQUIRE) || range.location >= len || !range.length) return;
     if (range.length > len - range.location) range.length = len - range.location;
     NSUInteger lo = range.location, hi = NSMaxRange(range);
@@ -456,8 +511,12 @@ static _Atomic unsigned g_ndirty;
     NSMutableArray *taken = [NSMutableArray new];    // released after both locks (a buffer's dealloc must not run inside)
     rn_vk_batch_lock();
     if (atomic_load(&g_ndirty)) {
-        static rn_vk_buffer *t; static size_t used;
+        // Host staging in chunks of 32 MB, up to 16 of them (made when first needed): a large announced range fills several chunks in one batch instead of waiting for the card
+        // each time one is full (Geekbench Photo Filter announced about 256 MB per iteration: eight waits that doubled the command buffer's span).
+        enum { NCHUNK = 16 };
+        static rn_vk_buffer *tc[NCHUNK]; static unsigned ci; static size_t used;
         const size_t chunk = 32u << 20;
+        rn_vk_buffer *t;
         NSRange **ranges = NULL; unsigned *counts = NULL;
         pthread_mutex_lock(&g_dirty_mu);
         if (one) { if (one->ndirty_) [taken addObject:one]; }
@@ -474,14 +533,28 @@ static _Atomic unsigned g_ndirty;
         }
         pthread_mutex_unlock(&g_dirty_mu);
         if (ranges && counts && taken.count) {
-            if (!t) t = rn_vk_buffer_create(vk, chunk);
-            if (used) { rn_vk_batch_sync(vk); used = 0; }        // copies recorded earlier from the start of the host buffer run before it is filled again
+            if (used || ci) { rn_vk_batch_sync(vk); used = 0; ci = 0; }        // copies recorded earlier from the host chunks run before they are filled again
+            if (!tc[0]) tc[0] = rn_vk_buffer_create(vk, chunk);
+            t = tc[0];
             for (NSUInteger i = 0; i < taken.count; i++) {
                 RedNaviMTLBuffer *x = taken[i];
                 BOOL ok = t != NULL, recorded = NO;
+                if (x->shbuf_) {     // the CPU's copy is a host buffer the card reads: no staging
+                    ok = YES;
+                    for (unsigned r = 0; r < counts[i] && ok; r++) {
+                        const NSUInteger off = ranges[i][r].location, m = ranges[i][r].length;
+                        if (!rn_vk_batch_buffer_copy(vk, x->shbuf_, off, x->b, off, m)) recorded = YES;
+                        else if ((ok = rn_vk_buffer_copy(vk, x->shbuf_, off, x->b, off, m) == 0)) rn_vk_batch_sync(vk);
+                    }
+                    counts[i] = 0;
+                }
                 for (unsigned r = 0; r < counts[i] && ok; r++)
                     for (NSUInteger at = 0; at < ranges[i][r].length && ok;) {
-                        if (used >= chunk) { rn_vk_batch_sync(vk); used = 0; }
+                        if (used >= chunk) {     // the next chunk, or, when all are in use (or one cannot be made), wait for the card and start over
+                            if (ci + 1 < NCHUNK && (tc[ci + 1] || (tc[ci + 1] = rn_vk_buffer_create(vk, chunk)))) ci++;
+                            else { rn_vk_batch_sync(vk); ci = 0; }
+                            t = tc[ci]; used = 0;
+                        }
                         const NSUInteger off = ranges[i][r].location + at, m = MIN(ranges[i][r].length - at, chunk - used);
                         memcpy((uint8_t *)rn_vk_buffer_contents(t) + used, (uint8_t *)x->shadow_ + off, m);
                         if (!rn_vk_batch_buffer_copy(vk, t, used, x->b, off, m)) recorded = YES;
@@ -583,6 +656,37 @@ static void rn_zc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     }
     if (slot >= 0) { CFRetain(io); g_zcp[slot] = (RNZcPark){io, plane, w, h, fmt, base, bytes, img, ++g_zcp_tick}; g_zcp_bytes += bytes; img = NULL; }
     pthread_mutex_unlock(&g_zcp_mu);
+    for (unsigned i = 0; i < nout; i++) { rn_vk_image_destroy(rn_vk_shared(), out[i].img); CFRelease(out[i].surf); }
+    if (img) rn_vk_image_destroy(rn_vk_shared(), img);
+}
+// The card's VRAM image of a surface (the copy-on-the-card path, rn_zc_gpucopy_for) kept for the next texture over the same surface. Core Animation makes a new texture over a window's
+// backing store again and again; each started with an empty image and copied the whole surface in (131 copies, 1 GB in 5 s while a window minimized, 2026-12-08). The image is parked with the surface's seed
+// it matched; the next texture over the same surface takes it, and rn_shadow_load copies only if the seed moved. At most 32 entries and 768 MB of VRAM.
+typedef struct { IOSurfaceRef surf; size_t plane, w, h; int fmt; NSUInteger usage; rn_vk_image *img; uint32_t seed; size_t bytes; uint64_t used; } RNVcPark;
+static RNVcPark g_vcp[32]; static pthread_mutex_t g_vcp_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_vcp_tick; static size_t g_vcp_bytes; static _Atomic uint64_t g_vcp_hit;
+static rn_vk_image *rn_vc_take(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fmt, NSUInteger usage, uint32_t *seed) {
+    rn_vk_image *r = NULL; IOSurfaceRef rel = NULL;
+    pthread_mutex_lock(&g_vcp_mu);
+    for (int i = 0; i < 32; i++) if (g_vcp[i].img && g_vcp[i].surf == io && g_vcp[i].plane == plane && g_vcp[i].w == w && g_vcp[i].h == h && g_vcp[i].fmt == fmt && g_vcp[i].usage == usage) {
+        r = g_vcp[i].img; *seed = g_vcp[i].seed; rel = g_vcp[i].surf; g_vcp_bytes -= g_vcp[i].bytes; memset(&g_vcp[i], 0, sizeof g_vcp[i]); break;
+    }
+    pthread_mutex_unlock(&g_vcp_mu);
+    if (rel) CFRelease(rel);
+    if (r) atomic_fetch_add(&g_vcp_hit, 1);
+    return r;
+}
+static void rn_vc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fmt, NSUInteger usage, uint32_t seed, size_t bytes, rn_vk_image *img) {
+    RNVcPark out[32]; unsigned nout = 0;
+    pthread_mutex_lock(&g_vcp_mu);
+    int slot = -1;
+    for (int i = 0; i < 32; i++) if (!g_vcp[i].img) { slot = i; break; }
+    while ((slot < 0 || g_vcp_bytes + bytes > ((size_t)768 << 20)) && nout < 32) {
+        int old = -1; for (int i = 0; i < 32; i++) if (g_vcp[i].img && (old < 0 || g_vcp[i].used < g_vcp[old].used)) old = i;
+        if (old < 0) break;
+        out[nout++] = g_vcp[old]; g_vcp_bytes -= g_vcp[old].bytes; memset(&g_vcp[old], 0, sizeof g_vcp[old]); if (slot < 0) slot = old;
+    }
+    if (slot >= 0) { CFRetain(io); g_vcp[slot] = (RNVcPark){io, plane, w, h, fmt, usage, img, seed, bytes, ++g_vcp_tick}; g_vcp_bytes += bytes; img = NULL; }
+    pthread_mutex_unlock(&g_vcp_mu);
     for (unsigned i = 0; i < nout; i++) { rn_vk_image_destroy(rn_vk_shared(), out[i].img); CFRelease(out[i].surf); }
     if (img) rn_vk_image_destroy(rn_vk_shared(), img);
 }
@@ -743,7 +847,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     }
     return self;
 }
-- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) { if (zeroCopy && !parent && !displayScan && surf && zbase_ && img != shadow) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, img); else rn_vk_image_destroy(rn_vk_shared(), img); } if (shadow) rn_vk_image_destroy(rn_vk_shared(), shadow); if (hbuf) { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
+- (void)dealloc { rn_site_leave(site_); if (srcDealloc) srcDealloc(srcBase, srcLen); if (counted_) { atomic_fetch_sub(&g_tex_live, 1); atomic_fetch_sub(&g_tex_bytes, (unsigned long)w * h * self->d * texel); } if (img) { if (shadow && cardValid && !parent && !displayScan && surf && img != shadow) { rn_vc_park(surf, surfPlane, w, h, zfmt_, usage_, cardSeed, (size_t)w * h * texel, img); img = NULL; } else if (zeroCopy && !parent && !displayScan && surf && zbase_ && img != shadow) rn_zc_park(surf, surfPlane, w, h, zfmt_, zbase_, zbytes_, img); else rn_vk_image_destroy(rn_vk_shared(), img); } if (shadow) rn_vk_image_destroy(rn_vk_shared(), shadow); if (hbuf) { rn_vk_batch_sync(rn_vk_shared()); rn_vk_buffer_destroy(rn_vk_shared(), hbuf); } if (dep) rn_vk_depth_destroy(rn_vk_shared(), dep); if (surf) CFRelease(surf); }
 // IOSurface-backed textures (no host memory import in the kext, so a copy): the surface's rows are copied into the host copy of the image before the command buffer runs and, for
 // what the command buffer wrote, back afterwards. The surface's row pitch is its own; the host copy is packed.
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)io plane:(NSUInteger)plane {
@@ -774,7 +878,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
             if (z) { zfmt_ = zf; zbase_ = zbase; zbytes_ = zbytes; }
             if (planes && !z) { static unsigned psaid; if (psaid++ < 6) rn_log("iosurface %u plane %lu %lux%lu: copies (start %s, %s)", (unsigned)IOSurfaceGetID(io), (unsigned long)plane, (unsigned long)w, (unsigned long)h, ((uintptr_t)zbase & 4095) ? "not page aligned" : "aligned", rn_vk_image_last_error()); }
             static unsigned said;
-            if (z && !displayScan && rn_zc_gpucopy_for(w, h)) { shadow = z; if (said++ < 6) rn_log("iosurface %u %lux%lu: copies on the card", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
+            if (z && !displayScan && rn_zc_gpucopy_for(w, h)) { shadow = z; { uint32_t vs = 0; rn_vk_image *vi = rn_vc_take(io, planes ? plane : 0, w, h, zf, usage_, &vs); if (vi) { rn_vk_image_destroy(zvk, img); img = vi; cardSeed = vs; cardValid = YES; } } if (said++ < 6) rn_log("iosurface %u %lux%lu: copies on the card", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h); }
             else if (!z && !displayScan && (rn_zc_gpucopy_for(w, h) || planes) && zvk && zbase && zbytes && !(zpitch % texel) && (hbuf = rn_vk_buffer_from_host(zvk, (void *)((uintptr_t)zbase & ~(uintptr_t)4095), zbytes + ((uintptr_t)zbase & 4095)))) {
                 hpitch = zpitch; hoff = (uintptr_t)zbase & 4095; static unsigned hsaid; if (w >= 128 && hsaid++ < 10) rn_log("iosurface %u %lux%lu: copies on the card (pitch %zu, buffer over the pages)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, zpitch);
             }
@@ -1244,7 +1348,7 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
                 uint64_t tbl[2 * 32] = {0};
                 rn_vk *vkd = rn_vk_shared();
                 for (unsigned j = 0; j < RN_MTL_SLOTS && j < 32; j++) if (bufs[j] && vkd) tbl[j] = tbl[32 + j] = rn_vk_buffer_address(vkd, bufs[j]->b) + offs[j];
-                if (arena && rn_vk_batch_bytes(arena, tbl, sizeof(tbl), &av[i].buffer, &av[i].offset)) break;
+                if (arena && !rn_vk_batch_bytes(arena, tbl, sizeof(tbl), &av[i].buffer, &av[i].offset)) break;   // 0: the table is in the arena. The test was inverted: a table copied into the arena went on into a 512-byte buffer of its own with the arena's offset (llama.cpp, 2026-12-08)
                 RedNaviMTLBuffer *t = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:sizeof(tbl) options:0];
                 if (!t) return @"no memory for the buffer address table";
                 memcpy(rn_vk_buffer_contents(t->b), tbl, sizeof(tbl));
@@ -1734,6 +1838,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     size_t scanW, scanH;                        // size of the surface scanSrc belongs to
     rn_vk_image *scanSrc;                       // the card's copy of the surface the last such pass finished: copied into the scanout when the command buffer ends
     BOOL ran;                                   // the body has started
+    double gpuStart, gpuEnd, hostStart, commitT, bodyEndT, sigT, runT, lockedT; _Atomic int signaled_;         // GPUStartTime and GPUEndTime: the card's span of the body's submits, else the body's own span
     uint32_t scanId, scanSlot;                  // the IOSurface the frame belongs to, and the display surface leased for it (staged frames)
     BOOL scanStaged;                            // scanSlot holds a lease
     BOOL scanCopied;                            // the scanout copy was recorded in the batch
@@ -1767,6 +1872,11 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     bufs[index] = (RedNaviMTLBuffer *)buffer;
     offs[index] = offset;
     bytesAt[index] = nil;
+}
+// A new offset for the buffer already bound at the index (MoltenVK moves through its buffers this way). Without it the offset of the previous binding stayed, and llama.cpp's first
+// dispatches failed with an offset past the end of the buffer (2026-12-08).
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (rn_slot_ok(index, "buffer") && bufs[index]) offs[index] = offset;
 }
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
@@ -2270,6 +2380,7 @@ static void rn_cbatch_said(const char *prog, int on) { rn_log("compute batching 
 __attribute__((constructor)) static void rn_cbatch_hook_set(void) { rn_vk_cbatch_hook = rn_cbatch_said; }
 static _Atomic uint64_t g_ph[8];
 static inline void rn_ph(int i, uint64_t t0) { atomic_fetch_add(&g_ph[i], mach_absolute_time() - t0); }
+static _Atomic unsigned long g_sc_copy, g_sc_skip, g_sc_bytes, g_sc_first;   // rn_shadow_load: copies made, skipped by the seed, bytes copied, copies of a texture's first use
 static _Atomic uint64_t g_pfail, g_pfailbad, g_pscan, g_pfill, g_pnodirect;   // measurement: passes that failed (rc, and of them those with an error text), into scanout surfaces, only fills, scanout surface without a card image
 static _Atomic uint64_t g_frames, g_framegapmax, g_framelast, g_framelong, g_passes;   // frames that reached the scanout, the longest gap between two (ticks), gaps over 12 ms, render passes
 // Measurement: a frame that comes from the same card copy as the one before it. CoreDisplay goes round its ring, so two in a row from one surface mean that one frame of the
@@ -2338,6 +2449,7 @@ static void rn_commit_stats(uint64_t ticks) {
         { uint64_t is[3]; for (int i = 0; i < 3; i++) is[i] = __atomic_exchange_n(&rn_vk_imgstat[i], 0, __ATOMIC_RELAXED);
           rn_log("images: %llu reused from the pool, %llu made, %llu kept on free", is[0], is[1], is[2]); }
         rn_passkind_report();
+        rn_log("card copies of surfaces: %lu made (%lu MB, %lu first uses), %lu skipped by the seed, %llu images taken from the parked ones", atomic_exchange(&g_sc_copy, 0), atomic_exchange(&g_sc_bytes, 0) >> 20, atomic_exchange(&g_sc_first, 0), atomic_exchange(&g_sc_skip, 0), (unsigned long long)atomic_exchange(&g_vcp_hit, 0));
         rn_log("zero copy images: %llu taken from the parked ones, %llu made", (unsigned long long)atomic_exchange(&g_zcp_hit, 0), (unsigned long long)atomic_exchange(&g_zcp_miss, 0));
         rn_log("passes: %llu failed (%llu with an error text), %llu into scanout surfaces (%llu not direct, %llu only a fill)", (unsigned long long)atomic_exchange(&g_pfail, 0), (unsigned long long)atomic_exchange(&g_pfailbad, 0), (unsigned long long)atomic_exchange(&g_pscan, 0), (unsigned long long)atomic_exchange(&g_pnodirect, 0), (unsigned long long)atomic_exchange(&g_pfill, 0));
         rn_log("frames: %llu reached the scanout in 5 s, longest gap %.1f ms, %llu gaps over 12 ms, %llu render passes, %llu from the same surface as the frame before (%llu of them within 4 ms)", (unsigned long long)atomic_exchange(&g_frames, 0), (double)atomic_exchange(&g_framegapmax, 0) / 1e6, (unsigned long long)atomic_exchange(&g_framelong, 0), (unsigned long long)atomic_exchange(&g_passes, 0), (unsigned long long)atomic_exchange(&g_framesame, 0), (unsigned long long)atomic_exchange(&g_framesamefast, 0));
@@ -3040,6 +3152,20 @@ static void rn_defer_copy(rn_vk_image *src, size_t w, size_t h) {
 // shows under GPU load (2026-11-29), where the command buffers of one frame may be further apart than 12 ms. Not a setting to keep: a longer wait adds latency to every frame.
 static uint64_t rn_defer_idle_ms(void) { static uint64_t v; static dispatch_once_t once; dispatch_once(&once, ^{ v = RN_DEFER_MS; FILE *f = fopen("/Users/Shared/rednavi-defer-ms", "r"); unsigned n = 0; if (f) { if (fscanf(f, "%u", &n) == 1 && n >= 1 && n <= 500) { v = n; rn_log("direct scanout: idle wait %u ms (rednavi-defer-ms)", n); } fclose(f); } }); return v; }
 static uint64_t rn_defer_anim_ms(void) { uint64_t i = rn_defer_idle_ms(); return i > RN_DEFER_ANIM_MS ? i : RN_DEFER_ANIM_MS; }
+// The idle wait ends the frame only when no shader translation is running: with a cold translator cache (a new translator invalidates it) WindowServer's encoding of one frame stops
+// for each pipeline it compiles, its command buffers come further apart than any wait, and the copies showed half-built frames (pieces of the wallpaper and of other layers in window
+// title bars, the Wi-Fi icon in the place of a title, 2026-12-08) until the cache was warm. While a translation runs the wait starts again.
+static void rn_defer_wait(dispatch_queue_t q, uint64_t gen, uint64_t waitMs) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitMs * NSEC_PER_MSEC), q, ^{
+        os_unfair_lock_lock(&g_defer_lock);
+        const BOOL current = g_defer_gen == gen && g_defer_src;
+        if (current && rn_air_translations_running() > 0) { os_unfair_lock_unlock(&g_defer_lock); rn_defer_wait(q, gen, waitMs); return; }
+        rn_vk_image *mine = current ? g_defer_src : NULL; const size_t mw = g_defer_w, mh = g_defer_h;
+        if (mine) g_defer_src = NULL;
+        os_unfair_lock_unlock(&g_defer_lock);
+        if (mine) rn_defer_copy(mine, mw, mh);
+    });
+}
 static void rn_defer_frame(rn_vk_image *src, size_t w, size_t h) {
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.scanout", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
@@ -3054,13 +3180,7 @@ static void rn_defer_frame(rn_vk_image *src, size_t w, size_t h) {
     const uint64_t waitMs = sinceMs < 100 ? rn_defer_anim_ms() : rn_defer_idle_ms();
     os_unfair_lock_unlock(&g_defer_lock);
     if (old) rn_defer_copy(old, ow, oh);         // the surface before this one is finished
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitMs * NSEC_PER_MSEC), q, ^{
-        os_unfair_lock_lock(&g_defer_lock);
-        rn_vk_image *mine = g_defer_gen == gen ? g_defer_src : NULL; const size_t mw = g_defer_w, mh = g_defer_h;
-        if (mine) g_defer_src = NULL;
-        os_unfair_lock_unlock(&g_defer_lock);
-        if (mine) rn_defer_copy(mine, mw, mh);
-    });
+    rn_defer_wait(q, gen, waitMs);
 }
 static void rn_frame_done(void) {      // RN_PRESENT_FRAME_DONE through the bridge's present call (selector RN_UC_PRESENT)
     static int (*present)(uint32_t, int); static dispatch_once_t once;
@@ -3163,7 +3283,8 @@ static void rn_shadow_load(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *used) {
     for (RedNaviMTLTexture *t in used) {
         if (!rn_cardcopy(t)) continue;
         const uint32_t seed = IOSurfaceGetSeed(t->surf);
-        if (!off && t->cardValid && t->cardSeed == seed) continue;   // the video decoder bumps the seed after each frame
+        if (!off && t->cardValid && t->cardSeed == seed) { atomic_fetch_add(&g_sc_skip, 1); continue; }   // the video decoder bumps the seed after each frame
+        atomic_fetch_add(&g_sc_copy, 1); atomic_fetch_add(&g_sc_bytes, (unsigned long)t->w * t->h * t->texel); if (!t->cardSeed) atomic_fetch_add(&g_sc_first, 1);
         if (t->hbuf ? rn_vk_batch_host_copy(vk, t->img, t->hbuf, t->hoff, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1) : rn_vk_batch_copy_open(vk, t->shadow, t->img)) { t->cardValid = NO; static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy into the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
         else { t->cardSeed = seed; t->cardValid = YES; }
     }
@@ -3179,6 +3300,8 @@ static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSe
             { if (IOSurfaceLock(t->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(t->surf, 0, NULL); t->cardSeed = IOSurfaceGetSeed(t->surf); t->cardValid = YES; }   // the surface now holds what the card has
 }
 
+// The clock of CACurrentMediaTime, which GPUStartTime and GPUEndTime are read against.
+static double rn_media_time(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9; }
 @implementation RedNaviMTLCommandBuffer
 + (void)load { class_addProtocol(self, @protocol(MTLCommandBuffer)); }
 - (NSMutableDictionary *)userDictionary { @synchronized (self) { if (!userDict_) userDict_ = [NSMutableDictionary new]; return userDict_; } }
@@ -3198,10 +3321,10 @@ static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSe
 - (void)setLabel:(NSString *)l { label_ = [l copy]; }
 - (MTLCommandBufferStatus)status { return st; }
 - (NSError *)error { return err; }
-- (CFTimeInterval)GPUStartTime { return 0; }
-- (CFTimeInterval)GPUEndTime { return 0; }
-- (CFTimeInterval)kernelStartTime { return 0; }
-- (CFTimeInterval)kernelEndTime { return 0; }
+- (CFTimeInterval)GPUStartTime { return gpuStart; }
+- (CFTimeInterval)GPUEndTime { return gpuEnd; }
+- (CFTimeInterval)kernelStartTime { return hostStart; }
+- (CFTimeInterval)kernelEndTime { return gpuEnd; }
 - (void)enqueue { if (st == MTLCommandBufferStatusNotEnqueued) st = MTLCommandBufferStatusEnqueued; }
 // A handler added after the commit has nothing left to wait for (the commit is synchronous): it runs now. The arrays are guarded because other threads add handlers while a commit walks them.
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
@@ -3548,8 +3671,9 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
 // A buffer that waits for an event runs on the caller's thread after the queue is drained: the signal may come from a buffer committed later by another thread, and the queue must not block on it.
 - (void)commitAsync:(BOOL)wait {
     static dispatch_queue_t q; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.commit", DISPATCH_QUEUE_SERIAL); dispatch_queue_set_specific(q, g_commit_key, g_commit_key, NULL); });
+    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.commit", getenv("RN_COMMIT_QOS") ? dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0) : DISPATCH_QUEUE_SERIAL); dispatch_queue_set_specific(q, g_commit_key, g_commit_key, NULL); });
     if (st >= MTLCommandBufferStatusCommitted) return;
+    commitT = rn_media_time();      // RN_SPAN_EACH: how long the body waited on the queue
     const BOOL onQueue = dispatch_get_specific(g_commit_key) == g_commit_key;
     BOOL waits = NO;
     // A wait that an earlier signal on this queue (or the CPU) already covers cannot block the queue: the command buffer goes on the queue like any other and the CPU does not wait for the card
@@ -3569,7 +3693,9 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         const uint64_t t0 = mach_absolute_time();
         uint64_t sp[8], sf = 0, spasses = 0;
         if (rn_diag) { for (int i = 0; i < 8; i++) sp[i] = atomic_load(&g_ph[i]); sf = __atomic_load_n(&rn_vk_fence_ticks, __ATOMIC_RELAXED); spasses = atomic_load(&g_passes); }
+        runT = rn_media_time();
         [lock lock];
+        lockedT = rn_media_time();
         [self commitBody];
         [lock unlock];
         if (rn_diag) {      // a command buffer that took more than 12 ms: where the time went (render passes, vulkan, card wait, surfaces in, caller buffers, pipelines, handlers), in ms
@@ -3590,6 +3716,25 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     };
     if (onQueue) { run(); return; }
     if (waits) { dispatch_sync(q, ^{}); run(); return; }
+    // RN_INLINE_COMMIT: with nothing queued, the body runs on the committing thread (the hop to the queue's thread cost about 0.15 ms per command buffer, more than the card's work in
+    // Geekbench's image workloads). Not in WindowServer. The commit then returns when the card is done.
+    static _Atomic int pending; static int inl = -1, linger = -1; if (inl < 0) inl = getenv("RN_INLINE_COMMIT") != NULL && !rn_is_ws();
+    if (inl) {
+        int z = 0;
+        if (atomic_compare_exchange_strong(&pending, &z, 1)) { st = MTLCommandBufferStatusCommitted; run(); atomic_fetch_sub(&pending, 1); return; }
+    }
+    // RN_COMMIT_LINGER_US: after a body the queue's thread waits that long for the next commit before it gives the thread back: a command buffer committed meanwhile runs on the
+    // same thread at once, without the wake of a parked thread (about 0.15 ms per command buffer in Geekbench's image workloads). Not in WindowServer.
+    if (linger < 0) { const char *e = getenv("RN_COMMIT_LINGER_US"); linger = e && !rn_is_ws() ? atoi(e) : 0; }
+    atomic_fetch_add(&pending, 1);
+    {   void (^r0)(void) = run;
+        run = ^{ r0();
+            if (atomic_fetch_sub(&pending, 1) == 1 && linger > 0) {
+                const uint64_t end = mach_absolute_time() + (uint64_t)linger * 1000;      // nanoseconds: the timebase is 1/1 on Intel
+                while (!atomic_load(&pending) && mach_absolute_time() < end) __builtin_ia32_pause();
+            }
+        };
+    }
     {   // the textures are in use from now until the body has run: host accesses to them wait (rn_tex_wait_idle)
         NSMutableOrderedSet<RedNaviMTLTexture *> *used = [NSMutableOrderedSet orderedSet];
         [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) { if (t) [used addObject:t->parent ? t->parent : t]; }];
@@ -3713,13 +3858,43 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     NSString *srcUsed = rn_srclib_used(records);
     if (srcUsed && atomic_load(&srcSeq) < 20) { srcId = atomic_fetch_add(&srcSeq, 1) + 1; rn_log("srclib: command buffer %llu submits: %s", srcId, srcUsed.UTF8String); }
     { static int tr = -1; if (tr < 0) tr = getenv("RN_CB_TRACE") != NULL; if (tr && records.count) rn_log("cb %p:%s", self, rn_records_desc(records).UTF8String); }
-    if (vk) { rn_vk_batch_begin(vk); [RedNaviMTLBuffer rn_flushDirty:nil]; }   // what the CPU announced goes to the card before anything reads it
+    if (vk) { rn_vk_batch_begin(vk); double a, b; rn_vk_gpu_span(vk, &a, &b); }   // spans of earlier submits are not this command buffer's
+    hostStart = rn_media_time();
+    { static int us = -1; if (us < 0) { const char *e = getenv("RN_DIAG_BODY_US"); us = e ? atoi(e) : 0; } if (us > 0) usleep((useconds_t)us); }   // diagnostic only: is the commit body timed
+    if (rn_msd_check()) {   // RN_MSD_CHECK: small Managed buffers in device VRAM whose CPU copy changed without didModifyRange (RN_MSD_FIX sends the whole copy then)
+        NSMutableSet *seen = [NSMutableSet set];
+        void (^ck)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) {
+            if (!bf || !bf->managedDev_ || !bf->shadow_ || !bf->shHashed_ || bf->len > (2u << 20) || [seen containsObject:bf]) return;
+            [seen addObject:bf];
+            const uint64_t h = rn_fnv64(bf->shadow_, bf->len);
+            if (bf->declared_) { bf->declared_ = NO; bf->shHash_ = h; return; }
+            if (h == bf->shHash_) return;
+            static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 200) fprintf(stderr, "rnmsd undeclared CPU write: buffer %p, %lu bytes\n", bf, (unsigned long)bf->len);
+            bf->shHash_ = h;
+            if (getenv("RN_MSD_FIX")) { [bf didModifyRange:NSMakeRange(0, bf->len)]; bf->declared_ = NO; }
+        };
+        for (id rec in records) {
+            if ([rec isKindOfClass:[RNRenderPass class]]) { for (RNDraw *dw in ((RNRenderPass *)rec)->draws) for (int s2 = 0; s2 < 2; s2++) for (int i = 0; i < RN_MTL_SLOTS; i++) ck(dw->bufs[s2][i]); }
+            else if ([rec isKindOfClass:[RNDispatch class]]) { for (int i = 0; i < RN_MTL_SLOTS; i++) ck(((RNDispatch *)rec)->bufs[i]); }
+            else if ([rec isKindOfClass:[RNBlit class]]) { ck(((RNBlit *)rec)->sb); ck(((RNBlit *)rec)->db); }
+        }
+    }
+    if (vk) { [RedNaviMTLBuffer rn_flushDirty:nil]; }   // what the CPU announced goes to the card before anything reads it
     for (RedNaviMTLTexture *t in surfUsed) if (t->srcBuf) [t rn_bufferToImage:YES];   // textures over buffers go in inside the batch: on the card
     BOOL blitRec = NO;                          // a blit may still be only recorded: a render pass can read buffers on the CPU
     NSMutableOrderedSet *toSync = [NSMutableOrderedSet new];      // Managed buffers in VRAM named by synchronizeResource: read back once the batch has run
     // The surfaces with a VRAM image go into their VRAM images at the start of a batch, and what was written goes back at its end, in the same submit
     NSMutableOrderedSet<RedNaviMTLTexture *> *shadowDirty = [NSMutableOrderedSet orderedSet];
     if (vk) rn_shadow_load(vk, surfUsed);
+    {   // the Managed buffers in VRAM the card may write in this command buffer: their next synchronizeResource reads them back (rn_synchronized)
+        void (^mt)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) { if (bf && bf->managedDev_) atomic_store(&bf->cardTouched_, YES); };
+        for (id rec in records) {
+            if ([rec isKindOfClass:[RNRenderPass class]]) { for (RNDraw *dw in ((RNRenderPass *)rec)->draws) for (int s2 = 0; s2 < 2; s2++) for (int i = 0; i < RN_MTL_SLOTS; i++) mt(dw->bufs[s2][i]); }
+            else if ([rec isKindOfClass:[RNDispatch class]]) { for (int i = 0; i < RN_MTL_SLOTS; i++) mt(((RNDispatch *)rec)->bufs[i]); }
+            else if ([rec isKindOfClass:[RNBlit class]]) { if (((RNBlit *)rec)->kind != 6) mt(((RNBlit *)rec)->db); }
+            [self eachTextureOf:rec note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (written && r) mt(r->srcBuf); }];
+        }
+    }
     for (id rec in records) {
         if (st == MTLCommandBufferStatusError) break;
         [self eachTextureOf:rec note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (written && r && rn_cardcopy(r)) [shadowDirty addObject:r]; }];
@@ -3800,10 +3975,15 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             if (j == nOver) { overBuf[nOver] = t; overW[nOver] = NO; nOver++; }
             if (kd == RN_VK_STORAGE_IMAGE) overW[j] = YES;
         }
+        static int dsyncEnv = -1, dsyncFile = -1; if (dsyncEnv < 0) { dsyncEnv = getenv("RN_DISP_SYNC") != NULL; dsyncFile = getenv("RN_DISP_SYNC_FILE") != NULL; }
+        struct stat dst; const int dsync = dsyncEnv || (dsyncFile && stat("/Users/Shared/rn-dispsync", &dst) == 0);   // RN_DISP_SYNC_FILE: on while that file exists. Debugging: each dispatch on its own, with its wall time (texture views of buffers included) to stderr
+        uint64_t dt0 = 0; if (dsync) { rn_vk_batch_sync(vk); dt0 = mach_absolute_time(); }
         for (unsigned j = 0; j < nOver; j++) [overBuf[j] rn_bufferToImage:YES];
         rn_vk_prof_name = p->fname.UTF8String;
         int rc = p->dyn ? rn_vk_dispatch_threads(vk, p->c, av, grid, local) : rn_vk_dispatch(vk, p->c, av, d->pushLen ? d->push : NULL, groups, local);
         if (!rc) for (unsigned j = 0; j < nOver; j++) if (overW[j]) [overBuf[j] rn_imageToBuffer:YES];
+        if (dsync) { rn_vk_batch_sync(vk); mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+            fprintf(stderr, "rndisp %s %.3f ms over %u grid %lux%lux%lu groups %ux%ux%u\n", p->fname.UTF8String, (double)(mach_absolute_time() - dt0) * tb.numer / tb.denom / 1e6, nOver, (unsigned long)grid[0], (unsigned long)grid[1], (unsigned long)grid[2], groups[0], groups[1], groups[2]); }
         if (temps.count) [rn_batch_keep() addObjectsFromArray:temps];   // the dispatch is only recorded: its setBytes buffers stay alive until the batch has run
         if (pdir[0]) {
             rn_vk_batch_sync(vk);
@@ -3811,7 +3991,14 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             for (unsigned i = 0; i < RN_MTL_SLOTS; i++) if (d->bufs[i]) { snprintf(fn, sizeof(fn), "%s/post_%u.bin", pdir, i); rn_probe_write_buf(vk, d->bufs[i], fn); }
             rn_log("probe dump %s (rc %d)", pdir, rc);
         }
-        if (rc == 4) [self fail:@"a buffer offset is not a multiple of the storage buffer offset alignment, or beyond the buffer"];
+        if (rc == 4) {
+            for (unsigned i = 0; i < p->nbind; i++) {
+                const unsigned m = p->metalIndex[i];
+                if (m >= RN_MTL_SLOTS) continue;
+                rn_log("kernel %s binding %u: kind %u metal index %u buffer %p length %lu offset %lu bytes %lu; vk buffer %p length %zu offset %llu", p->fname.UTF8String, i, p->kind[i] & 0xff, m, d->bufs[m], d->bufs[m] ? (unsigned long)d->bufs[m].length : 0ul, (unsigned long)d->offs[m], (unsigned long)d->bytesAt[m].length, av[i].buffer, av[i].buffer ? rn_vk_buffer_length(av[i].buffer) : 0, (unsigned long long)av[i].offset);
+            }
+            [self fail:@"a buffer offset is not a multiple of the storage buffer offset alignment, or beyond the buffer"];
+        }
         else if (rc == 6) [self fail:@"a resource of the pipeline is missing or cannot be used as bound (a texture whose format cannot be a storage image?)"];
         else if (rc) [self fail:[NSString stringWithFormat:@"dispatch failed (%d)", rc]];
     }
@@ -3825,7 +4012,23 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     }
     if (vk) rn_shadow_store(vk, shadowDirty);
     if (vk) { const int br = rn_vk_batch_end(vk); if (br) { [self fail:[NSString stringWithFormat:@"render passes failed (%d)", br]]; rn_log_failed_records(records); } }
-    if (st != MTLCommandBufferStatusError) for (RedNaviMTLBuffer *x in toSync) [x rn_synchronized];
+    if (!vk || !rn_vk_gpu_span(vk, &gpuStart, &gpuEnd)) { gpuStart = hostStart; gpuEnd = rn_media_time(); }
+    else if (rn_diag) {   // the card's share of the span: what is left is the host recording and waiting between the submits of one command buffer
+        extern int rn_vk_span_n; extern double rn_vk_span_busy; static unsigned said;
+        const double sp = gpuEnd - gpuStart;
+        if (sp > 0.002 && said++ < 4000) rn_log("gpu span %.2f ms, card %.2f ms, %d submits, %lu records", sp * 1e3, rn_vk_span_busy * 1e3, rn_vk_span_n, (unsigned long)records.count);
+    }
+    { static double sc = -1; if (sc < 0) { const char *e = getenv("RN_DIAG_SPAN_SCALE"); sc = e ? atof(e) : 0; } if (sc > 0) gpuEnd = gpuStart + (gpuEnd - gpuStart) * sc; }   // diagnostic only: which scores follow the reported span
+    {   // RN_SPAN_EACH: per command buffer, the host time since the previous one ended, the body's host time, the GPU span reported and the card time inside it
+        static int each = -1; static double prevEnd; if (each < 0) each = getenv("RN_SPAN_EACH") != NULL;
+        if (each) { extern int rn_vk_span_n; extern double rn_vk_span_busy; const double now = rn_media_time();
+            fprintf(stderr, "rnspan queue %.3f idle %.3f body %.3f span %.3f card %.3f n %d rec %lu\n", commitT ? (hostStart - commitT) * 1e3 : 0.0, prevEnd ? (hostStart - prevEnd) * 1e3 : 0.0, (now - hostStart) * 1e3, (gpuEnd - gpuStart) * 1e3, rn_vk_span_busy * 1e3, rn_vk_span_n, (unsigned long)records.count);
+            prevEnd = now; }
+    }
+    bodyEndT = rn_media_time();
+    const double ts0 = rn_media_time(); unsigned long tsb = 0, tssh = 0;
+    if (st != MTLCommandBufferStatusError) for (RedNaviMTLBuffer *x in toSync) { tsb += x->len; tssh += x->shbuf_ != NULL; [x rn_synchronized]; }
+    const double ts1 = rn_media_time();
     if (srcId) rn_log("srclib: command buffer %llu done", srcId);
     {   // RN_PROBE_KERNELS=a,b: after the command buffer, what the buffers of those kernels hold (small ones in hex, others as nonzero words of the first 64 KB)
         static const char *pk; static dispatch_once_t pko; dispatch_once(&pko, ^{ pk = getenv("RN_PROBE_KERNELS"); });
@@ -3848,13 +4051,16 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
                 rn_log("probe %s grid %lux%lux%lu:%s", nm.UTF8String, (unsigned long)d->threads.width, (unsigned long)d->threads.height, (unsigned long)d->threads.depth, m.UTF8String);
             }
     }
+    const double tl0 = rn_media_time();
     [rn_batch_keep() removeAllObjects];
     if (st != MTLCommandBufferStatusError) { rn_seed_bump(surfWritten, shadowDirty); for (RedNaviMTLTexture *t in surfWritten) if (!rn_cardcopy(t)) [t syncToSurface]; }
     {   struct stat tst2;
         if (rn_diag && stat("/Users/Shared/rednavi-trace", &tst2) == 0)
             for (id rec in records) if ([rec isKindOfClass:[RNRenderPass class]]) { RNRenderPass *rp = rec; if (rp->nt && rp->tex[0]) rn_trace_dump(rp->tex[0], (unsigned)rp->draws.count); }
     }
+    const double tl1 = rn_media_time();
     { const uint64_t ph4 = mach_absolute_time(); if (st != MTLCommandBufferStatusError) [RedNaviMTLBuffer syncNoCopy:noCopyUsed in:NO]; rn_ph(4, ph4); }
+    const double tl2 = rn_media_time();
     if (scanSrc && scanStaged && st != MTLCommandBufferStatusError) { uint32_t sl = scanSlot; if (rn_stage_commit(scanId, sl) == 0) { rn_frame_done(); rn_frame_note(scanSrc); @synchronized ([RedNaviMTLTexture class]) { g_last_shown = scanSrc; } rn_scan_dump(scanSrc, scanW, scanH); } }
     else if (scanSrc && st != MTLCommandBufferStatusError && rn_defer_on()) { rn_frame_done(); rn_defer_frame(scanSrc, scanW, scanH); }
     else if (scanSrc && st != MTLCommandBufferStatusError) {      // the frame reaches the scanout before the buffer is reported complete: a completion handler lets the client reuse the surface
@@ -3874,11 +4080,31 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     NSArray *doneHandlers; @synchronized(completed) { handlersRun = YES; doneHandlers = [completed copy]; [completed removeAllObjects]; }
     { const uint64_t ph6 = mach_absolute_time(); for (MTLCommandBufferHandler h in doneHandlers) h((id)self); rn_ph(6, ph6); }
     for (id<MTLDrawable> dr in presents) [dr present];
+    { static int each = -1; if (each < 0) each = getenv("RN_SPAN_EACH") != NULL; if (each) fprintf(stderr, "rnsync %lu bufs %lu bytes %lu shbuf %.3f ms\n", (unsigned long)toSync.count, tsb, tssh, (ts1 - ts0) * 1e3); if (each) fprintf(stderr, "rntail %.3f surf %.3f nocopy %.3f n %lu after %.3f\n", (rn_media_time() - hostStart) * 1e3, (tl1 - tl0) * 1e3, (tl2 - tl1) * 1e3, (unsigned long)noCopyUsed.count, (rn_media_time() - tl2) * 1e3); }
+    sigT = rn_media_time(); atomic_store_explicit(&signaled_, 1, memory_order_release);
     dispatch_semaphore_signal(done);
 }
 - (void)waitUntilCompleted {
     if (st < MTLCommandBufferStatusCommitted) return;
+    static int each = -1; if (each < 0) each = getenv("RN_SPAN_EACH") != NULL;
+    const double w0 = each ? rn_media_time() : 0;
+    // A short spin before sleeping: Geekbench's image workloads wait on every command buffer right after committing it, and waking a sleeping thread costs tens of microseconds each
+    // time. RN_WAIT_SPIN_US sets the spin (0 turns it off).
+    static int spinUs = -1; if (spinUs < 0) { const char *e = getenv("RN_WAIT_SPIN_US"); spinUs = e ? atoi(e) : 0; }
+    if (spinUs > 0 && !atomic_load_explicit(&signaled_, memory_order_acquire)) {
+        const uint64_t end = mach_absolute_time() + (uint64_t)spinUs * 1000;    // nanoseconds: the timebase is 1/1 on Intel
+        while (!atomic_load_explicit(&signaled_, memory_order_acquire) && mach_absolute_time() < end) __builtin_ia32_pause();
+    }
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    {   // RN_LAT_STATS: per 2000 waited command buffers, the mean queue, body, tail (body end to signal) and wake (signal to the waiter running) times in microseconds
+        static int ls = -1; if (ls < 0) ls = getenv("RN_LAT_STATS") != NULL;
+        if (ls && sigT > 0) {
+            static double sq, sb, st2, sw, sd, sl; static int sn; const double now = rn_media_time();
+            sd += runT - commitT; sl += lockedT - runT; sq += hostStart - commitT; sb += bodyEndT - hostStart; st2 += sigT - bodyEndT; sw += now - sigT;
+            if (++sn == 2000) { fprintf(stderr, "rnlat dispatch %.1f lock %.1f queue %.1f body %.1f tail %.1f wake %.1f us\n", sd / sn * 1e6, sl / sn * 1e6, sq / sn * 1e6, sb / sn * 1e6, st2 / sn * 1e6, sw / sn * 1e6); sq = sb = st2 = sw = sd = sl = 0; sn = 0; }
+        }
+    }
+    if (each) fprintf(stderr, "rnwait %.3f since-commit %.3f\n", (rn_media_time() - w0) * 1e3, (w0 - commitT) * 1e3);
     dispatch_semaphore_signal(done);
 }
 @end
@@ -4279,12 +4505,46 @@ static NSString *rn_stitch_graph(id<MTLDevice> dev, id graph, NSArray *fnObjs, R
             dfs[ndf++] = (rn_air_dag_fn){f.name.UTF8String, f->name.UTF8String, f->bitcode.bytes, f->bitcode.length, c, nc};
         }
         const int output = outNode ? (int)[list indexOfObjectIdenticalTo:outNode] : -1;
+        // The function stitched from the same graph over the same functions is kept: MPS (MPSLibrary::CreateUberShaderKey) stitches the same graph at every encode of a
+        // convolution (Geekbench's Photo Filter spent about 40% of its main thread here on 2026-12-14), and a new function each time also missed rn_linked_kernel's link cache.
+        static NSMutableDictionary<NSArray *, RedNaviMTLFunction *> *fcache; static pthread_mutex_t fcm = PTHREAD_MUTEX_INITIALIZER;
+        NSMutableArray *fkey = getenv("RN_NO_STITCHCACHE") ? nil : [NSMutableArray arrayWithObjects:kernel, dev ?: (id)[NSNull null], @(output), nil];
+        if (fkey) {
+            NSMutableData *g = [NSMutableData data];
+            for (NSUInteger i = 0; i < nn; i++) {
+                const char *nm = nodes[i].name ? nodes[i].name : "";
+                [g appendBytes:nm length:strlen(nm) + 1];
+                [g appendBytes:&nodes[i].condition length:sizeof(nodes[i].condition)];
+                [g appendBytes:&nodes[i].nargs length:sizeof(nodes[i].nargs)];
+                for (uint32_t j = 0; j < nodes[i].nargs; j++) {       // field by field: the struct's padding is not initialized
+                    const rn_air_stitch_arg *x = &nodes[i].args[j];
+                    const uint64_t w[4] = {(uint64_t)x->kind, (uint64_t)x->a, (uint64_t)x->b, (uint64_t)x->c};
+                    [g appendBytes:w length:sizeof(w)];
+                }
+                [g appendBytes:&nodes[i].ndeps length:sizeof(nodes[i].ndeps)];
+                if (nodes[i].ndeps) [g appendBytes:nodes[i].deps length:sizeof(uint32_t) * nodes[i].ndeps];
+            }
+            [fkey addObject:g];
+            for (RedNaviMTLFunction *f in fnObjs) { [fkey addObject:f->name ?: @""]; [fkey addObject:f.name ?: @""]; [fkey addObject:f->bitcode ?: [NSData data]]; [fkey addObject:f->fcs ?: @[]]; }
+            pthread_mutex_lock(&fcm); RedNaviMTLFunction *hit = fcache[fkey]; pthread_mutex_unlock(&fcm);
+            if (getenv("RN_STITCH_LOG")) { static unsigned said; if (said++ < 100000) { NSMutableString *m = [NSMutableString string];
+                if (!hit) for (RedNaviMTLFunction *f in fnObjs) [m appendFormat:@" %@:%lx:%lx", f.name, (unsigned long)f->bitcode.hash, (unsigned long)[f->fcs description].hash];
+                fprintf(stderr, "rnstitch %s %s nodes %lu fns %lu size %lu g %lx%s\n", kernel.UTF8String, hit ? "hit" : "miss", (unsigned long)nn, (unsigned long)fnObjs.count, (unsigned long)fcache.count, (unsigned long)[fkey[3] hash], m.UTF8String); } }
+            if (hit) { *out = hit; return nil; }
+        }
         char *text = NULL, err[400] = "";
         size_t tb = 0;
         if (rn_air_stitch_function(NULL, kernel.UTF8String, dfs, ndf, nodes, (unsigned)nn, output, &text, &tb, err, sizeof(err))) return [NSString stringWithUTF8String:err];
         RedNaviMTLFunction *f = [RedNaviMTLFunction new];
         f->name = kernel; f->type = MTLFunctionTypeVisible; f->bitcode = [NSData dataWithBytes:text length:tb]; f->dev = dev; f->deps = rn_static_deps(fnObjs, YES);
         rn_air_stitch_free(text);
+        if (fkey) {
+            pthread_mutex_lock(&fcm);
+            if (!fcache) fcache = [NSMutableDictionary new];
+            if (fcache.count >= 4096) [fcache removeAllObjects];
+            fcache[[fkey copy]] = f;
+            pthread_mutex_unlock(&fcm);
+        }
         *out = f;
         return nil;
     }
@@ -4410,7 +4670,37 @@ static NSString *rn_dag_function(id<MTLDevice> dev, NSString *dname, NSString *b
     return nil;
 }
 
+static id rn_dag_library_build(id<MTLDevice> dev, NSString *dag, NSArray *fnObjs, NSError **error);
+// The library of the same DAG text over the same functions (name, bitcode, constants) is kept: MPS asks for it at every encode of an uber-shader key (Geekbench's MPSGraph
+// convolutions stitched the same DAG again each time), and stitching parses and prints LLVM modules. The same library object also lets rn_linked_kernel find its link kept.
 static id rn_dag_library(id<MTLDevice> dev, NSString *dag, NSArray *fnObjs, NSError **error) {
+    static NSMutableDictionary<NSArray *, id> *cache; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    NSMutableArray *key = [NSMutableArray arrayWithObjects:dag ?: @"", dev ?: (id)[NSNull null], nil];
+    for (RedNaviMTLFunction *f in fnObjs) {
+        if (![f isKindOfClass:[RedNaviMTLFunction class]]) { key = nil; break; }
+        [key addObject:f->name ?: @""]; [key addObject:f.name ?: @""]; [key addObject:f->bitcode ?: [NSData data]]; [key addObject:f->fcs ?: @[]];
+    }
+    if (getenv("RN_NO_DAGCACHE")) key = nil;
+    if (key) {
+        pthread_mutex_lock(&mu); id hit = cache[key]; pthread_mutex_unlock(&mu);
+        if (getenv("RN_STITCH_LOG")) { static unsigned said; if (said++ < 100000) {
+            NSMutableString *m = [NSMutableString string];
+            if (0) for (RedNaviMTLFunction *f in fnObjs) [m appendFormat:@" %@/%@:%lx:%lu:%lx", f->name, f.name, (unsigned long)f->bitcode.hash, (unsigned long)f->bitcode.length, (unsigned long)[f->fcs description].hash];
+            
+            fprintf(stderr, "rndag %s %lu fns %lu %lx size %lu\n", hit ? "hit" : "miss", (unsigned long)dag.length, (unsigned long)fnObjs.count, (unsigned long)dag.hash, (unsigned long)cache.count); (void)m; } }
+        if (hit) { if (error) *error = nil; return hit; }
+    }
+    id lib = rn_dag_library_build(dev, dag, fnObjs, error);
+    if (lib && key) {
+        pthread_mutex_lock(&mu);
+        if (!cache) cache = [NSMutableDictionary new];
+        if (cache.count >= 4096) [cache removeAllObjects];
+        cache[[key copy]] = lib;
+        pthread_mutex_unlock(&mu);
+    }
+    return lib;
+}
+static id rn_dag_library_build(id<MTLDevice> dev, NSString *dag, NSArray *fnObjs, NSError **error) {
     if (error) *error = nil;
     RedNaviMTLLibrary *lib = [RedNaviMTLLibrary new];
     lib->dev = dev; lib->funcs = [NSMutableDictionary new];
@@ -4466,9 +4756,35 @@ static id rn_linked_kernel(id<MTLDevice> dev, MTLComputePipelineDescriptor *desc
         if (![f isKindOfClass:[RedNaviMTLFunction class]]) { why = [NSString stringWithFormat:@"linked function %@ is not from a RedNavi library", [(id)f name]]; break; }
         fns[nf++] = (rn_air_stitch_fn){f.name.UTF8String, f->bitcode.bytes, f->bitcode.length};
     }
+    // The linked text of the same kernel and functions (by name and bitcode, in order) is kept: MPS asks for the same pipeline again and again (Geekbench's MPSGraph convolutions
+    // spent most of their encoding in this link), and the link does not depend on the function constants, which the copy below takes from the kernel each time.
+    static NSMutableDictionary<NSArray *, NSData *> *linkCache; static pthread_mutex_t lcm = PTHREAD_MUTEX_INITIALIZER;
+    NSMutableArray *key = nil;
+    if (!why && !getenv("RN_NO_LINKCACHE")) {
+        key = [NSMutableArray arrayWithObjects:kf->name ?: @"", kf->bitcode ?: [NSData data], nil];
+        for (unsigned i = 0; i < nf; i++) { RedNaviMTLFunction *f = all[i]; [key addObject:f->name ?: @""]; [key addObject:f->bitcode ?: [NSData data]]; }
+        pthread_mutex_lock(&lcm);
+        NSData *hit = linkCache[key];
+        pthread_mutex_unlock(&lcm);
+        if (getenv("RN_STITCH_LOG")) { static unsigned said; if (said++ < 100000) fprintf(stderr, "rnlink %s %s fns %u\n", kf->name.UTF8String, hit ? "hit" : "miss", nf); }
+        if (hit) {
+            RedNaviMTLFunction *c = [RedNaviMTLFunction new];
+            c->name = kf->name; c->sname = kf->sname; c->type = kf->type; c->dev = kf->dev; c->fcs = kf->fcs; c->bitcode = hit;
+            c->linkedFns = [all copy];
+            return c;
+        }
+    }
     char *text = NULL, err[400] = "";
     size_t tb = 0;
     if (!why && rn_air_link_runtime(NULL, kf->bitcode.bytes, kf->bitcode.length, fns, nf, &text, &tb, err, sizeof(err))) why = [NSString stringWithUTF8String:err];
+    if (!why && key) {
+        NSData *t = [NSData dataWithBytes:text length:tb];
+        pthread_mutex_lock(&lcm);
+        if (!linkCache) linkCache = [NSMutableDictionary new];
+        if (linkCache.count >= 4096) [linkCache removeAllObjects];
+        linkCache[[key copy]] = t;
+        pthread_mutex_unlock(&lcm);
+    }
     if (why) {
         rn_log("compute pipeline for %s: linking its functions failed: %s", kf->name.UTF8String, why.UTF8String);
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal userInfo:@{NSLocalizedDescriptionKey: why}];
@@ -5417,9 +5733,11 @@ void rn_compute_install(Class k, Class sup) {
             IMP on = mn ? method_getImplementation(mn) : NULL, ov = mv ? method_getImplementation(mv) : NULL;
             class_addMethod(k, sn, imp_implementationWithBlock(^id(id self) {
                 rn_vk *vk = rn_gate() ? rn_vk_shared() : NULL;
+                if (vk && getenv("RN_DEVICE_NAME")) return [NSString stringWithUTF8String:getenv("RN_DEVICE_NAME")];   // experiment: which kernels MPS picks by the name
                 return vk ? [NSString stringWithUTF8String:rn_vk_device_name(vk)] : (on ? ((id(*)(id, SEL))on)(self, sn) : nil);
             }), "@16@0:8");
             class_addMethod(k, sv, imp_implementationWithBlock(^id(id self) {
+                if (rn_gate() && rn_vk_shared() && getenv("RN_DEVICE_VENDOR")) return [NSString stringWithUTF8String:getenv("RN_DEVICE_VENDOR")];
                 return rn_gate() && rn_vk_shared() ? @"AMD" : (ov ? ((id(*)(id, SEL))ov)(self, sv) : nil);
             }), "@16@0:8");
             // Queries the GL renderer makes while it creates its device. The generic stub of plugin.m cannot answer a struct (MTLSize comes back through a hidden pointer, which the
