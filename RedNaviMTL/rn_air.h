@@ -83,6 +83,9 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
 typedef struct { uint32_t index; uint32_t bytes; } rn_air_tg_length;
 int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg_length *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
 void rn_air_free(uint32_t *spirv, size_t bytes);
+// Translates every recipe kept in this process's translation cache again (RN_AIR_CACHE_DIR names another cache of the same user), so that the cache is full for the translator library
+// installed now; part and nparts split the recipes between processes. Counts translations done, failed and recipes that could not be read. Returns nonzero without a usable cache.
+int rn_air_warm_cache(unsigned part, unsigned nparts, unsigned *done, unsigned *failed, unsigned *bad);
 
 // Function stitching (newLibraryWithStitchedDescriptor:, which CoreImage compiles its filter graphs with). One graph of calls to stitchable functions becomes the LLVM text of one compute kernel
 // named `kernel`; pass that text (it is not bitcode) to rn_air_translate_stage_fc in place of bitcode, with the kernel's name as the entry. fns are the stitchable functions with their LLVM
