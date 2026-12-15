@@ -86,6 +86,14 @@ struct rn_uc_info {
 // makes the display scan out one of them; when the connection that did so closes, the display goes back to surface 0.
 
 #define RN_PRESENT_FRAME_DONE 0xFFFF0001u   // rn_uc_present.surface: not a flip. The caller rendered the desktop into display surface 0 itself; the accelerator's next display transaction does not copy its surface
+// Staged frames (direct scanout of the desktop). The plug-in names an IOSurface (rn_uc_present.surface RN_PRESENT_ID_LO | low 16 bits of its id, then RN_PRESENT_ID_HI | high 16 bits),
+// leases a display surface for it (RN_PRESENT_LEASE; the answer's status is the surface number), copies the finished frame into it with the GPU, and commits it (RN_PRESENT_COMMIT | number).
+// The kext flips to it when the accelerator's display transaction shows that IOSurface (callPlatformFunction "rednavi-gpu-present"): the display never scans a surface that is being
+// written. The surface the display scans and the one before it are never leased. Encoded in the surface number so that the bridge's rn_bridge_present(surface, wait) carries it unchanged.
+#define RN_PRESENT_ID_LO 0xFFFD0000u
+#define RN_PRESENT_ID_HI 0xFFFC0000u
+#define RN_PRESENT_LEASE 0xFFFF0200u
+#define RN_PRESENT_COMMIT 0xFFFF0100u       // | surface number (0 to 2)
 #define RN_PRESENT_WAIT 1u     // return when the display uses the new surface (the next vertical blank), not before
 
 struct rn_uc_present {
@@ -195,6 +203,8 @@ typedef struct drm_amdgpu_cs_chunk_syncobj_ref rn_uc_sync_ref;
 // (a connection's fence page holds the compute fence in its first dword and the graphics fence in the third). Work on the two queues is not ordered: wait for the sequence number
 // (or a syncobj it signals) before depending on it.
 #define RN_SUBMIT_GFX 1u
+// RN_SUBMIT_VCN: the VCN 4.0 unified video queue (sequence numbers carry 0xc0000000, fence at dword 4; graphics numbers then use 30 bits). Needs boot-arg rednavi_vcn=3.
+#define RN_SUBMIT_VCN 2u
 
 struct rn_uc_submit {
     uint64_t ib_va;            // inside one mapping of this connection
@@ -204,6 +214,17 @@ struct rn_uc_submit {
     uint32_t out_count;        // syncobjs the IB signals when it is done (at their point)
     rn_uc_sync_ref in[RN_UC_SUBMIT_SYNC_MAX];
     rn_uc_sync_ref out[RN_UC_SUBMIT_SYNC_MAX];
+};
+
+// RN_UC_SUBMIT also takes this larger struct: the IBs of one job (preamble and command stream), graphics queue only. As on Linux (amdgpu_ib_schedule) they go into the
+// ring as one frame, so that no job of another connection comes between them: sent one by one, a command stream ran after another process's preamble, with that
+// process's ring addresses in the registers, and the queue hung. A kext without it answers kIOReturnBadArgument. The version is unchanged: the small struct still works.
+#define RN_UC_SUBMIT_MAX_IB 8
+struct rn_uc_submit_chain {
+    struct rn_uc_submit first;                      // its IB, flags and syncobjs
+    uint64_t chain_va[RN_UC_SUBMIT_MAX_IB - 1];     // the IBs after the first
+    uint32_t chain_dwords[RN_UC_SUBMIT_MAX_IB - 1];
+    uint32_t ib_count;                              // 1 (only first) to RN_UC_SUBMIT_MAX_IB
 };
 
 struct rn_uc_submit_result {

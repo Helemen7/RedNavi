@@ -44,6 +44,7 @@ static int one(char **argv, const char *name, int blend, int last) {
     for (uint32_t i = 0; i < nbufs && i < 32; i++) { uint32_t *q = (uint32_t *)p; bufs[i] = (Buf){q[0], q[1], q[2], p + 12}; p += 12 + q[2]; }
     uint32_t nbind[2]; rn_vk_binding binds[2][32]; uint32_t mi[2][32];
     static rn_vk_sampler_desc lin = {.min_filter = 1, .mag_filter = 1, .address = {1, 1, 1}, .lod_max = 1000};
+    if (getenv("RN_NEAREST")) { lin.min_filter = lin.mag_filter = 0; lin.mip_filter = 0; }
     if (getenv("RN_PX")) { lin.min_filter = lin.mag_filter = 0; lin.address[0] = lin.address[1] = lin.address[2] = 0; lin.pixel_coords = 1; }   // the sampler of the dumped Metal pipelines: nearest, clamp to zero, unnormalized coordinates
     for (int s = 0; s < 2; s++) {
         nbind[s] = *(const uint32_t *)p; p += 4;
@@ -79,14 +80,14 @@ static int one(char **argv, const char *name, int blend, int last) {
     rd.vs = (const uint32_t *)vs; rd.vs_bytes = nv; rd.fs = (const uint32_t *)fs; rd.fs_bytes = nf;
     rd.nvbind = nbind[0]; rd.vbinds = binds[0]; rd.nfbind = nbind[1]; rd.fbinds = binds[1];
     rd.nvattr = nva; rd.vattrs = va_; rd.nvlayout = nvl; rd.vlayouts = vl_;
-    rd.ntargets = 1; rd.target_formats[0] = RN_VK_BGRA8; rd.topology = 3; rd.front_clockwise = 1;
+    rd.ntargets = 1; rd.target_formats[0] = getenv("RN_TGT10") ? RN_VK_BGR10A2 : RN_VK_BGRA8; rd.topology = 3; rd.front_clockwise = 1;
     rd.blend[0].write_mask = 15;
     if (have_state && !blend) { rd.blend[0].enabled = (int)dst[0]; rd.blend[0].src_rgb = dst[1]; rd.blend[0].dst_rgb = dst[2]; rd.blend[0].op_rgb = dst[3]; rd.blend[0].src_a = dst[4]; rd.blend[0].dst_a = dst[5]; rd.blend[0].op_a = dst[6]; rd.blend[0].write_mask = dst[7]; rd.cull_mode = dst[9]; rd.front_clockwise = (int)dst[10]; }
     if (blend) { rd.blend[0].enabled = 1; rd.blend[0].src_rgb = 1; rd.blend[0].dst_rgb = 7; rd.blend[0].src_a = 1; rd.blend[0].dst_a = 7; }   // VK_BLEND_FACTOR_ONE, ONE_MINUS_SRC_ALPHA
     rn_vk_render *pipe = rn_vk_render_create(vk, &rd);
     if (!pipe) { fprintf(stderr, "RADV refused the pipeline\n"); return 3; }
     rn_vk_arg va[32], fa[32]; memset(va, 0, sizeof(va)); memset(fa, 0, sizeof(fa));
-    const int first_draw = !g_tgt; rn_vk_image *tgt = g_tgt ? g_tgt : rn_vk_image_create(vk, RN_VK_BGRA8, tw, th); g_tgt = tgt;
+    const int first_draw = !g_tgt; rn_vk_image *tgt = g_tgt ? g_tgt : rn_vk_image_create(vk, getenv("RN_TGT10") ? RN_VK_BGR10A2 : RN_VK_BGRA8, tw, th); g_tgt = tgt;
     rn_vk_image *zero = rn_vk_image_create(vk, RN_VK_RGBA8, 1, 1); memset(rn_vk_image_staging(zero), 0, 4); rn_vk_image_host_wrote(zero);
     rn_vk_sampler *smp = rn_vk_sampler_create(vk, &lin);
     for (int s = 0; s < 2; s++) for (uint32_t i = 0; i < nbind[s]; i++) {
@@ -97,9 +98,9 @@ static int one(char **argv, const char *name, int blend, int last) {
                 rn_vk_buffer *b = rn_vk_buffer_create(vk, bufs[j].len); memcpy(rn_vk_buffer_contents(b), bufs[j].data, bufs[j].len); a->buffer = b;
             }
             if (!a->buffer) { fprintf(stderr, "no buffer for stage %d index %u\n", s, mi[s][i]); return 3; }
-        } else if (kind == RN_VK_SAMPLED_IMAGE && getenv("RN_TEX")) {   // RN_TEX=<raw file of one byte per texel>, RN_TEXW x RN_TEXH, bound as an A8 texture
+        } else if (kind == RN_VK_SAMPLED_IMAGE && getenv("RN_TEX") && (!getenv("RN_TEXIDX") || (uint32_t)atoi(getenv("RN_TEXIDX")) == mi[s][i])) {   // RN_TEX=<raw file of one byte per texel>, RN_TEXW x RN_TEXH, bound as an A8 texture
             static rn_vk_image *timg; size_t tn; uint8_t *tb = timg ? NULL : slurp(getenv("RN_TEX"), &tn);
-            if (!timg) { const uint32_t w_ = (uint32_t)atoi(getenv("RN_TEXW")), h_ = (uint32_t)atoi(getenv("RN_TEXH")); timg = rn_vk_image_create(vk, RN_VK_A8, w_, h_); if (tb) memcpy(rn_vk_image_staging(timg), tb, (size_t)w_ * h_); rn_vk_image_host_wrote(timg); }
+            if (!timg) { const uint32_t w_ = (uint32_t)atoi(getenv("RN_TEXW")), h_ = (uint32_t)atoi(getenv("RN_TEXH")); const int bpp = getenv("RN_TEXBPP") ? atoi(getenv("RN_TEXBPP")) : 1; timg = rn_vk_image_create(vk, bpp == 4 ? RN_VK_BGRA8 : RN_VK_A8, w_, h_); if (tb) memcpy(rn_vk_image_staging(timg), tb, (size_t)w_ * h_ * bpp); rn_vk_image_host_wrote(timg); }
             a->image = timg;
         } else if (kind == RN_VK_SAMPLED_IMAGE || kind == RN_VK_STORAGE_IMAGE) a->image = zero;
         else if (kind == RN_VK_SAMPLER) a->sampler = smp;

@@ -117,6 +117,153 @@ int main(int argc, char **argv) {
                 printf("stitched libraries through Metal on RADV: %s\n", bad ? "FAILED" : "all checks passed");
                 return bad;
             }
+            if (getenv("RN_DUALSRC_TEST")) {
+                // Dual-source blending, from source (RN_METAL_SRCLIB=1), as Skia Graphite blends coverage: the fragment writes colour (0.5, 0, 0, 1) at index 0 and
+                // (0, 1, 1, 1) at index 1; blend One / OneMinusSource1Color over a clear of 0.2 gives (0.5 + 0.2, 0, 0) = about 178, 0, 0.
+                id<MTLDevice> d = (id<MTLDevice>)r;
+                NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                    "struct V { float4 p [[position]]; };\n"
+                    "struct F { float4 c [[color(0), index(0)]]; float4 m [[color(0), index(1)]]; };\n"
+                    "vertex V full_v(uint vid [[vertex_id]]) { const float2 c[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)}; V v; v.p = float4(c[vid], 0, 1); return v; }\n"
+                    "fragment F dual_f(V in [[stage_in]]) { F f; f.c = float4(0.5, 0, 0, 1); f.m = float4(0, 1, 1, 1); return f; }\n";
+                NSError *e = nil;
+                id<MTLLibrary> lib = [d newLibraryWithSource:src options:nil error:&e];
+                if (!lib) { printf("no library: %s\n", e.localizedDescription.UTF8String); return 50; }
+                MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+                pd.vertexFunction = [lib newFunctionWithName:@"full_v"]; pd.fragmentFunction = [lib newFunctionWithName:@"dual_f"];
+                pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                pd.colorAttachments[0].blendingEnabled = YES;
+                pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne; pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Color;
+                pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne; pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+                id<MTLRenderPipelineState> ps = [d newRenderPipelineStateWithDescriptor:pd error:&e];
+                printf("dual-source pipeline %p, error: %s\n", (__bridge void *)ps, e ? e.localizedDescription.UTF8String : "none");
+                if (!ps) return 51;
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+                td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                id<MTLTexture> t = [d newTextureWithDescriptor:td];
+                id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer];
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.2, 0.2, 1);
+                id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+                [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                uint8_t px[8 * 8 * 4];
+                [t getBytes:px bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                const int ok = cb.status == MTLCommandBufferStatusCompleted && px[0] > 170 && px[0] < 186 && px[1] < 4 && px[2] < 4;
+                printf("status %ld, pixel %u %u %u %u (expect about 178 0 0)\ndual-source blending: %s\n", (long)cb.status, px[0], px[1], px[2], px[3], ok ? "all checks passed" : "FAILED");
+                return !ok;
+            }
+            if (getenv("RN_HANG_TEST")) {
+                // Hang recovery, from source (RN_METAL_SRCLIB=1): a kernel that spins until a buffer word turns nonzero (it never does) must end with an error after the
+                // driver's hang time instead of blocking the card, and a command buffer committed afterwards must complete.
+                id<MTLDevice> d = (id<MTLDevice>)r;
+                NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                    "kernel void spin(device atomic_uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { uint n = 0; while (atomic_load_explicit(b, memory_order_relaxed) == 0u) atomic_store_explicit(b + 1 + i, ++n, memory_order_relaxed); }\n"
+                    "kernel void store(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = 0x600dc0deu; }\n";
+                NSError *e = nil;
+                id<MTLLibrary> lib = [d newLibraryWithSource:src options:nil error:&e];
+                if (!lib) { printf("no library: %s\n", e.localizedDescription.UTF8String); return 50; }
+                id<MTLComputePipelineState> spin = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"spin"] error:&e];
+                id<MTLComputePipelineState> store = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"store"] error:&e];
+                if (!spin || !store) { printf("no pipelines: %s\n", e.localizedDescription.UTF8String); return 51; }
+                id<MTLBuffer> zero = [d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> out = [d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                memset(zero.contents, 0, 4096); memset(out.contents, 0, 4096);
+                id<MTLCommandQueue> q = [d newCommandQueue];
+                NSDate *t0 = [NSDate date];
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                [ce setComputePipelineState:spin]; [ce setBuffer:zero offset:0 atIndex:0];
+                [ce dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [ce endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                printf("spinning kernel: status %ld after %.1f s, error %s\n", (long)cb.status, -t0.timeIntervalSinceNow, cb.error ? cb.error.localizedDescription.UTF8String : "none");
+                const int spinErr = cb.status == MTLCommandBufferStatusError;   // the lost work must be reported
+                t0 = [NSDate date];
+                cb = [q commandBuffer]; ce = [cb computeCommandEncoder];
+                [ce setComputePipelineState:store]; [ce setBuffer:out offset:0 atIndex:0];
+                [ce dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [ce endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                const uint32_t v = ((uint32_t *)out.contents)[63];
+                printf("next command buffer: status %ld after %.1f s, word 0x%08x\n", (long)cb.status, -t0.timeIntervalSinceNow, v);
+                const int ok = spinErr && cb.status == MTLCommandBufferStatusCompleted && v == 0x600dc0deu;
+                printf("hang recovery: %s\n", ok ? "all checks passed" : "FAILED");
+                return !ok;
+            }
+            if (getenv("RN_MSFRAG_TEST")) {
+                // Skia Graphite's MSAA path pattern, from source (RN_METAL_SRCLIB=1): pass 1 draws an instanced triangle into a 16 x 16 four-sample BGRA8 texture with a four-sample
+                // Depth32Float_Stencil8 texture, stored (no resolve); pass 2, in the same command buffer, draws a full-screen triangle into a plain 16 x 16 target whose fragment
+                // shader averages the four samples with texture2d_ms::read. Pass 3 is a four-sample pipeline whose fragment function writes get_num_samples() / 8 (expect 4 / 8).
+                id<MTLDevice> d = (id<MTLDevice>)r;
+                NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                    "struct V { float4 p [[position]]; int2 o [[flat]]; };\n"
+                    "vertex V tri_v(uint vid [[vertex_id]], uint iid [[instance_id]]) { const float2 c[3] = {float2(-1, 1), float2(1, 1), float2(-1, -1)}; V v; v.p = float4(c[vid] * (1.0 - 0.1 * iid), 0.5, 1); v.o = int2(0); return v; }\n"
+                    "fragment float4 green_f(V in [[stage_in]]) { return float4(0, 1, 0, 1); }\n"
+                    "vertex V full_v(uint vid [[vertex_id]]) { const float2 c[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)}; V v; v.p = float4(c[vid], 0, 1); v.o = int2(0); return v; }\n"
+                    "fragment float4 resolve_f(V in [[stage_in]], texture2d_ms<float> t [[texture(0)]]) { uint2 c = uint2(in.p.xy) - uint2(in.o); float4 s = 0; for (uint i = 0; i < 4; i++) s += t.read(c, i); return s * 0.25; }\n"
+                    "fragment float4 nsamp_f(V in [[stage_in]]) { return float4(float(get_num_samples()) / 8.0, 0, 0, 1); }\n";
+                NSError *e = nil;
+                id<MTLLibrary> lib = [d newLibraryWithSource:src options:nil error:&e];
+                if (!lib) { printf("no library: %s\n", e.localizedDescription.UTF8String); return 50; }
+                id<MTLRenderPipelineState> ps[3]; const char *names[3][2] = {{"tri_v", "green_f"}, {"full_v", "resolve_f"}, {"full_v", "nsamp_f"}};
+                for (int i = 0; i < 3; i++) {
+                    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+                    pd.vertexFunction = [lib newFunctionWithName:@(names[i][0])]; pd.fragmentFunction = [lib newFunctionWithName:@(names[i][1])];
+                    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                    if (i != 1) pd.rasterSampleCount = 4;
+                    if (i == 0) { pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8; pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8; }
+                    e = nil; ps[i] = [d newRenderPipelineStateWithDescriptor:pd error:&e];
+                    printf("pipeline %s/%s: %p, error: %s\n", names[i][0], names[i][1], (__bridge void *)ps[i], e ? e.localizedDescription.UTF8String : "none");
+                }
+                if (!ps[0] || !ps[1]) return 51;
+                MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+                md.textureType = MTLTextureType2DMultisample; md.sampleCount = 4; md.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; md.storageMode = MTLStorageModePrivate;
+                id<MTLTexture> ms = [d newTextureWithDescriptor:md];
+                MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:16 height:16 mipmapped:NO];
+                zd.textureType = MTLTextureType2DMultisample; zd.sampleCount = 4; zd.usage = MTLTextureUsageRenderTarget; zd.storageMode = MTLStorageModePrivate;
+                id<MTLTexture> z = [d newTextureWithDescriptor:zd];
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+                td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                id<MTLTexture> target = [d newTextureWithDescriptor:td];
+                if (!ms || !z || !target) { printf("no textures\n"); return 52; }
+                id<MTLCommandQueue> q = [d newCommandQueue];
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = ms; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
+                rp.depthAttachment.texture = z; rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+                rp.stencilAttachment.texture = z; rp.stencilAttachment.loadAction = MTLLoadActionClear; rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+                id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+                [en setRenderPipelineState:ps[0]];
+                [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:getenv("RN_MSFRAG_INST") ? atoi(getenv("RN_MSFRAG_INST")) : 8];
+                [en endEncoding];
+                rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = target; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.2, 0.2, 1);
+                en = [cb renderCommandEncoderWithDescriptor:rp];
+                if (!getenv("RN_MSFRAG_NOREAD")) { [en setRenderPipelineState:ps[1]]; [en setFragmentTexture:ms atIndex:0]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; }
+                [en endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                uint8_t px[16 * 16 * 4];
+                [target getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];
+                const uint8_t *tl = px + (1 * 16 + 1) * 4, *br = px + (14 * 16 + 14) * 4;   // BGRA: inside the triangle green, outside the clear red
+                int fails = cb.status != MTLCommandBufferStatusCompleted;
+                printf("status %ld, error %s; top-left BGRA %u %u %u, bottom-right %u %u %u\n", (long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "none", tl[0], tl[1], tl[2], br[0], br[1], br[2]);
+                if (!getenv("RN_MSFRAG_NOREAD") && !(tl[1] > 200 && tl[2] < 50 && br[2] > 200 && br[1] < 50)) fails++;
+                if (ps[2]) {
+                    id<MTLCommandBuffer> c2 = [q commandBuffer];
+                    rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = ms; rp.colorAttachments[0].resolveTexture = target; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+                    en = [c2 renderCommandEncoderWithDescriptor:rp];
+                    [en setRenderPipelineState:ps[2]]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding];
+                    [c2 commit]; [c2 waitUntilCompleted];
+                    [target getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];
+                    printf("get_num_samples pass: status %ld, red %u (expect about 128)\n", (long)c2.status, px[2]);
+                    if (px[2] < 120 || px[2] > 136) fails++;
+                } else fails++;
+                printf("multisample texture read in a fragment shader: %s\n", fails ? "FAILED" : "all checks passed");
+                return fails;
+            }
             if (getenv("RN_DEPTH_TEST")) {
                 // Depth test through the official API, on vk_tri.metallib: a 40 x 24 RGBA8 target and a Depth32Float_Stencil8 texture. Triangle A (z 0.3, vertex colours) is drawn first, then triangle B
                 // (same corners, z 0.7, farther, tint black). With a Less depth state B must be rejected, the corners of A stay red, green and blue. With Always B overwrites A and the pixel is black.
@@ -133,6 +280,8 @@ int main(int argc, char **argv) {
                 pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
                 pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
                 pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+                const BOOL dmsaa = getenv("RN_DEPTH_MSAA") != NULL;   // RN_DEPTH_MSAA=1: the same cases with 4 samples (colour resolved into the target, a 4-sample depth and stencil texture), as Skia Graphite draws paths
+                if (dmsaa) pd.rasterSampleCount = 4;
                 id<MTLRenderPipelineState> rps = [d newRenderPipelineStateWithDescriptor:pd error:&e];
                 printf("render pipeline %p with depth, error: %s\n", (__bridge void *)rps, e ? e.localizedDescription.UTF8String : "none");
                 if (!rps) return 51;
@@ -141,7 +290,15 @@ int main(int argc, char **argv) {
                 id<MTLTexture> target = [d newTextureWithDescriptor:td];
                 MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:40 height:24 mipmapped:NO];
                 zd.usage = MTLTextureUsageRenderTarget; zd.storageMode = MTLStorageModePrivate;
+                if (dmsaa) { zd.textureType = MTLTextureType2DMultisample; zd.sampleCount = 4; }
                 id<MTLTexture> ztex = [d newTextureWithDescriptor:zd];
+                id<MTLTexture> mstex = nil;
+                if (dmsaa) {
+                    MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:40 height:24 mipmapped:NO];
+                    md.textureType = MTLTextureType2DMultisample; md.sampleCount = 4; md.usage = MTLTextureUsageRenderTarget; md.storageMode = MTLStorageModePrivate;
+                    mstex = [d newTextureWithDescriptor:md];
+                    if (!mstex) { printf("no multisample colour texture\n"); return 54; }
+                }
                 printf("depth texture %p\n", (__bridge void *)ztex);
                 if (!target || !ztex) return 52;
                 id<MTLCommandQueue> q = [d newCommandQueue];
@@ -157,6 +314,7 @@ int main(int argc, char **argv) {
                     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                     rpd.colorAttachments[0].texture = target; rpd.colorAttachments[0].loadAction = MTLLoadActionClear; rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
                     rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.2, 0.2, 1.0);
+                    if (dmsaa) { rpd.colorAttachments[0].texture = mstex; rpd.colorAttachments[0].resolveTexture = target; rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; }
                     rpd.depthAttachment.texture = ztex; rpd.depthAttachment.loadAction = MTLLoadActionClear; rpd.depthAttachment.storeAction = MTLStoreActionDontCare; rpd.depthAttachment.clearDepth = 1.0;
                     rpd.stencilAttachment.texture = ztex; rpd.stencilAttachment.loadAction = MTLLoadActionClear; rpd.stencilAttachment.storeAction = MTLStoreActionDontCare; rpd.stencilAttachment.clearStencil = 0;
                     MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
@@ -201,12 +359,17 @@ int main(int argc, char **argv) {
                 NSData *blob = [NSData dataWithContentsOfFile:@(getenv("RN_TRI_TEST"))];
                 dispatch_data_t dd = dispatch_data_create(blob.bytes, blob.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
                 NSError *e = nil;
-                id<MTLLibrary> lib = [d newLibraryWithData:dd error:&e];
-                if (!lib) { printf("no library\n"); return 50; }
+                // RN_TRI_SOURCE=<vk_tri.metal>: the same shaders compiled from source by the base class (newLibraryWithSource:, what Chromium's Dawn does), not from the .metallib
+                NSString *src = getenv("RN_TRI_SOURCE") ? [NSString stringWithContentsOfFile:@(getenv("RN_TRI_SOURCE")) encoding:NSUTF8StringEncoding error:nil] : nil;
+                id<MTLLibrary> lib = src ? [d newLibraryWithSource:src options:nil error:&e] : [d newLibraryWithData:dd error:&e];
+                if (!lib) { printf("no library: %s\n", e ? e.localizedDescription.UTF8String : "-"); return 50; }
+                if (src) printf("library from source: %s\n", object_getClassName(lib));
                 MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
                 pd.vertexFunction = [lib newFunctionWithName:@"tri_vertex"];
                 pd.fragmentFunction = [lib newFunctionWithName:@"tri_fragment"];
                 pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+                const BOOL msaa = getenv("RN_TRI_MSAA") != NULL;    // RN_TRI_MSAA=1: drawn into a 4-sample texture with a 4-sample pipeline and resolved into the target (Chromium's Graphite does this)
+                if (msaa) pd.rasterSampleCount = 4;
                 id<MTLRenderPipelineState> rps = [d newRenderPipelineStateWithDescriptor:pd error:&e];
                 printf("render pipeline %p, error: %s\n", (__bridge void *)rps, e ? e.localizedDescription.UTF8String : "none");
                 if (!rps) return 51;
@@ -222,6 +385,18 @@ int main(int argc, char **argv) {
                 rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
                 rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
                 rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.2, 0.2, 1.0);
+                id<MTLTexture> msTex = nil;
+                if (msaa) {
+                    MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:40 height:24 mipmapped:NO];
+                    md.textureType = MTLTextureType2DMultisample; md.sampleCount = 4; md.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; md.storageMode = MTLStorageModePrivate;
+                    id<MTLTexture> ms = [d newTextureWithDescriptor:md];
+                    msTex = ms;
+                    if (!ms) { printf("no multisample texture\n"); return 54; }
+                    printf("multisample texture: type %ld, %lu samples\n", (long)ms.textureType, (unsigned long)ms.sampleCount);
+                    rpd.colorAttachments[0].texture = ms;
+                    rpd.colorAttachments[0].resolveTexture = target;
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+                }
                 id<MTLCommandQueue> q = [d newCommandQueue];
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
@@ -254,6 +429,42 @@ int main(int argc, char **argv) {
                 if (!(far[0] == 51 && far[1] == 51 && far[2] == 51)) { printf("  FAIL: the bottom-right is not the clear colour\n"); fails++; }
                 if (!(bl[0] == 51 && bl[1] == 51 && bl[2] == 51)) { printf("  FAIL: the bottom-left is not the clear colour (image flipped?)\n"); fails++; }
                 if (inTri < 100 || inTri > 140) { printf("  FAIL: the triangle covers %d pixels, not about 120\n", inTri); fails++; }
+                // Edge pixels. Inside the triangle r + g + b is about 255 (the corner colours are blended by barycentrics); the clear colour gives 153. A pixel the edge only partly covers
+                // resolves to something in between: with 4 samples the hypotenuse must have some, with one sample there must be none.
+                int partial = 0;
+                for (int y = 0; y < 24; y++) for (int x = 0; x < 40; x++) {
+                    const uint8_t *p = PX(x, y); const int s = p[0] + p[1] + p[2];
+                    if (s > 163 && s < 245) partial++;
+                }
+                printf("%d pixels partly covered (edge antialiasing)\n", partial);
+                if (msaa && partial < 5) { printf("  FAIL: 4-sample rendering left no partly covered pixels on the edges (not multisampled?)\n"); fails++; }
+                if (!msaa && partial) { printf("  FAIL: %d partly covered pixels without multisampling\n", partial); fails++; }
+                if (msaa && msTex && !fails && getenv("RN_METAL_SRCLIB")) {
+                    // The 4-sample texture read back in a compute kernel compiled from source (only with RN_METAL_SRCLIB=1): get_num_samples() and the mean of the samples, which must match the resolved pixel.
+                    NSString *ks = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                        "kernel void ms_read(texture2d_ms<float> t [[texture(0)]], device float4 *o [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {\n"
+                        "  float4 s = 0; uint n = t.get_num_samples(); for (uint i = 0; i < n; i++) s += t.read(g, i);\n"
+                        "  o[g.y * 40 + g.x] = float4(s.xyz / float(n), float(n)); }\n";
+                    id<MTLLibrary> kl = [d newLibraryWithSource:ks options:nil error:&e];
+                    id<MTLFunction> kf = kl ? [kl newFunctionWithName:@"ms_read"] : nil;
+                    id<MTLComputePipelineState> cps = kf ? [d newComputePipelineStateWithFunction:kf error:&e] : nil;
+                    if (!cps) { printf("  FAIL: texture2d_ms kernel: %s\n", e ? e.localizedDescription.UTF8String : "-"); fails++; }
+                    else {
+                        id<MTLBuffer> ob = [d newBufferWithLength:40 * 24 * 16 options:MTLResourceStorageModeShared];
+                        id<MTLCommandBuffer> cb2 = [q commandBuffer];
+                        id<MTLComputeCommandEncoder> ce = [cb2 computeCommandEncoder];
+                        [ce setComputePipelineState:cps]; [ce setTexture:msTex atIndex:0]; [ce setBuffer:ob offset:0 atIndex:0];
+                        [ce dispatchThreads:MTLSizeMake(40, 24, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        [ce endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+                        const float *o = (const float *)ob.contents; int off = 0, worst = 0;
+                        for (int i = 0; i < 40 * 24; i++) for (int c = 0; c < 3; c++) {
+                            const int dlt = abs((int)lroundf(o[i * 4 + c] * 255.0f) - (int)px[i * 4 + c]);
+                            if (dlt > 2) off++; if (dlt > worst) worst = dlt;
+                        }
+                        printf("texture2d_ms read: status %ld, %.0f samples, %d values differ from the resolve by more than 2 (worst %d)\n", (long)cb2.status, o[3], off, worst);
+                        if (cb2.status != MTLCommandBufferStatusCompleted || o[3] != 4.0f || off) { printf("  FAIL: texture2d_ms read\n"); fails++; }
+                    }
+                }
                 printf("render encoder through Metal on RADV: %s\n", fails ? "FAILED" : "all checks passed");
                 if (!fails && getenv("RN_PRESENT_SECONDS")) {
                     // To the screen: the same triangle, at the display's size, in a Metal texture; the pixels go to display surface 1 (rn_bridge_scanout, XRGB8888 = B G R X
@@ -468,6 +679,71 @@ int main(int argc, char **argv) {
                 IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
                 printf("texture -> IOSurface texture: %d bytes wrong\n", bad); fails += bad != 0;
                 printf("blit encoder through Metal on RADV: %s\n", fails ? "FAILED" : "all checks passed");
+                return fails ? 1 : 0;
+            }
+            if (getenv("RN_MIP_TEST")) {
+                // Mipmap levels: replaceRegion/getBytes of a level, a blit buffer -> level -> buffer, generateMipmaps on the card (level 0 has red 0 and 100 in alternate
+                // columns, so every smaller level is 50 within one step of rounding), and a view of level 1 cleared as a render target (level 0 must stay as it was).
+                id<MTLDevice> d = (id<MTLDevice>)r;
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:16 mipmapped:YES];
+                td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+                id<MTLTexture> A = [d newTextureWithDescriptor:td], B = [d newTextureWithDescriptor:td];
+                if (!A || !B) { printf("no textures\n"); return 80; }
+                int fails = 0;
+                printf("levels: %lu (want 6)\n", (unsigned long)A.mipmapLevelCount); fails += A.mipmapLevelCount != 6;
+                static uint8_t l0[32 * 16 * 4], l2[8 * 4 * 4], back[32 * 16 * 4];
+                for (int y = 0; y < 16; y++) for (int x = 0; x < 32; x++) { uint8_t *p = l0 + (y * 32 + x) * 4; p[0] = (x & 1) ? 100 : 0; p[1] = 10; p[2] = 0; p[3] = 255; }
+                memset(l2, 0x33, sizeof(l2));
+                [A replaceRegion:MTLRegionMake2D(0, 0, 32, 16) mipmapLevel:0 withBytes:l0 bytesPerRow:128];
+                [B replaceRegion:MTLRegionMake2D(0, 0, 32, 16) mipmapLevel:0 withBytes:l0 bytesPerRow:128];
+                [B replaceRegion:MTLRegionMake2D(0, 0, 8, 4) mipmapLevel:2 withBytes:l2 bytesPerRow:32];
+                memset(back, 0, sizeof(back)); [B getBytes:back bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 4) mipmapLevel:2];
+                int bad = memcmp(back, l2, sizeof(l2)) != 0;
+                memset(back, 0, sizeof(back)); [B getBytes:back bytesPerRow:128 fromRegion:MTLRegionMake2D(0, 0, 32, 16) mipmapLevel:0];
+                bad += memcmp(back, l0, sizeof(l0)) != 0;
+                printf("replaceRegion/getBytes of level 2 (level 0 untouched): %s\n", bad ? "WRONG" : "ok"); fails += bad;
+                id<MTLBuffer> in3 = [d newBufferWithLength:4 * 2 * 4 options:MTLResourceStorageModeShared], out3 = [d newBufferWithLength:4 * 2 * 4 options:MTLResourceStorageModeShared];
+                for (int i = 0; i < 32; i++) ((uint8_t *)in3.contents)[i] = (uint8_t)(i * 9 + 1);
+                id<MTLCommandQueue> q = [d newCommandQueue];
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                [be copyFromBuffer:in3 sourceOffset:0 sourceBytesPerRow:16 sourceBytesPerImage:32 sourceSize:MTLSizeMake(4, 2, 1) toTexture:B destinationSlice:0 destinationLevel:3 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [be copyFromTexture:B sourceSlice:0 sourceLevel:3 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 2, 1) toBuffer:out3 destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:32];
+                [be generateMipmapsForTexture:A];
+                [be endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                printf("blit status %ld, error %s\n", (long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "none"); fails += cb.status != MTLCommandBufferStatusCompleted;
+                bad = memcmp(in3.contents, out3.contents, 32) != 0;
+                printf("blit buffer -> level 3 -> buffer: %s\n", bad ? "WRONG" : "ok"); fails += bad;
+                bad = 0;
+                for (NSUInteger l = 1; l < 6; l++) {
+                    const NSUInteger lw = 32 >> l ? 32 >> l : 1, lh = 16 >> l ? 16 >> l : 1;
+                    memset(back, 0, sizeof(back)); [A getBytes:back bytesPerRow:lw * 4 fromRegion:MTLRegionMake2D(0, 0, lw, lh) mipmapLevel:l];
+                    int lb = 0;
+                    for (NSUInteger i = 0; i < lw * lh; i++) if (abs((int)back[i * 4] - 50) > 1 || abs((int)back[i * 4 + 1] - 10) > 1 || back[i * 4 + 3] != 255) lb++;
+                    printf("generateMipmaps level %lu (%lux%lu): first texel %u %u %u %u, %d wrong\n", (unsigned long)l, (unsigned long)lw, (unsigned long)lh, back[0], back[1], back[2], back[3], lb);
+                    bad += lb != 0;
+                }
+                fails += bad != 0;
+                id<MTLTexture> V = [A newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D levels:NSMakeRange(1, 1) slices:NSMakeRange(0, 1)];
+                printf("view of level 1: %s, %lux%lu, %lu levels\n", V ? "made" : "REFUSED", (unsigned long)V.width, (unsigned long)V.height, (unsigned long)V.mipmapLevelCount);
+                if (!V || V.width != 16 || V.height != 8) fails++;
+                else {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = V; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+                    id<MTLCommandBuffer> cb2 = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> re = [cb2 renderCommandEncoderWithDescriptor:rp];
+                    [re endEncoding];
+                    [cb2 commit]; [cb2 waitUntilCompleted];
+                    memset(back, 0, sizeof(back)); [A getBytes:back bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 8) mipmapLevel:1];
+                    int lb = 0; for (int i = 0; i < 16 * 8; i++) if (back[i * 4] || back[i * 4 + 2] != 255) lb++;
+                    memset(back, 0, sizeof(back)); [A getBytes:back bytesPerRow:128 fromRegion:MTLRegionMake2D(0, 0, 32, 16) mipmapLevel:0];
+                    const int l0bad = memcmp(back, l0, sizeof(l0)) != 0;
+                    printf("clear of the level-1 view: status %ld, %d texels wrong in level 1, level 0 %s\n", (long)cb2.status, lb, l0bad ? "CHANGED" : "unchanged");
+                    fails += lb != 0 || l0bad || cb2.status != MTLCommandBufferStatusCompleted;
+                }
+                printf("mipmaps through Metal on RADV: %s\n", fails ? "FAILED" : "all checks passed");
                 return fails ? 1 : 0;
             }
             if (getenv("RN_RASTER_TEST")) {
@@ -730,8 +1006,12 @@ int main(int argc, char **argv) {
                 NSData *blob = [NSData dataWithContentsOfFile:@(getenv("RN_FC_TEST"))];
                 dispatch_data_t dd = dispatch_data_create(blob.bytes, blob.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
                 NSError *e = nil;
-                id<MTLLibrary> lib = [d newLibraryWithData:dd error:&e];
-                if (!lib) { printf("no library\n"); return 100; }
+                // RN_FC_SOURCE=<vk_fc.metal>: the same kernel compiled from source by the base class (newLibraryWithSource:, what ANGLE and Dawn do), so that the constants go through
+                // the base class's newFunctionWithName:constantValues: (needs RN_METAL_SRCLIB=1)
+                NSString *fsrc = getenv("RN_FC_SOURCE") ? [NSString stringWithContentsOfFile:@(getenv("RN_FC_SOURCE")) encoding:NSUTF8StringEncoding error:NULL] : nil;
+                id<MTLLibrary> lib = fsrc ? [d newLibraryWithSource:fsrc options:nil error:&e] : [d newLibraryWithData:dd error:&e];
+                if (!lib) { printf("no library: %s\n", e.localizedDescription.UTF8String); return 100; }
+                printf("library %s\n", class_getName(object_getClass(lib)));
                 id<MTLCommandQueue> q = [d newCommandQueue];
                 MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
                 id<MTLTexture> tex = [d newTextureWithDescriptor:td];
@@ -754,6 +1034,7 @@ int main(int argc, char **argv) {
                     }
                     e = nil;
                     id<MTLFunction> fn = [lib newFunctionWithName:@"fc_kernel" constantValues:cv error:&e];
+                    if (fn) printf("case %d: function class %s\n", c, class_getName(object_getClass(fn)));
                     id<MTLComputePipelineState> pso = fn ? [d newComputePipelineStateWithFunction:fn error:&e] : nil;
                     printf("case %d: function %p, pipeline %p, error: %s\n", c, (__bridge void *)fn, (__bridge void *)pso, e ? e.localizedDescription.UTF8String : "none");
                     if (!pso) { fails++; continue; }

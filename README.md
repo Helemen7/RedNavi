@@ -10,6 +10,7 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 [![Licence](https://img.shields.io/badge/LICENCE-BSD--3--Clause-a8123a?style=for-the-badge&labelColor=555)](LICENSE)
 [![Status](https://img.shields.io/badge/STATUS-EXPERIMENTAL-a8123a?style=for-the-badge&labelColor=555)](#)
 [![Discord](https://img.shields.io/badge/DISCORD-JOIN-d9072d?style=for-the-badge&logo=discord&logoColor=white&labelColor=555)](https://discord.gg/7G3bVnKgQM)
+[![Support](https://img.shields.io/badge/SUPPORT-BETA%20ACCESS-d9072d?style=for-the-badge&labelColor=555)](#support--beta-access)
 
 *Research first, hardware claims backed by evidence.*
 
@@ -25,31 +26,43 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 
 Goal: a real framebuffer on the card, driven by our own kext (DCN 3.2 display engine), with no GOP, VESA or firmware framebuffer in the way, and then acceleration: RADV (Vulkan) on top of the kext, which runs compute and 3D tests today, and Metal on top of RADV, which has started (the desktop is composed on the GPU on the development machine) and is where we need help.
 
+## Support & Beta Access
+
+RedNavi is built from scratch in my spare time. If this driver saves you time or gets your RDNA 3 GPU running on macOS, consider supporting ongoing development (VCN hardware video, Metal 3/4, RADV performance, and support for additional Navi 3x cards).
+
+Supporters get the **`@Beta Tester`** role on our [Discord server](https://discord.gg/7G3bVnKgQM), which gives:
+
+- **Early builds:** prebuilt experimental `.kext` / `.bundle` builds, before they reach `main` or a public release.
+- **Priority hardware debugging:** your logs, crash reports and test results are looked at first, in a private channel.
+- **A say in what comes next:** early notice of the roadmap, and your hardware gets weight when choosing which cards and features to bring up.
+- **Credit:** your name (or handle) in the [credits](#credits--contributors), if you want it there.
+
+Donation addresses:
+
+- **USDC / USDT / ETH (Base, Arbitrum, Polygon, Ethereum ERC-20):**
+
+  `0x4aA37E3E46D701170343AdCA994A3e35E811e8ed`
+- **Bitcoin (BTC — Native SegWit):**
+
+  `bc1q9x2sgt4athxradgsq3fpmflvgjxyn5y3j53t6u`
+- **Solana (SOL):**
+
+  `FdeMwZ7pqbk8bWuJGsxxZ5286cW9qNzy9c1tBzqqbehg`
+
+*To claim your `@Beta Tester` role after donating, DM me your transaction hash (TXID) on Discord (@Helemen7), and tell me whether and how you want to be listed.*
+
+The addresses above, in this README on `github.com/Helemen7/RedNavi`, are the only official ones; nobody from the project will ever send you a different address in a DM. Beta builds are experimental, like the rest of the driver: they can hang or crash your machine, and support does not change that. The source code stays open under the BSD-3-Clause licence for everyone.
+
 ## Status
 
-**Pre-alpha, 2026-11-10.** Display (2026-10-28): the macOS Sequoia desktop is shown on a real RX 7800 XT, over DisplayPort, through our own kext. The kext loads the card's PSP firmware chain and our own DMCUB display firmware, trains the DisplayPort link, lights the pipe in a mode read from the monitor's EDID (tested from 1024x768 to 1920x1080 at 144 Hz) and scans out a linear framebuffer in VRAM that WindowServer draws into; the resolution and refresh rate can be changed from System Settings while it runs. The picture does not come from the firmware's GOP/VESA framebuffer: without the kext the card's output stays dark.
+**Pre-alpha.** On the development machine (RX 7800 XT, macOS Sequoia):
 
-**Acceleration (2026-11-02):** the kext loads the GFX, MES, SDMA, IMU and RLC firmware through the PSP, starts the MES and maps a compute queue and a graphics queue through it, gives each user-space connection its own GPU address space, and manages 16 GB of VRAM. Mesa's RADV runs on top of it on macOS (a patch set and a bridge in [mesa-bridge/](mesa-bridge/), no libdrm): `vulkaninfo` lists the RX 7800 XT, and test programs run compute dispatches (a burst of 20000 submits, ring saturation, 20000 dependent barriers, five processes at once), draw triangles, and render a scene with a depth buffer, a sampled texture and 4x multisampling that is shown on the monitor through the display surface. A hung queue is reset by the kernel (compute and graphics). All of this is test programs run as administrator on a development machine; the numbers and what is not done are in [docs/COMPAT.md](docs/COMPAT.md) and [docs/M5_MESA_BUILD.md](docs/M5_MESA_BUILD.md).
+- **Display:** our own kext drives the DCN 3.2 display engine, with no GOP/VESA framebuffer; DisplayPort, and HDMI as an opt-in, modes from the EDID up to 1920x1080 at 144 Hz, changed live from System Settings.
+- **Acceleration:** PSP, SMU, GFX, MES and SDMA firmware loaded by the kext; compute and graphics queues; Mesa's RADV (Vulkan) runs on top.
+- **Metal:** WindowServer composes the desktop on the GPU through our plug-in; Brave with WebGL, Geekbench and DaVinci Resolve run. Not stable and not complete.
+- **Video:** VCN 4.0 decoding for applications that call VideoToolbox, opt-in.
 
-**Desktop on the GPU (2026-11-07 to 2026-11-10):** with the accelerator kext (`RedNaviAccel2`) and the Metal plug-in (`RedNaviMTL`, Metal on RADV) installed, WindowServer picks its Metal compositor and the desktop is composed on the RX 7800 XT, at up to 144 Hz, with a hardware cursor (DCN cursor plane). This runs on one machine and is not stable: animations can leave old pixels on the screen, frames tear (each frame is copied into the surface the display is scanning), about one frame in ten is late, and a shader is compiled the first time an effect appears. The state, the measurements and the open problems are in [docs/M6_DISPLAY_ACCEL.md](docs/M6_DISPLAY_ACCEL.md).
-
-**The glitches are gone (2026-11-21).** For two weeks the GPU-composed desktop had grey rectangles in window title bars and browser tab strips, and no change to texture uploads, bindings or surface syncing removed them. The cause was the order of blended draws inside one render pass: on RDNA 3 with our RADV bridge, a blended draw could read the colour target before the draws in front of it had written it, so rectangles of the screen came out half drawn. darrenintr found it on an RX 7600 with an offscreen CoreAnimation test compared pixel by pixel against Core Graphics (23 bad frames in 1200 before, 0 after). The same one-barrier fix, ported to the RX 7800 XT, left the desktop clean: Brave, the Claude app, windows and animations all render without a single grey block. Why the hardware needs a barrier that Vulkan's rasterization order should make unnecessary is not known yet; it is off with `RN_VK_BLENDSYNC=0` for anyone who wants to dig.
-
-What this is **not**: Metal is not complete (no depth or stencil, no multisampling, few attachment formats) and nothing but the system compositor has been run on it in daily use; for Vulkan the only window system integration is a swapchain on a headless surface that owns the whole display (one application at a time, no windows), and there is no video, no power management of the GPU, no interrupts to the CPU (every wait polls). Modes come from the EDID, but only on one DisplayPort connector, and the display-mode bandwidth values are borrowed from a 1080p60 capture, so unusual timings may underflow. There is no clock or power management (SMU), hot-plug, audio or HDMI, and only one DisplayPort connector has been tested. A passive DisplayPort to HDMI cable gives no picture: it needs the connector switched to TMDS (DP++), which is not written. It needs OpenCore, and the framebuffer kext needs SIP off (details below). It can hang the machine. There is no release.
-
-| Milestone | What | State |
-|---|---|---|
-| M0 | Repo, CI (macOS runner), build scripts | Done, CI green (Debug and Release) |
-| M1 | Probe kext: matches `1002:747E`, maps the register BAR, reads the IP discovery table | Done: ran on a real RX 7800 XT, versions recorded in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| M1.5 | Probe stage 2: read-only PSP and SMU mailbox registers | Done: PSP bootloader ready, sOS not running, SMU alive |
-| M2a | PSP bring-up and DMCUB load, as opt-in probe stages (PSP firmware chain, secure OS, command ring, `LOAD_TOC`, `SETUP_TMR`, DMCUB via the PSP) | Done on a real RX 7800 XT: the secure OS answers commands, and our DMCUB firmware runs and answers mailbox commands (see [docs/PSP_BRINGUP.md](docs/PSP_BRINGUP.md), [docs/DMUB_BRINGUP.md](docs/DMUB_BRINGUP.md)) |
-| M2b | SMU 13 bring-up, and the LinuxKPI-style compatibility layer that replaces the probe's hand-written register code | Started: the compat layer exists with host tests ([docs/COMPAT.md](docs/COMPAT.md)); the SMU answers messages after its firmware is loaded through the PSP. Clock and power management on top of that is not written yet |
-| M3 | Native framebuffer: DCN 3.2 display engine + `IOFramebuffer` | Works on one DisplayPort connector: link training, a pipe state replayed from a Linux capture with the mode-dependent registers recomputed (OTG, DP stream, DTO, plane sizes, DISPCLK), the monitor's EDID modes, and live mode changes through `RedNaviFB` (see [docs/DC_PLAN.md](docs/DC_PLAN.md), [docs/DP_BRINGUP.md](docs/DP_BRINGUP.md)). Missing: more connectors, a real DC port instead of a replay, exact bandwidth (DML) values |
-| M4 | GFX11, MES, SDMA 6, GPU VM, user client | **Done for compute and graphics (2026-11-01 and 02)**: PSP-loaded firmware, RLC boot, GART and VRAM page tables, the MES maps a compute queue and the graphics queue (`ADD_QUEUE`), per-connection GPU address spaces (VMIDs 1 to 7, 4-level tables), VRAM allocator (13.5 GB device-local, 78 MB CPU-visible), sequence-numbered fences per queue, DRM-style syncobjs with timelines, queue reset and a 8 s watchdog on both queues, a user client with a versioned struct interface (`tools/rn_test.c` tests it). Details in [docs/COMPAT.md](docs/COMPAT.md). Missing: SDMA through the MES, MSI interrupts to the CPU, GC power management (GFXOFF is held off), the clear-state buffer and golden registers of the RLC, buffers above 1 GB, clearing of device-local buffers before reuse (so the client must be an administrator) |
-| M5 | RADV (Mesa) running on macOS through an IOKit backend for Mesa's `ac_drm_*` layer (plan: [docs/M5_PLAN.md](docs/M5_PLAN.md), build and results: [docs/M5_MESA_BUILD.md](docs/M5_MESA_BUILD.md)) | **Works in test programs (2026-11-02)**: RADV builds on macOS (Mesa `bd830ce`, `-Dvulkan-drivers=amd`, ACO), enumerates the card, compiles shaders and runs compute, 3D and multisampled rendering, checked pixel by pixel and on the monitor. Missing: window system integration, many Vulkan features (stencil, blending, filtering, tessellation, ray tracing, video are untested), sparse resources, external memory, performance work |
-| M6 | Metal plugin on top of RADV + accelerator kext for WindowServer (plan: [docs/M6_PLAN.md](docs/M6_PLAN.md), kernel side: [docs/M6_ACCELERATOR_STUDY.md](docs/M6_ACCELERATOR_STUDY.md), plug-in side: [docs/M6_METAL_ON_RADV.md](docs/M6_METAL_ON_RADV.md)) | **In progress (2026-11-07)**: `RedNaviAccel2` lets Apple's own `IOAcceleratorFamily2` start on the card and macOS Metal lists the RX 7800 XT as a device (opt-in by boot-arg `rednavi_accel2=3`). The Metal plug-in (`RedNaviMTL/`) runs, through the official Metal API on RADV and verified on the card: compute kernels compiled by Apple's `metal` (AIR translated to SPIR-V by a separate LGPL component), buffers with offsets, textures and samplers, render pipelines with vertex descriptors (`[[stage_in]]`), draws (indexed or not, culling, alpha blending) into textures, passes that only clear, a blit encoder, and textures made from IOSurfaces (by copy, or over the surface's own memory when it is one linear plane); a render target can be put on the monitor through the page flip. **2026-11-07**: WindowServer composes on the GPU for the first time (Metal compositor, CoreAnimation and CoreDisplay's GPU pipe through the plug-in, frames copied into the scanout; transparency seen on the monitor), see [docs/M6_DISPLAY_ACCEL.md](docs/M6_DISPLAY_ACCEL.md). Not stable: WindowServer crashes seconds after the mouse moves, frames glitch, WindowServer must be restarted by hand after the accelerator appears. **2026-11-09 and 10**: one Vulkan submit per command buffer, zero-copy IOSurfaces, CoreDisplay's scanout surfaces rendered in VRAM, a hardware cursor, the display link at the mode's refresh rate. Old pixels after animations and tearing are open. **Not done**: depth and stencil, multisampling, several attachment formats, video decode, a distribution of the translator without LLVM tools |
-
-M4 and M5 give you compute and Vulkan on the card but do not change how the desktop feels; a smooth, GPU-composited desktop needs M6, which is under way: the desktop is composed on the GPU on the development machine, and the rendering glitches are fixed; stability and frame pacing are the open work.
+Full status, milestone table, dates and known problems: [docs/STATUS.md](docs/STATUS.md).
 
 ## Why not Apple's drivers (like CarrizoRed does)?
 
@@ -103,7 +116,7 @@ Please post decoded output in an issue, together with your board and BIOS settin
 - **Frame121** — Navi 33 (RX 7600) Linux IP-discovery capture, directory layout parsing, and test evidence.
 - **Naessah** — Strix Halo (Ryzen AI Max+ 395 / Radeon 8060S) RDNA 3.5 live IP-discovery capture, UMA APU architecture, and hardware evidence.
 - **GGBBZZS** — RX 7600 (Gigabyte, Navi 33) Linux captures: IP discovery, firmware answers and the HDMI display and plane registers from a text console, and the project logo; the first macOS run on an RX 7600 (Mac Pro SMBIOS), which confirmed the Navi 33 IP discovery table on macOS.
-- **darrenintr** — The AIR to SPIR-V translator library the Metal plug-in loads, the Navi 33 (RX 7600) desktop work, the diagnosis of the boot hang on machines without an iGPU (the probe took the IOFramebuffer slot on boards it drives no display on), and the find that ended the glitches of the GPU-composed desktop: blended draws in one pass need an explicit colour barrier on this stack, found with an offscreen CoreAnimation test checked pixel by pixel against Core Graphics. Also the cause of the trails of the minimize animation: RADV set the attribute ring's BIG_PAGE although our page tables use 4 KB pages, which corrupts draws that span more than one NGG workgroup (gone on the RX 7800 XT as well).
+- **darrenintr** — The AIR to SPIR-V translator library the Metal plug-in loads, the Navi 33 (RX 7600) desktop work, the diagnosis of the boot hang on machines without an iGPU (the probe took the IOFramebuffer slot on boards it drives no display on), and the find that ended the glitches of the GPU-composed desktop: blended draws in one pass need an explicit colour barrier on this stack, found with an offscreen CoreAnimation test checked pixel by pixel against Core Graphics. Also the cause of the trails of the minimize animation: RADV set the attribute ring's BIG_PAGE although our page tables use 4 KB pages, which corrupts draws that span more than one NGG workgroup (gone on the RX 7800 XT as well). And the fix for the graphics queue hang that blocked WebGL: the preamble and the command stream of a frame are submitted as one job, so another process's job cannot run between them (their commit of 2026-11-19, "Submit the preamble and the command stream of a frame as one job", ported to the RX 7800 XT on 2026-11-28). Their SMU telemetry, clock control and display P-state work on Navi 33 was the reference for the power management on the RX 7800 XT. HDMI on the RX 7800 XT is built on their Navi 33 port ([RedNavi_navi33](https://github.com/darrenintr/RedNavi_navi33)): the I2C read of the EDID is ported from it, and the mode change and replug on the firmware's pipe (the DMUB commands and the order of the steps) follow it. For the switch to DisplayPort, their 60-byte transmitter command was a reference next to the Linux trace of this card. For the iOS Simulator (CoreSimulator), the vertex-only pipelines with rasterization off and the vertex buffer indices up to 30 follow their `RedNavi_navi33` code (2026-12-02; not run on hardware yet). GPU video decoding is theirs too: the VideoToolbox bridge (`RedNaviMTL/rn_vt_bridge.m`), the FFmpeg Vulkan Video decoder (`RedNaviVideo/`, `scripts/build_video_ffmpeg.sh`) and the VCN 4.0 user-space submission with the MMHUB mirror of the VM contexts follow their `RedNavi_navi33` work, ported to the RX 7800 XT on 2026-12-07.
 - **porcelainhorse** — RX 7700 XT (Gigabyte, Navi 32) Linux captures: IP discovery, raw DRM info, DisplayPort registers, and linear scanout plane registers from a text console.
 
 
@@ -113,9 +126,9 @@ We want contributors. Good first areas, each of which will get an issue:
 
 - LinuxKPI-style compatibility layer for XNU (memory, locks, workqueues, dma-fence, firmware loading)
 - PSP 13 / SMU 13 bring-up
-- DCN 3.2 modeset from the EDID and more connectors (HDMI, second DisplayPort)
-- SMU 13 clock and power management
-- Hot-plug, HDMI and DP++ adapters, cursor sizes and modes other than the tested one
+- DCN 3.2: switching to the other DisplayPort connectors, and a second display pipe for several monitors
+- SMU 13 power management: GFXOFF, the graphics clock at idle, memory clock changes above 60 Hz
+- DisplayPort hot-plug, DP++ adapters, cursor sizes and modes other than the tested one
 - Other cards: the path is in [docs/ADDING_A_GPU.md](docs/ADDING_A_GPU.md); the Navi 32 constants that still have to move behind the ASIC table are listed there (issue #7)
 - SDMA through the MES, interrupts (MSI/IH) to the CPU, GC power management (GFXOFF) (finishing M4)
 - Vulkan feature coverage on RADV: stencil, blending, filtering and mipmaps, indexed draws, more formats, uniform buffers; bug reports with a test program are as useful as fixes (M5)
