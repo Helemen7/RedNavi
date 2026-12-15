@@ -64,7 +64,7 @@ if [ "${WARM:-0}" = 1 ] && [ -x "$B/Contents/Resources/vk/rn_air_warm" ]; then
   for u in $(ls /private/var/tmp/ 2>/dev/null | sed -n 's/^rednavi-aircache-\([0-9][0-9]*\)-in-.*\.rcp$/\1/p' | sort -u); do
     warm "$u" "/private/var/tmp/rednavi-aircache-$u-"
   done
-  for d in $(find /private/var/folders -maxdepth 4 -type d -name org.rednavi.metal 2>/dev/null); do
+  for d in $(find /private/var/folders -maxdepth 6 -type d -name org.rednavi.metal 2>/dev/null); do
     ls "$d" | grep -q '^in-.*\.rcp$' && warm "$(stat -f %u "$d")" "$d/"
   done
 fi

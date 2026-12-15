@@ -167,9 +167,11 @@ const char *rn_vk_dir(void) {
     return path;
 }
 
-// The pipeline cache: loaded from /private/var/tmp/rednavi-pipecache-<uid>.bin (the driver ignores data that is not its own or is from another version), saved after new pipelines were
+// The pipeline cache: loaded from /private/var/tmp/rednavi-pipecache-<euid>.bin (the driver ignores data that is not its own or is from another version), saved after new pipelines were
 // compiled, at most every 20 s. A file written by one user is not readable by the same uid's other processes only if the mode says so, hence 0644 and a write through a temporary name.
-static void pipecache_path(char *path, size_t n) { snprintf(path, n, "/private/var/tmp/rednavi-pipecache-%d.bin", (int)getuid()); }
+// The effective uid: WindowServer runs with uid 0 and euid 88, and a file named after uid 0 belongs to root, which it cannot replace in the sticky /private/var/tmp (each save left a
+// 3.4 MB temporary file behind).
+static void pipecache_path(char *path, size_t n) { snprintf(path, n, "/private/var/tmp/rednavi-pipecache-%d.bin", (int)geteuid()); }
 static void pipecache_load(rn_vk *vk) {
     char path[96]; pipecache_path(path, sizeof(path));
     void *data = NULL; size_t len = 0;
@@ -200,7 +202,7 @@ static void pipecache_note(rn_vk *vk) {
         const mode_t old = umask(0);
         FILE *f = fopen(tmp, "wb");
         umask(old);
-        if (f) { const int ok = fwrite(data, 1, len, f) == len; fclose(f); if (ok) rename(tmp, path); else unlink(tmp); }
+        if (f) { const int ok = fwrite(data, 1, len, f) == len; fclose(f); if (!ok || rename(tmp, path) != 0) unlink(tmp); }
     }
     free(data);
 }
