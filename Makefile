@@ -347,6 +347,8 @@ test:
 	./build/asic_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
 	./build/navi33_dcn321_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_gop_inherit_test.cpp -o build/navi33_gop_inherit_test
+	./build/navi33_gop_inherit_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/boot_args_test.cpp -o build/boot_args_test
 	./build/boot_args_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/scanout_layout_test.cpp -o build/scanout_layout_test
