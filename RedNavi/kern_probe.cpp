@@ -105,6 +105,7 @@
 #include "gc_regs.h"
 #include "asic.h"
 #include "navi33_dcn321.h"
+#include "navi33_gop.h"
 #include "rn/hooks.h"
 
 // The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
@@ -622,9 +623,33 @@ static bool rnBootConsoleOn(IOPCIDevice *dev) {
     PE_Video v {};
     IOPlatformExpert *pe = IOService::getPlatform();
     IODeviceMemory *bar0 = dev->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
-    if (!pe || !bar0 || pe->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr) return false;
-    const uint64_t base = static_cast<uint64_t>(bar0->getPhysicalAddress()), at = static_cast<uint64_t>(v.v_baseAddr) & ~1ull;   // bit 0 of v_baseAddr is a flag (0x830000001 on an RX 7600, tested by darrenintr)
-    return at >= base && at < base + bar0->getLength();
+    if (!pe || !bar0 || pe->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr ||
+        !v.v_rowBytes || !v.v_width || !v.v_height || v.v_depth != 32 || v.v_rotate != 0)
+        return false;
+
+    const uint64_t base = static_cast<uint64_t>(bar0->getPhysicalAddress());
+    const uint64_t at = static_cast<uint64_t>(v.v_baseAddr) & ~1ull;  // bit 0 is a GOP flag on the RX 7600.
+    const uint64_t rowBytes = static_cast<uint64_t>(v.v_rowBytes);
+    const uint64_t width = static_cast<uint64_t>(v.v_width);
+    const uint64_t height = static_cast<uint64_t>(v.v_height);
+    const uint64_t offset = static_cast<uint64_t>(v.v_offset);
+    const uint64_t length = static_cast<uint64_t>(v.v_length);
+    if (width > UINT64_MAX / 4u || rowBytes < width * 4u || (rowBytes & 3u) != 0u ||
+        height > UINT64_MAX / rowBytes || offset > UINT64_MAX - at)
+        return false;
+
+    const uint64_t imageBytes = rowBytes * height;
+    if (length == 0u) {
+        if (offset != 0u) return false;
+    } else {
+        if (offset > length || imageBytes > length - offset) return false;
+    }
+
+    const uint64_t start = at + offset;
+    if (start < base) return false;
+    const uint64_t barOffset = start - base;
+    const uint64_t barLength = static_cast<uint64_t>(bar0->getLength());
+    return barOffset <= barLength && imageBytes <= barLength - barOffset;
 }
 
 IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
@@ -2469,38 +2494,72 @@ bool RedNaviProbe::inheritGopPipe() {
     if (!s.timingAgrees || s.hActive != s.viewportWidth || s.vActive != s.viewportHeight) return fail("timing of pipe 0 does not decode");
     if (s.pixelFormat != 8u || s.swizzle || s.rotated || s.dccEnabled || s.tmzEnabled) return fail("surface of pipe 0 is not linear ARGB8888");
     if (!s.viewportWidth || !s.viewportHeight || s.pitchPixels < s.viewportWidth) return fail("viewport of pipe 0 is empty");
+    if (s.updateLocked || s.flipPending || s.earliestMcAddress != s.surfaceMcAddress)
+        return fail("pipe 0 is locked or has a flip in progress");
     if (s.surfaceMcAddress < kRNVramMcBase) return fail("surface of pipe 0 is not in VRAM");
     const uint64_t off = s.surfaceMcAddress - kRNVramMcBase;
-    const uint64_t bytes = (static_cast<uint64_t>(s.pitchPixels) * 4 * s.viewportHeight + 4095) & ~4095ull;
-    // The kext's own VRAM starts at 0x02000000 (kRNPspTmrVramOffset, then the scanout, cursor and pools): a surface below it is never handed out again.
-    if (off + bytes > kRNPspTmrVramOffset) return fail("surface of pipe 0 overlaps the kext's VRAM");
     IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
-    if (!bar0 || off + bytes > bar0->getLength()) return fail("surface of pipe 0 is outside BAR0");
-    // The surface pipe 0 scans out must be the one macOS was handed as the boot console, and the pipe must be scanning it out now (no flip pending, the earliest address
-    // in use is the programmed one): otherwise WindowServer would draw into memory the display does not show.
-    {
+    if (!bar0) return fail("surface of pipe 0 is outside BAR0");
+
+    // The GOP descriptor must identify the exact linear DCN surface, including its stride and full visible extent.
+    auto validateConsole = [&](const dcn::Snapshot &snap, uint64_t *spanBytes) -> const char * {
         PE_Video v {};
         IOPlatformExpert *pe = getPlatform();
-        if (!pe || pe->getConsoleInfo(&v) != kIOReturnSuccess) return fail("no boot console information");
+        if (!pe || pe->getConsoleInfo(&v) != kIOReturnSuccess) return "no boot console information";
         setProperty("boot-console-phys", static_cast<uint64_t>(v.v_baseAddr), 64);
-        if ((static_cast<uint64_t>(v.v_baseAddr) & ~1ull) != static_cast<uint64_t>(bar0->getPhysicalAddress()) + off) return fail("surface of pipe 0 is not the boot console");
-    }
-    if (s.flipPending || s.earliestMcAddress != s.surfaceMcAddress) return fail("pipe 0 is not scanning out its programmed surface");
-    // The frame period, timed over four frames from an edge of the frame counter; at most about 0.3 s at 24 Hz.
+        const rn_navi33::gop::ConsoleInfo console = {
+            static_cast<uint64_t>(v.v_baseAddr), static_cast<uint64_t>(v.v_rowBytes),
+            static_cast<uint64_t>(v.v_width), static_cast<uint64_t>(v.v_height),
+            static_cast<uint64_t>(v.v_depth), static_cast<uint64_t>(v.v_offset),
+            static_cast<uint64_t>(v.v_length), static_cast<uint32_t>(v.v_rotate)
+        };
+        const rn_navi33::gop::SurfaceInfo surface = {
+            static_cast<uint64_t>(bar0->getPhysicalAddress()),
+            static_cast<uint64_t>(bar0->getLength()), off, kRNPspTmrVramOffset,
+            snap.hActive, snap.vActive, snap.pitchPixels
+        };
+        const rn_navi33::gop::Error e = rn_navi33::gop::validateConsole(console, surface, spanBytes);
+        return e == rn_navi33::gop::Error::Ok ? nullptr : rn_navi33::gop::errorMessage(e);
+    };
+
+    uint64_t bytes = 0;
+    if (const char *why = validateConsole(s, &bytes)) return fail(why);
+
+    // The frame period, timed across at least four frames from an edge of the frame counter.
     uint64_t periodNs = 0;
     {
+        auto readFrame = [&](uint32_t *frame) {
+            return dcn::readFrameCounter(dev, reader, 0, frame) == dcn::Error::Ok;
+        };
         uint32_t f0 = 0, f = 0;
-        if (dcn::readFrameCounter(dev, reader, 0, &f0) != dcn::Error::Ok) return fail("frame counter unreadable");
-        uint64_t t0 = 0, limit = rn_now_ns() + 100000000ull;
-        do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (f == f0 && rn_now_ns() < limit);
+        if (!readFrame(&f0)) return fail("frame counter unreadable");
+        uint64_t limit = rn_now_ns() + 100000000ull;
+        do {
+            IODelay(20);
+            if (!readFrame(&f)) return fail("frame counter read failed while waiting for an edge");
+        } while (f == f0 && rn_now_ns() < limit);
         if (f == f0) return fail("frame counter does not advance");
-        t0 = rn_now_ns(); f0 = f;
+
+        const uint64_t t0 = rn_now_ns();
+        f0 = f;
         limit = t0 + 250000000ull;
-        do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (((f - f0) & dcn::kFrameMask) < 4 && rn_now_ns() < limit);
-        const uint32_t frames = (f - f0) & dcn::kFrameMask;
-        if (!frames) return fail("frame counter stopped");
+        uint32_t frames = 0;
+        do {
+            IODelay(20);
+            if (!readFrame(&f)) return fail("frame counter read failed while measuring refresh");
+            frames = (f - f0) & dcn::kFrameMask;
+        } while (frames < 4u && rn_now_ns() < limit);
+        if (frames < 4u) return fail("fewer than four frames elapsed while measuring refresh");
         periodNs = (rn_now_ns() - t0) / frames;
     }
+
+    // Re-sample after measuring refresh: the same framebuffer must still be scanned out and unlocked.
+    dcn::Snapshot confirmed {};
+    if (dcn::snapshot(dev, reader, 0, confirmed) != dcn::Error::Ok ||
+        !rn_navi33::gop::stableScanout(s, confirmed))
+        return fail("pipe 0 surface changed or became unstable during validation");
+    s = confirmed;
+    if (const char *why = validateConsole(s, &bytes)) return fail(why);
     if (periodNs < 2000000ull || periodNs > 50000000ull) return fail("frame period out of range (20 to 500 Hz)");
     rn_mode m {};
     m.pclk_khz = static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs);
