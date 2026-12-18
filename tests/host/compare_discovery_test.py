@@ -118,10 +118,11 @@ class RealCapture(unittest.TestCase):
         """Two RX 7600 boards (PowerColor, Gigabyte) report the same five versions that identify Navi 33."""
         def versions(path):
             out = {}
-            for line in open(path):
-                f = line.split()
-                if len(f) > 8 and f[1] == "inst" and f[2] == "0" and f[3] == "hw_id" and f[4].isdigit() and int(f[4]) in (11, 271, 255, 1, 42):
-                    out[int(f[4])] = f[f.index("version") + 1]
+            with open(path, encoding="utf-8") as capture:
+                for line in capture:
+                    f = line.split()
+                    if len(f) > 8 and f[1] == "inst" and f[2] == "0" and f[3] == "hw_id" and f[4].isdigit() and int(f[4]) in (11, 271, 255, 1, 42):
+                        out[int(f[4])] = f[f.index("version") + 1]
             return out
         a = os.path.join(ROOT, "docs/logs/navi33/ip_discovery.txt")
         b = os.path.join(ROOT, "docs/logs/navi33/rx7600-gigabyte/ip_discovery.txt")
