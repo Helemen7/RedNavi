@@ -60,6 +60,9 @@ struct rn_gfx_result {
     u32 me_cntl_imm, me_cntl_10ms;            // CP_ME_CNTL right after the unhalt write, and 10 ms later
     u32 rb0_cntl_rd, rb0_base_rd, rb0_base_hi_rd, rb_active_rd, max_ctx_rd, device_id_rd, pfp_pc_rd, me_pc_rd;   // read back of what was written
     int ok;
+    // Navi 33 boot diagnostics. A verified entry is a low/high pair on one pipe.
+    u32 halted_me, halted_mec, verified_entries, mec_running, pre_submit_stat;
+    const char *init_error;
 };
 
 struct rn_compute_result {
@@ -121,9 +124,10 @@ void rn_sdma0_test(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u3
 
 // First command on the graphics ring (gfx_v11_0_config_gfx_rs64, gfx_v11_0_cp_gfx_resume and gfx_v11_0_ring_test_ring): points the CP
 // at its firmware entry, programs ring 0 of the gfx pipe 0 in VRAM (no doorbell, no MES) and asks it to write a magic value to
-// SCRATCH_REG0 with SET_UCONFIG_REG. Needs rn_gfxhub_enable and the RLC booted. Written from the Linux sources, NOT yet run on hardware.
+// SCRATCH_REG0 with SET_UCONFIG_REG. Needs rn_gfxhub_enable and the RLC booted. With init33, this also owns
+// the constants and CP resume stages. Never call it again after boot or once MES has started.
 void rn_gfx_ring_test(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u32 ring_bytes, const struct rn_cp_start *pc,
-                      struct rn_gfx_result *res);
+                      struct rn_gfx_result *res, bool init33);
 
 // First command on a compute queue: the MEC pipes are activated and one hardware queue (MEC 1, pipe 0, queue 2) is programmed straight
 // into the CP_HQD_* registers the way gfx_v11_0_kiq_init_register does for the KIQ, then SET_UCONFIG_REG writes SCRATCH_REG0.
@@ -189,7 +193,7 @@ struct rn_gfxq_result {
     u32 hqd_active_before, hqd_active, hqd_cntl, hqd_base, mqd_base, doorbell_ctl, rptr, wptr;   // CP_GFX_HQD_* before the map and after it
     u32 cp_stat, me_cntl, scratch, write_data, fence, rptr_word, fault_status, fault_lo, fault_hi, csb_dwords;
 };
-void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res);
+void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res, bool init33);
 void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr);   // the graphics ring's read pointer word (in memory) and the write counter
 void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]);   // GC clock gating and GUI idle interrupts; out: CGTT override, CGCG/CGLS, CP_INT_CNTL, CP_INT_CNTL_RING0
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]);   // see gfx11.cpp; info as for rn_compute_queue_reset

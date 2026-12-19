@@ -67,16 +67,17 @@ const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_
     return nullptr;
 }
 
-bool rn_board_drives_display(uint16_t pci_device, uint32_t vram_mb) {
+enum rn_display_path rn_board_display(uint16_t pci_device, uint32_t vram_mb) {
     // An unread memory size (0) cannot tell boards of one ID apart (the RX 7800 XT and the RX 7700 XT are both 1002:747E): keep the boot framebuffer.
-    if (!vram_mb) return false;
+    if (!vram_mb) return RN_DISPLAY_NONE;
     for (const struct rn_asic *profile : kRNAsics)
         for (const struct rn_asic_board *bd = profile->boards; bd->pci_device; bd++) {
             if (bd->pci_device != pci_device) continue;
             if (vram_mb && (vram_mb + 64 < bd->vram_mb || vram_mb > bd->vram_mb + 64)) continue;
-            return bd->write_ok && bd->replay;
+            if (bd->write_ok && bd->replay) return RN_DISPLAY_OWN;
+            return bd->inherit_gop ? RN_DISPLAY_INHERIT : RN_DISPLAY_NONE;
         }
-    return false;
+    return RN_DISPLAY_NONE;
 }
 
 const struct rn_gc_offsets *rn_gc = &kRNGcOffsets_primary;
