@@ -101,6 +101,10 @@ Run it in steps, one boot each, adding to the rung 3 boot-args (keep `rednavi_mm
 - 4b: 4a plus `rednavi_compute_test=1 rednavi_gc_awake=1`. Property `compute-test` (`ok` 1).
 - 4c: 4b plus `rednavi_mes_clean=1 rednavi_mes_step=5`. Properties `mes-progress`, `mes-state` and the MES result properties (the compute queue is mapped by the MES, `ok` set when the queue is active).
 
+On Navi 33 with both `rednavi_gc_init=1` and `rednavi_gfx_test=1`, the ring test now holds PFP, ME and MEC halted until the RS64 entries and the direct queue are ready. `gfx-init-rs64` records the halt, entry mask, MEC resume and idle checks. Inspect `gfx-init-error` before interpreting a missing downstream result. Step 4 in `gfx-test` alone does not prove success: check `ok`, scratch and the pointer shadow. The optional MES graphics queue has its own step counter.
+
+On an RX 7600 (GC 11.0.2, macOS Tahoe 25G429), the previous sequence stalled with scratch `0xcafedead`, shadow read pointer 0 and write pointer 8. With the revised sequence in a local build, the entry mask was `0xff`, pre-submit status was zero, scratch was `0xdeadbeef` and both shadow and write pointer were 8. The raw read pointer still read zero. MES reached step 5 and its graphics queue reached step 7 with fence `0x77` and no recorded fault. The local build also had separate display changes. These observations do not establish the sole cause of the intermittent stall or test the RX 7800 XT on hardware.
+
 After a hang: `nvram rednavi-trace` and the last lines of the verbose log. Not verified: every register of these stages on Navi 33.
 
 **4a and 4b on the RX 7600:** `gfx-test` `ok` 1 (`scratch` 0xdeadbeef, `rptr_shadow` = `wptr` = 8, no fault) and `compute-test` `ok` 1 (`scratch` 0xdeadbeef, queue active, `rptr` = `wptr` = 8, no fault). The first 4c run did nothing: `rn_mes_start` returns at once without a doorbell map, so 4c also needs `rednavi_doorbell_test=1 rednavi_doorbell_s2a=1` (as on the 7800 XT; this writes the NBIO doorbell aperture and S2A entries, an unverified block on NBIF 4.3.1). The kext now publishes `mes-skip` when the map is missing.
