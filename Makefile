@@ -203,6 +203,9 @@ test:
 	./build/mode_regs_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_fb_test.cpp -o build/navi33_fb_test
 	./build/navi33_fb_test
+	clang++ -std=c++17 -Wall -Werror -DRN_HOST_TEST -Itests/host/mock -Icompat/include -IRedNavi \
+		tests/host/navi33_gfx_test.cpp RedNavi/gfx11.cpp -o build/navi33_gfx_test
+	./build/navi33_gfx_test
 	clang++ -std=c++17 -Wall tests/host/hdmi_mode_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/hdmi_mode_test
 	./build/hdmi_mode_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
