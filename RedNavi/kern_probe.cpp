@@ -5085,18 +5085,28 @@ void RedNaviProbe::sdmaTest() {
     }
 
 #ifdef RN_HAVE_GC_FW
-    // Opt-in (rednavi_gc_init=1, after the memory hub is on): the gfx_v11_0_hw_init steps RedNavi had left out, in Linux's order (rn_gfx_constants_init).
-    uint32_t gcInit = 0;
+    uint32_t gcInit = 0, gfx = 0;
+    const bool init = PE_parse_boot_argn("rednavi_gc_init", &gcInit, sizeof(gcInit)) && gcInit == 1;
+    const bool test = PE_parse_boot_argn("rednavi_gfx_test", &gfx, sizeof(gfx)) && gfx == 1;
+    // On Navi 33 the ring test owns CP resume, after the RS64 entries and HQD are ready.
+    const bool init33 = asic == &kRNAsicNavi33 && init && test;
     this->trace("sdma: gc init");
-    if (PE_parse_boot_argn("rednavi_gc_init", &gcInit, sizeof(gcInit)) && gcInit == 1) rn_gfx_constants_init(&gpu);
+    if (init33 && (!res.ok || res.fault_status || res.version != 0x600u)) {
+        setProperty("gfx-init-error", "SDMA preflight failed");
+        return;
+    }
+    if (init && !init33) rn_gfx_constants_init(&gpu);
     this->trace("sdma: gfx test");
-    // Opt-in (rednavi_gfx_test=1, on top of rednavi_sdma_test=1, which turns the memory hub on): a first command on the graphics
-    // ring. Written from the Linux sources and not yet run on hardware.
-    uint32_t gfx = 0;
-    if (PE_parse_boot_argn("rednavi_gfx_test", &gfx, sizeof(gfx)) && gfx == 1) {
+    if (test) {
         struct rn_cp_start pc = {kRNGcPfpStartLo, kRNGcPfpStartHi, kRNGcMeStartLo, kRNGcMeStartHi, kRNGcMecStartLo, kRNGcMecStartHi};
         static struct rn_gfx_result gr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
-        rn_gfx_ring_test(&gpu, kRNVramMcBase, 0x0C010000, 4096, &pc, &gr);
+        rn_gfx_ring_test(&gpu, kRNVramMcBase, 0x0C010000, 4096, &pc, &gr, init33);
+        if (init33) {
+            static const char *const fields[] = {"halted_me", "halted_mec", "verified_entries", "mec_running", "pre_submit_stat"};
+            const uint32_t values[] = {gr.halted_me, gr.halted_mec, gr.verified_entries, gr.mec_running, gr.pre_submit_stat};
+            rnPublish(this, "gfx-init-rs64", fields, values, ARRAY_SIZE(values));
+            if (gr.init_error) setProperty("gfx-init-error", gr.init_error);
+        }
         const char *gn[21] = {"step", "me_cntl_before", "cp_stat_before", "me_cntl", "cp_stat", "rptr", "wptr", "scratch", "rptr_shadow", "ring0", "ok",
                               "me_cntl_imm", "me_cntl_10ms", "rb0_cntl_rd", "rb0_base_rd", "rb0_base_hi_rd", "rb_active_rd", "max_ctx_rd",
                               "device_id_rd", "pfp_pc_rd", "me_pc_rd"};
@@ -5111,6 +5121,8 @@ void RedNaviProbe::sdmaTest() {
         for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) tv[i * 3 + j] = gr.trace[i][j];
         tv[24] = gr.fault_status; tv[25] = gr.fault_addr_lo; tv[26] = gr.fault_addr_hi;
         rnPublish(this, "gfx-trace", tn, tv, 27);
+        // Do not repurpose a failed direct ring or share its scratch word with the KIQ tests.
+        if (init33 && (!gr.ok || gr.init_error)) return;
 
         this->trace("sdma: compute test");
         // Opt-in (rednavi_compute_test=1, after the gfx test, which sets the MEC entry points): a first command on a compute queue.
@@ -5141,7 +5153,7 @@ void RedNaviProbe::sdmaTest() {
             PE_parse_boot_argn("rednavi_mes_clean", &mesClean, sizeof(mesClean));
             if (mesClean == 1 || mesClean == 2) {
                 memset(&cr, 0, sizeof(cr));
-                rn_mec_enable(&gpu);
+                if (!init33) rn_mec_enable(&gpu);
             } else {
                 rn_compute_ring_test(&gpu, kRNVramMcBase, 0x0C020000, 4096, &cr);
             }
@@ -5263,15 +5275,24 @@ void RedNaviProbe::sdmaTest() {
                 publishMes(mr);
                 {   // Opt-in (rednavi_gfx_queue=1): the graphics queue through the MES, and a self test on it (docs/COMPAT.md, "Graphics queue")
                     uint32_t gq = 0;
-                    if (PE_parse_boot_argn("rednavi_gfx_queue", &gq, sizeof(gq)) && gq == 1 && ((mr.q_active & 1u) || mr.add_ok)) {
+                    const bool wantGfx = PE_parse_boot_argn("rednavi_gfx_queue", &gq, sizeof(gq)) && gq == 1;
+                    const bool mesReady = init33 ? mr.step >= 5 && mr.hw_res_ok && mr.add_ok && (mr.q_active & 1u) && !mr.fault_status
+                                                 : (mr.q_active & 1u) || mr.add_ok;
+                    if (init33 && wantGfx && !mesReady) setProperty("gfx-init-error", "MES startup failed");
+                    if (wantGfx && mesReady) {
                         static struct rn_gfxq_result gr;
-                        rn_gfx_queue_map(&gpu, &gr);
+                        rn_gfx_queue_map(&gpu, &gr, init33);
                         static const char *const gn[] = {"step", "add_status", "add_ok", "hqd_active_before", "hqd_active", "hqd_cntl", "hqd_base", "mqd_base", "doorbell_ctl", "rptr", "wptr",
                                                          "cp_stat", "me_cntl", "scratch", "write_data", "fence", "rptr_word", "fault_status", "fault_lo", "fault_hi", "csb_dwords"};
                         const uint32_t gv[] = {gr.step, gr.add_status, gr.add_ok, gr.hqd_active_before, gr.hqd_active, gr.hqd_cntl, gr.hqd_base, gr.mqd_base, gr.doorbell_ctl, gr.rptr, gr.wptr,
                                                gr.cp_stat, gr.me_cntl, gr.scratch, gr.write_data, gr.fence, gr.rptr_word, gr.fault_status, gr.fault_lo, gr.fault_hi, gr.csb_dwords};
                         rnPublish(this, "gfx-queue", gn, gv, sizeof(gv) / sizeof(gv[0]));
                         gfxQueueOk = gr.step >= 7;
+                        if (init33) {
+                            gfxQueueOk = gfxQueueOk && gr.add_ok && (gr.hqd_active & 1u) &&
+                                         gr.fence == 0x77u && !gr.fault_status;
+                            if (!gfxQueueOk) setProperty("gfx-init-error", "MES graphics queue test failed");
+                        }
                     }
                     // Opt-in (rednavi_gfx_cg=1, on top of a working graphics queue): clock gating of the graphics block and the idle interrupts, as Linux sets them after init.
                     // Without them the SMU reads the block as 100 % busy and holds the top clock (180 W at an idle desktop, 2026-11-29).
@@ -5937,7 +5958,9 @@ void RedNaviProbe::runLadder33(uint32_t rung) {
                 // The device-local VRAM pool now ends 256 MB below the PSP TMR of the board (7.69 GB on the RX 7600).
                 trace("ladder33: sdma test");
                 sdmaTest();
-                setProperty("ladder33", getProperty("sdma-skip") ? "rung3-skipped: see sdma-skip" : rung == 4 ? "rung4-done" : "rung3-done");
+                setProperty("ladder33", getProperty("sdma-skip") ? "rung3-skipped: see sdma-skip" :
+                            getProperty("gfx-init-error") ? "stopped: see gfx-init-error" :
+                            rung == 4 ? "rung4-done" : "rung3-done");
             }
         } else {
             trace("ladder33: smu messages");
