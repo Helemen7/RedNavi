@@ -684,6 +684,9 @@ void rn_gfx_ring_test(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringB
     WREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_WPTR, 0);
     WREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_WPTR_HI, 0);
     if (init33) {
+        // GCVM_L2_PROTECTION_FAULT_STATUS keeps the first fault until it is cleared, and earlier opt-in stages can leave one latched.
+        // Clear it here so the check before submission only sees a fault raised by this queue.
+        rn_vm_clear_fault(adev);
         // VRAM survives warm boots. Verify the packet and empty pointers before activation.
         res->init_error = "graphics ring readback failed";
         for (u32 i = 0; i < ARRAY_SIZE(pkt); ++i)
