@@ -130,7 +130,6 @@
 #ifdef RN_HAVE_DMUB_FW
 #include RN_DMUB_FW_H
 #endif
-extern const struct rn_asic kRNAsicNavi33;
 
 // Log a step and give the console time to print it, so a hang shows the last step reached on screen.
 #define RN_STEP(...) do { IOLog(__VA_ARGS__); IOSleep(40); } while (0)
@@ -2421,6 +2420,8 @@ void RedNaviProbe::publishFramebuffer() {
         else IOLog("RedNavi: framebuffer: no mapping for the cursor image, the software cursor stays\n");
     }
     fbReady = true;
+    setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_OWN));
+    setProperty("display-fixed-mode", kOSBooleanFalse);
     setProperty("rednavi-fb-ready", kOSBooleanTrue);
 }
 
@@ -2432,6 +2433,7 @@ void RedNaviProbe::publishFramebuffer() {
 // Unverified on hardware in this form; darrenintr's fork publishes the same properties on an RX 7600 the same way.
 bool RedNaviProbe::inheritGopPipe() {
     namespace dcn = rn_navi33::dcn321;
+    removeProperty("display-fixed-mode");
     const auto fail = [this](const char *why) { IOLog("RedNavi: GOP pipe: %s, the boot framebuffer stays\n", why); setProperty("fb-inherit", why); return false; };
     uint32_t b2 = 0, arg = 1;
     if (PE_parse_boot_argn("rednavi_fb", &arg, sizeof(arg)) && arg == 0) return fail("turned off with rednavi_fb=0");
@@ -2527,6 +2529,8 @@ bool RedNaviProbe::inheritGopPipe() {
     setProperty("fb-inherit", "GOP pipe 0");
     IOLog("RedNavi: GOP pipe: %ux%u@%u, pitch %u, VRAM 0x%llx (%llu bytes), pixel clock %u kHz\n", m.hactive, m.vactive, m.refresh_hz, selPitch * 4, off, bytes, m.pclk_khz);
     fbReady = true;
+    setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_INHERIT));
+    setProperty("display-fixed-mode", kOSBooleanTrue);
     setProperty("rednavi-fb-ready", kOSBooleanTrue);    // last: RedNaviFB matches on it
     return true;
 }
@@ -5088,8 +5092,8 @@ void RedNaviProbe::sdmaTest() {
     uint32_t gcInit = 0, gfx = 0;
     const bool init = PE_parse_boot_argn("rednavi_gc_init", &gcInit, sizeof(gcInit)) && gcInit == 1;
     const bool test = PE_parse_boot_argn("rednavi_gfx_test", &gfx, sizeof(gfx)) && gfx == 1;
-    // On Navi 33 the ring test owns CP resume, after the RS64 entries and HQD are ready.
-    const bool init33 = asic == &kRNAsicNavi33 && init && test;
+    // Profiles opting into RN_CP_INIT_HALTED_RS64 keep CPs halted until RS64 entries and HQD verify.
+    const bool init33 = rn_asic_uses_halted_rs64(asic) && init && test;
     this->trace("sdma: gc init");
     if (init33 && (!res.ok || res.fault_status || res.version != 0x600u)) {
         setProperty("gfx-init-error", "SDMA preflight failed");
@@ -5813,8 +5817,12 @@ bool RedNaviProbe::start(IOService *provider) {
         return true;
     }
     uint32_t ladder = 0;
-    if (!board->write_ok && asic == &kRNAsicNavi33 && PE_parse_boot_argn("rednavi_ladder33", &ladder, sizeof(ladder)) && (ladder >= 1 && ladder <= 4)) {
-        runLadder33(ladder);     // rung 1 of the RX 7600 bring-up: PSP and SMU only; rung 2 adds the GC firmware and the RLC autoload. No display block is read or written
+    if (!board->write_ok && asic->ladder_bringup && PE_parse_boot_argn("rednavi_ladder33", &ladder, sizeof(ladder)) && (ladder >= 1 && ladder <= 4)) {
+        runLadder33(ladder);     // staged bring-up ladder for profiles without write_ok; no display block is read or written
+        // Publish observed readiness separately from framebuffer ownership and service registration.
+        if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
+        setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
+        setProperty("gfx-queue-ready", (gpuLive && doorbellKeep && gfxQueueOk) ? kOSBooleanTrue : kOSBooleanFalse);
         registerService();
         return true;
     }
@@ -5829,8 +5837,10 @@ bool RedNaviProbe::start(IOService *provider) {
     dumpVbios();
     trace("start: reg dumps");
     dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
-    if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
-    else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
+    if (disc && rn_mmhub_is_302(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength()))
+        dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
+    else
+        dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
     dumpRegs(kRNDmcubRegs, sizeof(kRNDmcubRegs) / sizeof(kRNDmcubRegs[0]), "dmcub-regs");
     dumpRegs(kRNHpdRegs, sizeof(kRNHpdRegs) / sizeof(kRNHpdRegs[0]), "hpd-regs");
     smuProbe("smu-info-early", false);   // registers only, before any stage that writes to the card
@@ -5896,6 +5906,9 @@ bool RedNaviProbe::start(IOService *provider) {
     hpdStart();
     powerStart();
     if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(hdmiPipe || !rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
+    if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
+    setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
+    setProperty("gfx-queue-ready", (gpuLive && doorbellKeep && gfxQueueOk) ? kOSBooleanTrue : kOSBooleanFalse);
     trace("start: register service");
     registerService();
     trace("start: done");
@@ -5915,8 +5928,10 @@ void RedNaviProbe::runLadder33(uint32_t rung) {
     trace("ladder33: mailbox-regs");
     dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
     trace("ladder33: mmhub-regs");
-    if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
-    else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
+    if (disc && rn_mmhub_is_302(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength()))
+        dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
+    else
+        dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
     trace("ladder33: smu-info-early");
     smuProbe("smu-info-early", false);
     trace("ladder33: psp chain");

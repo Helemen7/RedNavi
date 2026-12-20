@@ -80,6 +80,23 @@ enum rn_display_path rn_board_display(uint16_t pci_device, uint32_t vram_mb) {
     return RN_DISPLAY_NONE;
 }
 
+const char *rn_display_mode_name(enum rn_display_path path) {
+    switch (path) {
+    case RN_DISPLAY_OWN: return "own";
+    case RN_DISPLAY_INHERIT: return "inherit-gop";
+    default: return "none";
+    }
+}
+
+bool rn_mmhub_is_302(const uint8_t *table, uint32_t len) {
+    struct rn_ip_version v = {};
+    return rn_disc_ip_version(table, len, RN_HWID_MMHUB, &v) && v.major == 3 && v.minor == 0 && v.rev == 2;
+}
+
+bool rn_asic_uses_halted_rs64(const struct rn_asic *asic) {
+    return asic && asic->cp_init == RN_CP_INIT_HALTED_RS64;
+}
+
 const struct rn_gc_offsets *rn_gc = &kRNGcOffsets_primary;
 
 int rn_gc_select(struct rn_ip_version gc) {

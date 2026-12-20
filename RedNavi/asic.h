@@ -12,6 +12,7 @@
 // Hardware IDs of the IP discovery table (Linux include/soc15_hw_ip.h).
 #define RN_HWID_MP1   1
 #define RN_HWID_GC    11
+#define RN_HWID_MMHUB 34
 #define RN_HWID_SDMA0 42
 #define RN_HWID_MP0   255
 #define RN_HWID_DMU   271
@@ -72,6 +73,12 @@ struct rn_asic_board {
     uint8_t inherit_gop;
 };
 
+// How the probe sequences command-processor startup during the opt-in GC/GFX ring test.
+enum rn_cp_init_policy : uint8_t {
+    RN_CP_INIT_LEGACY = 0,       // legacy sequence (constants + CP resume before direct ring test; RX 7800 XT reference path)
+    RN_CP_INIT_HALTED_RS64 = 1,  // keep CPs halted until RS64 entry points, ring, and HQD verify (Navi 33)
+};
+
 struct rn_asic {
     const char *name;                         // name of the die
     struct rn_ip_version gc, dcn, mp0, mp1, sdma;   // what the IP discovery table must say (GC, DMU, MP0, MP1, SDMA0)
@@ -83,6 +90,8 @@ struct rn_asic {
     const char *reg_headers;                  // generated register headers and the Linux headers they come from
     const char *dev_info;                     // the DRM_AMDGPU_INFO answers of the Linux driver on this ASIC
     const char *display_ref;                  // the Linux register capture the display replay is generated from
+    uint8_t cp_init;                          // enum rn_cp_init_policy
+    uint8_t ladder_bringup;                   // 1: allows the opt-in staged bring-up ladder when write_ok == 0
 };
 
 // Each ASIC translation unit exports one profile; the registry is kept in asic.cpp.
@@ -105,6 +114,13 @@ const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_
 // It decides which personality takes the card (RedNaviProbe::probe), before the IP discovery table is read, so the IP versions are not compared. A memory size of 0 (unread) is RN_DISPLAY_NONE.
 enum rn_display_path { RN_DISPLAY_NONE, RN_DISPLAY_OWN, RN_DISPLAY_INHERIT };
 enum rn_display_path rn_board_display(uint16_t pci_device, uint32_t vram_mb);
+const char *rn_display_mode_name(enum rn_display_path path);
+
+// True when the IP discovery table reports MMHUB 3.0.2 (offset layout 0x80 lower than 3.0.0/3.0.1).
+bool rn_mmhub_is_302(const uint8_t *table, uint32_t len);
+
+// True when this ASIC profile opts into the halted-CP RS64 graphics startup sequence.
+bool rn_asic_uses_halted_rs64(const struct rn_asic *asic);
 
 // Select the GC register offsets (gc_regs.h, read through rn_gc) for a GC version: 11.0.3 has its own memory hub offsets; 11.0.0 to 11.0.2 use the gc_11_0_0 ones
 // (Linux has no gc_11_0_2 headers). Returns 0 for a version without a table. Until it is called rn_gc points at the 11.0.3 table.

@@ -31,4 +31,6 @@ extern const struct rn_asic kRNAsicNavi32 = {
         "gc_regs.h (gc_11_0_3) mmhub_regs.h (mmhub_3_0_0) osssys_regs.h (osssys_6_0_0) nbio_regs.h (nbio_4_3_0) dcn_reglist.h (dcn_3_2_0)",
         "linux_info_navi32.h",
         "dcn_replay.h (docs/logs/linux-reference/dcn_pipe_linux.txt, 1920x1080 at 60 Hz on DP)",
+        RN_CP_INIT_LEGACY,
+        0,
 };

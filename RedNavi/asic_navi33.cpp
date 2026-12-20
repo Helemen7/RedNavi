@@ -24,4 +24,6 @@ extern const struct rn_asic kRNAsicNavi33 = {
         "none yet (gc_11_0_2, mmhub, osssys, nbio and dcn_3_2_1 headers are to be generated)",
         "linux_info_navi33.h",
         "none yet (docs/logs/navi33/rx7600-gigabyte/dcn_pipe.txt is the capture a replay table would be made from)",
+        RN_CP_INIT_HALTED_RS64,
+        1,
 };
