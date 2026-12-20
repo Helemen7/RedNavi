@@ -141,7 +141,7 @@ $(ACCELKEXT): $(OUT)/accel_kern_accel.o $(OUT)/accel_kern_info.o RedNaviAccel/In
 	@echo "built $(ACCELKEXT)"
 
 # RedNaviAccel2 (M6): the same family dependency, but the family's own start() runs (docs/M6_ACCELERATOR_STUDY.md).
-$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc $(wildcard RedNaviAccel2/*.h)
+$(OUT)/accel2_kern_accel2.o: RedNaviAccel2/kern_accel2.cpp RedNaviAccel2/accel_abi.h RedNavi/display_policy.h RedNavi/display_policy_io.h RedNavi/navi33_fb.h RedNavi/edid.h RedNaviAccel/IOGraphicsAccelerator2.h RedNaviAccel2/stubs.inc $(wildcard RedNaviAccel2/*.h)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -205,6 +205,8 @@ test:
 	./build/navi33_fb_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/display_policy_test.cpp -o build/display_policy_test
 	./build/display_policy_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/accel_abi_test.cpp -o build/accel_abi_test
+	./build/accel_abi_test
 	clang++ -std=c++17 -Wall -Werror -DRN_HOST_TEST -Itests/host/mock -Icompat/include -IRedNavi \
 		tests/host/navi33_gfx_test.cpp RedNavi/gfx11.cpp -o build/navi33_gfx_test
 	./build/navi33_gfx_test
