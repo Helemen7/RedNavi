@@ -62,7 +62,17 @@ static BOOL rn_gate(void) {
         FILE *f = fopen("/Users/Shared/rednavi-on", "r");
         // A sandboxed process (Maps, the icon services) cannot read /Users/Shared: the profile refuses it with EPERM. It cannot see the files, so it takes the default of the project: on.
         // A file that does not exist (ENOENT) is the old default, off.
-        if (!f) { if (errno == EPERM || errno == EACCES) on = YES; return; }
+        if (!f) {
+#ifdef RN_GOP_BENCH
+            // Opt-in isolated bench build: admit WindowServer when /Users/Shared/rednavi-on
+            // is absent so shared policy files do not affect another installed driver.
+            extern const char *getprogname(void);
+            on = !strcmp(getprogname(), "WindowServer");
+#else
+            if (errno == EPERM || errno == EACCES) on = YES;
+#endif
+            return;
+        }
         char line[128], name[64]; extern const char *getprogname(void);
         strlcpy(name, getprogname(), sizeof(name));
         BOOL listed = NO, any = NO;
