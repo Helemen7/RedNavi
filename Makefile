@@ -224,6 +224,16 @@ test:
 	./build/asic_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
 	./build/navi33_dcn321_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_modeset_test.cpp RedNavi/edid.cpp -o build/navi33_modeset_test
+	./build/navi33_modeset_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_vbios_display_test.cpp RedNavi/edid.cpp -o build/navi33_vbios_display_test
+	./build/navi33_vbios_display_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_dcn_display_features_test.cpp RedNavi/edid.cpp -o build/navi33_dcn_display_features_test
+	./build/navi33_dcn_display_features_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_dcn_scanout_queue_test.cpp -o build/navi33_dcn_scanout_queue_test
+	./build/navi33_dcn_scanout_queue_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNaviFB tests/host/rn_fb_attr_policy_test.cpp -o build/rn_fb_attr_policy_test
+	./build/rn_fb_attr_policy_test
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
 

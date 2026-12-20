@@ -25,6 +25,7 @@
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include "../RedNavi/display_policy_io.h"
+#include "rn_fb_attr_policy.h"
 
 #define kRNFbMaxModes 32
 
@@ -52,6 +53,7 @@ class AMDRedNaviFB : public IOFramebuffer {
     uint32_t modeCount {0};
     uint32_t ghostTries {0};
     uint32_t pmTries {0};
+    rn_fb_attr::State attrState {};
     bool ghostGone {false};
     uint32_t curMode {0};              // index into modes[]; the mode id WindowServer sees is index + 1
 
@@ -475,8 +477,9 @@ public:
         const AttrRec *ov = overrideFor(1, attr);
         IOReturn r;
         if (ov) r = static_cast<IOReturn>(ov->result);
-        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) r = kIOReturnSuccess;            // swallowed, as the reference driver does
+        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) r = attrState.setWindowServerActive(value) ? kIOReturnSuccess : kIOReturnBadArgument;
         else if ((fbExp() & 8) && attr == kIOPowerAttribute) {                                             // power: the base first, then the event, and the base's "unsupported" is success
+            attrState.setPower(value != 0);
             if (value != 0) { r = IOFramebuffer::setAttribute(attr, value); notePower("DidPowerOn (powr, rednavi_fb_exp 8)", handleEvent(kIOFBNotifyDidPowerOn)); }
             else { notePower("WillPowerOff (powr 0, rednavi_fb_exp 8)", handleEvent(kIOFBNotifyWillPowerOff)); r = IOFramebuffer::setAttribute(attr, value); }
             if (r == kIOReturnUnsupported) r = kIOReturnSuccess;
@@ -535,7 +538,7 @@ public:
         IOReturn r;
         if (!ov && attr == kIOHardwareCursorAttribute) { if (value) *value = hwCursor() ? 1 : 0; r = kIOReturnSuccess; }
         else if (ov) { if (value) *value = static_cast<uintptr_t>(ov->value); r = static_cast<IOReturn>(ov->result); }
-        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) { if (value) *value = 1; r = kIOReturnSuccess; }     // as the reference driver does
+        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) { if (value) *value = attrState.wsActiveSet ? attrState.windowServerActiveValue() : 1u; r = kIOReturnSuccess; }     // as the reference driver does
         else r = IOFramebuffer::getAttribute(attr, value);
         record(2, attr, r, value ? *value : 0);
         return r;

@@ -28,20 +28,63 @@ const Vic kVics[] = {
     {32, 74250, 1920, 638, 44, 148, 1080, 4, 5, 36, 1, 1},
     {33, 74250, 1920, 528, 44, 148, 1080, 4, 5, 36, 1, 1},
     {34, 74250, 1920, 88, 44, 148, 1080, 4, 5, 36, 1, 1},
-    {63, 297000, 1920, 88, 44, 148, 1080, 4, 5, 36, 1, 1},
-    {64, 297000, 1920, 528, 44, 148, 1080, 4, 5, 36, 1, 1},
+    {41, 148500, 1280, 440, 40, 220, 720, 5, 5, 20, 1, 1},   // 720p100
+    {47, 148500, 1280, 110, 40, 220, 720, 5, 5, 20, 1, 1},   // 720p120
+    {63, 297000, 1920, 88, 44, 148, 1080, 4, 5, 36, 1, 1},   // 1080p120
+    {64, 297000, 1920, 528, 44, 148, 1080, 4, 5, 36, 1, 1},  // 1080p100
+    {86, 99000, 2560, 998, 44, 148, 1080, 4, 5, 11, 1, 1},   // 2560x1080@24
+    {87, 90000, 2560, 448, 44, 148, 1080, 4, 5, 36, 1, 1},   // 2560x1080@25
+    {88, 118800, 2560, 768, 44, 148, 1080, 4, 5, 36, 1, 1},  // 2560x1080@30
+    {89, 185625, 2560, 548, 44, 148, 1080, 4, 5, 36, 1, 1},  // 2560x1080@50
+    {90, 198000, 2560, 248, 44, 148, 1080, 4, 5, 11, 1, 1},  // 2560x1080@60
+    {91, 371250, 2560, 218, 44, 148, 1080, 4, 5, 161, 1, 1}, // 2560x1080@100
+    {92, 495000, 2560, 548, 44, 148, 1080, 4, 5, 161, 1, 1}, // 2560x1080@120
     {93, 297000, 3840, 1276, 88, 296, 2160, 8, 10, 72, 1, 1},
     {94, 297000, 3840, 1056, 88, 296, 2160, 8, 10, 72, 1, 1},
     {95, 297000, 3840, 176, 88, 296, 2160, 8, 10, 72, 1, 1},
     {96, 594000, 3840, 1056, 88, 296, 2160, 8, 10, 72, 1, 1},
     {97, 594000, 3840, 176, 88, 296, 2160, 8, 10, 72, 1, 1},
+    {98, 297000, 4096, 1020, 88, 296, 2160, 8, 10, 72, 1, 1},
+    {99, 297000, 4096, 968, 88, 128, 2160, 8, 10, 72, 1, 1},
+    {100, 297000, 4096, 88, 88, 128, 2160, 8, 10, 72, 1, 1},
+    {101, 594000, 4096, 968, 88, 128, 2160, 8, 10, 72, 1, 1},
+    {102, 594000, 4096, 88, 88, 128, 2160, 8, 10, 72, 1, 1},
+    {113, 198000, 2560, 998, 44, 148, 1080, 4, 5, 11, 1, 1}, // 2560x1080@48
+    {115, 594000, 4096, 1020, 88, 296, 2160, 8, 10, 72, 1, 1},
+    {117, 1188000, 3840, 1056, 88, 296, 2160, 8, 10, 72, 1, 1}, // 4K100
+    {118, 1188000, 3840, 176, 88, 296, 2160, 8, 10, 72, 1, 1},  // 4K120
+    {119, 1188000, 3840, 1056, 88, 296, 2160, 8, 10, 72, 1, 1}, // 4K100 64:27
+    {120, 1188000, 3840, 176, 88, 296, 2160, 8, 10, 72, 1, 1},  // 4K120 64:27
+    {218, 1188000, 4096, 800, 88, 296, 2160, 8, 10, 72, 1, 1},
+    {219, 1188000, 4096, 88, 88, 128, 2160, 8, 10, 72, 1, 1},
 };
 
-// Established timings that have a fixed VESA DMT definition we carry.
+// Established timings (bytes 35..36) with fixed VESA DMT definitions.
 const Vic kDmt[] = {
-    {0, 25175, 640, 16, 96, 48, 480, 10, 2, 33, 0, 0},      // 640x480@60 (same as VIC 1, DMT clock)
-    {0, 40000, 800, 40, 128, 88, 600, 1, 4, 23, 1, 1},      // 800x600@60
-    {0, 65000, 1024, 24, 136, 160, 768, 3, 6, 29, 0, 0},    // 1024x768@60
+    {0, 25175, 640, 16, 96, 48, 480, 10, 2, 33, 0, 0},       // 0: 640x480@60
+    {0, 40000, 800, 40, 128, 88, 600, 1, 4, 23, 1, 1},       // 1: 800x600@60
+    {0, 65000, 1024, 24, 136, 160, 768, 3, 6, 29, 0, 0},     // 2: 1024x768@60
+    {0, 31500, 640, 24, 40, 128, 480, 9, 3, 28, 0, 0},       // 3: 640x480@72
+    {0, 31500, 640, 16, 64, 120, 480, 1, 3, 16, 0, 0},       // 4: 640x480@75
+    {0, 36000, 800, 24, 72, 128, 600, 1, 2, 22, 1, 1},       // 5: 800x600@56
+    {0, 50000, 800, 56, 120, 64, 600, 37, 6, 23, 1, 1},      // 6: 800x600@72
+    {0, 49500, 800, 16, 80, 160, 600, 1, 3, 21, 1, 1},       // 7: 800x600@75
+    {0, 75000, 1024, 24, 136, 144, 768, 3, 6, 29, 0, 0},     // 8: 1024x768@70
+    {0, 78750, 1024, 16, 96, 176, 768, 1, 3, 28, 1, 1},      // 9: 1024x768@75
+    {0, 135000, 1280, 16, 144, 248, 1024, 1, 3, 38, 1, 1},   // 10: 1280x1024@75
+};
+
+// Established Timings III (descriptor tag 0xF7) common progressive DMT modes.
+struct Est3Entry { uint8_t byteIdx, bitMask; uint16_t w, h, refresh; };
+const Est3Entry kEst3[] = {
+    {6, 0x08, 1280, 768, 60},  {6, 0x04, 1280, 768, 75},
+    {7, 0x40, 1280, 960, 60},  {7, 0x20, 1280, 960, 85},
+    {7, 0x10, 1280, 1024, 60}, {7, 0x08, 1280, 1024, 85},
+    {7, 0x02, 1360, 768, 60},  {7, 0x01, 1440, 900, 60},
+    {8, 0x80, 1440, 900, 75},  {8, 0x40, 1440, 900, 85},
+    {8, 0x04, 1680, 1050, 60}, {8, 0x02, 1680, 1050, 75},
+    {9, 0x10, 1600, 1200, 60}, {9, 0x02, 1920, 1200, 60},
+    {10, 0x80, 1920, 1200, 75},
 };
 
 uint16_t refreshOf(const rn_mode &m) {
@@ -106,6 +149,23 @@ bool parseDtd(const uint8_t *d, rn_mode *m) {
     return m->hactive && m->vactive;
 }
 
+// The version byte starts the same HDMI Forum capability payload in both blocks.
+void parseHdmiForumScds(const uint8_t *p, unsigned len, rn_edid_info *info) {
+    if (len >= 2) {
+        const uint16_t tmds = static_cast<uint16_t>(p[1]) * 5u;
+        if (tmds > info->max_tmds_mhz) info->max_tmds_mhz = tmds;
+    }
+    if (len >= 3) {
+        if (p[2] & 0x80u) info->scdc_present = 1;
+        if (p[2] & 0x40u) info->rr_capable = 1;
+        if (p[2] & 0x08u) info->lte_340mcsc_scramble = 1;
+    }
+    if (len >= 4) {
+        const uint8_t frl = static_cast<uint8_t>(p[3] >> 4);
+        if (frl <= 6u && frl > info->max_frl_rate) info->max_frl_rate = frl;
+    }
+}
+
 void parseCta(const uint8_t *block, rn_edid_info *info) {
     if (block[0] != 0x02) return;
     uint8_t dtdOffset = block[2];
@@ -115,7 +175,9 @@ void parseCta(const uint8_t *block, rn_edid_info *info) {
         if (off + 1 + len > dtdOffset) break;
         if (tag == 2) {                                   // video data block: one VIC per byte
             for (unsigned i = 0; i < len; i++) {
-                uint8_t vic = block[off + 1 + i] & 0x7F;
+                const uint8_t svd = block[off + 1 + i];
+                // Only VICs 1 through 64 carry a native-mode flag in bit 7.
+                const uint8_t vic = (svd >= 129u && svd <= 192u) ? svd & 0x7fu : svd;
                 for (const Vic &v : kVics) {
                     if (v.vic != vic) continue;
                     rn_mode m;
@@ -123,6 +185,22 @@ void parseCta(const uint8_t *block, rn_edid_info *info) {
                     addMode(info, m);
                 }
             }
+        } else if (tag == 3) {                            // vendor specific data block
+            const uint8_t *p = block + off + 1;
+            if (len >= 3 && p[0] == 0x03 && p[1] == 0x0C && p[2] == 0x00) {   // HDMI VSDB (OUI 0x000C03)
+                info->hdmi = 1;
+                if (len >= 7 && p[6]) {
+                    const uint16_t t = static_cast<uint16_t>(p[6]) * 5u;
+                    if (t > info->max_tmds_mhz) info->max_tmds_mhz = t;
+                }
+            }
+            if (len >= 4 && p[0] == 0xD8 && p[1] == 0x5D && p[2] == 0xC4) {   // HDMI Forum VSDB (OUI 0xC45DD8)
+                info->hf_vsdb = 1;
+                parseHdmiForumScds(p + 3, len - 3, info);
+            }
+        } else if (tag == 7 && len >= 7 && block[off + 1] == 0x79u) { // HDMI Forum SCDB
+            info->hf_scdb = 1;
+            parseHdmiForumScds(block + off + 4, len - 3, info);
         }
         off += 1 + len;
     }
@@ -132,9 +210,102 @@ void parseCta(const uint8_t *block, rn_edid_info *info) {
     }
 }
 
+// DisplayID Type I (v1.x, 10 kHz clock units) and Type VII (v2.0, 1 kHz clock units) 20-byte timing descriptors.
+bool parseDisplayIdTiming(const uint8_t *d, bool type7, rn_mode *m) {
+    if (d[3] & 0x10) return false; // interlaced
+    const uint32_t rawClk = static_cast<uint32_t>(d[0]) | (static_cast<uint32_t>(d[1]) << 8) |
+                            (static_cast<uint32_t>(d[2]) << 16);
+    const uint32_t pclkKhz = type7 ? (rawClk + 1u) : ((rawClk + 1u) * 10u);
+    const uint32_t hactive = (static_cast<uint32_t>(d[4]) | (static_cast<uint32_t>(d[5]) << 8)) + 1u;
+    const uint32_t hblank = (static_cast<uint32_t>(d[6]) | (static_cast<uint32_t>(d[7]) << 8)) + 1u;
+    const uint16_t hfpRaw = static_cast<uint16_t>(d[8] | (d[9] << 8));
+    const uint32_t hfp = (hfpRaw & 0x7fffu) + 1u;
+    const uint8_t hpos = (hfpRaw >> 15) & 1u;
+    const uint32_t hsync = (static_cast<uint32_t>(d[10]) | (static_cast<uint32_t>(d[11]) << 8)) + 1u;
+    const uint32_t vactive = (static_cast<uint32_t>(d[12]) | (static_cast<uint32_t>(d[13]) << 8)) + 1u;
+    const uint32_t vblank = (static_cast<uint32_t>(d[14]) | (static_cast<uint32_t>(d[15]) << 8)) + 1u;
+    const uint16_t vfpRaw = static_cast<uint16_t>(d[16] | (d[17] << 8));
+    const uint32_t vfp = (vfpRaw & 0x7fffu) + 1u;
+    const uint8_t vpos = (vfpRaw >> 15) & 1u;
+    const uint32_t vsync = (static_cast<uint32_t>(d[18]) | (static_cast<uint32_t>(d[19]) << 8)) + 1u;
+    if (!pclkKhz || !hactive || !vactive || hblank < hfp + hsync || vblank < vfp + vsync) return false;
+    if (hactive + hblank > 0xffffu || vactive + vblank > 0xffffu) return false;
+    memset(m, 0, sizeof(*m));
+    m->pclk_khz = pclkKhz;
+    m->hactive = static_cast<uint16_t>(hactive);
+    m->hfp = static_cast<uint16_t>(hfp);
+    m->hsync = static_cast<uint16_t>(hsync);
+    m->hbp = static_cast<uint16_t>(hblank - hfp - hsync);
+    m->htotal = static_cast<uint16_t>(hactive + hblank);
+    m->vactive = static_cast<uint16_t>(vactive);
+    m->vfp = static_cast<uint16_t>(vfp);
+    m->vsync = static_cast<uint16_t>(vsync);
+    m->vbp = static_cast<uint16_t>(vblank - vfp - vsync);
+    m->vtotal = static_cast<uint16_t>(vactive + vblank);
+    m->hsync_pos = hpos;
+    m->vsync_pos = vpos;
+    m->refresh_hz = refreshOf(*m);
+    return m->refresh_hz > 0;
+}
+
+void parseDisplayId(const uint8_t *block, rn_edid_info *info) {
+    if (block[0] != 0x70) return;
+    const unsigned secLen = block[2];
+    if (5u + secLen >= 127u) return;
+    uint8_t sum = 0;
+    for (unsigned i = 1; i <= 5u + secLen; i++) sum = static_cast<uint8_t>(sum + block[i]);
+    if (sum != 0) return;
+    const unsigned end = 5u + secLen;
+    for (unsigned off = 5u; off + 3u <= end;) {
+        const uint8_t tag = block[off];
+        const uint8_t dlen = block[off + 2u];
+        off += 3u;
+        if (off + dlen > end) break;
+        if (tag == 0x03u || tag == 0x22u) { // Type I (1.3) or Type VII (2.0) detailed timings
+            const bool type7 = (tag == 0x22u);
+            for (unsigned k = 0; k + 20u <= dlen; k += 20u) {
+                rn_mode m;
+                if (parseDisplayIdTiming(block + off + k, type7, &m)) addMode(info, m);
+            }
+        }
+        off += dlen;
+    }
+}
+
+void parseCvt3Byte(const uint8_t *desc, rn_edid_info *info) {
+    for (int i = 0; i < 4; i++) {
+        const uint8_t *c = desc + 6 + i * 3;
+        if (c[0] == 0 && c[1] == 0 && c[2] == 0) continue;
+        const unsigned vactive = (static_cast<unsigned>(c[0]) | ((static_cast<unsigned>(c[1]) & 0xf0u) << 4) ) + 1u;
+        const unsigned lines = vactive * 2u;
+        unsigned hactive = 0;
+        switch ((c[1] >> 2) & 0x3u) {
+        case 0: hactive = (lines * 4u / 3u) & ~7u; break;
+        case 1: hactive = (lines * 16u / 9u) & ~7u; break;
+        case 2: hactive = (lines * 16u / 10u) & ~7u; break;
+        case 3: hactive = (lines * 15u / 9u) & ~7u; break;
+        }
+        if (!hactive || !lines) continue;
+        const uint8_t rates = c[2];
+        static const struct { uint8_t mask; unsigned hz; } kCvtRates[] = {
+            {0x10, 50}, {0x08, 60}, {0x04, 75}, {0x02, 85}, {0x01, 60},
+        };
+        for (const auto &r : kCvtRates) {
+            if (!(rates & r.mask)) continue;
+            rn_mode m;
+            if (rn_cvt_rb(hactive, lines, r.hz, &m) == 0) addMode(info, m);
+        }
+    }
+}
+
 }
 
 extern "C" {
+
+void rn_edid_add_mode(struct rn_edid_info *info, const struct rn_mode *m) {
+    if (!info || !m) return;
+    addMode(info, *m);
+}
 
 int rn_cvt_rb(unsigned hactive, unsigned vactive, unsigned refresh_hz, struct rn_mode *m) {
     if (!hactive || !vactive || !refresh_hz) return -1;
@@ -198,21 +369,39 @@ int rn_edid_parse(const uint8_t *edid, size_t len, struct rn_edid_info *info) {
                 info->name[n++] = static_cast<char>(d[k]);
             }
             info->name[n] = 0;
+        } else if (d[3] == 0xF8) {                                  // CVT 3-byte timing codes
+            parseCvt3Byte(d, info);
+        } else if (d[3] == 0xF7) {                                  // Established Timings III
+            for (const Est3Entry &e : kEst3) {
+                if (!(d[e.byteIdx] & e.bitMask)) continue;
+                rn_mode cm;
+                if (rn_cvt_rb(e.w, e.h, e.refresh, &cm) == 0) addMode(info, cm);
+            }
         }
     }
 
-    // Extension blocks.
+    // Extension blocks (CTA-861 and DisplayID 1.x / 2.0).
     unsigned ext = edid[126];
     for (unsigned b = 1; b <= ext && (b + 1) * 128 <= len; b++) {
         const uint8_t *block = edid + b * 128;
-        if (checksumOk(block)) parseCta(block, info);
+        if (!checksumOk(block)) continue;
+        if (block[0] == 0x02) parseCta(block, info);
+        else if (block[0] == 0x70) parseDisplayId(block, info);
     }
 
-    // Established timings (only the ones with a definition in kDmt).
+    // Established timings I & II (bytes 35..36).
     const uint8_t est0 = edid[35], est1 = edid[36];
     if (est0 & 0x20) { rn_mode m; fillFromVic(kDmt[0], &m); addMode(info, m); }
+    if (est0 & 0x08) { rn_mode m; fillFromVic(kDmt[3], &m); addMode(info, m); }
+    if (est0 & 0x04) { rn_mode m; fillFromVic(kDmt[4], &m); addMode(info, m); }
+    if (est0 & 0x02) { rn_mode m; fillFromVic(kDmt[5], &m); addMode(info, m); }
     if (est0 & 0x01) { rn_mode m; fillFromVic(kDmt[1], &m); addMode(info, m); }
+    if (est1 & 0x80) { rn_mode m; fillFromVic(kDmt[6], &m); addMode(info, m); }
+    if (est1 & 0x40) { rn_mode m; fillFromVic(kDmt[7], &m); addMode(info, m); }
     if (est1 & 0x08) { rn_mode m; fillFromVic(kDmt[2], &m); addMode(info, m); }
+    if (est1 & 0x04) { rn_mode m; fillFromVic(kDmt[8], &m); addMode(info, m); }
+    if (est1 & 0x02) { rn_mode m; fillFromVic(kDmt[9], &m); addMode(info, m); }
+    if (est1 & 0x01) { rn_mode m; fillFromVic(kDmt[10], &m); addMode(info, m); }
 
     // Standard timings: 8 entries from byte 38, generated with CVT reduced blanking.
     for (int i = 0; i < 8; i++) {

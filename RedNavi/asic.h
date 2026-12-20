@@ -124,6 +124,14 @@ bool rn_mmhub_is_302(const uint8_t *table, uint32_t len);
 // True when this ASIC profile opts into the halted-CP RS64 graphics startup sequence.
 bool rn_asic_uses_halted_rs64(const struct rn_asic *asic);
 
+static inline bool rn_dcn_is_320(const struct rn_asic *asic) {
+    return asic && asic->dcn.major == 3 && asic->dcn.minor == 2 && asic->dcn.rev == 0;
+}
+
+static inline bool rn_dcn_is_321(const struct rn_asic *asic) {
+    return asic && asic->dcn.major == 3 && asic->dcn.minor == 2 && asic->dcn.rev == 1;
+}
+
 // Select the GC register offsets (gc_regs.h, read through rn_gc) for a GC version: 11.0.3 has its own memory hub offsets; 11.0.0 to 11.0.2 use the gc_11_0_0 ones
 // (Linux has no gc_11_0_2 headers). Returns 0 for a version without a table. Until it is called rn_gc points at the 11.0.3 table.
 int rn_gc_select(struct rn_ip_version gc);
