@@ -1514,11 +1514,20 @@ typedef struct {
     rn_vk_image *snapshot;
 } rn_color_feedback;
 
+static int same_backing_image(const rn_vk_image *a, const rn_vk_image *b) {
+    if (!a || !b) return 0;
+    const rn_vk_image *ra = a->base ? a->base : a;
+    const rn_vk_image *rb = b->base ? b->base : b;
+    if (ra == rb) return 1;
+    // Two live zero-copy MTLTexture wrappers over the same IOSurface hold distinct
+    // rn_vk_image objects pointing at the same hostptr.
+    return ra->hostmem && rb->hostmem && ra->hostptr && ra->hostptr == rb->hostptr &&
+           ra->w == rb->w && ra->h == rb->h && ra->hostpitch == rb->hostpitch;
+}
+
 static int snapshot_view_matches(const rn_vk_image *im, const rn_vk_image *target) {
     if (!im || !target) return 0;
-    const rn_vk_image *root = im->base ? im->base : im;
-    const rn_vk_image *troot = target->base ? target->base : target;
-    return root == troot && im->fmt == target->fmt &&
+    return same_backing_image(im, target) && im->fmt == target->fmt &&
            im->blevel == target->blevel &&
            (im->levels ? im->levels : 1) == (target->levels ? target->levels : 1) &&
            !im->swizzled && !im->array && im->d == 1;
@@ -2665,24 +2674,22 @@ static int samples_target(const rn_vk_draw *dr, const rn_vk_target *targets, uns
         if (!args) continue;
         for (unsigned i = 0; i < dr->pipe->n[s]; i++) {
             if (dr->pipe->kinds[s][i] != RN_VK_SAMPLED_IMAGE || !args[i].image) continue;
-            const rn_vk_image *r = args[i].image->base ? args[i].image->base : args[i].image;
-            for (unsigned t = 0; t < nt; t++) if ((targets[t].image->base ? targets[t].image->base : targets[t].image) == r) return 1;
+            for (unsigned t = 0; t < nt; t++) if (same_backing_image(args[i].image, targets[t].image)) return 1;
         }
     }
     return 0;
 }
 
-// YES when a draw samples the image (or a view of it). When snapshotOnly is set,
+// YES when a draw samples the image (or a view / hostmem alias of it). When snapshotOnly is set,
 // only a view compatible with the 2D single-level snapshot image matches.
 static int draw_samples_image(const rn_vk_draw *dr, const rn_vk_image *target, int snapshotOnly) {
-    const rn_vk_image *troot = target->base ? target->base : target;
     for (int s = 0; s < 2; s++) {
         const rn_vk_arg *args = s ? dr->fargs : dr->vargs;
         if (!args) continue;
         for (unsigned i = 0; i < dr->pipe->n[s]; i++) {
             if (dr->pipe->kinds[s][i] != RN_VK_SAMPLED_IMAGE || !args[i].image) continue;
             const rn_vk_image *im = args[i].image;
-            if (snapshotOnly ? snapshot_view_matches(im, target) : (im->base ? im->base : im) == troot) return 1;
+            if (snapshotOnly ? snapshot_view_matches(im, target) : same_backing_image(im, target)) return 1;
         }
     }
     return 0;
