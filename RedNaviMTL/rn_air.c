@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 
 #include "rn_air.h"
+#include "rn_air_abi.h"
 #include "rn_vk.h"
 #include <mach-o/loader.h>
 #include <dlfcn.h>
@@ -34,15 +35,35 @@ typedef int (*arg_layout_fn)(const void *, size_t, const char *, uint32_t, void 
 static arg_layout_fn g_arg_layout;
 
 static int g_raster_samples;
-static int load(const char *dir, char *err, size_t errlen) {
+static enum rn_air_abi_layout g_abi_layout = RN_AIR_ABI_NATIVE;
+static uint64_t lib_stamp;
+static uint64_t lib_identity(const char *path);
+
+static int load_locked(const char *dir, char *err, size_t errlen) {
     if (g_translate) return 0;
     if (!dir) dir = rn_vk_dir();
     char path[1024];
     snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir);
     // No DYLD_LIBRARY_PATH here: children and relaunched copies of the app inherit it, and DIR's libiconv.2.dylib then takes the place of the system's, so they die at launch with
     // "Symbol not found: _iconv" (DaVinci Resolve, 2026-11-27). The libraries in DIR find each other by @loader_path, and the translator loads LLVM in this process.
-    g_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    g_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     if (!g_lib) { snprintf(err, errlen, "no AIR translator: %s", dlerror()); return 1; }
+    void *translate_sym = dlsym(g_lib, "rn_air_translate_stage");
+    void *abi_ver_sym = dlsym(g_lib, "rn_air_abi_version");
+#ifdef RN_AIR_STITCHING_UUID
+    Dl_info image;
+    if (!translate_sym || abi_ver_sym || !dladdr(translate_sym, &image) ||
+        !rn_air_macho_has_uuid(image.dli_fbase, RN_AIR_STITCHING_UUID)) {
+        snprintf(err, errlen, "AIR ABI mismatch: expected stitching/516064e %s", RN_AIR_STITCHING_UUID);
+        dlclose(g_lib);
+        g_lib = NULL;
+        return 1;
+    }
+    g_abi_layout = RN_AIR_ABI_LEGACY_60;
+#else
+    (void)abi_ver_sym;
+    g_abi_layout = RN_AIR_ABI_NATIVE;
+#endif
     // tools next to the library, if any
     static const char *const tools[][2] = {{"METAL2VULKAN_LLVM_DIS", "llvm-dis"}, {"METAL2VULKAN_SPIRV_VAL", "spirv-val"}};
     for (unsigned i = 0; i < 2; i++) {
@@ -50,7 +71,7 @@ static int load(const char *dir, char *err, size_t errlen) {
         snprintf(tp, sizeof(tp), "%s/%s", dir, tools[i][1]);
         if (!getenv(tools[i][0]) && access(tp, X_OK) == 0) setenv(tools[i][0], tp, 0);
     }
-    g_translate = (translate_stage_fn)dlsym(g_lib, "rn_air_translate_stage");
+    g_translate = (translate_stage_fn)translate_sym;
     g_translate_fc = (translate_fc_fn)dlsym(g_lib, "rn_air_translate_stage_fc");
     g_translate_tg = (translate_tg_fn)dlsym(g_lib, "rn_air_translate_stage_tg");
     g_free = (free_fn)dlsym(g_lib, "rn_air_free");
@@ -60,8 +81,25 @@ static int load(const char *dir, char *err, size_t errlen) {
     g_link_runtime = (link_visible_fn)dlsym(g_lib, "rn_air_link_runtime");
     g_arg_layout = (arg_layout_fn)dlsym(g_lib, "rn_air_argument_layout");
     g_raster_samples = dlsym(g_lib, "rn_air_raster_samples_supported") != NULL;
-    if (!g_translate || !g_free) { snprintf(err, errlen, "%s does not export rn_air_translate_stage and rn_air_free", path); g_translate = NULL; return 1; }
+    if (!g_translate || !g_free) {
+        snprintf(err, errlen, "%s does not export rn_air_translate_stage and rn_air_free", path);
+        g_translate = NULL;
+        g_free = NULL;
+        g_abi_layout = RN_AIR_ABI_NATIVE;
+        dlclose(g_lib);
+        g_lib = NULL;
+        return 1;
+    }
+    lib_stamp = lib_identity(path);
     return 0;
+}
+
+static int load(const char *dir, char *err, size_t errlen) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    int rc = load_locked(dir, err, errlen);
+    pthread_mutex_unlock(&lock);
+    return rc;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- translation cache
@@ -131,7 +169,6 @@ static uint64_t lib_identity(const char *path) {
     if (!id) id = stat(path, &st) == 0 ? ((uint64_t)st.st_size << 20) ^ (uint64_t)st.st_mtimespec.tv_sec : 1;
     return id;
 }
-static uint64_t lib_stamp;
 static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts) {
     if (!lib_stamp) {
         char path[1100];
@@ -140,6 +177,8 @@ static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_
     }
     uint64_t h = 14695981039346656037ull;
     h = fnv(h, &lib_stamp, sizeof(lib_stamp));
+    const char *abi_tag = rn_air_abi_cache_tag(g_abi_layout);
+    if (abi_tag) h = fnv(h, abi_tag, strlen(abi_tag) + 1);
     h = fnv(h, &stage, sizeof(stage));
     h = fnv(h, entry, strlen(entry) + 1);
     h = fnv(h, bitcode, bytes);
@@ -247,6 +286,13 @@ int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, s
     const int rc = ntgs ? g_translate_tg((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
                  : nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
                            : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+    if (!rc && g_abi_layout == RN_AIR_ABI_LEGACY_60 && rn_air_expand_legacy60(info)) {
+        g_free(*spirv, *spirv_bytes);
+        *spirv = NULL;
+        *spirv_bytes = 0;
+        snprintf(err, errlen, "invalid legacy AIR binding count");
+        return 1;
+    }
     if (!rc && cdir) cache_store(cdir, key, info, *spirv, *spirv_bytes);
     if (!rc && getenv("RN_DUMP_SPV_ALL")) {           // debugging: every module this process translates, as <dir>/<entry>.spv
         char path[1100]; snprintf(path, sizeof(path), "%s/%s.spv", getenv("RN_DUMP_SPV_ALL"), entry);
