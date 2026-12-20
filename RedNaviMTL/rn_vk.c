@@ -97,7 +97,8 @@ struct rn_vk {
     unsigned nsnap;   // pass-capture snapshots waiting for the batch to run (rn_vk_snap_on)
     int bda;                                   // VK_KHR_buffer_device_address is enabled: every buffer has a 64-bit GPU address (rn_vk_buffer_address) and its memory is allocated for it
     int hostimport;                            // the device has VK_EXT_external_memory_host: host memory (an IOSurface's) can back an image
-    struct rn_vk_image *clrScratch[8]; unsigned clrScratchNext;   // attachments that stand in for a cleared target its own first draw samples (scratch_for_cleared_target)
+#define RN_CLR_SCRATCH_MAX 16
+    struct rn_vk_image *clrScratch[RN_CLR_SCRATCH_MAX]; unsigned clrScratchNext;   // cached scratch / color feedback snapshot images
 #define X(n) PFN_vk##n n;
     FUNCS(X)
     DFUNCS(X)
@@ -321,7 +322,7 @@ fail:
 
 void rn_vk_close(rn_vk *vk) {
     if (!vk) return;
-    for (unsigned i = 0; i < 8; i++) if (vk->clrScratch[i]) rn_vk_image_destroy(vk, vk->clrScratch[i]);
+    for (unsigned i = 0; i < RN_CLR_SCRATCH_MAX; i++) if (vk->clrScratch[i]) rn_vk_image_destroy(vk, vk->clrScratch[i]);
     if (vk->dev && vk->pcache)vk->DestroyPipelineCache(vk->dev, vk->pcache, NULL);
     if (vk->dev && vk->pool) vk->DestroyCommandPool(vk->dev, vk->pool, NULL);
     if (vk->dev) vk->DestroyDevice(vk->dev, NULL);
@@ -1330,7 +1331,7 @@ rn_vk_image *rn_vk_image_from_host(rn_vk *vk, int format, uint32_t w, uint32_t h
     if (!texel || !w || !h || !ptr || ((uintptr_t)ptr & 4095) || !bytes) return NULL;
     rn_vk_image *im = calloc(1, sizeof(*im));
     if (!im) return NULL;
-    im->fmt = vk_format(format); im->w = w; im->h = h; im->d = 1; im->texel = texel; im->levels = 1; im->hbytes = (size_t)w * h * texel; im->hostmem = 1; im->hostptr = ptr; im->hostpitch = pitch;
+    im->fmt = vk_format(format); im->rnfmt = format; im->w = w; im->h = h; im->d = 1; im->texel = texel; im->levels = 1; im->hbytes = (size_t)w * h * texel; im->hostmem = 1; im->hostptr = ptr; im->hostpitch = pitch;
     VkFormatProperties fp;
     vk->GetPhysicalDeviceFormatProperties(vk->pd, im->fmt, &fp);
     const VkFormatFeatureFlags f = fp.linearTilingFeatures;
@@ -1513,6 +1514,16 @@ typedef struct {
     rn_vk_image *snapshot;
 } rn_color_feedback;
 
+static int snapshot_view_matches(const rn_vk_image *im, const rn_vk_image *target) {
+    if (!im || !target) return 0;
+    const rn_vk_image *root = im->base ? im->base : im;
+    const rn_vk_image *troot = target->base ? target->base : target;
+    return root == troot && im->fmt == target->fmt &&
+           im->blevel == target->blevel &&
+           (im->levels ? im->levels : 1) == (target->levels ? target->levels : 1) &&
+           !im->swizzled && !im->array && im->d == 1;
+}
+
 static int fill_writes(rn_vk *vk, unsigned n, const unsigned *kinds, const unsigned *binds, const VkSampler *statics, const rn_vk_arg *args, VkDescriptorSet set, VkDescriptorSet inset, VkDescriptorBufferInfo *bi,
                        VkDescriptorImageInfo *ii, VkWriteDescriptorSet *w, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout, store_proxies *sp, const rn_color_feedback *cf) {
     for (unsigned i = 0; i < n; i++) {
@@ -1537,9 +1548,8 @@ static int fill_writes(rn_vk *vk, unsigned n, const unsigned *kinds, const unsig
                         return 6;
                     }
                 }
-                rn_vk_image *root = a->image->base ? a->image->base : a->image;
                 VkImageView view = kinds[i] == RN_VK_STORAGE_IMAGE ? bound->view0 : bound->view;
-                if (kinds[i] == RN_VK_SAMPLED_IMAGE && cf && cf->target && cf->snapshot && root == cf->target) {
+                if (kinds[i] == RN_VK_SAMPLED_IMAGE && cf && cf->target && cf->snapshot && snapshot_view_matches(a->image, cf->target)) {
                     view = cf->snapshot->view;
                 }
                 ii[i] = (VkDescriptorImageInfo){.imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
@@ -2662,13 +2672,18 @@ static int samples_target(const rn_vk_draw *dr, const rn_vk_target *targets, uns
     return 0;
 }
 
-// YES when a draw samples the image (or a view of it).
-static int draw_samples_image(const rn_vk_draw *dr, const rn_vk_image *root) {
+// YES when a draw samples the image (or a view of it). When snapshotOnly is set,
+// only a view compatible with the 2D single-level snapshot image matches.
+static int draw_samples_image(const rn_vk_draw *dr, const rn_vk_image *target, int snapshotOnly) {
+    const rn_vk_image *troot = target->base ? target->base : target;
     for (int s = 0; s < 2; s++) {
         const rn_vk_arg *args = s ? dr->fargs : dr->vargs;
         if (!args) continue;
-        for (unsigned i = 0; i < dr->pipe->n[s]; i++)
-            if (dr->pipe->kinds[s][i] == RN_VK_SAMPLED_IMAGE && args[i].image && (args[i].image->base ? args[i].image->base : args[i].image) == root) return 1;
+        for (unsigned i = 0; i < dr->pipe->n[s]; i++) {
+            if (dr->pipe->kinds[s][i] != RN_VK_SAMPLED_IMAGE || !args[i].image) continue;
+            const rn_vk_image *im = args[i].image;
+            if (snapshotOnly ? snapshot_view_matches(im, target) : (im->base ? im->base : im) == troot) return 1;
+        }
     }
     return 0;
 }
@@ -2678,29 +2693,37 @@ static int draw_samples_image(const rn_vk_draw *dr, const rn_vk_image *root) {
 // (cleared instead of it), the draws sample the target untouched, and the scratch is copied into the target after the pass. Returns the scratch, or NULL to keep the plain path
 // (a view, an array, a multisample target, a full cache whose images the batch still uses). The scratch images are kept per format and size and reused.
 static rn_vk_image *scratch_for_color_target(rn_vk *vk, const rn_vk_image *im, rn_vk_image *const *taken, unsigned ntaken) {
-    for (unsigned i = 0; i < 8; i++) {
+    if (!im || !im->rnfmt) return NULL;
+    for (unsigned i = 0; i < RN_CLR_SCRATCH_MAX; i++) {
         rn_vk_image *s = vk->clrScratch[i];
         int busy = 0;                                                    // two targets of one pass with the same format and size need two scratch images
         for (unsigned k = 0; k < ntaken; k++) busy |= taken[k] == s;
         if (s && !busy && s->rnfmt == im->rnfmt && s->w == im->w && s->h == im->h) return s;
     }
-    const unsigned slot = vk->clrScratchNext;
-    for (unsigned k = 0; k < ntaken; k++) if (taken[k] && taken[k] == vk->clrScratch[slot]) return NULL;
+    unsigned slot = RN_CLR_SCRATCH_MAX;
+    for (unsigned step = 0; step < RN_CLR_SCRATCH_MAX; step++) {
+        const unsigned cand = (vk->clrScratchNext + step) % RN_CLR_SCRATCH_MAX;
+        int busy = 0;
+        for (unsigned k = 0; k < ntaken; k++) busy |= taken[k] && taken[k] == vk->clrScratch[cand];
+        if (busy) continue;
+        if (!vk->clrScratch[cand] || !vk->clrScratch[cand]->pending) { slot = cand; break; }
+    }
+    if (slot == RN_CLR_SCRATCH_MAX) return NULL;
     if (vk->clrScratch[slot]) {
-        if (vk->clrScratch[slot]->pending) return NULL;                  // the recorded batch still renders into it
         rn_vk_image_destroy(vk, vk->clrScratch[slot]);
         vk->clrScratch[slot] = NULL;
     }
     rn_vk_image *s = rn_vk_image_create(vk, im->rnfmt, im->w, im->h);
     if (!s || !s->color || s->fmt != im->fmt) { if (s) rn_vk_image_destroy(vk, s); return NULL; }
     vk->clrScratch[slot] = s;
-    vk->clrScratchNext = (slot + 1) % 8;
+    vk->clrScratchNext = (slot + 1) % RN_CLR_SCRATCH_MAX;
     return s;
 }
 
 static rn_vk_image *scratch_for_cleared_target(rn_vk *vk, const rn_vk_target *t, const rn_vk_draw *draws, unsigned nd, rn_vk_image *const *taken, unsigned ntaken) {
     rn_vk_image *im = t->image;
-    if (!t->clear || t->resolve || im->base || RN_IMG_MS(im) || im->d != 1 || im->array || im->blevel || !nd || !draw_samples_image(&draws[0], im)) return NULL;
+    if (!t->clear || t->resolve || im->base || RN_IMG_MS(im) || im->d != 1 || im->array || im->blevel || !nd ||
+        (!im->initialized && !im->dirty && !im->hostmem) || !draw_samples_image(&draws[0], im, 0)) return NULL;
     rn_vk_image *s = scratch_for_color_target(vk, im, taken, ntaken);
     static int said; if (s && rn_log && said++ < 8) rn_log("rn_vk: a cleared %ux%u target is sampled by its own first draw: drawn into a scratch image, copied after the pass", im->w, im->h);
     return s;
@@ -2788,20 +2811,39 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     for (unsigned i = 0; i < nt; i++) if (targets[i].resolve) { in[nin++] = targets[i].resolve; out[nout++] = targets[i].resolve; }
     rn_vk_image *scr[8] = {NULL};                // fallback scratch attachment per target when colorFeedback cannot be used
     rn_color_feedback colorFeedback = {NULL, NULL};
-    int anyFetch = 0, anyTargetSampled = 0;
+    int anyFetch = 0, anyTargetSampled = 0, anyTargetSampledAll = 0;
     for (unsigned d = 0; d < nd; d++) {
         if (draws[d].pipe->n_in) anyFetch = 1;
-        if (nt == 1 && draw_samples_image(&draws[d], targets[0].image->base ? targets[0].image->base : targets[0].image)) anyTargetSampled = 1;
+        if (nt == 1) {
+            if (draw_samples_image(&draws[d], targets[0].image, 0)) anyTargetSampledAll = 1;
+            if (draw_samples_image(&draws[d], targets[0].image, 1)) anyTargetSampled = 1;
+        }
     }
     if (nt == 1 && anyTargetSampled && !anyFetch && !targets[0].resolve &&
         !targets[0].image->base && !RN_IMG_MS(targets[0].image) &&
-        targets[0].image->d == 1 && !targets[0].image->array && !targets[0].image->blevel) {
+        targets[0].image->d == 1 && !targets[0].image->array && !targets[0].image->blevel &&
+        !targets[0].image->swizzled && targets[0].image->levels <= 1) {
         rn_vk_image *snap = scratch_for_color_target(vk, targets[0].image, &targets[0].image, 1);
         if (snap) {
             colorFeedback.target = targets[0].image;
             colorFeedback.snapshot = snap;
             in[nin++] = snap;
+            static int fbOn;
+            if (rn_log && fbOn++ < 6)
+                rn_log("rn_vk: color feedback snapshot active for %ux%u rnfmt %d hostmem %d clear %d draws %u",
+                       targets[0].image->w, targets[0].image->h, targets[0].image->rnfmt,
+                       targets[0].image->hostmem, targets[0].clear != 0, nd);
         }
+    }
+    if (anyTargetSampledAll && !colorFeedback.snapshot) {
+        static int fbSkip;
+        if (rn_log && fbSkip++ < 6)
+            rn_log("rn_vk: color feedback snapshot skipped for %ux%u rnfmt %d hostmem %d base %d lv %u/%u swz %d arr %d d %u fetch %d match %d",
+                   targets[0].image->w, targets[0].image->h, targets[0].image->rnfmt,
+                   targets[0].image->hostmem, targets[0].image->base != NULL,
+                   targets[0].image->blevel, targets[0].image->levels,
+                   targets[0].image->swizzled, targets[0].image->array,
+                   targets[0].image->d, anyFetch, anyTargetSampled);
     }
     if (!colorFeedback.snapshot) {
         for (unsigned i = 0; i < nt; i++) if ((scr[i] = scratch_for_cleared_target(vk, &targets[i], draws, nd, scr, nt))) in[nin++] = scr[i];
@@ -2931,7 +2973,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->qp, 2 * (uint32_t)rq);
         }
     }
-    const int firstFeedbackSnapshot = colorFeedback.snapshot && draw_samples_image(&draws[0], colorFeedback.target);
+    const int firstFeedbackSnapshot = colorFeedback.snapshot && draw_samples_image(&draws[0], colorFeedback.target, 1);
     if (!areaClears && firstFeedbackSnapshot)
         snapshot_color_feedback(vk, cb, colorFeedback.target, colorFeedback.snapshot);
     vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -2958,7 +3000,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         const int feedback = samples_target(dr, targets, nt);
         if (d && (feedback || prevFeedback)) {          // the render pass is restarted (LOAD) around a draw that reads the target, with the writes made visible
             vk->CmdEndRenderPass(cb);
-            if (feedback && colorFeedback.snapshot) {
+            if (feedback && colorFeedback.snapshot && draw_samples_image(dr, colorFeedback.target, 1)) {
                 snapshot_color_feedback(vk, cb, colorFeedback.target, colorFeedback.snapshot);
             } else {
                 VkMemoryBarrier fb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
