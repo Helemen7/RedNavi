@@ -2925,24 +2925,28 @@ void RedNaviProbe::dcn321PublishModeset(uint32_t reason) {
     rnPublish(this, "dcn321-modeset", n, v, sizeof(v) / sizeof(v[0]));
 }
 
-// Capability-gated DCN 3.2.1 live HDMI TMDS refresh-rate modeset (rednavi_dcn321_modeset=1).
-// Keeps the inherited GOP surface dimensions/stride unchanged (same-resolution refresh-rate
-// switches only) so RedNaviFB needs no aperture reallocation. Leaves DCN 3.2.0 untouched.
+// Capability-gated DCN 3.2.1 live HDMI TMDS refresh-rate modeset:
+//   rednavi_dcn321_modeset=1: probe-only (attach DMUB, capture baseline, publish dcn321-modeset/candidates, keep display-fixed-mode=true)
+//   rednavi_dcn321_modeset=2: expose same-resolution multi-mode fb-modes and display-fixed-mode=false
+// Keeps the inherited GOP surface dimensions/stride unchanged so RedNaviFB needs no aperture reallocation.
 void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link,
                                         uint8_t ddcLine, uint32_t edidBytes) {
     using namespace rn_navi33::modeset;
     static_assert(sizeof(Dcn321FbMode) == sizeof(RNFbMode), "fb mode entry layout mismatch");
     uint32_t arg = 0;
-    if (!PE_parse_boot_argn("rednavi_dcn321_modeset", &arg, sizeof(arg)) || arg != 1u) return;
+    if (!PE_parse_boot_argn("rednavi_dcn321_modeset", &arg, sizeof(arg)) || arg == 0u) return;
     if (dcn321GuardArmed()) { dcn321PublishModeset(static_cast<uint32_t>(Reason::Guard)); return; }
     if (!link.valid || link.type != LinkType::Hdmi || !edidBytes || !selMode.hactive || !selMode.vactive) {
         dcn321PublishModeset(static_cast<uint32_t>(Reason::UnsupportedRoute));
         return;
     }
+    trace("dcn321: dmub");
     if (!dcn321AttachDmub(b2)) {
         dcn321PublishModeset(static_cast<uint32_t>(Reason::NoDmub));
+        trace("dcn321: nodmub");
         return;
     }
+    trace("dcn321: baseline");
     dcn321Link = link;
     dcn321Link.ddcLine = ddcLine;
     dcn321Link.hdmiScdcAllowed = true;
@@ -3012,7 +3016,13 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
         dcn321FbModes[idx] = {em.hactive, em.vactive, em.refresh_hz, idx};
     }
 
-    if (dcn321ModeCount > 1) {
+    if (dcn321ModeCount > 0) {
+        if (OSData *cd = OSData::withBytes(dcn321FbModes, dcn321ModeCount * sizeof(Dcn321FbMode))) {
+            setProperty("dcn321-mode-candidates", cd);
+            cd->release();
+        }
+    }
+    if (arg >= 2u && dcn321ModeCount > 1) {
         if (OSData *d = OSData::withBytes(dcn321FbModes, dcn321ModeCount * sizeof(Dcn321FbMode))) {
             setProperty("fb-modes", d);
             d->release();
@@ -3021,8 +3031,9 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
         dcn321ModesetReady = true;
     }
     dcn321PublishModeset(static_cast<uint32_t>(Reason::Ok));
-    IOLog("RedNavi: DCN 3.2.1 modeset: %u same-resolution mode(s) ready=%d (max_tmds=%u kHz, dispclk=%u kHz)\n",
-          dcn321ModeCount, dcn321ModesetReady ? 1 : 0, dcn321Link.maxTmdsKhz, dcn321DispclkKhz);
+    trace("dcn321: done");
+    IOLog("RedNavi: DCN 3.2.1 modeset: arg=%u %u same-resolution mode(s) ready=%d (max_tmds=%u kHz, dispclk=%u kHz)\n",
+          arg, dcn321ModeCount, dcn321ModesetReady ? 1 : 0, dcn321Link.maxTmdsKhz, dcn321DispclkKhz);
 }
 
 bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool restoring) {
