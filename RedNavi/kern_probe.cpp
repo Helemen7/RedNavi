@@ -359,6 +359,30 @@ class RedNaviProbe : public IOService {
     void dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2);
     bool dcn321I2cReadBlock(uint32_t b2, uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
     bool dcn321I2cTransfer(uint32_t b2, uint32_t line, uint8_t addr7, const uint8_t *wrBuf, uint32_t wrLen, uint8_t *rdBuf, uint32_t rdLen);
+    bool dcn321GuardArmed();
+    void dcn321GuardSet(const char *state);
+    bool dcn321AttachDmub(uint32_t b2);
+    bool dcn321DmubCmd(const uint8_t *cmd);
+    bool dcn321ScdcWriteTmds(uint32_t b2, uint32_t line, uint8_t config);
+    bool dcn321MeasureTiming(uint32_t b2, rn_mode &out);
+    void dcn321PublishModeset(uint32_t reason);
+    void dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link, uint8_t ddcLine, uint32_t edidBytes);
+    bool dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool restoring);
+    IOReturn dcn321SetModeLive(uint32_t index);
+    bool dcn321ModesetReady {false};
+    bool dcn321RestoreFailed {false};
+    bool dcn321DmubUp {false};
+    uint32_t dcn321DmubDmu {0};
+    uint64_t dcn321DmubMailbox {0};
+    uint32_t dcn321DmubRbSize {0};
+    uint32_t dcn321DispclkKhz {0};
+    uint32_t dcn321ModeCount {0};
+    uint32_t dcn321CurModeIdx {0};
+    rn_navi33::modeset::ActiveLink dcn321Link {};
+    rn_navi33::modeset::PipeBaseline dcn321Baseline {};
+    rn_mode dcn321ModeTimings[RN_EDID_MAX_MODES] {};
+    struct Dcn321FbMode { uint32_t w, h, refresh, probeIndex; };
+    Dcn321FbMode dcn321FbModes[RN_EDID_MAX_MODES] {};
     uint32_t frontSurface {0};                     // the one the display was last told to scan out
     int present(uint32_t surface, bool wait);      // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
@@ -2550,7 +2574,8 @@ bool RedNaviProbe::inheritGopPipe() {
     IOLog("RedNavi: GOP pipe: %ux%u@%u, pitch %u, VRAM 0x%llx (%llu bytes), pixel clock %u kHz\n", m.hactive, m.vactive, m.refresh_hz, selPitch * 4, off, bytes, m.pclk_khz);
     fbReady = true;
     setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_INHERIT));
-    setProperty("display-fixed-mode", kOSBooleanTrue);
+    const bool multiMode = rn_dcn_is_321(asic) && dcn321ModesetReady && dcn321ModeCount > 1;
+    setProperty("display-fixed-mode", multiMode ? kOSBooleanFalse : kOSBooleanTrue);
     setProperty("rednavi-fb-ready", kOSBooleanTrue);    // last: RedNaviFB matches on it
     return true;
 }
@@ -2735,12 +2760,479 @@ void RedNaviProbe::dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2) {
         }
         bytes = 128 * blocks;
         if (rn_edid_parse(raw, bytes, &info) == 0) {
+            edidInfo = info;
             if (OSData *ed = OSData::withBytes(raw, bytes)) { setProperty("edid", ed); ed->release(); }
+            if (info.mode_count > 0) dcn321PrepareModeset(b1, b2, found, ddc, bytes);
         }
     }
     const char *const en[] = {"ok", "ddc_line", "bytes", "modes", "manufacturer", "product", "max_tmds_mhz", "max_frl_rate"};
     const uint32_t ev[] = {ok ? 1u : 0u, ddc, bytes, info.mode_count, info.manufacturer, info.product, info.max_tmds_mhz, info.max_frl_rate};
     rnPublish(this, "dcn321-edid", en, ev, sizeof(ev) / sizeof(ev[0]));
+}
+
+bool RedNaviProbe::dcn321GuardArmed() {
+    IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opt) return false;
+    OSObject *prop = opt->getProperty("rednavi-modeset-guard");
+    bool armed = false;
+    if (OSString *s = OSDynamicCast(OSString, prop)) {
+        const char *c = s->getCStringNoCopy();
+        armed = c && strncmp(c, "armed", 5) == 0;
+    } else if (OSData *d = OSDynamicCast(OSData, prop)) {
+        const uint8_t *b = static_cast<const uint8_t *>(d->getBytesNoCopy());
+        armed = d->getLength() >= 5 && memcmp(b, "armed", 5) == 0;
+    }
+    opt->release();
+    return armed;
+}
+
+void RedNaviProbe::dcn321GuardSet(const char *state) {
+    IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opt) return;
+    if (OSString *str = OSString::withCString(state)) {
+        opt->setProperty("rednavi-modeset-guard", str);
+        str->release();
+    }
+    opt->release();
+}
+
+bool RedNaviProbe::dcn321AttachDmub(uint32_t b2) {
+    using namespace rn_navi33::modeset;
+    auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    DmubRegs d {};
+    d.cntl = R(reg::kDmubCntl);
+    d.scratch0 = R(reg::kDmubScratch0);
+    d.inboxBase = R(reg::kDmubInbox1Base);
+    d.inboxSize = R(reg::kDmubInbox1Size);
+    d.inboxWptr = R(reg::kDmubInbox1Wptr);
+    d.inboxRptr = R(reg::kDmubInbox1Rptr);
+    d.region4OffLo = R(reg::kDmubRegion4OffLo);
+    d.region4OffHi = R(reg::kDmubRegion4OffHi);
+    d.region4Top = R(reg::kDmubRegion4Top);
+    d.cw4Base = R(reg::kDmubCw4Base);
+    d.cw4Top = R(reg::kDmubCw4Top);
+    d.cw4OffLo = R(reg::kDmubCw4OffLo);
+    d.cw4OffHi = R(reg::kDmubCw4OffHi);
+    uint64_t off = 0;
+    DmubAttach result = resolveInbox(d, kRNVramMcBase, static_cast<uint64_t>(vramMbytes) << 20, &off);
+    if (result == DmubAttach::Ok) {
+        const uint32_t last = static_cast<uint32_t>((static_cast<uint64_t>(d.inboxWptr) + d.inboxSize - 64u) % d.inboxSize);
+        if ((vramRead(off + last) & 0xffu) != 128u) result = DmubAttach::NoHistory;
+    }
+    if (result == DmubAttach::Ok) {
+        dcn321DmubUp = true;
+        dcn321DmubDmu = b2;
+        dcn321DmubMailbox = off;
+        dcn321DmubRbSize = d.inboxSize;
+    }
+    const char *const n[] = {"result", "cntl", "scratch0", "inbox_base", "inbox_size", "wptr", "rptr", "mailbox_low", "mailbox_high"};
+    const uint32_t v[] = {static_cast<uint32_t>(result), d.cntl, d.scratch0, d.inboxBase, d.inboxSize,
+                          d.inboxWptr, d.inboxRptr, static_cast<uint32_t>(off & 0xffffffffu), static_cast<uint32_t>(off >> 32)};
+    rnPublish(this, "dcn321-dmub", n, v, sizeof(v) / sizeof(v[0]));
+    return dcn321DmubUp;
+}
+
+bool RedNaviProbe::dcn321DmubCmd(const uint8_t *cmd) {
+    if (!dcn321DmubUp || !cmd || !dcn321DmubRbSize || (dcn321DmubRbSize % 64u) != 0u) return false;
+    const uint32_t wpReg = (dcn321DmubDmu + rn_navi33::modeset::reg::kDmubInbox1Wptr) * 4;
+    const uint32_t rpReg = (dcn321DmubDmu + rn_navi33::modeset::reg::kDmubInbox1Rptr) * 4;
+    for (int i = 0; i < 50; i++) {
+        if (rd(wpReg) == rd(rpReg)) break;
+        IOSleep(1);
+    }
+    const uint32_t wp = rd(wpReg);
+    if (wp != rd(rpReg)) return false;
+    const uint64_t slotAddr = dcn321DmubMailbox + (wp % dcn321DmubRbSize);
+    for (uint32_t i = 0; i < 64; i += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4; k++) v |= static_cast<uint32_t>(cmd[i + k]) << (8u * k);
+        vramWrite(slotAddr + i, v);
+    }
+    const uint32_t newWp = (wp + 64u) % dcn321DmubRbSize;
+    wr(wpReg, newWp);
+    for (int i = 0; i < 1000; i++) {
+        if (rd(rpReg) == newWp) return true;
+        IOSleep(1);
+    }
+    return false;
+}
+
+bool RedNaviProbe::dcn321ScdcWriteTmds(uint32_t b2, uint32_t line, uint8_t config) {
+    using namespace rn_navi33::modeset;
+    if (line >= 5u || !dcn321Link.hdmiScdcPresent) return false;
+    return scdc::configureTmds(
+        config, false,
+        [&](uint8_t regAddr, uint8_t *value) {
+            return dcn321I2cTransfer(b2, line, scdc::kI2cAddr7, &regAddr, 1, value, 1);
+        },
+        [&](uint8_t regAddr, uint8_t value) {
+            const uint8_t pkt[2] = {regAddr, value};
+            return dcn321I2cTransfer(b2, line, scdc::kI2cAddr7, pkt, 2, nullptr, 0);
+        });
+}
+
+bool RedNaviProbe::dcn321MeasureTiming(uint32_t b2, rn_mode &out) {
+    namespace dcn = rn_navi33::dcn321;
+    out = {};
+    if (!asic || !regs) return false;
+    dcn::Device dev;
+    dev.dcnVersion = (static_cast<uint32_t>(asic->dcn.major) << 16) | (static_cast<uint32_t>(asic->dcn.minor) << 8) | asic->dcn.rev;
+    dev.segment2Dwords = b2;
+    dev.barDwords = regs->getLength() / 4;
+    dev.livePipeKnown = dev.safeReadConfirmed = true;
+    dcn::Reader reader;
+    reader.context = this;
+    reader.read32 = [](void *ctx, uint64_t off, uint32_t *v) -> bool {
+        RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+        if (off + 4 > self->regs->getLength()) return false;
+        *v = self->rd(static_cast<uint32_t>(off));
+        return true;
+    };
+    dcn::Snapshot s;
+    if (dcn::snapshot(dev, reader, 0, s) != dcn::Error::Ok || !s.timingAgrees) return false;
+    uint32_t f0 = 0, f = 0;
+    if (dcn::readFrameCounter(dev, reader, 0, &f0) != dcn::Error::Ok) return false;
+    uint64_t limit = rn_now_ns() + 100000000ull;
+    do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (f == f0 && rn_now_ns() < limit);
+    if (f == f0) return false;
+    const uint64_t t0 = rn_now_ns();
+    f0 = f;
+    limit = t0 + 250000000ull;
+    do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (((f - f0) & dcn::kFrameMask) < 4 && rn_now_ns() < limit);
+    const uint32_t frames = (f - f0) & dcn::kFrameMask;
+    if (!frames) return false;
+    const uint64_t periodNs = (rn_now_ns() - t0) / frames;
+    if (periodNs < 2000000ull || periodNs > 50000000ull) return false;
+    out.pclk_khz = static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs);
+    out.hactive = static_cast<uint16_t>(s.hActive); out.hfp = static_cast<uint16_t>(s.hFrontPorch);
+    out.hsync = static_cast<uint16_t>(s.hSyncWidth); out.hbp = static_cast<uint16_t>(s.hBackPorch);
+    out.htotal = static_cast<uint16_t>(s.hTotal);
+    out.vactive = static_cast<uint16_t>(s.vActive); out.vfp = static_cast<uint16_t>(s.vFrontPorch);
+    out.vsync = static_cast<uint16_t>(s.vSyncWidth); out.vbp = static_cast<uint16_t>(s.vBackPorch);
+    out.vtotal = static_cast<uint16_t>(s.vTotal);
+    out.hsync_pos = s.hSyncPositive; out.vsync_pos = s.vSyncPositive;
+    out.refresh_hz = static_cast<uint16_t>((1000000000ull + periodNs / 2) / periodNs);
+    return true;
+}
+
+void RedNaviProbe::dcn321PublishModeset(uint32_t reason) {
+    const char *const n[] = {"ready", "reason", "link_type", "dig", "fe", "hpd", "ddc_line", "max_tmds_khz",
+                             "dispclk_khz", "dmub_ok", "dmub_rb_size", "modes", "current"};
+    const uint32_t v[] = {dcn321ModesetReady ? 1u : 0u, reason, static_cast<uint32_t>(dcn321Link.type),
+                          dcn321Link.dig, dcn321Link.fe, dcn321Link.hpdSel, dcn321Link.ddcLine,
+                          dcn321Link.maxTmdsKhz, dcn321DispclkKhz, dcn321DmubUp ? 1u : 0u,
+                          dcn321DmubRbSize, dcn321ModeCount, dcn321CurModeIdx};
+    rnPublish(this, "dcn321-modeset", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+// Capability-gated DCN 3.2.1 live HDMI TMDS refresh-rate modeset (rednavi_dcn321_modeset=1).
+// Keeps the inherited GOP surface dimensions/stride unchanged (same-resolution refresh-rate
+// switches only) so RedNaviFB needs no aperture reallocation. Leaves DCN 3.2.0 untouched.
+void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link,
+                                        uint8_t ddcLine, uint32_t edidBytes) {
+    using namespace rn_navi33::modeset;
+    static_assert(sizeof(Dcn321FbMode) == sizeof(RNFbMode), "fb mode entry layout mismatch");
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_dcn321_modeset", &arg, sizeof(arg)) || arg != 1u) return;
+    if (dcn321GuardArmed()) { dcn321PublishModeset(static_cast<uint32_t>(Reason::Guard)); return; }
+    if (!link.valid || link.type != LinkType::Hdmi || !edidBytes || !selMode.hactive || !selMode.vactive) {
+        dcn321PublishModeset(static_cast<uint32_t>(Reason::UnsupportedRoute));
+        return;
+    }
+    if (!dcn321AttachDmub(b2)) {
+        dcn321PublishModeset(static_cast<uint32_t>(Reason::NoDmub));
+        return;
+    }
+    dcn321Link = link;
+    dcn321Link.ddcLine = ddcLine;
+    dcn321Link.hdmiScdcAllowed = true;
+    dcn321Link.hdmiFrlAllowed = false;
+    dcn321Link.hdmiScdcPresent = (edidInfo.scdc_present != 0u);
+    dcn321Link.hdmiLte340Scramble = (edidInfo.lte_340mcsc_scramble != 0u);
+    dcn321Link.hdmiMaxFrlRate = edidInfo.max_frl_rate;
+    dcn321Link.maxTmdsKhz = tmdsLimitKhz(dcn321Link.type, edidInfo.max_tmds_mhz,
+                                         dcn321Link.hdmiScdcPresent && dcn321Link.hdmiScdcAllowed);
+
+    auto R1 = [&](uint32_t d) { return rd((b1 + d) * 4); };
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    dcn321Baseline = PipeBaseline {};
+    dcn321Baseline.valid = true;
+    dcn321Baseline.mode = selMode;
+    dcn321Baseline.otgHSyncCntl = R2(reg::kOtg0HSyncACntl);
+    dcn321Baseline.otgVSyncCntl = R2(reg::kOtg0VSyncACntl);
+    dcn321Baseline.otgVStartup = R2(reg::kOtg0VStartup);
+    dcn321Baseline.otgVUpdate = R2(reg::kOtg0VUpdate);
+    dcn321Baseline.otgVReady = R2(reg::kOtg0VReady);
+    dcn321Baseline.vtgControl = R2(reg::kVtg0Control);
+    dcn321Baseline.hubpreqPitch = R2(reg::kHubpreqPitch);
+    dcn321Baseline.hubpreqBlankOff0 = R2(reg::kHubpreqBlankOffset0);
+    dcn321Baseline.hubpreqBlankOff1 = R2(reg::kHubpreqBlankOffset1);
+    dcn321Baseline.hubpreqDstDim = R2(reg::kHubpreqDstDimensions);
+    dcn321Baseline.hubpreqDstAfterScaler = R2(reg::kHubpreqDstAfterScaler);
+    dcn321Baseline.hubpreqVblank1 = R2(reg::kHubpreqVblankParams1);
+    dcn321Baseline.hubpreqVblank3 = R2(reg::kHubpreqVblankParams3);
+    dcn321Baseline.hubpreqNom1 = R2(reg::kHubpreqNomParams1);
+    dcn321Baseline.hubpreqNom5 = R2(reg::kHubpreqNomParams5);
+    dcn321Baseline.hubpreqTtuQosWm = R2(reg::kHubpreqTtuQosWm);
+    dcn321Baseline.hubpreqGlobalTtuCntl = R2(reg::kHubpreqGlobalTtuCntl);
+    dcn321Baseline.hubpreqTtuCntl0 = R2(reg::kHubpreqTtuCntl0);
+    dcn321Baseline.hubpreqTtuCntl1 = R2(reg::kHubpreqTtuCntl1);
+    dcn321Baseline.hubpreqPerLineDel = R2(reg::kHubpreqPerLineDel);
+    dcn321Baseline.hubpreqPerLineDelPre = R2(reg::kHubpreqPerLineDelPre);
+    dcn321Baseline.hubpreqRefToPix = R2(reg::kHubpreqRefFreqToPix);
+    dcn321Baseline.dentistDispclk = R1(reg::kDentistDispclkCntl);
+    dcn321DispclkKhz = dispclkKhz(dcn321Baseline.dentistDispclk);
+
+    int matched = -1;
+    for (unsigned i = 0; i < edidInfo.mode_count; i++) {
+        if (sameTiming(selMode, edidInfo.modes[i])) { matched = static_cast<int>(i); break; }
+    }
+    const rn_mode e0 = (matched >= 0) ? edidInfo.modes[matched] : selMode;
+    dcn321Baseline.mode = e0;
+    dcn321ModeTimings[0] = e0;
+    dcn321FbModes[0] = {e0.hactive, e0.vactive, e0.refresh_hz, 0};
+    dcn321ModeCount = 1;
+    dcn321CurModeIdx = 0;
+
+    const uint64_t slotBytes = static_cast<uint64_t>(selPitch) * 4u * selMode.vactive;
+    for (unsigned i = 0; i < edidInfo.mode_count && dcn321ModeCount < RN_EDID_MAX_MODES; i++) {
+        if (static_cast<int>(i) == matched) continue;
+        const rn_mode &em = edidInfo.modes[i];
+        if (em.hactive != selMode.hactive || em.vactive != selMode.vactive || em.refresh_hz == 0) continue;
+        if (!tmdsModeFitsLink(dcn321Link, em.pclk_khz)) continue;
+        if (!modeSupportedOnLink(dcn321Link, em, slotBytes, dcn321DispclkKhz)) continue;
+        bool dup = false;
+        for (uint32_t k = 0; k < dcn321ModeCount; k++) {
+            const rn_mode &e = dcn321ModeTimings[k];
+            if (e.hactive == em.hactive && e.vactive == em.vactive && e.refresh_hz == em.refresh_hz) { dup = true; break; }
+        }
+        if (dup) continue;
+        const uint32_t idx = dcn321ModeCount++;
+        dcn321ModeTimings[idx] = em;
+        dcn321FbModes[idx] = {em.hactive, em.vactive, em.refresh_hz, idx};
+    }
+
+    if (dcn321ModeCount > 1) {
+        if (OSData *d = OSData::withBytes(dcn321FbModes, dcn321ModeCount * sizeof(Dcn321FbMode))) {
+            setProperty("fb-modes", d);
+            d->release();
+        }
+        setProperty("fb-current-mode", 0ull, 32);
+        dcn321ModesetReady = true;
+    }
+    dcn321PublishModeset(static_cast<uint32_t>(Reason::Ok));
+    IOLog("RedNavi: DCN 3.2.1 modeset: %u same-resolution mode(s) ready=%d (max_tmds=%u kHz, dispclk=%u kHz)\n",
+          dcn321ModeCount, dcn321ModesetReady ? 1 : 0, dcn321Link.maxTmdsKhz, dcn321DispclkKhz);
+}
+
+bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool restoring) {
+    using namespace rn_navi33::modeset;
+    if (measured) *measured = {};
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    auto waitFor = [&](uint32_t regOff, uint32_t mask, uint32_t want, int ms) {
+        for (int i = 0; i < ms; i++) {
+            if ((R2(regOff) & mask) == want) return true;
+            IOSleep(1);
+        }
+        return (R2(regOff) & mask) == want;
+    };
+    const uint32_t so = dcn321Link.fe * reg::kDigStride;
+    const uint32_t fifoReg = reg::kDig0FifoCtrl0 + so;
+    const uint32_t hdmiCtrlReg = reg::kDig0HdmiControl + so;
+    const uint8_t tmdsConfig = scdcTmdsConfigByte(dcn321Link, m.pclk_khz);
+    const bool scramble = (tmdsConfig & scdc::kTmdsScramblingEn) != 0u;
+    const bool highClockRatio = (tmdsConfig & scdc::kTmdsClockRatio40) != 0u;
+    if (highClockRatio && !tmdsModeFitsLink(dcn321Link, m.pclk_khz)) return false;
+
+    bool ok = true;
+    uint32_t failedStep = 0, underflow = 0, framesAdvancing = 0;
+    auto failAt = [&](uint32_t step) { if (ok) { ok = false; failedStep = step; } };
+    uint8_t cmd[64] {};
+    const ComputedRegs r = computeModeRegs(dcn321Baseline, m);
+
+    const uint32_t hubp0 = R2(reg::kHubp0Cntl);
+    const uint32_t hubpClean = (hubp0 & bit::kHubpConfigMask) & ~(bit::kHubpBlankEn | bit::kHubpTtuDisable);
+    W2(reg::kHubp0Cntl, hubpClean | bit::kHubpBlankEn);
+    for (int i = 0; i < 50; i++) {
+        const uint32_t hc = R2(reg::kHubp0Cntl);
+        if ((hc & bit::kHubpNoOutstandingReq) && (hc & bit::kHubpInBlank)) break;
+        IOSleep(1);
+    }
+
+    const uint32_t otg0 = R2(reg::kOtg0Control);
+    const uint32_t vtg0 = R2(reg::kVtg0Control);
+    W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgDisablePointVblank);
+    W2(reg::kVtg0Control, vtg0 & ~bit::kVtgEnable);
+    if (!waitFor(reg::kOtg0ClockControl, bit::kOtgBusy, 0, 200)) {
+        W2(reg::kVtg0Control, vtg0 | bit::kVtgEnable);
+        W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
+        W2(reg::kHubp0Cntl, hubpClean);
+        failedStep = 2;
+        ok = false;
+    }
+
+    if (ok) {
+        buildTransmitterCmd(cmd, dcn321Link, kTransmitterDisable, 0);
+        if (!dcn321DmubCmd(cmd)) {
+            W2(reg::kVtg0Control, vtg0 | bit::kVtgEnable);
+            W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
+            W2(reg::kHubp0Cntl, hubpClean);
+            failedStep = 3;
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        const uint32_t current = R2(hdmiCtrlReg);
+        const bool haveControl = current != 0xffffffffu;
+        const bool wasScrambled = haveControl && (current & (bit::kHdmiDataScrambleEn | bit::kHdmiClockChannelRate));
+        const bool requireScdc = tmdsConfig != 0u || wasScrambled;
+        const bool sinkConfigured = haveControl && dcn321ScdcWriteTmds(b2, dcn321Link.ddcLine, tmdsConfig);
+        if (requireScdc && !sinkConfigured) {
+            failAt(16);
+        } else if (haveControl) {
+            const uint32_t next = computeHdmiControlReg(current, scramble, highClockRatio);
+            if (next != current) W2(hdmiCtrlReg, next);
+        }
+        if (ok) {
+            buildSetPixelClockCmd(cmd, dcn321Link, m.pclk_khz);
+            if (!dcn321DmubCmd(cmd)) failAt(4);
+        }
+    }
+
+    if (ok) {
+        W2(reg::kOtg0HTotal, r.otgHTotal);
+        W2(reg::kOtg0HBlankStartEnd, r.otgHBlankStartEnd);
+        W2(reg::kOtg0HSyncA, r.otgHSyncA);
+        W2(reg::kOtg0HSyncACntl, r.otgHSyncACntl);
+        W2(reg::kOtg0VTotal, r.otgVTotal);
+        W2(reg::kOtg0VBlankStartEnd, r.otgVBlankStartEnd);
+        W2(reg::kOtg0VSyncA, r.otgVSyncA);
+        W2(reg::kOtg0VSyncACntl, r.otgVSyncACntl);
+        W2(reg::kOtg0VStartup, r.otgVStartup);
+        W2(reg::kOtg0VUpdate, r.otgVUpdate);
+        W2(reg::kOtg0VReady, r.otgVReady);
+
+        W2(reg::kHubpreqBlankOffset0, r.blankOffset0);
+        W2(reg::kHubpreqBlankOffset1, r.blankOffset1);
+        W2(reg::kHubpreqDstDimensions, r.dstDimensions);
+        W2(reg::kHubpreqDstAfterScaler, r.dstAfterScaler);
+        W2(reg::kHubpreqVblankParams1, r.vblank1);
+        W2(reg::kHubpreqVblankParams3, r.vblank3);
+        W2(reg::kHubpreqNomParams1, r.nom1);
+        W2(reg::kHubpreqNomParams5, r.nom5);
+        W2(reg::kHubpreqTtuQosWm, r.ttuQosWm);
+        W2(reg::kHubpreqGlobalTtuCntl, r.globalTtuCntl);
+        const uint32_t dramCtl0 = R2(reg::kDchubbubArbDramStateCntl);
+        const uint32_t uclkWmA = R2(reg::kDchubbubArbUclkPstateWmA);
+        const uint32_t dramCtl = computeDramStateCntl(dramCtl0, r.globalTtuCntl, uclkWmA, uclkLocked);
+        if (dramCtl != dramCtl0) W2(reg::kDchubbubArbDramStateCntl, dramCtl);
+        W2(reg::kHubpreqTtuCntl0, r.ttuCntl0);
+        W2(reg::kHubpreqTtuCntl1, r.ttuCntl1);
+        W2(reg::kHubpreqPerLineDelPre, r.perLineDelPre);
+        W2(reg::kHubpreqPerLineDel, r.perLineDel);
+        W2(reg::kHubpreqRefFreqToPix, r.refFreqToPix);
+        W2(reg::kOptcInputGlobalControl, (R2(reg::kOptcInputGlobalControl) & bit::kOptcConfigMask) | bit::kOptcUnderflowClear);
+    }
+
+    W2(reg::kVtg0Control, (ok ? r.vtgControl : vtg0) | bit::kVtgEnable);
+    const uint32_t otgBase = (otg0 & bit::kOtgConfigMask) & ~bit::kOtgOutMuxMask;
+    W2(reg::kOtg0Control, otgBase | bit::kOtgOutMuxDio | bit::kOtgMasterEn);
+    if (!waitFor(reg::kOtg0Control, bit::kOtgCurrentMasterEnState, bit::kOtgCurrentMasterEnState, 200)) failAt(7);
+
+    auto fifoReset = [&]() {
+        uint32_t f = R2(fifoReg) & bit::kFifoConfigMask;
+        f = (f & ~bit::kFifoReadStartLevelMask) | bit::kFifoReadStartLevel7;
+        f &= ~bit::kFifoReset;
+        W2(fifoReg, f | bit::kFifoReset);
+        const bool reset = waitFor(fifoReg, bit::kFifoResetDone, bit::kFifoResetDone, 10);
+        W2(fifoReg, f);
+        const bool released = waitFor(fifoReg, bit::kFifoResetDone, 0, 10);
+        W2(fifoReg, f | bit::kFifoEnable);
+        return reset && released;
+    };
+    fifoReset();
+    buildTransmitterCmd(cmd, dcn321Link, kTransmitterEnable, ok ? m.pclk_khz : selMode.pclk_khz);
+    if (!dcn321DmubCmd(cmd)) failAt(8);
+    IOSleep(20);
+
+    W2(reg::kHubp0Cntl, hubpClean | bit::kHubpUnderflowClear);
+    const uint64_t frameMs = m.pclk_khz ? (static_cast<uint64_t>(m.htotal) * m.vtotal / m.pclk_khz + 1) : 1;
+    IOSleep(static_cast<uint32_t>(2 * frameMs));
+    uint32_t g = R2(reg::kOptcInputGlobalControl);
+    W2(reg::kOptcInputGlobalControl, (g & bit::kOptcConfigMask) | bit::kOptcUnderflowClear);
+    IOSleep(static_cast<uint32_t>(3 * frameMs));
+    g = R2(reg::kOptcInputGlobalControl);
+    if (g & bit::kOptcUnderflowOccurredCurrent) { underflow = 1; failAt(9); }
+    if (R2(fifoReg) & bit::kFifoError) {
+        fifoReset();
+        IOSleep(5);
+        if (R2(fifoReg) & bit::kFifoError) failAt(10);
+    }
+    const uint32_t fc0 = R2(reg::kOtg0FrameCount) & 0x00ffffffu;
+    IOSleep(static_cast<uint32_t>(2 * frameMs));
+    const uint32_t fc1 = R2(reg::kOtg0FrameCount) & 0x00ffffffu;
+    framesAdvancing = (fc0 != fc1) ? 1u : 0u;
+    if (!framesAdvancing) failAt(11);
+
+    if (measured) {
+        if (!dcn321MeasureTiming(b2, *measured) || !sameTiming(*measured, m)) failAt(12);
+    } else {
+        failAt(12);
+    }
+    const char *const ln[] = {"ok", "failed_step", "underflow", "frames_advancing", "width", "height", "pclk_khz",
+                              "measured_pclk_khz", "measured_refresh"};
+    const uint32_t lv[] = {ok ? 1u : 0u, failedStep, underflow, framesAdvancing, m.hactive, m.vactive, m.pclk_khz,
+                           measured ? measured->pclk_khz : 0u, measured ? measured->refresh_hz : 0u};
+    rnPublish(this, restoring ? "dcn321-modeset-restore" : "dcn321-modeset-last", ln, lv, sizeof(lv) / sizeof(lv[0]));
+    return ok;
+}
+
+IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
+    if (!modeLock) return kIOReturnNotReady;
+    IOLockLock(modeLock);
+    if (index >= dcn321ModeCount) { IOLockUnlock(modeLock); return kIOReturnBadArgument; }
+    if (dcn321RestoreFailed) { IOLockUnlock(modeLock); return kIOReturnNotReady; }
+    if (index == dcn321CurModeIdx) { IOLockUnlock(modeLock); return kIOReturnSuccess; }
+    if (!dcn321ModesetReady) { IOLockUnlock(modeLock); return kIOReturnUnsupportedMode; }
+
+    const rn_mode m = dcn321ModeTimings[index];
+    const rn_mode prev = dcn321ModeTimings[dcn321CurModeIdx];
+    dcn321GuardSet("armed-switch");
+    IOLog("RedNavi: DCN 3.2.1 mode change %ux%u@%u -> %ux%u@%u\n",
+          prev.hactive, prev.vactive, prev.refresh_hz, m.hactive, m.vactive, m.refresh_hz);
+    rn_mode meas {};
+    IOReturn rc = kIOReturnSuccess;
+    if (!dcn321ProgramMode(m, &meas, false)) {
+        IOLog("RedNavi: DCN 3.2.1 mode change failed, restoring %ux%u@%u\n",
+              prev.hactive, prev.vactive, prev.refresh_hz);
+        if (dcn321ProgramMode(prev, &meas, true)) {
+            if (meas.pclk_khz) selMode = meas;
+            dcn321GuardSet("idle");
+        } else {
+            dcn321RestoreFailed = true;
+            dcn321ModesetReady = false;
+        }
+        setProperty("fb-refresh", selMode.refresh_hz, 32);
+        if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
+        dcn321PublishModeset(static_cast<uint32_t>(dcn321RestoreFailed ? rn_navi33::modeset::Reason::RestoreFailed
+                                                                        : rn_navi33::modeset::Reason::Ok));
+        rc = kIOReturnIOError;
+    } else {
+        dcn321CurModeIdx = index;
+        selMode = meas;
+        setProperty("fb-refresh", selMode.refresh_hz, 32);
+        setProperty("fb-current-mode", static_cast<uint64_t>(index), 32);
+        if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
+        if (cursorHave) cursorProgram(true);
+        dcn321GuardSet("idle");
+        dcn321PublishModeset(static_cast<uint32_t>(rn_navi33::modeset::Reason::Ok));
+    }
+    IOLockUnlock(modeLock);
+    return rc;
 }
 
 void RedNaviProbe::dcnReplay() {
@@ -3068,6 +3560,7 @@ void RedNaviProbe::uclkApply(bool lock) {
 
 // Live mode change for RedNaviFB (platform function "rednavi-set-mode", argument: index into the EDID mode list).
 IOReturn RedNaviProbe::setModeLive(uint32_t index) {
+    if (rn_dcn_is_321(asic) && dcn321ModesetReady) return dcn321SetModeLive(index);
     if (inheritPipe) return kIOReturnUnsupported;      // the GOP's timing is the only one: the pipe is not programmed
     if (!pipeReady || !modeLock) return kIOReturnNotReady;
     if (index >= edidInfo.mode_count) return kIOReturnBadArgument;
