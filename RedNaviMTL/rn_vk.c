@@ -1508,8 +1508,13 @@ static void store_proxies_prepare(rn_vk *vk, const rn_vk_compute *c, const rn_vk
 
 // Fills the descriptor writes of one set from the resources of a dispatch or a draw. Every image goes into `in` (it must be current on the card before the work), the ones the shader
 // may write into `out` (copied back afterwards). 0, or 4 (buffer offset) or 6 (resource missing or unusable).
+typedef struct {
+    rn_vk_image *target;
+    rn_vk_image *snapshot;
+} rn_color_feedback;
+
 static int fill_writes(rn_vk *vk, unsigned n, const unsigned *kinds, const unsigned *binds, const VkSampler *statics, const rn_vk_arg *args, VkDescriptorSet set, VkDescriptorSet inset, VkDescriptorBufferInfo *bi,
-                       VkDescriptorImageInfo *ii, VkWriteDescriptorSet *w, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout, store_proxies *sp) {
+                       VkDescriptorImageInfo *ii, VkWriteDescriptorSet *w, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout, store_proxies *sp, const rn_color_feedback *cf) {
     for (unsigned i = 0; i < n; i++) {
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binds[i] & 0xFFFF, .dstArrayElement = binds[i] >> 16, .descriptorCount = 1, .descriptorType = desc_type(kinds[i])};
         const rn_vk_arg *a = &args[i];
@@ -1532,7 +1537,12 @@ static int fill_writes(rn_vk *vk, unsigned n, const unsigned *kinds, const unsig
                         return 6;
                     }
                 }
-                ii[i] = (VkDescriptorImageInfo){.imageView = kinds[i] == RN_VK_STORAGE_IMAGE ? bound->view0 : bound->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+                rn_vk_image *root = a->image->base ? a->image->base : a->image;
+                VkImageView view = kinds[i] == RN_VK_STORAGE_IMAGE ? bound->view0 : bound->view;
+                if (kinds[i] == RN_VK_SAMPLED_IMAGE && cf && cf->target && cf->snapshot && root == cf->target) {
+                    view = cf->snapshot->view;
+                }
+                ii[i] = (VkDescriptorImageInfo){.imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
             }
             w[i].pImageInfo = &ii[i];
             in[(*nin)++] = a->image;
@@ -2056,7 +2066,7 @@ static int dispatch_batched(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     unsigned nup = 0, ndown = 0;
     store_proxies sp = {.n = 0};
     {
-        const int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, set, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown, &sp);
+        const int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, set, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown, &sp, NULL);
         if (fr) { rc = fr; goto out; }
     }
     for (unsigned i = 0; i < sp.n; i++) up[nup++] = sp.proxy[i];
@@ -2136,7 +2146,7 @@ static int dispatch_regions(rn_vk *vk, rn_vk_compute *c, const rn_vk_arg *args, 
     rn_vk_image *up[2 * RN_VK_MAX_BINDINGS + RN_BL_USE_MAX], *down[RN_VK_MAX_BINDINGS];
     unsigned nup = 0, ndown = 0;
     store_proxies sp = {.n = 0};
-    int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown, &sp);
+    int fr = fill_writes(vk, c->nbind, c->kinds, c->binds, c->statics, args, c->ds, VK_NULL_HANDLE, bi, ii, w, up, &nup, down, &ndown, &sp, NULL);
     if (fr) return fr;
     for (unsigned i = 0; i < sp.n; i++) up[nup++] = sp.proxy[i];
     for (unsigned i = 0; i < nuse; i++) up[nup++] = use[i];
@@ -2667,9 +2677,7 @@ static int draw_samples_image(const rn_vk_draw *dr, const rn_vk_image *root) {
 // vkCmdClearColorImage before the pass and the draw read black (the Dock's and the sidebars' glass were black). Such a target is drawn into a scratch image of the same format and size
 // (cleared instead of it), the draws sample the target untouched, and the scratch is copied into the target after the pass. Returns the scratch, or NULL to keep the plain path
 // (a view, an array, a multisample target, a full cache whose images the batch still uses). The scratch images are kept per format and size and reused.
-static rn_vk_image *scratch_for_cleared_target(rn_vk *vk, const rn_vk_target *t, const rn_vk_draw *draws, unsigned nd, rn_vk_image *const *taken, unsigned ntaken) {
-    rn_vk_image *im = t->image;
-    if (!t->clear || t->resolve || im->base || RN_IMG_MS(im) || im->d != 1 || im->array || im->blevel || !nd || !draw_samples_image(&draws[0], im)) return NULL;
+static rn_vk_image *scratch_for_color_target(rn_vk *vk, const rn_vk_image *im, rn_vk_image *const *taken, unsigned ntaken) {
     for (unsigned i = 0; i < 8; i++) {
         rn_vk_image *s = vk->clrScratch[i];
         int busy = 0;                                                    // two targets of one pass with the same format and size need two scratch images
@@ -2687,8 +2695,35 @@ static rn_vk_image *scratch_for_cleared_target(rn_vk *vk, const rn_vk_target *t,
     if (!s || !s->color || s->fmt != im->fmt) { if (s) rn_vk_image_destroy(vk, s); return NULL; }
     vk->clrScratch[slot] = s;
     vk->clrScratchNext = (slot + 1) % 8;
-    static int said; if (rn_log && said++ < 8) rn_log("rn_vk: a cleared %ux%u target is sampled by its own first draw: drawn into a scratch image, copied after the pass", im->w, im->h);
     return s;
+}
+
+static rn_vk_image *scratch_for_cleared_target(rn_vk *vk, const rn_vk_target *t, const rn_vk_draw *draws, unsigned nd, rn_vk_image *const *taken, unsigned ntaken) {
+    rn_vk_image *im = t->image;
+    if (!t->clear || t->resolve || im->base || RN_IMG_MS(im) || im->d != 1 || im->array || im->blevel || !nd || !draw_samples_image(&draws[0], im)) return NULL;
+    rn_vk_image *s = scratch_for_color_target(vk, im, taken, ntaken);
+    static int said; if (s && rn_log && said++ < 8) rn_log("rn_vk: a cleared %ux%u target is sampled by its own first draw: drawn into a scratch image, copied after the pass", im->w, im->h);
+    return s;
+}
+
+// Copy the live color attachment into a separate feedback snapshot image so draws
+// never sample stale pre-clear pixels or read/write the same attachment image.
+static void snapshot_color_feedback(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst) {
+    VkMemoryBarrier toCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0, 1, &toCopy, 0, NULL, 0, NULL);
+    const VkImageCopy copy = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .extent = {src->w, src->h, 1}};
+    vk->CmdCopyImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    VkMemoryBarrier toDraw = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                           0, 1, &toDraw, 0, NULL, 0, NULL);
 }
 
 static void snap_record(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *img, unsigned draw) {
@@ -2751,8 +2786,26 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     unsigned nin = 0, nout = 0, nw = 0;
     for (unsigned i = 0; i < nt; i++) { in[nin++] = targets[i].image; if (!targets[i].discard) out[nout++] = targets[i].image; }
     for (unsigned i = 0; i < nt; i++) if (targets[i].resolve) { in[nin++] = targets[i].resolve; out[nout++] = targets[i].resolve; }
-    rn_vk_image *scr[8] = {NULL};                // scratch attachment per target, NULL: the target itself (scratch_for_cleared_target)
-    for (unsigned i = 0; i < nt; i++) if ((scr[i] = scratch_for_cleared_target(vk, &targets[i], draws, nd, scr, nt))) in[nin++] = scr[i];   // a scratch never has a resolve: at most 16 entries so far
+    rn_vk_image *scr[8] = {NULL};                // fallback scratch attachment per target when colorFeedback cannot be used
+    rn_color_feedback colorFeedback = {NULL, NULL};
+    int anyFetch = 0, anyTargetSampled = 0;
+    for (unsigned d = 0; d < nd; d++) {
+        if (draws[d].pipe->n_in) anyFetch = 1;
+        if (nt == 1 && draw_samples_image(&draws[d], targets[0].image->base ? targets[0].image->base : targets[0].image)) anyTargetSampled = 1;
+    }
+    if (nt == 1 && anyTargetSampled && !anyFetch && !targets[0].resolve &&
+        !targets[0].image->base && !RN_IMG_MS(targets[0].image) &&
+        targets[0].image->d == 1 && !targets[0].image->array && !targets[0].image->blevel) {
+        rn_vk_image *snap = scratch_for_color_target(vk, targets[0].image, &targets[0].image, 1);
+        if (snap) {
+            colorFeedback.target = targets[0].image;
+            colorFeedback.snapshot = snap;
+            in[nin++] = snap;
+        }
+    }
+    if (!colorFeedback.snapshot) {
+        for (unsigned i = 0; i < nt; i++) if ((scr[i] = scratch_for_cleared_target(vk, &targets[i], draws, nd, scr, nt))) in[nin++] = scr[i];
+    }
     // descriptor pool for every set of every draw (a set is written when the commands are recorded, so draws must not share one)
     uint32_t cnt[5] = {0, 0, 0, 0, 0};
     for (unsigned d = 0; d < nd; d++)
@@ -2803,7 +2856,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             if (!p->n[s]) continue;
             const rn_vk_arg *args = s ? draws[d].fargs : draws[d].vargs;
             if (!args) { rc = 6; goto done; }
-            const int fr = fill_writes(vk, p->n[s], p->kinds[s], p->binds[s], p->statics[s], args, sets[3 * d + s], sets[3 * d + 2], bi + nw, ii + nw, w + nw, in, &nin, out, &nout, NULL);
+            const int fr = fill_writes(vk, p->n[s], p->kinds[s], p->binds[s], p->statics[s], args, sets[3 * d + s], sets[3 * d + 2], bi + nw, ii + nw, w + nw, in, &nin, out, &nout, NULL, &colorFeedback);
             if (fr) { rc = fr; goto done; }
             nw += p->n[s];
         }
@@ -2856,9 +2909,11 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         }
     }
     if (dt) depth_prepare(vk, cb, dt);
-    VkMemoryBarrier toGfx = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
-                             .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT};   // the vertex and index data the host wrote are read by the vertex fetch, not by a shader load: without these the card's vertex cache can hold older data
-    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+    VkMemoryBarrier toGfx = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                             .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT};   // also covers sampled GENERAL images written by an earlier graphics pass
+    vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                            0, 1, &toGfx, 0, NULL, 0, NULL);
     VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = p0->rp, .framebuffer = fbh, .renderArea = {{0, 0}, {AW, AH}}};
     int rq = -1;      // /Users/Shared/rednavi-prof: the time the card spends on the pass, under the name rn_vk_prof_name (inside an open batch, where the results are read when it has run)
@@ -2876,6 +2931,9 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->qp, 2 * (uint32_t)rq);
         }
     }
+    const int firstFeedbackSnapshot = colorFeedback.snapshot && draw_samples_image(&draws[0], colorFeedback.target);
+    if (!areaClears && firstFeedbackSnapshot)
+        snapshot_color_feedback(vk, cb, colorFeedback.target, colorFeedback.snapshot);
     vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     if (areaClears) {
         VkClearAttachment ca[8]; uint32_t nca = 0;
@@ -2887,6 +2945,11 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         const VkClearRect cr = {.rect = {{0, 0}, {AW, AH}}, .baseArrayLayer = 0, .layerCount = 1};
         vk->CmdClearAttachments(cb, nca, ca, 1, &cr);
         static int said; if (rn_log && said++ < 8) rn_log("rn_vk: pass with a render area of %ux%u in %ux%u targets: cleared over the area only", AW, AH, W, H);
+        if (firstFeedbackSnapshot) {
+            vk->CmdEndRenderPass(cb);
+            snapshot_color_feedback(vk, cb, colorFeedback.target, colorFeedback.snapshot);
+            vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        }
     }
     const int snapOn = rn_vk_snap_on && nt && !targets[0].image->base && (targets[0].image->fmt == VK_FORMAT_B8G8R8A8_UNORM || (rn_vk_snap_small && targets[0].image->fmt == VK_FORMAT_R8G8B8A8_UNORM)) && ((unsigned long)W * H >= 200000 && (unsigned long)W * H <= 1500000 || rn_vk_snap_small);   // rn_vk_snap_small: the small passes of the window shadow, every draw
     int prevFeedback = 0;
@@ -2895,10 +2958,14 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         const int feedback = samples_target(dr, targets, nt);
         if (d && (feedback || prevFeedback)) {          // the render pass is restarted (LOAD) around a draw that reads the target, with the writes made visible
             vk->CmdEndRenderPass(cb);
-            VkMemoryBarrier fb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                                   .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
-            vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                                   0, 1, &fb2, 0, NULL, 0, NULL);
+            if (feedback && colorFeedback.snapshot) {
+                snapshot_color_feedback(vk, cb, colorFeedback.target, colorFeedback.snapshot);
+            } else {
+                VkMemoryBarrier fb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+                vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                       0, 1, &fb2, 0, NULL, 0, NULL);
+            }
             vk->CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         }
         prevFeedback = feedback;
