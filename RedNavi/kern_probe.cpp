@@ -2574,8 +2574,11 @@ bool RedNaviProbe::inheritGopPipe() {
     IOLog("RedNavi: GOP pipe: %ux%u@%u, pitch %u, VRAM 0x%llx (%llu bytes), pixel clock %u kHz\n", m.hactive, m.vactive, m.refresh_hz, selPitch * 4, off, bytes, m.pclk_khz);
     fbReady = true;
     setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_INHERIT));
-    const bool multiMode = rn_dcn_is_321(asic) && dcn321ModesetReady && dcn321ModeCount > 1;
-    setProperty("display-fixed-mode", multiMode ? kOSBooleanFalse : kOSBooleanTrue);
+    // Keep display-fixed-mode=true on an inherited GOP pipe: surface resolution and stride stay fixed,
+    // and rn_display::orderedInheritStart() requires it so RedNaviAccel2 and RedNaviFB stay in
+    // OrderedInherit mode. RedNaviFB's fixedModeQueryAlias still checks modeCount == 1, so multi-mode
+    // same-resolution refresh-rate lists are queried individually rather than aliased to mode 1.
+    setProperty("display-fixed-mode", kOSBooleanTrue);
     setProperty("rednavi-fb-ready", kOSBooleanTrue);    // last: RedNaviFB matches on it
     return true;
 }
@@ -2926,12 +2929,14 @@ void RedNaviProbe::dcn321PublishModeset(uint32_t reason) {
 }
 
 // Capability-gated DCN 3.2.1 live HDMI TMDS refresh-rate modeset:
-//   rednavi_dcn321_modeset=1: probe-only (attach DMUB, capture baseline, publish dcn321-modeset/candidates, keep display-fixed-mode=true)
-//   rednavi_dcn321_modeset=2: expose same-resolution multi-mode fb-modes and display-fixed-mode=false
+//   rednavi_dcn321_modeset=1: probe-only (attach DMUB, capture baseline, publish dcn321-modeset/candidates)
+//   rednavi_dcn321_modeset=2: expose same-resolution multi-mode fb-modes/fb-mode-timings (keeping display-fixed-mode=true for OrderedInherit)
 // Keeps the inherited GOP surface dimensions/stride unchanged so RedNaviFB needs no aperture reallocation.
 void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link,
                                         uint8_t ddcLine, uint32_t edidBytes) {
     using namespace rn_navi33::modeset;
+    // Verified Linux RX 7600 capture value (DENTIST_DISPCLK_CNTL 0x2e192d2d in rx7600-gigabyte/dcn_pipe.txt).
+    constexpr uint32_t kDcn321SafeDispclkKhz = 373913u;
     static_assert(sizeof(Dcn321FbMode) == sizeof(RNFbMode), "fb mode entry layout mismatch");
     uint32_t arg = 0;
     if (!PE_parse_boot_argn("rednavi_dcn321_modeset", &arg, sizeof(arg)) || arg == 0u) return;
@@ -2985,7 +2990,11 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
     dcn321Baseline.hubpreqPerLineDelPre = R2(reg::kHubpreqPerLineDelPre);
     dcn321Baseline.hubpreqRefToPix = R2(reg::kHubpreqRefFreqToPix);
     dcn321Baseline.dentistDispclk = R1(reg::kDentistDispclkCntl);
-    dcn321DispclkKhz = dispclkKhz(dcn321Baseline.dentistDispclk);
+    const bool dentistValid = dcn321Baseline.dentistDispclk != 0xffffffffu;
+    dcn321DispclkKhz = dentistValid ? dispclkKhz(dcn321Baseline.dentistDispclk) : 0u;
+    const uint32_t availDispclkKhz = dentistValid
+        ? (dcn321DispclkKhz > kDcn321SafeDispclkKhz ? dcn321DispclkKhz : kDcn321SafeDispclkKhz)
+        : 0u;
 
     int matched = -1;
     for (unsigned i = 0; i < edidInfo.mode_count; i++) {
@@ -3004,7 +3013,7 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
         const rn_mode &em = edidInfo.modes[i];
         if (em.hactive != selMode.hactive || em.vactive != selMode.vactive || em.refresh_hz == 0) continue;
         if (!tmdsModeFitsLink(dcn321Link, em.pclk_khz)) continue;
-        if (!modeSupportedOnLink(dcn321Link, em, slotBytes, dcn321DispclkKhz)) continue;
+        if (!availDispclkKhz || !modeSupportedOnLink(dcn321Link, em, slotBytes, availDispclkKhz)) continue;
         bool dup = false;
         for (uint32_t k = 0; k < dcn321ModeCount; k++) {
             const rn_mode &e = dcn321ModeTimings[k];
@@ -3027,20 +3036,27 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
             setProperty("fb-modes", d);
             d->release();
         }
+        if (OSData *mt = OSData::withBytes(dcn321ModeTimings, dcn321ModeCount * sizeof(rn_mode))) {
+            setProperty("fb-mode-timings", mt);
+            mt->release();
+        }
         setProperty("fb-current-mode", 0ull, 32);
         dcn321ModesetReady = true;
     }
     dcn321PublishModeset(static_cast<uint32_t>(Reason::Ok));
     trace("dcn321: done");
-    IOLog("RedNavi: DCN 3.2.1 modeset: arg=%u %u same-resolution mode(s) ready=%d (max_tmds=%u kHz, dispclk=%u kHz)\n",
-          arg, dcn321ModeCount, dcn321ModesetReady ? 1 : 0, dcn321Link.maxTmdsKhz, dcn321DispclkKhz);
+    IOLog("RedNavi: DCN 3.2.1 modeset: arg=%u %u same-resolution mode(s) ready=%d (max_tmds=%u kHz, dispclk=%u/%u kHz)\n",
+          arg, dcn321ModeCount, dcn321ModesetReady ? 1 : 0, dcn321Link.maxTmdsKhz, dcn321DispclkKhz, availDispclkKhz);
 }
 
 bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool restoring) {
     using namespace rn_navi33::modeset;
     if (measured) *measured = {};
-    uint32_t b2 = 0;
+    uint32_t b1 = 0, b2 = 0;
+    const bool haveB1 = ipBase(kRNHwIdDmu, &b1, 1);
     if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    if (!haveB1 && static_cast<uint64_t>(m.pclk_khz) * 10175ull > static_cast<uint64_t>(dcn321DispclkKhz) * 10000ull)
+        return false;
     auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
     auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
     auto waitFor = [&](uint32_t regOff, uint32_t mask, uint32_t want, int ms) {
@@ -3060,6 +3076,8 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool r
 
     bool ok = true;
     uint32_t failedStep = 0, underflow = 0, framesAdvancing = 0;
+    uint32_t dentistBefore = haveB1 ? rd((b1 + reg::kDentistDispclkCntl) * 4) : 0u;
+    uint32_t dentistAfter = dentistBefore;
     auto failAt = [&](uint32_t step) { if (ok) { ok = false; failedStep = step; } };
     uint8_t cmd[64] {};
     const ComputedRegs r = computeModeRegs(dcn321Baseline, m);
@@ -3107,6 +3125,26 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool r
         } else if (haveControl) {
             const uint32_t next = computeHdmiControlReg(current, scramble, highClockRatio);
             if (next != current) W2(hdmiCtrlReg, next);
+        }
+        if (ok) {
+            if (haveB1) {
+                dentistBefore = rd((b1 + reg::kDentistDispclkCntl) * 4);
+                if (dentistBefore == 0xffffffffu) {
+                    failAt(17);
+                } else {
+                    int dentistChanged = 0;
+                    const uint32_t nextDentist = rn_dispclk_register(dentistBefore, &m, &dentistChanged);
+                    if (dentistChanged) {
+                        wr((b1 + reg::kDentistDispclkCntl) * 4, nextDentist);
+                        IOSleep(5);
+                    }
+                    dentistAfter = rd((b1 + reg::kDentistDispclkCntl) * 4);
+                    const uint32_t effKhz = dentistAfter != 0xffffffffu ? dispclkKhz(dentistAfter) : 0u;
+                    if (effKhz) dcn321DispclkKhz = effKhz;
+                    if (static_cast<uint64_t>(m.pclk_khz) * 10175ull > static_cast<uint64_t>(effKhz) * 10000ull)
+                        failAt(17);
+                }
+            }
         }
         if (ok) {
             buildSetPixelClockCmd(cmd, dcn321Link, m.pclk_khz);
@@ -3194,11 +3232,20 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool r
     } else {
         failAt(12);
     }
+    const uint32_t optcNow = R2(reg::kOptcInputGlobalControl);
+    const uint32_t fifoNow = R2(fifoReg);
+    const uint32_t hubpNow = R2(reg::kHubp0Cntl);
     const char *const ln[] = {"ok", "failed_step", "underflow", "frames_advancing", "width", "height", "pclk_khz",
-                              "measured_pclk_khz", "measured_refresh"};
+                              "measured_pclk_khz", "measured_refresh", "dentist_before", "dentist_after",
+                              "optc", "fifo", "hubp_after"};
     const uint32_t lv[] = {ok ? 1u : 0u, failedStep, underflow, framesAdvancing, m.hactive, m.vactive, m.pclk_khz,
-                           measured ? measured->pclk_khz : 0u, measured ? measured->refresh_hz : 0u};
+                           measured ? measured->pclk_khz : 0u, measured ? measured->refresh_hz : 0u,
+                           dentistBefore, dentistAfter, optcNow, fifoNow, hubpNow};
     rnPublish(this, restoring ? "dcn321-modeset-restore" : "dcn321-modeset-last", ln, lv, sizeof(lv) / sizeof(lv[0]));
+    IOLog("RedNavi: DCN 3.2.1 modeset %s: %ux%u@%u pclk=%u -> meas=%u@%u ok=%d step=%u dentist 0x%08x->0x%08x\n",
+          restoring ? "restore" : "switch", m.hactive, m.vactive, m.refresh_hz, m.pclk_khz,
+          measured ? measured->pclk_khz : 0u, measured ? measured->refresh_hz : 0u,
+          ok ? 1 : 0, failedStep, dentistBefore, dentistAfter);
     return ok;
 }
 
@@ -3213,11 +3260,13 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
     const rn_mode m = dcn321ModeTimings[index];
     const rn_mode prev = dcn321ModeTimings[dcn321CurModeIdx];
     dcn321GuardSet("armed-switch");
+    trace("dcn321: setmode start");
     IOLog("RedNavi: DCN 3.2.1 mode change %ux%u@%u -> %ux%u@%u\n",
           prev.hactive, prev.vactive, prev.refresh_hz, m.hactive, m.vactive, m.refresh_hz);
     rn_mode meas {};
     IOReturn rc = kIOReturnSuccess;
     if (!dcn321ProgramMode(m, &meas, false)) {
+        trace("dcn321: setmode fail");
         IOLog("RedNavi: DCN 3.2.1 mode change failed, restoring %ux%u@%u\n",
               prev.hactive, prev.vactive, prev.refresh_hz);
         if (dcn321ProgramMode(prev, &meas, true)) {
@@ -3233,6 +3282,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
                                                                         : rn_navi33::modeset::Reason::Ok));
         rc = kIOReturnIOError;
     } else {
+        trace("dcn321: setmode ok");
         dcn321CurModeIdx = index;
         selMode = meas;
         setProperty("fb-refresh", selMode.refresh_hz, 32);
