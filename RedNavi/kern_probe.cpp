@@ -367,7 +367,7 @@ class RedNaviProbe : public IOService {
     bool dcn321MeasureTiming(uint32_t b2, rn_mode &out);
     void dcn321PublishModeset(uint32_t reason);
     void dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link, uint8_t ddcLine, uint32_t edidBytes);
-    bool dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool restoring);
+    bool dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool writeSize, bool restoring);
     IOReturn dcn321SetModeLive(uint32_t index);
     bool dcn321ModesetReady {false};
     bool dcn321RestoreFailed {false};
@@ -376,6 +376,7 @@ class RedNaviProbe : public IOService {
     uint64_t dcn321DmubMailbox {0};
     uint32_t dcn321DmubRbSize {0};
     uint32_t dcn321DispclkKhz {0};
+    uint64_t dcn321SlotCapacityBytes {0};
     uint32_t dcn321ModeCount {0};
     uint32_t dcn321CurModeIdx {0};
     rn_navi33::modeset::ActiveLink dcn321Link {};
@@ -2928,10 +2929,10 @@ void RedNaviProbe::dcn321PublishModeset(uint32_t reason) {
     rnPublish(this, "dcn321-modeset", n, v, sizeof(v) / sizeof(v[0]));
 }
 
-// Capability-gated DCN 3.2.1 live HDMI TMDS refresh-rate modeset:
+// Capability-gated DCN 3.2.1 live HDMI TMDS modeset (resolution + refresh rate):
 //   rednavi_dcn321_modeset=1: probe-only (attach DMUB, capture baseline, publish dcn321-modeset/candidates)
-//   rednavi_dcn321_modeset=2: expose same-resolution multi-mode fb-modes/fb-mode-timings (keeping display-fixed-mode=true for OrderedInherit)
-// Keeps the inherited GOP surface dimensions/stride unchanged so RedNaviFB needs no aperture reallocation.
+//   rednavi_dcn321_modeset=2: expose multi-mode fb-modes/fb-mode-timings fitting the inherited GOP slot (keeping display-fixed-mode=true for OrderedInherit)
+// Every advertised mode fits within dcn321SlotCapacityBytes, so no VRAM reallocation is needed.
 void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link,
                                         uint8_t ddcLine, uint32_t edidBytes) {
     using namespace rn_navi33::modeset;
@@ -3007,13 +3008,13 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
     dcn321ModeCount = 1;
     dcn321CurModeIdx = 0;
 
-    const uint64_t slotBytes = static_cast<uint64_t>(selPitch) * 4u * selMode.vactive;
+    dcn321SlotCapacityBytes = static_cast<uint64_t>(selPitch) * 4u * selMode.vactive;
     for (unsigned i = 0; i < edidInfo.mode_count && dcn321ModeCount < RN_EDID_MAX_MODES; i++) {
         if (static_cast<int>(i) == matched) continue;
         const rn_mode &em = edidInfo.modes[i];
-        if (em.hactive != selMode.hactive || em.vactive != selMode.vactive || em.refresh_hz == 0) continue;
+        if (em.refresh_hz == 0) continue;
         if (!tmdsModeFitsLink(dcn321Link, em.pclk_khz)) continue;
-        if (!availDispclkKhz || !modeSupportedOnLink(dcn321Link, em, slotBytes, availDispclkKhz)) continue;
+        if (!availDispclkKhz || !modeSupportedOnLink(dcn321Link, em, dcn321SlotCapacityBytes, availDispclkKhz)) continue;
         bool dup = false;
         for (uint32_t k = 0; k < dcn321ModeCount; k++) {
             const rn_mode &e = dcn321ModeTimings[k];
@@ -3045,11 +3046,11 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
     }
     dcn321PublishModeset(static_cast<uint32_t>(Reason::Ok));
     trace("dcn321: done");
-    IOLog("RedNavi: DCN 3.2.1 modeset: arg=%u %u same-resolution mode(s) ready=%d (max_tmds=%u kHz, dispclk=%u/%u kHz)\n",
-          arg, dcn321ModeCount, dcn321ModesetReady ? 1 : 0, dcn321Link.maxTmdsKhz, dcn321DispclkKhz, availDispclkKhz);
+    IOLog("RedNavi: DCN 3.2.1 modeset: arg=%u %u mode(s) ready=%d (max_tmds=%u kHz, dispclk=%u/%u kHz, slot=%llu bytes)\n",
+          arg, dcn321ModeCount, dcn321ModesetReady ? 1 : 0, dcn321Link.maxTmdsKhz, dcn321DispclkKhz, availDispclkKhz, dcn321SlotCapacityBytes);
 }
 
-bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool restoring) {
+bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool writeSize, bool restoring) {
     using namespace rn_navi33::modeset;
     if (measured) *measured = {};
     uint32_t b1 = 0, b2 = 0;
@@ -3080,7 +3081,13 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool r
     uint32_t dentistAfter = dentistBefore;
     auto failAt = [&](uint32_t step) { if (ok) { ok = false; failedStep = step; } };
     uint8_t cmd[64] {};
-    const ComputedRegs r = computeModeRegs(dcn321Baseline, m);
+    ComputedRegs r = computeModeRegs(dcn321Baseline, m);
+    if (writeSize && dcn321Baseline.dsclLbCtrl == 0) {
+        const uint32_t lb = R2(reg::kDsclLbMemoryCtrl);
+        if (lb == 0xffffffffu) return false;
+        dcn321Baseline.dsclLbCtrl = lb;
+        r = computeModeRegs(dcn321Baseline, m);
+    }
 
     const uint32_t hubp0 = R2(reg::kHubp0Cntl);
     const uint32_t hubpClean = (hubp0 & bit::kHubpConfigMask) & ~(bit::kHubpBlankEn | bit::kHubpTtuDisable);
@@ -3184,6 +3191,19 @@ bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool r
         W2(reg::kHubpreqPerLineDelPre, r.perLineDelPre);
         W2(reg::kHubpreqPerLineDel, r.perLineDel);
         W2(reg::kHubpreqRefFreqToPix, r.refFreqToPix);
+        if (writeSize) {
+            constexpr uint32_t kFlipImmediate = 1u << 1;
+            W2(reg::kHubpPriViewportDim, r.viewportDim);
+            W2(reg::kHubpSecViewportDim, r.viewportDim);
+            W2(reg::kHubpreqPitch, r.pitchReg);
+            W2(reg::kDsclRecoutSize, r.viewportDim);
+            W2(reg::kDsclMpcSize, r.viewportDim);
+            W2(reg::kDsclLbMemoryCtrl, r.dsclLbCtrl);
+            const uint64_t mc = kRNVramMcBase + scanoutBase;
+            W2(reg::kHubpreqFlipControl, R2(reg::kHubpreqFlipControl) & ~kFlipImmediate);
+            W2(reg::kHubpreqSurfaceHigh, static_cast<uint32_t>(mc >> 32));
+            W2(reg::kHubpreqSurfaceLow, static_cast<uint32_t>(mc));
+        }
         W2(reg::kOptcInputGlobalControl, (R2(reg::kOptcInputGlobalControl) & bit::kOptcConfigMask) | bit::kOptcUnderflowClear);
     }
 
@@ -3259,17 +3279,22 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
 
     const rn_mode m = dcn321ModeTimings[index];
     const rn_mode prev = dcn321ModeTimings[dcn321CurModeIdx];
+    if (rn_navi33::modeset::surfaceBytes(m.hactive, m.vactive) > dcn321SlotCapacityBytes) {
+        IOLockUnlock(modeLock);
+        return kIOReturnUnsupportedMode;
+    }
+    const bool resChange = (m.hactive != selMode.hactive || m.vactive != selMode.vactive);
     dcn321GuardSet("armed-switch");
     trace("dcn321: setmode start");
-    IOLog("RedNavi: DCN 3.2.1 mode change %ux%u@%u -> %ux%u@%u\n",
-          prev.hactive, prev.vactive, prev.refresh_hz, m.hactive, m.vactive, m.refresh_hz);
+    IOLog("RedNavi: DCN 3.2.1 mode change %ux%u@%u -> %ux%u@%u (writeSize=%d)\n",
+          prev.hactive, prev.vactive, prev.refresh_hz, m.hactive, m.vactive, m.refresh_hz, resChange ? 1 : 0);
     rn_mode meas {};
     IOReturn rc = kIOReturnSuccess;
-    if (!dcn321ProgramMode(m, &meas, false)) {
+    if (!dcn321ProgramMode(m, &meas, resChange, false)) {
         trace("dcn321: setmode fail");
         IOLog("RedNavi: DCN 3.2.1 mode change failed, restoring %ux%u@%u\n",
               prev.hactive, prev.vactive, prev.refresh_hz);
-        if (dcn321ProgramMode(prev, &meas, true)) {
+        if (dcn321ProgramMode(prev, &meas, resChange, true)) {
             if (meas.pclk_khz) selMode = meas;
             dcn321GuardSet("idle");
         } else {
@@ -3285,6 +3310,12 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         trace("dcn321: setmode ok");
         dcn321CurModeIdx = index;
         selMode = meas;
+        if (resChange) {
+            selPitch = rn_navi33::modeset::pitchPixels(m.hactive);
+            setProperty("fb-width", selMode.hactive, 32);
+            setProperty("fb-height", selMode.vactive, 32);
+            setProperty("fb-pitch", selPitch * 4, 32);
+        }
         setProperty("fb-refresh", selMode.refresh_hz, 32);
         setProperty("fb-current-mode", static_cast<uint64_t>(index), 32);
         if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }

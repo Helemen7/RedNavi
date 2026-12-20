@@ -27,7 +27,7 @@
 #include "../RedNavi/display_policy_io.h"
 #include "rn_fb_attr_policy.h"
 
-#define kRNFbMaxModes 32
+#define kRNFbMaxModes 64
 
 // Experiments that can be switched without reinstalling the kext: boot-arg rednavi_fb_exp=<bit mask> (the boot-args line has a 1024 character limit, one mask is shorter than one name
 // each). Bit 0: getTimingInfoForDisplayMode, bit 1: connectFlags, bit 2: IOFBDependentID/Index (also rednavi_fb_dependent=1), bit 3: the attribute answers of the reference
@@ -49,6 +49,7 @@ class AMDRedNaviFB : public IOFramebuffer {
     struct ModeEntry { uint32_t w, h, refresh, probeIndex; };
     rn_mode fixedTiming {};            // validated wire timing of an inherited fixed-mode pipe
     bool fixedModeQueryAlias {false};  // true only on a verified single-mode inherited display
+    bool hasModeTimings {false};       // true when the probe published per-mode fb-mode-timings
     ModeEntry modes[kRNFbMaxModes] {};
     uint32_t modeCount {0};
     uint32_t ghostTries {0};
@@ -330,6 +331,10 @@ public:
                 rn_display::wireTiming(wire->getBytesNoCopy(), wire->getLength(), firstMode, fixedTiming);
             if (property) property->release();
         }
+        OSObject *mtProp = provider->copyProperty("fb-mode-timings");
+        if (OSData *mt = OSDynamicCast(OSData, mtProp))
+            hasModeTimings = (mt->getLength() >= sizeof(rn_mode));
+        if (mtProp) mtProp->release();
         removeBootFramebuffer(provider);
         {   // CoreDisplay maps a framebuffer to a GPU pipe by this property (a real AppleIntelFramebuffer has 0 here for its first display; 0xffff for an offline one): without it WindowServer logs
             // "Unable to find display pipe for IOFB service" and its Metal compositor has no destination for the display ("Unsupported sw composite destination").
@@ -738,13 +743,35 @@ public:
     }
 
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE {
-        if (mode == 0) mode = static_cast<IODisplayModeID>(rn_display::fixedModeQueryAlias(0, fixedModeQueryAlias, modeCount, curMode));
+        if (!info) return kIOReturnBadArgument;
+        if (mode == 0) {
+            if (fixedModeQueryAlias) mode = static_cast<IODisplayModeID>(rn_display::fixedModeQueryAlias(0, true, modeCount, curMode));
+            else if (hasModeTimings) mode = static_cast<IODisplayModeID>(curMode + 1);
+        }
         if (mode < 1 || static_cast<uint32_t>(mode) > modeCount) return kIOReturnUnsupportedMode;
         const ModeEntry &m = modes[mode - 1];
         bzero(info, sizeof(*info));
         info->nominalWidth = m.w;
         info->nominalHeight = m.h;
-        info->refreshRate = fixedTiming.pclk_khz ? rn_navi33::fb::refreshFixed1616(fixedTiming) : m.refresh << 16;
+        info->refreshRate = m.refresh << 16;
+        if (fixedTiming.pclk_khz && static_cast<uint32_t>(mode - 1) == curMode) {
+            info->refreshRate = rn_navi33::fb::refreshFixed1616(fixedTiming);
+        } else if (hasModeTimings) {
+            if (IOService *probe = getProvider()) {
+                OSObject *property = probe->copyProperty("fb-mode-timings");
+                if (OSData *mt = OSDynamicCast(OSData, property)) {
+                    const size_t nTimings = mt->getLength() / sizeof(rn_mode);
+                    if (m.probeIndex < nTimings) {
+                        rn_mode rm;
+                        memcpy(&rm, static_cast<const uint8_t *>(mt->getBytesNoCopy()) +
+                                    static_cast<size_t>(m.probeIndex) * sizeof(rn_mode), sizeof(rm));
+                        if (rm.hactive == m.w && rm.vactive == m.h)
+                            info->refreshRate = rn_navi33::fb::refreshFixed1616(rm);
+                    }
+                }
+                if (property) property->release();
+            }
+        }
         info->maxDepthIndex = 0;
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
         // Experiment (boot-arg rednavi_fb_accbacked=1): a mode the accelerator scans out carries kDisplayModeAcceleratorBackedFlag (IOGraphicsTypes.h); the accelerator's display machine
@@ -759,13 +786,29 @@ public:
     // answer is a zeroed structure with kIOTimingIDInvalid and no flags (the timing itself is in the EDID and the mode list, not here); connectFlags gives the same flags as
     // getInformationForDisplayMode. Unverified on hardware until the log shows what WindowServer does next.
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) APPLE_KEXT_OVERRIDE {
-        if (!fixedModeQueryAlias && !(fbExp() & 1)) return IOFramebuffer::getTimingInfoForDisplayMode(mode, info);
-        if (mode == 0) mode = static_cast<IODisplayModeID>(rn_display::fixedModeQueryAlias(0, fixedModeQueryAlias, modeCount, curMode));
+        if (!fixedModeQueryAlias && !hasModeTimings && !(fbExp() & 1)) return IOFramebuffer::getTimingInfoForDisplayMode(mode, info);
+        if (mode == 0) {
+            if (fixedModeQueryAlias) mode = static_cast<IODisplayModeID>(rn_display::fixedModeQueryAlias(0, true, modeCount, curMode));
+            else if (hasModeTimings) mode = static_cast<IODisplayModeID>(curMode + 1);
+        }
         if (!info || mode < 1 || static_cast<uint32_t>(mode) > modeCount) return kIOReturnUnsupportedMode;
+        const uint32_t index = static_cast<uint32_t>(mode - 1);
+        const ModeEntry &m = modes[index];
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
         rn_navi33::fb::DetailedTiming dt;
-        if (fixedTiming.pclk_khz && rn_navi33::fb::detailedTimingFromMode(fixedTiming, fbWidth, fbHeight, &dt)) {
+        bool have = fixedTiming.pclk_khz && index == curMode &&
+            rn_navi33::fb::detailedTimingFromMode(fixedTiming, m.w, m.h, &dt);
+        if (!have && hasModeTimings) {
+            if (IOService *probe = getProvider()) {
+                OSObject *property = probe->copyProperty("fb-mode-timings");
+                if (OSData *mt = OSDynamicCast(OSData, property))
+                    have = rn_navi33::fb::detailedTimingAt(mt->getBytesNoCopy(), mt->getLength(),
+                                                           m.probeIndex, m.w, m.h, &dt);
+                if (property) property->release();
+            }
+        }
+        if (have) {
             info->flags = kIODetailedTimingValid;
             IODetailedTimingInformationV2 &v = info->detailedInfo.v2;
             v.pixelClock = v.minPixelClock = v.maxPixelClock = dt.pixelClockHz;
@@ -792,6 +835,13 @@ public:
             if (index != 0) return kIOReturnBadArgument;
             if (rn_display::fixedModeQueryAlias(static_cast<uint32_t>(mode), true, modeCount, curMode) != 1)
                 return kIOReturnUnsupportedMode;
+        } else if (hasModeTimings) {
+            if (index != 0) return kIOReturnBadArgument;
+            const uint32_t idx = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
+            if (mode > static_cast<IODisplayModeID>(modeCount) || idx >= modeCount)
+                return kIOReturnUnsupportedMode;
+            if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (idx == 0 ? kDisplayModeDefaultFlag : 0);
+            return kIOReturnSuccess;
         } else if (!(fbExp() & 2)) {
             return IOFramebuffer::connectFlags(index, mode, flags);
         }
@@ -799,11 +849,16 @@ public:
         return kIOReturnSuccess;
     }
 
-    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) APPLE_KEXT_OVERRIDE { return 0; }
+    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex depth) APPLE_KEXT_OVERRIDE {
+        return (hasModeTimings && depth == 0) ? 1ULL : 0ULL;
+    }
 
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *pi) APPLE_KEXT_OVERRIDE {
-        if (mode == 0) mode = static_cast<IODisplayModeID>(rn_display::fixedModeQueryAlias(0, fixedModeQueryAlias, modeCount, curMode));
+        if (mode == 0) {
+            if (fixedModeQueryAlias) mode = static_cast<IODisplayModeID>(rn_display::fixedModeQueryAlias(0, true, modeCount, curMode));
+            else if (hasModeTimings) mode = static_cast<IODisplayModeID>(curMode + 1);
+        }
         if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0 || aperture != kIOFBSystemAperture) return kIOReturnUnsupportedMode;
         const ModeEntry &m = modes[mode - 1];
         bzero(pi, sizeof(*pi));
@@ -847,7 +902,11 @@ public:
             return r;
         }
         curMode = static_cast<uint32_t>(mode - 1);
-        fbWidth = m.w; fbHeight = m.h; fbRefresh = m.refresh; fbPitch = pitchBytes(m.w);
+        fbWidth = m.w; fbHeight = m.h;
+        uint64_t v = 0;
+        if (readNumber(probe, "fb-scanout-phys", &v)) scanoutPhys = v;
+        fbPitch = readNumber(probe, "fb-pitch", &v) ? static_cast<uint32_t>(v) : pitchBytes(m.w);
+        fbRefresh = readNumber(probe, "fb-refresh", &v) ? static_cast<uint32_t>(v) : m.refresh;
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
         if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
