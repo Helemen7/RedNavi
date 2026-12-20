@@ -33,4 +33,5 @@ extern const struct rn_asic kRNAsicNavi32 = {
         "dcn_replay.h (docs/logs/linux-reference/dcn_pipe_linux.txt, 1920x1080 at 60 Hz on DP)",
         RN_CP_INIT_LEGACY,
         0,
+        0,
 };

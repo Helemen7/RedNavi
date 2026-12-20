@@ -92,6 +92,7 @@ struct rn_asic {
     const char *display_ref;                  // the Linux register capture the display replay is generated from
     uint8_t cp_init;                          // enum rn_cp_init_policy
     uint8_t ladder_bringup;                   // 1: allows the opt-in staged bring-up ladder when write_ok == 0
+    uint32_t smu_ref_driver_if;               // public reference SMU driver_if_version (0 = unchecked legacy)
 };
 
 // Each ASIC translation unit exports one profile; the registry is kept in asic.cpp.

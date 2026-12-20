@@ -105,6 +105,7 @@
 #include "gc_regs.h"
 #include "asic.h"
 #include "navi33_dcn321.h"
+#include "smu13_policy.h"
 #include "rn/hooks.h"
 
 // The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
@@ -437,14 +438,22 @@ private:
     void hpdStart();
     // Power telemetry: once a second the SMU's metrics table, published as "smu-power" (needs the features of rednavi_smu_enable=1; boot-arg rednavi_power_watch=0 turns it off).
     // It is the only sender of SMU messages once the card is up.
+    IOWorkLoop *powerLoop {nullptr};
     IOTimerEventSource *powerTimer {nullptr};
-    bool smuEnabled {false};
+    rn_smu13::MetricsMonitor smuMonitor {};
+    rn_smu13::ThermalGovernor thermalGov {};
+    rn_smu13::LoadTracker jobLoad {};
+    uint8_t lastFanTargetPwm {rn_smu13::kFanAuto};
+    bool smuEnabled {false}, gfxPinRequested {false}, managedPower {false};
     IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry and the memory clock
     uint32_t uclkTopMhz {0}, uclkLowMhz {0};
     bool uclkAuto {false}, uclkLocked {false};
     void uclkApply(bool lock);
     void powerStart();
+    void powerStop();
+    void powerStatus(const char *status);
     void powerStep();
+    void powerStepManaged();
     volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
     uint64_t utilBusyNs {0}, utilAtNs {0};
     void publishUtilization();
@@ -1258,8 +1267,8 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
     if (send && PE_parse_boot_argn("rednavi_smu_enable", &en, sizeof(en)) && en == 1) {
         // smu_smc_hw_setup does these before it enables the features: tell the SMU where the driver and tool tables are (in VRAM, as
         // in Linux), then run the DC BTC. The power firmware stopped answering messages a few seconds after the enable without them.
-        const uint64_t drvMc = kRNVramMcBase + 0x0C300000ull, toolMc = kRNVramMcBase + 0x0C320000ull;
-        for (uint32_t o = 0; o < 0x40000; o += 4) vramWrite(0x0C300000ull + o, 0);
+        const uint64_t drvMc = kRNVramMcBase + RN_SMU_DRIVER_TABLE_OFF, toolMc = kRNVramMcBase + 0x0C320000ull;
+        for (uint32_t o = 0; o < 0x40000; o += 4) vramWrite(RN_SMU_DRIVER_TABLE_OFF + o, 0);
         struct { const char *name; uint32_t msg; uint32_t arg; } steps[] = {
             {"drv_hi", PPSMC_MSG_SetDriverDramAddrHigh, static_cast<uint32_t>(drvMc >> 32)},
             {"drv_lo", PPSMC_MSG_SetDriverDramAddrLow, static_cast<uint32_t>(drvMc)},
@@ -1295,6 +1304,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
         // The kernel keeps only the first 1024 characters of the boot-args and the desktop's are at that limit, so the value can also be a property of the kext's personality.
         if (!PE_parse_boot_argn("rednavi_gfxclk", &gfxclk, sizeof(gfxclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_gfxclk")); if (n) gfxclk = n->unsigned32BitValue(); }
         if (gfxclk >= 500 && gfxclk <= 2800) {
+            gfxPinRequested = true;
             uint32_t result = 0, resp = 0;
             int rc1 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMaxByFreq, (0u << 16) | gfxclk, &result, &resp, 1000000);
             int rc2 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (0u << 16) | gfxclk, &result, &resp, 1000000);
@@ -4096,7 +4106,7 @@ public:
                 if (in->count == 0 || in->count > 64 || (in->offset & 3) || in->offset >= (static_cast<uint64_t>(gpuOwner->vramMbytes) << 20) - 256) break;
                 rn_uc_vram_peek_result *o = static_cast<rn_uc_vram_peek_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
-                for (uint32_t i = 0; i < in->count; i++) o->v[i] = gpuOwner->vramRead(in->offset + i * 4ull);
+                for (uint32_t i = 0; i < in->count; i++) o->v[i] = rn_vram_rd32(&gpuOwner->gpu, in->offset + i * 4ull);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -5004,7 +5014,7 @@ void RedNaviProbe::sdmaTest() {
     trace[5] = rd(0x1295 * 4);
     {   // Did the write land somewhere else (fault default pages, an offset by the FB base)? Look for it in the whole work area.
         uint32_t hits[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}, n = 0;
-        for (uint64_t o = 0x0C000000ull; o < 0x0C300000ull && n < 4; o += 4)
+        for (uint64_t o = 0x0C000000ull; o < RN_SMU_DRIVER_TABLE_OFF && n < 4; o += 4)
             if (rn_vram_rd32(&gpu, o) == 0xDEADBEEFu) hits[n++] = static_cast<uint32_t>(o);
         const char *hn[5] = {"hit0", "hit1", "hit2", "hit3", "target_after"};
         uint32_t hv[5] = {hits[0], hits[1], hits[2], hits[3], rn_vram_rd32(&gpu, 0x0C002000)};
@@ -5425,16 +5435,179 @@ void RedNaviProbe::hpdStart() {
 }
 
 void RedNaviProbe::powerStart() {
-    uint32_t arg = 1;
+    if (powerTimer) return;
+    const bool ladderMode = asic && asic->ladder_bringup != 0;
+    uint32_t monArg = 0, thermalArg = 0, allowUnverified = 0;
+    PE_parse_boot_argn("rednavi_smu_monitor", &monArg, sizeof(monArg));
+    PE_parse_boot_argn("rednavi_thermal_mode", &thermalArg, sizeof(thermalArg));
+    PE_parse_boot_argn("rednavi_thermal_allow_unverified", &allowUnverified, sizeof(allowUnverified));
+    managedPower = ladderMode || monArg == 2 || thermalArg != 0;
+
+    uint32_t arg = ladderMode ? 0 : 1;  // ladder profiles opt in explicitly via rednavi_power_watch=1
     PE_parse_boot_argn("rednavi_power_watch", &arg, sizeof(arg));
-    if (!smuEnabled || arg == 0 || powerTimer) return;
-    IOWorkLoop *wl = getWorkLoop();
-    if (!wl) return;
-    powerTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+    if (!smuEnabled || (managedPower && !smuLock) || arg == 0 || (managedPower && arg != 1)) {
+        if (managedPower) powerStatus(arg != 1 ? "disabled" : "SMU unavailable");
+        return;
+    }
+    if (managedPower) {
+        auto read = [this](const char *group, const char *key) -> uint32_t {
+            OSObject *gobj = copyProperty(group);
+            OSDictionary *dict = OSDynamicCast(OSDictionary, gobj);
+            OSNumber *value = dict ? OSDynamicCast(OSNumber, dict->getObject(key)) : nullptr;
+            const uint32_t out = value ? value->unsigned32BitValue() : ~0u;
+            if (gobj) gobj->release();
+            return out;
+        };
+        removeProperty("smu-power-diagnostic");
+        removeProperty("smu-power-errno");
+        removeProperty("smu-policy-status");
+        if (const char *reason = smuMonitor.start(gpu, kRNVramMcBase, asic ? asic->smu_ref_driver_if : 0, read)) {
+            powerStatus(reason);
+            return;
+        }
+        jobLoad = {};
+        thermalGov = {};
+        lastFanTargetPwm = rn_smu13::kFanAuto;
+        thermalGov.mode = rn_smu13::selectControlMode(
+            thermalArg, gfxPinRequested, read("smu-info", "running_lo_arg"),
+            smuMonitor.provisional, allowUnverified == 1);
+        if (thermalArg && thermalGov.mode == rn_smu13::ControlMode::Off) {
+            setProperty("smu-policy-status",
+                        smuMonitor.provisional && !allowUnverified
+                            ? "blocked: unverified driver_if_version (pmfw auto stays active)"
+                            : "blocked: check mode, DPM, throttlers and static pin");
+        }
+        setProperty("smu-telemetry-provisional", smuMonitor.provisional ? kOSBooleanTrue : kOSBooleanFalse);
+        powerStatus("priming");
+        powerLoop = IOWorkLoop::workLoop();
+    }
+    IOWorkLoop *wl = managedPower ? powerLoop : getWorkLoop();
+    if (wl) powerTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
         RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o);
-        if (self) self->powerStep();
+        if (!self || self->isInactive()) return;
+        if (self->managedPower) self->powerStepManaged();
+        else self->powerStep();
     });
-    if (powerTimer && wl->addEventSource(powerTimer) == kIOReturnSuccess) powerTimer->setTimeoutMS(1000);
+    if (powerTimer && wl->addEventSource(powerTimer) == kIOReturnSuccess) {
+        if (powerTimer->setTimeoutMS(rn_smu13::kSamplePeriodMs) == kIOReturnSuccess) return;
+        wl->removeEventSource(powerTimer);
+    }
+    OSSafeReleaseNULL(powerTimer);
+    OSSafeReleaseNULL(powerLoop);
+    if (managedPower) powerStatus("timer unavailable");
+}
+
+void RedNaviProbe::powerStop() {
+    if (powerTimer) {
+        IOWorkLoop *wl = powerLoop ? powerLoop : getWorkLoop();
+        powerTimer->disable();
+        powerTimer->cancelTimeout();
+        if (wl) wl->removeEventSource(powerTimer);  // drain before freeing smuLock
+        OSSafeReleaseNULL(powerTimer);
+    }
+    OSSafeReleaseNULL(powerLoop);
+}
+
+void RedNaviProbe::powerStatus(const char *status) {
+    removeProperty("smu-power");
+    setProperty("smu-power-status", status);
+}
+
+void RedNaviProbe::powerStepManaged() {
+    using namespace rn_smu13;
+    const uint16_t required = kIOPCICommandMemorySpace | kIOPCICommandBusMaster;
+    const uint16_t command = pci->configRead16(kIOPCIConfigCommand);
+    if (command == 0xffff || (command & required) != required || !regs || !gpuLive || !smuLock) {
+        powerStatus("device unavailable");
+        return;
+    }
+    rn_smu13_metrics m {};
+    IOLockLock(smuLock);
+    const SampleResult result = smuMonitor.sample(&gpu, m);
+    IOLockUnlock(smuLock);
+    if (result != SampleResult::Fresh && result != SampleResult::Priming) {
+        thermalGov.pause();
+        jobLoad = {};
+        lastFanTargetPwm = kFanAuto;
+        if (result == SampleResult::Failed)
+            setProperty("smu-power-errno", static_cast<uint64_t>(-smuMonitor.error), 32);
+        powerStatus(result == SampleResult::Failed ? "transfer failed" :
+                    result == SampleResult::Invalid ? "invalid metrics" :
+                    result == SampleResult::Stalled ? "counter stalled" : "waiting for new metrics");
+        if (OSDictionary *diag = OSDictionary::withCapacity(12)) {
+            smuMonitor.diagnostics(m, [diag](const char *key, uint32_t value) { rnPublishOne(diag, key, value); });
+            setProperty("smu-power-diagnostic", diag);
+            diag->release();
+        }
+        if (result != SampleResult::Stale) return;
+    }
+    if (result == SampleResult::Fresh) {
+        publishUtilization();
+        const uint64_t now = rn_now_ns();
+        const auto busy = __atomic_load_n(&gpuBusyTotalNs, __ATOMIC_RELAXED);
+        const uint32_t load = jobLoad.update(now, static_cast<uint64_t>(busy));
+        if (thermalGov.mode != ControlMode::Off) {
+            bool pending = true;
+            if (queueLock && IOLockTryLock(queueLock)) {
+                pending = false;
+                for (uint32_t v = 1; v <= kVmSpaces; ++v) {
+                    if (vmClient[v] && !vmClient[v]->idle()) { pending = true; break; }
+                }
+                IOLockUnlock(queueLock);
+            }
+            IOLockLock(smuLock);
+            const bool ok = thermalGov.tick(m, load, pending, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+                return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000);
+            });
+            IOLockUnlock(smuLock);
+            if (!ok) {
+                setProperty("smu-power-errno", static_cast<uint64_t>(-thermalGov.error), 32);
+                powerStatus("policy failed");
+                return;
+            }
+        }
+        OSObject *sobj = copyProperty("smu-info");
+        OSDictionary *sdict = OSDynamicCast(OSDictionary, sobj);
+        OSNumber *rlo = sdict ? OSDynamicCast(OSNumber, sdict->getObject("running_lo_arg")) : nullptr;
+        const uint32_t runningLow = rlo ? rlo->unsigned32BitValue() : ~0u;
+        if (sobj) sobj->release();
+        const bool fanOverrideAllowed = canOverrideFan(smuMonitor.driverIf, smuMonitor.refDriverIf, runningLow);
+        const size_t nCurve = sizeof(kDefaultFanCurve) / sizeof(kDefaultFanCurve[0]);
+        lastFanTargetPwm = computeFanTargetPwm(m.temperature[1], lastFanTargetPwm, kDefaultFanCurve, nCurve, 30, true, 50, false);
+
+        OSDictionary *out = OSDictionary::withCapacity(28);
+        bool complete = out != nullptr;
+        auto add = [&](const char *key, uint64_t v) {
+            if (!complete) return;
+            OSNumber *n = OSNumber::withNumber(v, 64);
+            complete = n && out->setObject(key, n);
+            OSSafeReleaseNULL(n);
+        };
+        publishFields(m, now, smuMonitor, add);
+        if (load <= 100) add("completed_jobs_pct", load);
+        add("policy_mode", static_cast<uint32_t>(thermalGov.mode));
+        add("policy_band", static_cast<uint32_t>(thermalGov.band));
+        if (thermalGov.appliedMhz) add("gfxclk_requested_max_mhz", thermalGov.appliedMhz);
+        add("fan_target_pwm_pct", lastFanTargetPwm);
+        add("fan_override_allowed", fanOverrideAllowed ? 1u : 0u);
+        if (complete) {
+            OSString *cm = OSString::withCString(counterModeName(smuMonitor.counterMode));
+            OSString *fm = OSString::withCString("pmfw-auto");
+            complete = cm && fm && out->setObject("counter_mode", cm) && out->setObject("fan_mode", fm);
+            OSSafeReleaseNULL(cm);
+            OSSafeReleaseNULL(fm);
+        }
+        const bool published = complete && setProperty("smu-power", out);
+        OSSafeReleaseNULL(out);
+        if (!published) {
+            powerStatus("publication failed");
+            return;
+        }
+        removeProperty("smu-power-diagnostic");
+        setProperty("smu-power-status", "active");
+    }
+    if (!isInactive() && powerTimer->setTimeoutMS(kSamplePeriodMs) != kIOReturnSuccess)
+        powerStatus("timer unavailable");
 }
 
 // "% GPU" of a process in Activity Monitor is the "Device Utilization %" of the accelerator's PerformanceStatistics times the process's share of the GPU time (seen with the
@@ -5470,7 +5643,7 @@ void RedNaviProbe::powerStep() {
     publishUtilization();
     rn_smu13_metrics m;
     if (smuLock) IOLockLock(smuLock);
-    const int rc = rn_smu13_read_metrics(&gpu, 0x0C300000ull, &m);
+    const int rc = rn_smu13_read_metrics(&gpu, RN_SMU_DRIVER_TABLE_OFF, &m);
     if (smuLock) IOLockUnlock(smuLock);
     if (rc) { IOLog("RedNavi: SMU metrics: %d, telemetry stops\n", rc); return; }   // an SMU that does not answer is left alone
     if (OSDictionary *out = OSDictionary::withCapacity(16)) {
@@ -5824,6 +5997,8 @@ bool RedNaviProbe::start(IOService *provider) {
         setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
         setProperty("gfx-queue-ready", (gpuLive && doorbellKeep && gfxQueueOk) ? kOSBooleanTrue : kOSBooleanFalse);
         registerService();
+        if (gpuLive && smuEnabled && !getProperty("gfx-init-error") && !getProperty("sdma-skip") && !getProperty("mes-skip"))
+            powerStart();
         return true;
     }
     if (!board->write_ok) {      // a board known from a Linux capture: named and published, but the constants below are those of another board
@@ -5989,13 +6164,13 @@ void RedNaviProbe::runLadder33(uint32_t rung) {
 }
 
 void RedNaviProbe::stop(IOService *provider) {
+    powerStop();
+    if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
     if (smuLock) { IOLockFree(smuLock); smuLock = nullptr; }
     rn_compute_lock_free();
     if (disc) { disc->release(); disc = nullptr; }
     if (vbiosCopy) { vbiosCopy->release(); vbiosCopy = nullptr; }
-    if (powerTimer) { powerTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(powerTimer); powerTimer->release(); powerTimer = nullptr; }
-    if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
     if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
     if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
     for (uint32_t i = 0; bos && i < boCount; i++) {

@@ -26,4 +26,5 @@ extern const struct rn_asic kRNAsicNavi33 = {
         "none yet (docs/logs/navi33/rx7600-gigabyte/dcn_pipe.txt is the capture a replay table would be made from)",
         RN_CP_INIT_HALTED_RS64,
         1,
+        0x35, // Linux smu13_driver_if_v13_0_7.h SMU13_0_7_DRIVER_IF_VERSION
 };
