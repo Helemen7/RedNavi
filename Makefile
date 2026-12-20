@@ -109,7 +109,7 @@ $(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/
 	@echo "built $(KEXT)"
 
 # The framebuffer is its own kext: IOGraphicsFamily is not in the boot kernel collection OpenCore injects into.
-$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp
+$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/display_policy.h RedNavi/display_policy_io.h RedNavi/navi33_fb.h RedNavi/edid.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -203,6 +203,8 @@ test:
 	./build/mode_regs_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_fb_test.cpp -o build/navi33_fb_test
 	./build/navi33_fb_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/display_policy_test.cpp -o build/display_policy_test
+	./build/display_policy_test
 	clang++ -std=c++17 -Wall -Werror -DRN_HOST_TEST -Itests/host/mock -Icompat/include -IRedNavi \
 		tests/host/navi33_gfx_test.cpp RedNavi/gfx11.cpp -o build/navi33_gfx_test
 	./build/navi33_gfx_test
