@@ -11,6 +11,7 @@
 
 // Hardware IDs of the IP discovery table (Linux include/soc15_hw_ip.h).
 #define RN_HWID_MP1   1
+#define RN_HWID_THM   3
 #define RN_HWID_GC    11
 #define RN_HWID_MMHUB 34
 #define RN_HWID_SDMA0 42

@@ -15,6 +15,8 @@
 #define PPSMC_MSG_SetAllowedFeaturesMaskLow 0x4
 #define PPSMC_MSG_SetAllowedFeaturesMaskHigh 0x5
 #define PPSMC_MSG_EnableAllSmuFeatures 0x6
+#define PPSMC_MSG_EnableSmuFeaturesLow 0x8
+#define PPSMC_MSG_DisableSmuFeaturesLow 0xA
 #define PPSMC_MSG_SetDriverDramAddrHigh 0xE
 #define PPSMC_MSG_SetDriverDramAddrLow 0xF
 #define PPSMC_MSG_SetToolsDramAddrHigh 0x10
@@ -45,6 +47,23 @@
 #define mmMP1_SMN_C2PMSG_82_BASE_IDX 0
 #define mmMP1_SMN_C2PMSG_90 0x029a
 #define mmMP1_SMN_C2PMSG_90_BASE_IDX 0
+
+// THM 13.0.x fan duty registers (Linux thm_13_0_2_offset.h / thm_13_0_2_sh_mask.h, dwords, THM base index 0).
+#define regCG_FDO_CTRL0 0x008b
+#define regCG_FDO_CTRL0_BASE_IDX 0
+#define regCG_FDO_CTRL1 0x008c
+#define regCG_FDO_CTRL1_BASE_IDX 0
+#define regCG_FDO_CTRL2 0x008d
+#define regCG_FDO_CTRL2_BASE_IDX 0
+#define CG_FDO_CTRL0__FDO_STATIC_DUTY__SHIFT 0x0
+#define CG_FDO_CTRL0__FDO_STATIC_DUTY_MASK 0x000000FFu
+#define CG_FDO_CTRL1__FMAX_DUTY100__SHIFT 0x0
+#define CG_FDO_CTRL1__FMAX_DUTY100_MASK 0x000000FFu
+#define CG_FDO_CTRL2__TMIN__SHIFT 0x0
+#define CG_FDO_CTRL2__TMIN_MASK 0x000000FFu
+#define CG_FDO_CTRL2__FDO_PWM_MODE__SHIFT 0xb
+#define CG_FDO_CTRL2__FDO_PWM_MODE_MASK 0x00003800u
+#define RN_FDO_PWM_MODE_STATIC 1u
 
 #define SMU13_TABLE_SMU_METRICS 5           // smu13_driver_if_v13_0_0.h and v13_0_7.h
 #define RN_SMU_DRIVER_TABLE_OFF 0x0C300000ull  // VRAM reserved between GART and MES

@@ -11,10 +11,14 @@ static uint32_t gResp;
 static uint32_t gFailMsg;
 static uint32_t gMsgs[16];
 static uint32_t gMsgCount;
+static uint32_t gThmCtrl0, gThmCtrl1, gThmCtrl2;
 static uint8_t gTable[sizeof(rn_smu13_metrics)];
 
 extern "C" u32 rn_rreg32(rn_device *, u32 reg) {
     if (reg == 0x16000 + mmMP1_SMN_C2PMSG_90) return gResp;
+    if (reg == 0x16600 + regCG_FDO_CTRL0) return gThmCtrl0;
+    if (reg == 0x16600 + regCG_FDO_CTRL1) return gThmCtrl1;
+    if (reg == 0x16600 + regCG_FDO_CTRL2) return gThmCtrl2;
     return 0;
 }
 extern "C" void rn_wreg32(rn_device *, u32 reg, u32 val) {
@@ -22,6 +26,10 @@ extern "C" void rn_wreg32(rn_device *, u32 reg, u32 val) {
         if (gMsgCount < 16) gMsgs[gMsgCount++] = val;
         if (gFailMsg && val == gFailMsg) gResp = PPSMC_Result_Failed;
         else gResp = PPSMC_Result_OK;
+    } else if (reg == 0x16600 + regCG_FDO_CTRL0) {
+        gThmCtrl0 = val;
+    } else if (reg == 0x16600 + regCG_FDO_CTRL2) {
+        gThmCtrl2 = val;
     }
 }
 extern "C" u32 rn_vram_rd32(rn_device *, u64 off) {
@@ -157,6 +165,70 @@ int main() {
     assert(computeFanTargetPwm(72, 65, kDefaultFanCurve, nCurve, 30, false, 0, false) == 65);  // hysteresis hold
     assert(computeFanTargetPwm(96, 50, kDefaultFanCurve, nCurve, 30, false, 0, false) == 100);
     assert(computeFanTargetPwm(65, 50, kDefaultFanCurve, nCurve, 30, false, 0, true) == kFanAuto);  // fail-safe
+
+    // 7. THM 13.0.x FanController: opt-in, validates duty100/THM, disables FAN_CONTROL once,
+    //    applies PWM with hysteresis, restores registers + FAN_CONTROL on stale/teardown.
+    dev.reg_offset[RN_THM_HWIP][0][0] = 0x16600;
+    gThmCtrl0 = 0xABCD0010u;
+    gThmCtrl1 = 200u;  // FMAX_DUTY100 = 200
+    gThmCtrl2 = 0x00023850u;
+    u32 fanMsg = 0, fanArg = 0;
+    int fanCalls = 0, failFanMsg = 0;
+    auto fanSend = [&](u32 msg, u32 arg, u32 *) -> int {
+        ++fanCalls;
+        fanMsg = msg;
+        fanArg = arg;
+        return failFanMsg ? -EREMOTEIO : 0;
+    };
+    FanController fc;
+    fc.configure(0);
+    assert(fc.apply(&dev, running, 95, false, fanSend));
+    assert(!fc.manualActive && fanCalls == 0 && fc.lastTargetPwm == 100);  // preview only
+
+    fc.configure(1);
+    assert(fc.apply(&dev, running, 95, false, fanSend));
+    assert(fc.manualActive && fc.appliedPwm == 100 && fanCalls == 1);
+    assert(fanMsg == PPSMC_MSG_DisableSmuFeaturesLow && fanArg == kDpmFeatureFanControlBit);
+    assert((gThmCtrl0 & CG_FDO_CTRL0__FDO_STATIC_DUTY_MASK) == 200u);
+    assert((gThmCtrl0 & ~CG_FDO_CTRL0__FDO_STATIC_DUTY_MASK) == 0xABCD0000u);
+    assert((gThmCtrl2 & CG_FDO_CTRL2__TMIN_MASK) == 0u);
+    assert(REG_GET_FIELD(gThmCtrl2, CG_FDO_CTRL2, FDO_PWM_MODE) == RN_FDO_PWM_MODE_STATIC);
+
+    // 75 C -> 65% PWM -> duty 130 (Wait: 4C hysteresis from 95C stays 100% until cooled past 90C)
+    assert(fc.apply(&dev, running, 88, false, fanSend) && fc.appliedPwm == 100 && fanCalls == 1);
+    assert(fc.apply(&dev, running, 65, false, fanSend) && fc.appliedPwm == 53 && fanCalls == 1);
+    assert((gThmCtrl0 & CG_FDO_CTRL0__FDO_STATIC_DUTY_MASK) == 106u);
+
+    // Stale telemetry restores original THM regs and re-enables PMFW FAN_CONTROL.
+    assert(fc.apply(&dev, running, 65, true, fanSend));
+    assert(!fc.manualActive && fc.appliedPwm == kFanAuto && fanCalls == 2);
+    assert(fanMsg == PPSMC_MSG_EnableSmuFeaturesLow && fanArg == kDpmFeatureFanControlBit);
+    assert(gThmCtrl0 == 0xABCD0010u && gThmCtrl2 == 0x00023850u);
+
+    // Invalid duty100 == 0 fails safely without disabling PMFW FAN_CONTROL.
+    fc.configure(1);
+    gThmCtrl1 = 0u;
+    fanCalls = 0;
+    assert(!fc.apply(&dev, running, 80, false, fanSend));
+    assert(fc.failed && !fc.manualActive && fanCalls == 0 && fc.error == -ERANGE);
+
+    // DisableSmuFeaturesLow error leaves THM registers untouched.
+    fc.configure(1);
+    gThmCtrl1 = 200u;
+    failFanMsg = 1;
+    assert(!fc.apply(&dev, running, 80, false, fanSend));
+    assert(fc.failed && !fc.manualActive && gThmCtrl0 == 0xABCD0010u && gThmCtrl2 == 0x00023850u);
+
+    // 8. Normal band resets soft-max to 0xFFFF (automatic ceiling).
+    ThermalGovernor gov2;
+    gov2.mode = ControlMode::Apply;
+    lastFreq = 0;
+    rn_smu13_metrics idle = makeSample(1, 45, 52, 25, 600, 0, 0);
+    for (int i = 0; i < 5; ++i) assert(gov2.tick(idle, 5, false, fakeSend));
+    assert(gov2.band == ThermalBand::Light && lastFreq == 1550 && gov2.appliedMhz == 1550);
+    rn_smu13_metrics busy = makeSample(2, 60, 70, 90, 2200, 1200, 45);
+    assert(gov2.tick(busy, 80, true, fakeSend));
+    assert(gov2.band == ThermalBand::Normal && lastFreq == 0xFFFFu && gov2.appliedMhz == 0);
 
     puts("smu13_policy_test: ok");
     return 0;

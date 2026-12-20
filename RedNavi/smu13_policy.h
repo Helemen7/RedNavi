@@ -315,9 +315,10 @@ struct ThermalGovernor {
                   : band == ThermalBand::Light ? floorMhz + span / 2
                   : ceilingMhz;
         if (targetMhz == appliedMhz || (!appliedMhz && targetMhz == ceilingMhz)) return true;
-        error = send(PPSMC_MSG_SetSoftMaxByFreq, targetMhz, nullptr);
+        const u32 reqArg = targetMhz == ceilingMhz ? 0xFFFFu : targetMhz;
+        error = send(PPSMC_MSG_SetSoftMaxByFreq, reqArg, nullptr);
         if (error) return false;
-        appliedMhz = targetMhz;
+        appliedMhz = targetMhz == ceilingMhz ? 0u : targetMhz;
         return true;
     }
 };
@@ -387,5 +388,117 @@ inline uint8_t computeFanTargetPwm(u32 hotspotC, uint8_t previousPwm,
     }
     return target;
 }
+
+enum class FanMode : u32 { PmfwAuto = 0, ThmManualCurve = 1 };
+
+inline const char *fanModeName(FanMode mode) {
+    return mode == FanMode::ThmManualCurve ? "thm-manual-curve" : "pmfw-auto";
+}
+
+// THM 13.0.x static-PWM fan curve controller (matches Linux smu_v13_0_set_fan_speed_pwm):
+// avoids OverDriveTable_t layout coupling across PMFW driver_if_version values.
+// Fails safely back to PMFW auto fan control on any error, stale sample, or teardown.
+struct FanController {
+    bool enabled = false;
+    bool manualActive = false;
+    bool failed = false;
+    bool savedRegs = false;
+    u32 duty100 = 0;
+    u32 origCtrl0 = 0;
+    u32 origCtrl2 = 0;
+    uint8_t appliedPwm = kFanAuto;
+    uint8_t lastTargetPwm = kFanAuto;
+    int error = 0;
+
+    void configure(u32 fanModeArg) {
+        *this = {};
+        enabled = fanModeArg == 1;
+    }
+
+    FanMode mode() const {
+        return manualActive ? FanMode::ThmManualCurve : FanMode::PmfwAuto;
+    }
+
+    template <class Send>
+    void restoreAuto(rn_device *adev, Send send) {
+        lastTargetPwm = kFanAuto;
+        appliedPwm = kFanAuto;
+        if (!manualActive) return;
+        if (adev && adev->rmmio && savedRegs && adev->reg_offset[RN_THM_HWIP][0][0] != 0) {
+            const u32 thm = adev->reg_offset[RN_THM_HWIP][0][0];
+            if ((static_cast<u64>(thm) + regCG_FDO_CTRL2 + 1) * 4 <= adev->rmmio_size) {
+                WREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL0, origCtrl0);
+                WREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL2, origCtrl2);
+            }
+        }
+        (void)send(PPSMC_MSG_EnableSmuFeaturesLow, kDpmFeatureFanControlBit, nullptr);
+        manualActive = false;
+        savedRegs = false;
+    }
+
+    template <class Send>
+    bool apply(rn_device *adev, u32 runningLow, u32 hotspotC, bool staleOrInvalid, Send send) {
+        const size_t nCurve = sizeof(kDefaultFanCurve) / sizeof(kDefaultFanCurve[0]);
+        const uint8_t target = computeFanTargetPwm(
+            hotspotC, lastTargetPwm, kDefaultFanCurve, nCurve, 30, true, 50, staleOrInvalid);
+        if (!enabled || failed) {
+            lastTargetPwm = target;
+            return true;
+        }
+        if (staleOrInvalid || target == kFanAuto) {
+            restoreAuto(adev, send);
+            return true;
+        }
+        if (!adev || !adev->rmmio || adev->reg_offset[RN_THM_HWIP][0][0] == 0 ||
+            (static_cast<u64>(adev->reg_offset[RN_THM_HWIP][0][0]) + regCG_FDO_CTRL2 + 1) * 4 > adev->rmmio_size) {
+            error = -ENODEV;
+            failed = true;
+            lastTargetPwm = target;
+            return false;
+        }
+        if (!manualActive) {
+            if (runningLow == ~0u || (runningLow & kDpmFeatureFanControlBit) == 0) {
+                error = -EOPNOTSUPP;
+                failed = true;
+                lastTargetPwm = target;
+                return false;
+            }
+            const u32 ctrl0 = RREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL0);
+            const u32 ctrl1 = RREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL1);
+            const u32 ctrl2 = RREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL2);
+            const u32 d100 = REG_GET_FIELD(ctrl1, CG_FDO_CTRL1, FMAX_DUTY100);
+            if (d100 == 0 || d100 > 255) {
+                error = -ERANGE;
+                failed = true;
+                lastTargetPwm = target;
+                return false;
+            }
+            origCtrl0 = ctrl0;
+            origCtrl2 = ctrl2;
+            savedRegs = true;
+            duty100 = d100;
+            error = send(PPSMC_MSG_DisableSmuFeaturesLow, kDpmFeatureFanControlBit, nullptr);
+            if (error) {
+                savedRegs = false;
+                failed = true;
+                lastTargetPwm = target;
+                return false;
+            }
+            manualActive = true;
+        }
+        lastTargetPwm = target;
+        if (target == appliedPwm) return true;
+        u32 duty = (static_cast<u32>(target) * duty100 + 50u) / 100u;
+        if (duty > duty100) duty = duty100;
+        const u32 cur0 = RREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL0);
+        WREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL0, REG_SET_FIELD(cur0, CG_FDO_CTRL0, FDO_STATIC_DUTY, duty));
+        u32 cur2 = RREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL2);
+        cur2 = REG_SET_FIELD(cur2, CG_FDO_CTRL2, TMIN, 0u);
+        cur2 = REG_SET_FIELD(cur2, CG_FDO_CTRL2, FDO_PWM_MODE, RN_FDO_PWM_MODE_STATIC);
+        WREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL2, cur2);
+        appliedPwm = target;
+        return true;
+    }
+};
 
 } // namespace rn_smu13
