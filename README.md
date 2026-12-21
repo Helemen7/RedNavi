@@ -24,8 +24,6 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 
 **Support:** the [RedNavi Discord server](https://discord.gg/7G3bVnKgQM) is the only place where support for this driver is offered, and the only official place to ask for help with it, for any reason. No other Discord server, group or channel is affiliated with RedNavi or supports it.
 
-Goal: a real framebuffer on the card, driven by our own kext (DCN 3.2 display engine), with no GOP, VESA or firmware framebuffer in the way, and then acceleration: RADV (Vulkan) on top of the kext, which runs compute and 3D tests today, and Metal on top of RADV, which has started (the desktop is composed on the GPU on the development machine) and is where we need help.
-
 ## Support & Beta Access
 
 RedNavi is built from scratch in my spare time. If this driver saves you time or gets your RDNA 3 GPU running on macOS, consider supporting ongoing development: VCN hardware video, Metal 3/4, RADV performance, and support for more Navi 3x cards.
