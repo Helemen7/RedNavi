@@ -597,8 +597,8 @@ static void rn_zc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     id<MTLDevice> dev;
     MTLPixelFormat pf;
     NSUInteger w, h, d;                              // d: depth of a 3D texture, else 1
-    MTLTextureType ttype;                            // the type asked for; a 1D texture is a one-row image, a 1D array one row per slice (CoreDisplay's gamma tables are R32Float 1D arrays)
-    NSUInteger alen;                                 // array length reported (1D arrays only)
+    MTLTextureType ttype;                            // the type asked for; a 1D texture is a one-row image, a 1D array a 2D array of one-row slices (RN_LAYERED)
+    NSUInteger alen;                                 // set (1 or the array length) for the 1D types only: a zero ttype is also MTLTextureType1D
     NSUInteger levels_;                              // mipmap levels of the image (1 when the type or format has none here)
     NSUInteger samples_;                             // sample count: more than 1 for a 2D multisample texture (a multisample Vulkan image)
     unsigned texel;
@@ -658,12 +658,13 @@ static void rn_tex_wait_idle(RedNaviMTLTexture *t) {
 }
 // The rows of a texture's host copy: a 2D array keeps its slices one after the other, so a blit to slice s is one to rows s * h and on.
 // A cube texture is kept as a 2D array of six faces, so that it can be made, filled face by face and read back (Maps' ground textures are cubes). Sampling it as a cube in a shader is not done yet.
-#define RN_LAYERED(tt) ((tt) == MTLTextureType2DArray || (tt) == MTLTextureTypeCube)
+// A 1D array is a 2D array of slices one row high. RADV samples a 1D array as a 2D array (x, layer); kept as one 2D image with a row per slice, every sample read slice 0, and SkyLight's
+// colour correction (a texture1d_array LUT, one curve per slice) applied its "to linear" curve twice: screen captures and recordings came out dark (2026-12-21).
+#define RN_LAYERED(tt) ((tt) == MTLTextureType2DArray || (tt) == MTLTextureTypeCube || (tt) == MTLTextureType1DArray)
 static NSUInteger rn_tex_rows(RedNaviMTLTexture *t) { return RN_LAYERED(t->ttype) ? t->h * t->d : t->h; }
 static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) {
     if (!t) return NO;
     if (RN_LAYERED(t->ttype) && slice < t->d) { o->y += slice * t->h; return YES; }
-    if (t->alen > 1 && slice < t->alen) { o->y += slice; return YES; }
     return NO;
 }
 // Mipmap levels (2026-11-22): the image has them, the host copy keeps them level after level (rn_vk_image_level_offset). Level l is width >> l by height >> l (at least 1), with every slice of
@@ -704,7 +705,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     const BOOL is1d = desc.textureType == MTLTextureType1D || desc.textureType == MTLTextureType1DArray;
     const BOOL isms = desc.textureType == MTLTextureType2DMultisample;
     ttype = desc.textureType; samples_ = isms && desc.sampleCount > 1 ? desc.sampleCount : 1; alen = desc.textureType == MTLTextureType1DArray ? (desc.arrayLength ? desc.arrayLength : 1) : 1;
-    if ((desc.textureType != MTLTextureType2D && !isms && !is3d && !is1d && !is2da) || (desc.arrayLength > 1 && desc.textureType != MTLTextureType1DArray && !is2da) || (desc.sampleCount > 1 && !isms) || (!is3d && desc.depth > 1)) {
+    if ((desc.textureType != MTLTextureType2D && !isms && !is3d && !is1d && !is2da) || (desc.arrayLength > 1 && !is2da) || (desc.sampleCount > 1 && !isms) || (!is3d && desc.depth > 1)) {
         rn_log("texture: only plain 2D textures are supported (type %ld, array %lu, samples %lu)", (long)desc.textureType, (unsigned long)desc.arrayLength, (unsigned long)desc.sampleCount);
         return nil;
     }
@@ -719,7 +720,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     }
     const int f = rn_vk_format_of(desc.pixelFormat);
     rn_vk *vk = f ? rn_vk_shared() : NULL;
-    const NSUInteger rows = is1d ? alen : desc.height;
+    const NSUInteger rows = is1d ? 1 : desc.height;
     const NSUInteger slices = is3d ? desc.depth : desc.textureType == MTLTextureTypeCube ? 6 : is2da ? (desc.arrayLength ? desc.arrayLength : 1) : 1;
     const NSUInteger askLevels = desc.mipmapLevelCount > 1 && !is1d && !isms ? desc.mipmapLevelCount : 1;
     img = !vk ? NULL : samples_ > 1 ? rn_vk_image_create_ms(vk, f, (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)samples_) : rn_vk_image_create_mips(vk, f, (uint32_t)desc.width, (uint32_t)rows, (uint32_t)slices, is2da, (uint32_t)askLevels);
@@ -1009,7 +1010,7 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
     rn_vk_image *v = rn_vk_image_view_levels(vk, img, f, cp, (uint32_t)lv.location, (uint32_t)lv.length);
     if (!v) { rn_log("texture view: pixel format %lu does not fit the texture (texel size), cannot be sampled, or levels %lu+%lu are outside it", (unsigned long)newPf, (unsigned long)lv.location, (unsigned long)lv.length); return nil; }
     RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] init];
-    t->img = v; t->dev = dev; t->pf = newPf; t->w = rn_lvl(w, lv.location); t->h = alen > 1 ? h : rn_lvl(h, lv.location); t->d = RN_LAYERED(ttype) ? d : rn_lvl(d, lv.location); t->ttype = ttype; t->alen = alen; t->texel = texel; t->usage_ = usage_;
+    t->img = v; t->dev = dev; t->pf = newPf; t->w = rn_lvl(w, lv.location); t->h = rn_lvl(h, lv.location); t->d = RN_LAYERED(ttype) ? d : rn_lvl(d, lv.location); t->ttype = ttype; t->alen = alen; t->texel = texel; t->usage_ = usage_;
     t->levels_ = lv.length; t->samples_ = samples_;
     t->parent = parent ? parent : self;
     t->zeroCopy = t->parent->zeroCopy;
@@ -1052,7 +1053,7 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
 - (NSUInteger)depth { return RN_LAYERED(ttype) ? 1 : d; }
 - (NSUInteger)mipmapLevelCount { return levels_ ? levels_ : 1; }
 - (NSUInteger)sampleCount { return samples_ ? samples_ : 1; }
-- (NSUInteger)arrayLength { return ttype == MTLTextureType2DArray ? d : alen ? alen : 1; }
+- (NSUInteger)arrayLength { return ttype == MTLTextureType2DArray || ttype == MTLTextureType1DArray ? d : 1; }
 - (MTLTextureUsage)usage { return usage_; }
 - (BOOL)isShareable { return NO; }
 - (BOOL)isFramebufferOnly { return NO; }
@@ -1069,7 +1070,6 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
         return;
     }
     if (RN_LAYERED(ttype) && slice && !region.origin.z && region.size.depth == 1) { region.origin.z = slice; slice = 0; }   // a slice of a 2D array is stored like a depth slice
-    if (alen > 1 && slice && slice < alen && !region.origin.y && region.size.height == 1) { region.origin.y = slice; slice = 0; }   // a slice of a 1D array is one row
     if (slice || ![self clampRegion:region level:level]) { rn_log("replaceRegion: level %lu slice %lu or region outside the texture ignored (type %ld, %lux%lux%lu, array %lu)", (unsigned long)level, (unsigned long)slice, (long)ttype, (unsigned long)w, (unsigned long)h, (unsigned long)d, (unsigned long)alen); return; }
     rn_tex_wait_idle(self);
     // a texture made inside a buffer, written in part: the whole image goes back into the buffer below, so the host copy gets the buffer's rows first
@@ -1103,7 +1103,6 @@ static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange lev
         return;
     }
     if (RN_LAYERED(ttype) && slice && !region.origin.z && region.size.depth == 1) { region.origin.z = slice; slice = 0; }
-    if (alen > 1 && slice && slice < alen && !region.origin.y && region.size.height == 1) { region.origin.y = slice; slice = 0; }
     if (slice || ![self clampRegion:region level:level]) { rn_log("getBytes: level %lu slice %lu or region outside the texture ignored (type %ld, %lux%lux%lu, array %lu)", (unsigned long)level, (unsigned long)slice, (long)ttype, (unsigned long)w, (unsigned long)h, (unsigned long)d, (unsigned long)alen); return; }
     rn_tex_wait_idle(self);
     [self syncFromSurface];
@@ -3173,10 +3172,15 @@ static void rn_shadow_store(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *dirty)
     if (nostore) return;
     for (RedNaviMTLTexture *t in dirty) if (t->hbuf ? rn_vk_batch_host_copy(vk, t->img, t->hbuf, t->hoff, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 0) : rn_vk_batch_copy_open(vk, t->img, t->shadow)) { static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy back from the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
 }
+// A zero-copy surface the card drew into moves its seed too, as Apple's drivers do after a GPU write: a reader in another process that skips unchanged surfaces by their seed (rn_shadow_load)
+// otherwise keeps the first picture. ScreenCaptureKit's frames are such surfaces, drawn by WindowServer: Discord's screen-share preview and stream stayed on the first frame (2026-12-21).
+// An empty write lock costs about 1.3 us on the desktop.
 static void rn_seed_bump(NSOrderedSet<RedNaviMTLTexture *> *written, NSOrderedSet<RedNaviMTLTexture *> *stored) {
-    for (RedNaviMTLTexture *t in written)
+    for (RedNaviMTLTexture *t in written) {
         if (rn_cardcopy(t) && [stored containsObject:t])
             { if (IOSurfaceLock(t->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(t->surf, 0, NULL); t->cardSeed = IOSurfaceGetSeed(t->surf); t->cardValid = YES; }   // the surface now holds what the card has
+        else if (t->zeroCopy && t->surf && IOSurfaceLock(t->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(t->surf, 0, NULL);
+    }
 }
 
 @implementation RedNaviMTLCommandBuffer
