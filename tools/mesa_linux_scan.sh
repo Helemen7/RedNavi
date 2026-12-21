@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Which Linux-only constructs does a Mesa checkout carry in the parts RADV is built from? Read-only, the analysis behind docs/M5_MESA_BUILD.md.
 #     git clone --depth 1 --filter=blob:none --no-checkout https://gitlab.freedesktop.org/mesa/mesa.git mesa-src

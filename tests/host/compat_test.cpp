@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // Host tests for the pure parts of the compat layer. Run with `make test`.
 #include <amd/rn_device.h>

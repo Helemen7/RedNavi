@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // Visible function tables on the default Metal device: a kernel that calls functions through a visible_function_table, with the table filled with function handles of the pipeline,
 // then filled again with other handles (same pipeline, no new compile), a slot set to nil, and handles of a function that is not linked.

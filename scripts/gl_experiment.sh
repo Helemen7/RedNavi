@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 #
 # Runs the OpenGL probe (tools/gl_probe.m) on the test machine and collects what the GL renderer says (docs/OPENGL_PLAN.md).
 # Prerequisite: the machine booted with rednavi_accel2_exp including bit 64 (IOGLBundleName = AppleMetalOpenGLRenderer), the

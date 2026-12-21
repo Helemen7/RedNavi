@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Argument and return value of WSGetCompositorForAccelerator, its callers, and the Compositor* that CDDisplay::render_update receives, counted, into /Users/Shared/ws_mcomp8.txt.
 # Run: sudo sh -c 'nohup sh /Users/Shared/ws_mcomp8.sh >/dev/null 2>&1 &'   (minimize a window while it runs)

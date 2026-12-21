@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // Linked functions without a visible function table: a kernel of one library calls a [[visible]] function that another library defines, and the pipeline links it
 // (MTLLinkedFunctions.functions). Covers the direct-call path of the translator link (no table in the kernel).

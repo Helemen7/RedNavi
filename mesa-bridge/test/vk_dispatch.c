@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 /*
  * First compute dispatch through RADV on the RedNavi kext: one storage buffer, one compute shader (vk_dispatch.comp) that writes v[i] = i * 3 + push_constant,

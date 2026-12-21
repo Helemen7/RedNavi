@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // Sets the answers RedNaviFB gives to framebuffer attributes, for experiments, through the probe's user client (RN_UC_FB_OVERRIDE; setting a property of the framebuffer from user space
 // needs an entitlement). WindowServer asks again when it restarts. usage: rn_fbknob clear | rn_fbknob KIND SELECTOR RESULT VALUE [KIND SELECTOR RESULT VALUE ...]

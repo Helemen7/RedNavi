@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 #
 # Run on Linux with the amdgpu driver while moving a monitor cable between the card's connectors. Records every display register write
 # (tracepoint amdgpu_dc_wreg), the commands sent to the display microcontroller (a kprobe on the DMUB queue function), the kernel log and

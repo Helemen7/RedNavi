@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Runs every Metal test of mtl_init_harness on the installed plug-in, each with its .metallib from this folder and a 60 s limit. Run as: sh run_all_tests.sh 2>&1 | tee tests.txt
 cd "$(dirname "$0")"

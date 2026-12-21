@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // Reader for the container format of .metallib files (what the Metal compiler tools write and -[MTLDevice newLibraryWithData:error:] takes). The layout below was read off
 // the metallib files that ship in macOS (e.g. /System/Library/ScreenCaptureKitMetal/.../default.metallib), not from a specification, so it is checked against every function

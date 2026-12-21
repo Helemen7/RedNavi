@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Why the Metal plug-in's allocations fail ("vkAllocateMemory ... out of device memory"): return values of the probe kext's buffer allocator, GPU page-table mapper and page-table
 # page allocator while WindowServer restarts (dtrace, root), counted per value, into /Users/Shared/ws_props14.txt.

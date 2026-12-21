@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 /*
  * Replays one draw of a WindowServer pass capture (NNN_dK.bin with NNN_dK_v.spv and NNN_dK_f.spv, written by RedNaviMTL's pass dump for the analytic border and disc pipelines) through the

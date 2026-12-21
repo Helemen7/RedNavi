@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 """Read the GC / SDMA registers RedNavi programs (RedNavi/gc_regs.h) on Linux, to see what a healthy card shows (run as root).
 

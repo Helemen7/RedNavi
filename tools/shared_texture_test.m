@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // Shared textures: newSharedTextureWithDescriptor:, the handle, and a second texture opened from the handle that sees the pixels the first one holds.
 // Build: clang -fobjc-arc -framework Metal -framework Foundation -framework IOSurface tools/shared_texture_test.m -o shared_texture_test

@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Why IOPresentmentBegin returns NULL (CoreDisplay: "Fallback GPU Display Pipe transaction submission failed"): return values of the IOPresentment set-up functions in the
 # running WindowServer, and the IOKit user-client calls made from inside them, into /Users/Shared/ws_mcomp13.txt.

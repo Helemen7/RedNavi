@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // OpenGL probe (docs/OPENGL_PLAN.md): lists the CGL renderers, opens a 3.2 core profile context on each of them (or only on the one whose
 // renderer ID is given), compiles a vertex and a fragment shader, draws one triangle and one instanced quad pair into an off-screen

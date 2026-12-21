@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Who sets the "active" byte of the display pipe (pipe+0x298)? Run on a Mac whose Intel (or AMD) accelerator works, read only (dtrace, root).
 # Traces every function of IOAccelDisplayPipe / IGAccelDisplayPipe / IOAccelDisplayMachine / IGAccelDisplayMachine; after each return it reads pipe+0x282 and +0x298 (bytes)

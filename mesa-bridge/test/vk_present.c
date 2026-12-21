@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 /*
  * Presentation test: what vk_draw renders (a red triangle over the upper-left half of a blue image) goes to the monitor. The image is as large as the display surface of RedNaviFB

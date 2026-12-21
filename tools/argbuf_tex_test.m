@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // A texture and a sampler in an argument buffer, set through MTLArgumentEncoder (setTexture:atIndex:, setSamplerState:atIndex:). The kernel reads texels through the struct.
 // Build: clang -fobjc-arc -framework Metal -framework Foundation tools/argbuf_tex_test.m -o argbuf_tex_test

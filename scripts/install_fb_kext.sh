@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Installs RedNaviFB.kext into /Library/Extensions so macOS puts it in the auxiliary kernel collection.
 # RedNaviFB needs IOGraphicsFamily, which lives in the system kernel collection, so OpenCore cannot inject it

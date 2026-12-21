@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // The guard is not the kernel's _LINUX_ERRNO_H on purpose: on a Linux host the real header is included from here.
 #ifndef RN_COMPAT_LINUX_ERRNO_H

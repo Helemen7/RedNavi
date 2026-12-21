@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // Self-checking Metal test of the features Geekbench's failing GPU workloads share: device and threadgroup atomics (append counters,
 // histograms, min/max), counters cleared with a blit fill in private and managed buffers, and round/sin/cos. The kernels are Metal source,

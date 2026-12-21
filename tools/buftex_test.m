@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // Textures made inside buffers and buffers of an automatic heap: contents seen by the CPU and by kernels.
 // clang -fobjc-arc -framework Metal -framework Foundation tools/buftex_test.m -o buftex_test

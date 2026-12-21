@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Why the display surface has no IOSurface (and so WindowServer composes in software): CoreDisplay::UseIOPresentment() result, which path GetNextSurface takes
 # (DisplaySurfacePool = IOSurface, CGXAcquireDisplayDeviceSurface = legacy), into /Users/Shared/ws_mcomp12.txt.

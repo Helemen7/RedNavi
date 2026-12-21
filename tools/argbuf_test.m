@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // Argument buffers of buffers and constants. Part 1 writes the struct by hand with MTLBuffer.gpuAddress (what argument buffers tier 2 allow); part 2 fills the same struct through an
 // MTLArgumentEncoder (setBuffer:offset:atIndex:, constantDataAtIndex:). The kernel reads two buffers and a constant through the struct and writes a third.
