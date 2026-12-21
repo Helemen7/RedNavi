@@ -12,9 +12,9 @@ with a four-line C interface. **Nothing of a translator is in this repository to
 | NullMoth's `translator/` | the same: a fork of the above, their changes released "under the same licence" (their `NOTICE`) | the fork they ship | lives in a repository whose kexts and plug-in are PolyForm Noncommercial; only the `translator/` directory is LGPL. We have not opened that directory |
 | our own, permissively licensed | BSD-3 | LLVM IR to SPIR-V with Apple's `air.*` intrinsics and address spaces lowered | the biggest job; the SPIRV-LLVM-Translator (Apache-2.0 with LLVM exception) could be a base (I: not checked) |
 
-## What LGPL-3.0 asks of a BSD-3 project (my reading, not legal advice)
+## What LGPL-3.0 asks of RedNavi (GPL-3.0-only, with BSD-3-Clause files; my reading, not legal advice)
 
-- Our code stays ours under BSD-3 as long as the LGPL code is a **separate work that the user can replace**: a dynamically loaded library, which is how `rn_air.h` is built.
+- Our code stays ours under its own licence (GPL-3.0-only, or BSD-3-Clause for the files listed in `NOTICE`) as long as the LGPL code is a **separate work that the user can replace**: a dynamically loaded library, which is how `rn_air.h` is built.
 - We may not copy LGPL code into BSD files, and a BSD file derived from it is no longer BSD. Reading the translator to write the plug-in side does not make the plug-in derived, but
   it is cleaner if the plug-in side is written from the interface above and never from the translator's internals.
 - Distributing the translator (a binary, in a package or release) means: the licence text and notices, the source or a written offer for it, changes to the translator under LGPL,
