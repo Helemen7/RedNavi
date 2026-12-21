@@ -28,30 +28,36 @@ Goal: a real framebuffer on the card, driven by our own kext (DCN 3.2 display en
 
 ## Support & Beta Access
 
-RedNavi is built from scratch in my spare time. If this driver saves you time or gets your RDNA 3 GPU running on macOS, consider supporting ongoing development (VCN hardware video, Metal 3/4, RADV performance, and support for additional Navi 3x cards).
+RedNavi is built from scratch in my spare time. If this driver saves you time or gets your RDNA 3 GPU running on macOS, consider supporting ongoing development: VCN hardware video, Metal 3/4, RADV performance, and support for more Navi 3x cards.
 
-Supporters get the **`@Beta Tester`** role on our [Discord server](https://discord.gg/7G3bVnKgQM), which gives:
+> [!IMPORTANT]
+> A donation of **at least $10** (or the same value in crypto) gets you the **`@Beta Tester`** role on our [Discord server](https://discord.gg/7G3bVnKgQM).
 
-- **Early builds:** prebuilt experimental `.kext` / `.bundle` builds, before they reach `main` or a public release.
-- **Priority hardware debugging:** your logs, crash reports and test results are looked at first, in a private channel.
-- **A say in what comes next:** early notice of the roadmap, and your hardware gets weight when choosing which cards and features to bring up.
-- **Credit:** your name (or handle) in the [credits](#credits--contributors), if you want it there.
+### What Beta Testers get
 
-Donation addresses:
+| Perk | What it means |
+|---|---|
+| 🚀 **Early builds** | Prebuilt experimental `.kext` / `.bundle` builds, before they reach `main` or a public release |
+| 🛠️ **Priority hardware debugging** | Your logs, crash reports and test results are looked at first, in a private channel |
+| 🗺️ **A say in what comes next** | Early notice of the roadmap; your hardware gets weight when choosing which cards and features come next |
+| ⭐ **Credit** | Your name (or handle) in the [credits](#credits--contributors), if you want it there |
 
-- **USDC / USDT / ETH (Base, Arbitrum, Polygon, Ethereum ERC-20):**
+### Donation addresses
 
-  `0x4aA37E3E46D701170343AdCA994A3e35E811e8ed`
-- **Bitcoin (BTC — Native SegWit):**
+| Network | Address |
+|---|---|
+| **USDC / USDT / ETH**<br><sub>Base, Arbitrum, Polygon, Ethereum (ERC-20)</sub> | `0x4aA37E3E46D701170343AdCA994A3e35E811e8ed` |
+| **Bitcoin (BTC)**<br><sub>Native SegWit</sub> | `bc1q9x2sgt4athxradgsq3fpmflvgjxyn5y3j53t6u` |
+| **Solana (SOL)** | `FdeMwZ7pqbk8bWuJGsxxZ5286cW9qNzy9c1tBzqqbehg` |
 
-  `bc1q9x2sgt4athxradgsq3fpmflvgjxyn5y3j53t6u`
-- **Solana (SOL):**
+> [!TIP]
+> **Claiming the role:** after donating, DM me your transaction hash (TXID) on Discord (**@Helemen7**), and tell me whether and how you want to be listed.
 
-  `FdeMwZ7pqbk8bWuJGsxxZ5286cW9qNzy9c1tBzqqbehg`
+> [!WARNING]
+> The addresses above, in this README on `github.com/Helemen7/RedNavi`, are the **only** official ones. Nobody from the project will ever send you a different address in a DM.
 
-*To claim your `@Beta Tester` role after donating, DM me your transaction hash (TXID) on Discord (@Helemen7), and tell me whether and how you want to be listed.*
-
-The addresses above, in this README on `github.com/Helemen7/RedNavi`, are the only official ones; nobody from the project will ever send you a different address in a DM. Beta builds are experimental, like the rest of the driver: they can hang or crash your machine, and support does not change that. The source code stays open for everyone under the licences described in [License](#license).
+> [!CAUTION]
+> Beta builds are experimental, like the rest of the driver: they can hang or crash your machine, and supporting does not change that. Keep a backup EFI. The source code stays open for everyone under the licences described in [License](#license).
 
 ## Status
 
