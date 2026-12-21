@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # The functions that decide whether WindowServer composes the display with Metal: calls and return values of HardwareSupportsMetalCompositor, HaveMetalCompositorForAccelerator,
 # WSMetalCompositorEnabled and WSGetCompositorMetal in the running WindowServer (dtrace pid provider, root, 10 s), into /Users/Shared/ws_mcomp.txt.

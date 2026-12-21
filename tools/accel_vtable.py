@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 """Virtual method tables of the IOAcceleratorFamily2 classes, from the symbol tables of this Mac's kernel and system kernel collection.
 

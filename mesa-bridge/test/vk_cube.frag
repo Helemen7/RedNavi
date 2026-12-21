@@ -1,6 +1,6 @@
 #version 450
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // A uniform buffer, rewritten every frame, tints the colour.
 layout(set = 0, binding = 0) uniform U { vec4 tint; } u;

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // What MetalPerformanceShaders asks of a Metal device when MPSGraph runs a convolution with a bias and a clamp (ReLU6), the kind of graph that made Geekbench's Background Blur call the
 // private -[_MTLDevice newLibraryWithDAG:functions:error:]. Run on a Mac with a real GPU (the system device): it wraps the device's DAG, function and pipeline methods and prints the DAG

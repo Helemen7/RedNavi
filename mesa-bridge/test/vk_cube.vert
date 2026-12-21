@@ -1,6 +1,6 @@
 #version 450
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // Vertex and index buffers in, a model-view-projection matrix in a push constant.
 layout(location = 0) in vec3 pos;

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // What CoreImage asks of a Metal device when it compiles a filter graph: run on a Mac with a real GPU (the system device), it wraps the device's stitching and pipeline methods
 // and prints the stitched-library descriptors (functions, graphs, nodes, arguments), the libraries' function names and the compute pipeline descriptors (kernel, linked functions)

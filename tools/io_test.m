@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // Metal I/O on the default device: a plain file and files compressed with each method of MTLIOCreateCompressionContext, loaded into a buffer, into memory and into a texture,
 // with a completed handler, a status copied to a buffer and an event signalled after the loads.

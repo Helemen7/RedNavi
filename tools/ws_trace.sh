@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Traces which registry properties WindowServer reads while it starts (dtrace, root), to /Users/Shared/ws_props.txt, with dtrace's own messages in /Users/Shared/ws_trace_err.txt.
 # Run: sudo sh -c 'nohup sh /Users/Shared/ws_trace.sh >/dev/null 2>&1 &'   (a launchctl job is refused dtrace: "requires additional privileges"; the nohup child survives the end of the login session)

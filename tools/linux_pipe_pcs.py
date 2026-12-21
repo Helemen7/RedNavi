@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 """Read, on Linux with amdgpu loaded (run as root), the per-pipe state RedNavi compares with: the MEC pipes' program counters, the two MES pipes' program
 counters, and the hardware queue descriptors of the MEC queues and of the MES queues. It uses the debugfs register file with the "ring" bank

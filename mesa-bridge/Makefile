@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # The bridge and its test, built on their own for x86_64 macOS (the machine with the card). Inside a Mesa tree only src/ac_apple_iokit.c goes in.
 CC ?= clang

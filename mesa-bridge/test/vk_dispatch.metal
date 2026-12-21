@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // The same kernel as vk_dispatch.comp in Metal Shading Language: v[i] = i * 3 + add. Build the library (needs the Metal Toolchain: xcodebuild -downloadComponent MetalToolchain):
 //   xcrun -sdk macosx metal -c vk_dispatch.metal -o /tmp/vk_dispatch.air && xcrun -sdk macosx metallib /tmp/vk_dispatch.air -o /tmp/vk_dispatch.metallib

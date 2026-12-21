@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // Indirect command buffers with compute commands, filled by the CPU: three commands (two with the pipeline inherited from the encoder, one with a pipeline of its own, one with its own
 // kernel buffers) executed in one range, then a part of the range, then through an indirect range buffer; the encoder's own state must be unchanged after the call.

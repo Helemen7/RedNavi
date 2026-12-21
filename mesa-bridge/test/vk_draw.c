@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 /*
  * First graphics test: a triangle drawn by RADV on the RedNavi graphics queue. A 256 x 256 R8G8B8A8_UNORM image (optimal tiling, device-local VRAM) is cleared to blue by a render

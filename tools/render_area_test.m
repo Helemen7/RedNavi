@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // A blur chain in one texture, like QuartzCore's glass on macOS 26: each pass clears, is limited to the top left corner (renderTargetWidth/Height) and draws a half-size copy
 // of the level before, which it samples from the same texture. Metal clears only the render area, and the sampled texture is read as it was before the pass. Checks:

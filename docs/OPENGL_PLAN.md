@@ -71,9 +71,9 @@ All of these are **S** (assessment from the sources and from how the projects ar
 
 | Option | What it is | Cost | Licence |
 |---|---|---|---|
-| A. Fix the Metal plug-in's gaps (above) | Keep Apple's GL front end, make our Metal device good enough | Small to medium, incremental, helps every Metal client | Apple's code stays on the system; our plug-in is BSD-3 and the translator is LGPL as a separate component |
+| A. Fix the Metal plug-in's gaps (above) | Keep Apple's GL front end, make our Metal device good enough | Small to medium, incremental, helps every Metal client | Apple's code stays on the system; our plug-in is BSD-3-Clause (see `NOTICE`) and the translator is LGPL as a separate component |
 | B. Mesa Zink | OpenGL on Vulkan, on top of our RADV (Mesa's `-Dgallium-drivers=zink`) | Large: Zink is built on macOS upstream, but there is no CGL/NSGL window-system layer for it, so a program such as Kitty (GLFW, NSOpenGLContext) would need an interposed OpenGL/CGL implementation that creates a Zink context and presents into a window. Needs more of Vulkan than the bridge has been tested for (the README lists stencil, blending, filtering, tessellation as untested) and a WSI that can present into a window, which today only exists for a headless surface that owns the display | Mesa is MIT: allowed |
-| C. A custom GL-to-Vulkan layer | Our own | Very large and duplicates Zink | BSD-3, our own |
+| C. A custom GL-to-Vulkan layer | Our own | Very large and duplicates Zink | GPL-3.0-only, our own |
 
 Recommendation: do the experiment first (it costs nothing but a boot-arg), then A. B is the fallback if Apple's GL renderer refuses to attach to a third-party accelerator; it is also the only route for programs that need a GL version above the 4.1 that Apple's front end offers.
 

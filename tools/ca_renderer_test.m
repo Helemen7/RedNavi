@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // QuartzCore's own Metal renderer on the RedNavi device, without WindowServer: a CARenderer draws a small layer tree (colours, rounded corners, opacity, a gradient, a shadow, an image,
 // text) into a Metal texture. QuartzCore asks the device for its library (default.metallib), functions with function constants and pipelines, so the plug-in log

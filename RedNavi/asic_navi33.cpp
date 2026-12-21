@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // Navi 33 profile data (RX 7600, GC 11.0.2). The boards are known from Linux captures only (docs/logs/navi33/): nobody has run the kext on one, and the register
 // offsets, firmware and layout constants compiled into the kext are those of Navi 32. So every board here has write_ok 0 and the probe stays read-only on it

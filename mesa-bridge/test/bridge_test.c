@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 /*
  * What tools/rn_test.c does against the user client, done through the ac_drm_* functions only, in the way RADV's winsys calls them: device, queries, buffers, address ranges,

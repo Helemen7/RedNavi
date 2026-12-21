@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // Takes one kernel of a .metallib through the plug-in's translator interface (RedNaviMTL/rn_air.c, metallib.c) and the librn_air2spirv.dylib in DIR, and writes the SPIR-V:
 //   tools/air_translate_test FILE.metallib FUNCTION DIR OUT.spv [vertex|fragment]      (METAL2VULKAN_LLVM_DIS and METAL2VULKAN_SPIRV_VAL may point at the tools)

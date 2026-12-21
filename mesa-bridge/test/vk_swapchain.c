@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 /*
  * A Vulkan program that presents the standard way: VK_KHR_swapchain on a VK_EXT_headless_surface (on this driver the headless surface is the display), vkAcquireNextImageKHR,

@@ -1,4 +1,94 @@
-RedNavi third-party notices
+RedNavi licence and third-party notices
+
+0. Licence of RedNavi and files that keep BSD-3-Clause
+
+The code in this repository written by Helemen7 is licensed under the GNU General Public License, version 3 only (GPL-3.0-only); the text is in LICENSE. Those files say so in their first lines (SPDX-License-Identifier: GPL-3.0-only).
+
+Until 2026-12-21 RedNavi was licensed under BSD-3-Clause, and outside contributors (among them darrenintr, Frame121, GGBBZZS, Naessah, arms_dealer and porcelainhorse; see the Credits in README.md) submitted their work under that licence. Their copyright and their licence stay as they were: every file below, and every part of another file that a contributor submitted under BSD-3-Clause, remains available under BSD-3-Clause (text in LICENSES/BSD-3-Clause.txt, original notice "Copyright (c) 2026, RedNavi contributors"). BSD-3-Clause is compatible with GPL-3.0, so RedNavi as a whole is distributed under GPL-3.0-only; the BSD-3-Clause notices must be kept.
+
+Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contributions, or written after a contributor's work):
+
+  Makefile
+  RedNavi/asic.cpp
+  RedNavi/asic.h
+  RedNavi/asic_navi32.cpp
+  RedNavi/gfx11.cpp
+  RedNavi/gfx11.h
+  RedNavi/hdmi_mode.h
+  RedNavi/kern_probe.cpp
+  RedNavi/navi33_dcn321.h
+  RedNavi/navi33_fb.h
+  RedNavi/rn_uapi.h
+  RedNavi/smu13.cpp
+  RedNavi/smu13.h
+  RedNaviMTL/compute.m
+  RedNaviMTL/plugin.m
+  RedNaviMTL/rn_air.c
+  RedNaviMTL/rn_air.h
+  RedNaviMTL/rn_mtl3_argbuf.inc
+  RedNaviMTL/rn_mtl3_functable.inc
+  RedNaviMTL/rn_mtl3_icb.inc
+  RedNaviMTL/rn_mtl3_io.inc
+  RedNaviMTL/rn_mtl3_residency.inc
+  RedNaviMTL/rn_mtl3_shared_texture.inc
+  RedNaviMTL/rn_vk.c
+  RedNaviMTL/rn_vk.h
+  RedNaviMTL/rn_vt_bridge.h
+  RedNaviMTL/rn_vt_bridge.m
+  RedNaviVideo/rn_cv_video.h
+  RedNaviVideo/rn_video_layout.h
+  RedNaviVideo/rn_vk_video.c
+  RedNaviVideo/rn_vk_video.h
+  RedNaviVideo/rn_vk_video_encode.c
+  RedNaviVideo/rn_vk_video_encode.h
+  RedNaviVideo/rn_vt_decoder.m
+  mesa-bridge/src/ac_apple_iokit.c
+  scripts/package_metal_test.sh
+  tests/host/asic_test.cpp
+  tests/host/compare_discovery_test.py
+  tests/host/decode_discovery_test.py
+  tests/host/hdmi_mode_test.cpp
+  tests/host/navi33_dcn321_test.cpp
+  tests/host/navi33_fb_test.cpp
+  tests/host/navi33_profile_test.cpp
+  tools/ci_icon_test.m
+  tools/decode_discovery.py
+  tools/gen_gc_regs.py
+  tools/gen_linux_info_header.py
+  tools/linux_amdgpu_abi_smoke.c
+  tools/managed_test.m
+  tools/mtl_init_harness.m
+  tools/residency_test.m
+  tools/rn_avplayer_test.m
+  tools/rn_test.c
+  tools/rn_vt_decode_test.m
+
+Files without such a header that carry outside contributions (BSD-3-Clause):
+
+  RedNavi/Info.plist.in
+  RedNavi/gc_regs.h (generated, see section 1)
+  RedNavi/linux_info_navi32.h
+  RedNavi/linux_info_navi33.h
+  RedNaviVideo/VTDecoder-Info.plist
+  RedNaviVideo/ffmpeg-av1-output-opaque.patch
+  scripts/build_video_ffmpeg.sh
+  scripts/rn_tester.sh
+  tools/gc_regs_spec.txt
+  docs/ADDING_A_GPU.md
+  docs/ASIC_PROFILE_MIGRATION_AUDIT.md
+  docs/COMPAT.md
+  docs/M6_DISPLAY_ACCEL.md
+  docs/M6_METAL_ON_RADV.md
+  docs/MULTIMONITOR.md
+  docs/NAVI33_LADDER.md
+  docs/OPENGL_PLAN.md
+  docs/STATUS.md
+  docs/TEST_MACHINES.md
+  docs/logs/navi32/rx7700xt-gigabyte/
+  docs/logs/navi33/ (the whole directory)
+  docs/logs/strix-halo/flow-z13-naessah/
+
+The RedNavi logo (docs/images/logo.png) is by GGBBZZS and stays under the terms it was contributed with (BSD-3-Clause, with credit to GGBBZZS).
 
 1. AMD register definitions and behaviour documented in the Linux amdgpu driver (MIT)
 

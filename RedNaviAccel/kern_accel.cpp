@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 
 // RedNaviAccel: the accelerator skeleton of M6 (docs/M6_ACCELERATOR_STUDY.md). It is an IOAccelerator service for the 7800 XT, matched on the PCI device like
 // Apple's and NullMoth's accelerators, and it does nothing but look and write down:

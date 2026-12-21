@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
 //
 // SIMD-group functions on the default Metal device, checked against the values Metal defines for a 32-thread SIMD group: simd_lane_id, threads_per_simdgroup,
 // simdgroup_index_in_threadgroup, simd_sum, simd_shuffle_xor, simd_prefix_exclusive_sum and simd_max.

@@ -1,6 +1,6 @@
 #!/bin/sh
-# SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 Helemen7
 
 # Which branch WSGetCompositorForAccelerator takes in the running WindowServer, with instruction-offset probes on the function (dtrace pid provider, root, 8 s), counted:
 #   +24: active_compositor was just loaded (printed), +52: about to test the accelerator id (printed), +65: both tests passed, the Metal compositor is returned, +78: the software compositor is returned.
