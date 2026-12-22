@@ -5768,7 +5768,7 @@ bool RedNaviProbe::start(IOService *provider) {
     return true;
 }
 
-// Bring-up ladder of a board without write_ok. `key` is "ladder33" (RX 7600, docs/NAVI33_LADDER.md, where the rungs have run) or "ladder32" (RX 7700 XT, docs/NAVI32_7700XT_LADDER.md, not run yet):
+// Bring-up ladder of a board without write_ok. `key` is "ladder33" (RX 7600, docs/NAVI33_LADDER.md, where the rungs have run) or "ladder32" (RX 7700 XT, docs/NAVI32_7700XT_LADDER.md, rungs 1 and 2 have run):
 // it names the boot-arg, the result property and the trace steps. On the RX 7700 XT the die, the firmware and the register tables are those of the RX 7800 XT and the card is also the boot display,
 // which keeps showing the firmware's picture: no rung touches a display block.
 // First rung of the RX 7600 (Navi 33) bring-up, opt-in with rednavi_ladder33=1 on top of the stage boot-args (rednavi_psp_load, rednavi_psp_ring, rednavi_psp_cmd, rednavi_psp_toc,
@@ -5841,6 +5841,7 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
     } else {
         result("rung1-stopped: no PSP ring");
     }
+    powerStart();   // from rung 2 on: "smu-power", with the temperatures, the clocks and the fan. Returns at once when the SMU features are off
     step("done");
 }
 

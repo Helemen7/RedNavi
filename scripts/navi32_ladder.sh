@@ -52,7 +52,7 @@ collect)
         # The VBIOS image is vendor firmware and an EDID carries the monitor's serial number: both stay out.
         echo "== probe"; ioreg -rn RedNaviProbe -l -x -w 0 | grep -viE '"[^"]*(vbios|edid)[^"]*" = ' || true
     } > "$out"
-    grep -E '"(model|write-stages|ladder32|smu-info|gc-load|gc-status-late|sdma-test|gfx-test|mes-start)" = ' "$out" || echo "no RedNaviProbe result: the kext did not load"
+    grep -E '"(model|write-stages|ladder32|smu-info|gc-load|gc-status-late|smu-power|ladder32-args|sdma-skip|sdma-test|gfx-test|mes-start)" = ' "$out" || echo "no RedNaviProbe result: the kext did not load"
     echo "Send this file: $out"
     ;;
 *) usage ;;

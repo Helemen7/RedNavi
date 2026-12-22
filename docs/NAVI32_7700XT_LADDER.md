@@ -1,6 +1,6 @@
 # RX 7700 XT (Navi 32): the bring-up ladder
 
-State (2026-12-22): built and host-tested. **No rung has run on an RX 7700 XT.** What has run on the card is the read-only path (`docs/logs/navi32/rx7700xt-gigabyte/macOS/`, issue #48).
+State (2026-12-22): **rungs 1 and 2 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Rungs 3 and 4 have not run on it.
 
 The row of the board has `write_ok` 0, so the probe only reads. `rednavi_ladder32=N` opens the write stages up to rung N, one boot at a time, without touching a display block. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
 
@@ -45,6 +45,8 @@ rednavi_ladder32=1 rednavi_psp_load=1 rednavi_psp_ring=1 rednavi_psp_cmd=1 redna
 
 Right: `ladder32` = `rung1-done`, and in `smu-info` the three messages have `_rc` 0 and `test_arg` 0x12345679 (the argument sent plus one, as on the RX 7800 XT).
 
+**Result (2026-12-22):** `rung1-done`, 7 of 7 PSP components, ring 0x80c20000, `LOAD_TOC` and `SETUP_TMR` status 0, SMU 0x505600, driver interface 0x40, test message 0x12345679.
+
 **Rung 2: GC firmware and the RLC autoload.**
 
 ```
@@ -52,6 +54,10 @@ rednavi_ladder32=2 rednavi_psp_load=1 rednavi_psp_ring=1 rednavi_psp_cmd=1 redna
 ```
 
 Right: `ladder32` = `rung2-done`, `gc-load` with `loaded` = `images`, `gc-status-late` with `bootload_status` bit 31 set. This is the first rung that lets the SMU manage clocks with the picture on: look for flicker or a black screen, and say so.
+
+**Result (2026-12-22):** `rung2-done`, 26 of 26 images, `bootload_status` 0xc000001f, `rlc_cntl` 1, `SDMA0_VERSION` 0x600, running features 0x71ffffff / 0x3ebbc. `allow_hi_rc` and `allow_lo_rc` are 0xffffffdd (-EAGAIN, the SMU's CmdRejectedPrereq): the PSP owns the allowed mask on these cards, and the RX 7800 XT and RX 7600 answer the same. The `gc-load` property shows `bootload_status` 0 because it is read before the SMU features are on.
+
+The tester heard fans go to what sounded like full speed when the login screen appeared, and is not sure whether they were the case fans. Cause not known. A suspect: from this rung on GFXOFF is disallowed and no graphics clock gating is on, a state in which the RX 7800 XT drew about 180 W at an idle desktop (`docs/COMPAT.md`, "Power and GPU time"). Since then the ladder also starts the telemetry, so `smu-power` (temperatures, watts, clocks, `fan_rpm`) tells whether it is the card. That property has not been read on this board.
 
 **Rung 3: memory hub and an SDMA write.** Rung 2 with `rednavi_ladder32=3`, plus:
 
