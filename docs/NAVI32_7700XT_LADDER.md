@@ -1,6 +1,6 @@
 # RX 7700 XT (Navi 32): the bring-up ladder
 
-State (2026-12-22): **rungs 1 to 3 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Rung 4 has not run on it, and neither has the clock gating of rungs 2 and up (see rung 3).
+State (2026-12-22): **rungs 1 to 3 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Rung 4 has not run on it.
 
 The row of the board has `write_ok` 0, so the probe only reads. `rednavi_ladder32=N` opens the write stages up to rung N, one boot at a time, without touching a display block. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
 
@@ -69,7 +69,18 @@ Right: `ladder32` = `rung3-done`, `sdma-test` with `ok` 1 and `value` 0xdeadbeef
 
 **Result (2026-12-22):** `rung3-done`, `sdma-test` `ok` 1, `value` 0xdeadbeef, `fault_status` 0.
 
-**Power.** The same report has the telemetry of an idle desktop: socket 208 W, board 244 W, graphics clock 2774 MHz, activity 100 %, edge 61 °C, hotspot 97 °C, memory 74 °C, fan 1856 rpm. `GRBM_STATUS` and `CP_STAT` read idle, so the graphics block does no work: it is the state the RX 7800 XT was in before `rednavi_gfx_cg=1` (180 W socket, about 64 W with it; `docs/COMPAT.md`, "Power and GPU time"). There the gating is set after the graphics queue is mapped, which the ladder does not do, so the ladder now sets it as its last step (trace `ladder32: gfx clock gating`, property `gfx-cg`). **Setting it with no queue mapped has not run on any card.** If `socket_power_w` stays high with it, `rednavi_gfxclk=500` caps the graphics clock through the SMU (not run on this board).
+**Power.** The same report has the telemetry of an idle desktop: socket 208 W, board 244 W, graphics clock 2774 MHz, activity 100 %, edge 61 °C, hotspot 97 °C, memory 74 °C, fan 1856 rpm. `GRBM_STATUS` and `CP_STAT` read idle, so the graphics block does no work: it is the state the RX 7800 XT was in before `rednavi_gfx_cg=1` (180 W socket, about 64 W with it; `docs/COMPAT.md`, "Power and GPU time"). There the gating is set after the graphics queue is mapped, which the ladder does not do, so the ladder now sets it as its last step (trace `ladder32: gfx clock gating`, property `gfx-cg`). **Verified on the board (2026-12-22, `rednavi-rung3-gfx-cg.txt`):**
+
+| | Without | With `rednavi_gfx_cg=1` |
+| --- | --- | --- |
+| Socket | 208 W | 56 W |
+| Board | 244 W | 72 W |
+| Hotspot | 97 °C | 62 °C |
+| Edge | 61 °C | 53 °C |
+| Memory | 74 °C | 71 °C |
+| Fan | 1856 rpm | 0 rpm |
+
+The clock still reads 2773 MHz and the activity 100 %, as on the RX 7800 XT (cause not known). One report each.
 
 **Rung 4: graphics ring, compute ring, MES.** Rung 3 with `rednavi_ladder32=4`, plus:
 
@@ -77,7 +88,7 @@ Right: `ladder32` = `rung3-done`, `sdma-test` with `ok` 1 and `value` 0xdeadbeef
 rednavi_gc_init=1 rednavi_gfx_test=1 rednavi_compute_test=1 rednavi_gc_awake=1 rednavi_doorbell_test=1 rednavi_doorbell_s2a=1 rednavi_mes_clean=1 rednavi_mes_step=5
 ```
 
-Right: `ladder32` = `rung4-done`, `gfx-test` `ok` 1, `mes-start` with `hw_res_ok`, `add_ok` and `q_active` 1. After that `tools/rn_test.c` runs a first shader. `ladder32-args` shows what the kernel parsed; 0xffffffff means not set, usually a mistyped name.
+Right: `ladder32` = `rung4-done`, `gfx-test` `ok` 1, `mes-start` with `hw_res_ok`, `add_ok` and `q_active` 1. `collect 4` then builds `tools/rn_test.c` and runs it (it asks for the administrator password): a first shader, the same in its own address space (`vm`), and what the kext tells RADV about the card (`info`, 54 CU). The first two should say PASS; a FAIL of `info` alone is a wrong answer or a stale expectation in the test, not a broken GPU. `ladder32-args` shows what the kernel parsed; 0xffffffff means not set, usually a mistyped name.
 
 Leave `rednavi_mmhub`, `rednavi_fb`, `rednavi_hdmi`, `rednavi_dcn_replay`, `rednavi_dmub_*` and `rednavi_accel2` unset in all four.
 

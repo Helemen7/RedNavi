@@ -52,7 +52,19 @@ collect)
         # The VBIOS image is vendor firmware and an EDID carries the monitor's serial number: both stay out.
         echo "== probe"; ioreg -rn RedNaviProbe -l -x -w 0 | grep -viE '"[^"]*(vbios|edid)[^"]*" = ' || true
     } > "$out"
-    grep -E '"(model|write-stages|ladder32|smu-info|gc-load|gc-status-late|smu-power|gfx-cg|ladder32-args|sdma-skip|sdma-test|gfx-test|mes-start)" = ' "$out" || echo "no RedNaviProbe result: the kext did not load"
+    if [ "$2" = 4 ]; then
+        # The first shader: through the compute queue the MES mapped. The report above is on disk before it runs.
+        sync
+        mkdir -p build
+        clang -O1 -mmacosx-version-min=12 -framework IOKit -framework CoreFoundation tools/rn_test.c -o build/rn_test
+        echo "rn_test needs administrator rights to open the GPU: macOS asks for your password"
+        for t in "" vm info; do
+            echo "== rn_test $t" >> "$out"
+            sudo ./build/rn_test $t >> "$out" 2>&1 || echo "exit status $?" >> "$out"
+        done
+        grep -E '^== rn_test|PASS|FAIL|exit status' "$out" || true
+    fi
+    grep -E '"(model|write-stages|ladder32|smu-info|gc-load|gc-status-late|smu-power|gfx-cg|ladder32-args|sdma-skip|sdma-test|gfx-test|compute-test|mes-start|mes-skip)" = ' "$out" || echo "no RedNaviProbe result: the kext did not load"
     echo "Send this file: $out"
     ;;
 *) usage ;;
