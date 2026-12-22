@@ -12,3 +12,4 @@ RedNavi/gc_*.h
 rn_test_x86
 mesa-bridge/bridge_test
 __pycache__/
+RedNavi/vcn_fw.h

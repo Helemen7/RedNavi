@@ -8,7 +8,7 @@
 #   PLUGIN          a complete RedNaviMTLDriver.bundle, with RADV, the translator and their libraries in Contents/Resources/vk (scripts/package_metal_test.sh makes one)
 #   LICENSE_AMDGPU  LICENSE.amdgpu of linux-firmware: RedNavi.kext contains AMD's firmware, whose licence must go with every copy
 #   OUTDIR          the folder to make (must not exist)
-# The kexts are those of build/Release: run make first, with the firmware headers in RedNavi/. The licences of the libraries in the plug-in (Mesa, LLVM, SPIRV-Tools, zstd, the
+# The kexts are those of build/Release: run make first, with the firmware headers in RedNavi/. The licences of the libraries in the plug-in (Mesa, LLVM, SPIRV-Tools, zstd, FFmpeg, the
 # LGPL translator and where its source is) are not collected here: add them before publishing.
 set -e
 [ $# = 3 ] || { sed -n '6,14p' "$0"; exit 2; }
@@ -20,9 +20,10 @@ fail() { echo "package_release: $*" >&2; exit 1; }
 grep -qi "Advanced Micro Devices" "$AMD" || fail "$AMD is not LICENSE.amdgpu"
 for k in RedNavi RedNaviFB RedNaviAccel2; do [ -d "$B/$k.kext" ] || fail "$B/$k.kext is not built (make)"; done
 # Without its firmware the kext takes no defaults and stays read-only: useless as a release.
-if LC_ALL=C grep -aqE 'built without [A-Za-z/]*(psp|smu|gc|dmub)_fw\.h' "$B/RedNavi.kext/Contents/MacOS/RedNavi"; then fail "RedNavi.kext was built without all the firmware headers"; fi
+if LC_ALL=C grep -aqE 'built without [A-Za-z/]*(psp|smu|gc|dmub|vcn)_fw\.h' "$B/RedNavi.kext/Contents/MacOS/RedNavi"; then fail "RedNavi.kext was built without all the firmware headers"; fi
 V="$PLUGIN/Contents/Resources/vk"
-for f in libvulkan_radeon.dylib librn_air2spirv.dylib rn_icd.json; do [ -f "$V/$f" ] || fail "$V/$f is missing"; done
+for f in libvulkan_radeon.dylib librn_air2spirv.dylib rn_icd.json libavcodec.62.dylib libavutil.60.dylib; do [ -f "$V/$f" ] || fail "$V/$f is missing"; done
+if LC_ALL=C grep -aq 'built without FFmpeg LGPL headers' "$PLUGIN/Contents/MacOS/RedNaviMTLDriver"; then fail "the plug-in was built without video decoding (scripts/build_video_ffmpeg.sh, then make mtl)"; fi
 # WindowServer refuses an unsigned library and one that needs a file of the build machine, and then aborts at every boot.
 for f in "$V"/*.dylib; do
   codesign -v "$f" 2>/dev/null || fail "$f is not signed (codesign -f -s - FILE, then sign the bundle again)"

@@ -56,6 +56,14 @@ Some names say "test" because they began as one. They now gate the bring-up itse
 | `rednavi_gfx_queue=1` | Adds the graphics queue. Metal and Vulkan drawing need it. |
 | `rednavi_gfx_cg=1` | Clock gating. Idle went from about 180 W to about 64 W. |
 
+### Video
+
+| Default | What it does |
+|---|---|
+| `rednavi_vcn=3` | Starts the video decoder (VCN). 0: off, macOS decodes on the CPU. 1 and 2 are start modes that do not work ([VCN_BRINGUP.md](VCN_BRINGUP.md)). Needs `vcn_fw.h` in the build. |
+
+The Metal plug-in then offers H.264 and HEVC decoding to every program but WindowServer. The file `/Users/Shared/rednavi-vtdec-off` turns only that part off.
+
 ### Programs
 
 | Default | What it does |
@@ -155,6 +163,11 @@ For work on the driver. They publish properties on the `RedNaviProbe` node or ch
 | `rednavi_dmub_cmd` | Asks our DMCUB for its features. |
 | `rednavi_dmub_mode` | 1: DMCUB windows as VRAM offsets. |
 | `rednavi_dmub_min` | 1: only releases the DMCUB reset. |
+| `rednavi_vcn_enc_ib` | Adds an encoder job to the VCN self-test. |
+| `rednavi_vcn_host` | 0: VCN working memory in VRAM. Programs then get no video queue. |
+| `rednavi_vcn_inst` | 1: the second VCN instance. |
+| `rednavi_vcn_smudpm` | 0: the VCN firmware does not ask the SMU for its clocks. |
+| `rednavi_vcn_ungate` | 1: software clock control with every VCN clock on. |
 | `rednavi_fb_pm` | 0: does not ask for the full power state. |
 | `rednavi_fb_pmtrace` | Records the power calls in `pm-trace`. |
 | `rednavi_fb_notify` | Sends the power notifications from the power attribute. |
@@ -178,10 +191,9 @@ For work on the driver. They publish properties on the `RedNaviProbe` node or ch
 | `rednavi_accel2_stampslot` | Value for the first word of every stamp slot. |
 | `rednavi_accel2_stampreport` | Stamp size told to the family. |
 
-## No longer used, or not here
+## No longer used
 
 - `rednavi_keep_boot_fb`: no kext reads it. Remove it.
-- `rednavi_vcn`, `rednavi_vcn_enc_ib` and the other `rednavi_vcn_*`: hardware video decoding. The kext side is only in the branch `feat/vcn`; this branch ignores them.
 - `rednavi_accel_link`, `rednavi_accel_answer`, `rednavi_accel_caps`: the old `RedNaviAccel.kext`, which must not be installed.
 
 ## Boot-args that are not ours

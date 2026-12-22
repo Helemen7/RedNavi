@@ -57,7 +57,7 @@ Everything below exists once and has to become per pipe or per output.
 
 - Read registers only of blocks that are clocked. A DIG access with its symbol clock off, and wide dumps of DCN ranges, hang the machine.
 - A DisplayPort or HDMI result is only proven by the picture on the monitor: `DIG_FIFO_ERROR` reads 2 with a good picture.
-- The properties to read after a test: `hpd-live`, `dp-phy`, `dp-log`, `dp-stream`, `dp-tx-fail`, `hdmi-inherit`, `hdmi-modeset`, `hdmi-modeset-last`, `boot-pipe`, `selected-mode`, and the NVRAM variable `rednavi-trace`.
+- The properties to read after a test: `hpd-live`, `dp-phy`, `dp-log`, `dp-stream`, `dp-tx-fail`, `hdmi-inherit`, `hdmi-modeset`, `hdmi-modeset-last`, `boot-pipe`, `selected-mode`, and the NVRAM variables `rednavi-trace`, `rednavi-trace-dmcub` and `rednavi-trace-modeset` (and their `-prev` copies after a hang: `docs/TEST_MACHINES.md`, "After a hang on the splash").
 - Check contributors' branches for existing work before starting.
 - See the "Hard-won facts" of [CLAUDE.md](../CLAUDE.md) and [TEST_MACHINES.md](TEST_MACHINES.md).
 

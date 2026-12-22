@@ -64,7 +64,7 @@ RedNavi is built from scratch in my spare time. If this driver saves you time or
 - **Display:** our own kext drives the DCN 3.2 display engine, with no GOP/VESA framebuffer; DisplayPort and HDMI, modes from the EDID up to 1920x1080 at 144 Hz, changed live from System Settings.
 - **Acceleration:** PSP, SMU, GFX, MES and SDMA firmware loaded by the kext; compute and graphics queues; Mesa's RADV (Vulkan) runs on top.
 - **Metal:** WindowServer composes the desktop on the GPU through our plug-in; Brave with WebGL, Geekbench and DaVinci Resolve run. Not stable and not complete.
-- **Video:** VCN 4.0 decoding for applications that call VideoToolbox. The kext side is still in the branch `feat/vcn`.
+- **Video:** VCN 4.0 decoding for applications that call VideoToolbox.
 
 Full status, milestone table, dates and known problems: [docs/STATUS.md](docs/STATUS.md).
 

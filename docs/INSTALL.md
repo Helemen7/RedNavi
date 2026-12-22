@@ -54,6 +54,8 @@ system_profiler SPDisplaysDataType
 
 The first must say `"rednavi-defaults" = Yes`. The second must show the RX 7800 XT with Metal support and your monitor. Resolution and refresh rate are in System Settings > Displays.
 
+Hardware video decoding (H.264 and HEVC) needs nothing more: `ioreg -rn RedNaviProbe -l | grep vcn-ready` says `Yes` when it is available.
+
 ## If something goes wrong
 
 | What you see | What to do |
@@ -96,7 +98,7 @@ Replace `RedNavi.kext` in `EFI/OC/Kexts`, run `sudo sh install.sh` from the new 
 
 ## Building the release folder
 
-For developers. Needs the Xcode command-line tools and these files from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) (`amdgpu/`), put in a folder `fw`: `psp_13_0_10_sos.bin`, `smu_13_0_10.bin`, `dcn_3_2_0_dmcub.bin`, `sdma_6_0_3.bin`, `gc_11_0_3_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin`; and `LICENSES/LICENSE.amdgpu`, saved in `fw` as `LICENSE.amdgpu`.
+For developers. Needs the Xcode command-line tools and these files from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) (`amdgpu/`), put in a folder `fw`: `psp_13_0_10_sos.bin`, `smu_13_0_10.bin`, `dcn_3_2_0_dmcub.bin`, `vcn_4_0_0.bin`, `sdma_6_0_3.bin`, `gc_11_0_3_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin`; and `LICENSES/LICENSE.amdgpu`, saved in `fw` as `LICENSE.amdgpu`.
 
 ```
 sh scripts/bootstrap.sh
@@ -104,10 +106,12 @@ python3 tools/gen_psp_fw_header.py  fw/psp_13_0_10_sos.bin           RedNavi/psp
 python3 tools/gen_smu_fw_header.py  fw/smu_13_0_10.bin               RedNavi/smu_fw.h
 python3 tools/gen_gc_fw_header.py   fw                               RedNavi/gc_fw.h
 python3 tools/gen_dmub_fw_header.py fw/dcn_3_2_0_dmcub.bin 57856     RedNavi/dmub_fw.h
+python3 tools/gen_vcn_fw_header.py  fw/vcn_4_0_0.bin                 RedNavi/vcn_fw.h
 make && make test
 scripts/package_release.sh path/to/RedNaviMTLDriver.bundle fw/LICENSE.amdgpu RedNavi-release
 ```
 
+- The tested build has VCN firmware version 0x9118010 (the generator prints it). linux-firmware now has 0x9118037, which was **not tested**.
 - `57856` is the VBIOS size of the tested card. For another card use the number in its `dmub-vbios-size` property.
-- The plug-in needs RADV ([M5_MESA_BUILD.md](M5_MESA_BUILD.md)) and the AIR to SPIR-V translator, a separate LGPL library. `make mtl` builds the plug-in without them and `scripts/package_metal_test.sh` puts them in.
+- The plug-in needs RADV ([M5_MESA_BUILD.md](M5_MESA_BUILD.md)) and the AIR to SPIR-V translator, a separate LGPL library. `scripts/build_video_ffmpeg.sh` builds the video decoder libraries. `make mtl` builds the plug-in without all these libraries and `scripts/package_metal_test.sh` puts them in (give it one folder with all of them).
 - `RedNavi.kext` then contains AMD's firmware: never publish it without `LICENSE.amdgpu`. The script refuses to package without it.
