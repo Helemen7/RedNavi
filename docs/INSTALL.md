@@ -4,7 +4,7 @@ For a **Radeon RX 7800 XT** on macOS Tahoe or Sequoia, booted with OpenCore. No 
 
 > RedNavi is experimental. It writes to the GPU from the kernel and can hang the machine. Do not start without the USB stick of step 1.
 
-Tested on one machine: Sapphire RX 7800 XT, ASUS Z490-G, i7-10700K. This version was booted there on macOS 26.7.3 without any `rednavi_*` boot-arg on 2026-12-22; earlier versions ran on macOS 15.8.2. There the kexts were approved over SSH (see [Without the Allow button](#without-the-allow-button)), so the Allow button of step 3 is **not tested**.
+Tested on one machine: Sapphire RX 7800 XT, ASUS Z490-G, i7-10700K. This version was booted there on macOS 26.7.3 without any `rednavi_*` boot-arg on 2026-12-22, but without the video decoder, which was added after that test; earlier versions ran on macOS 15.8.2. There the kexts were approved over SSH (see [Without the Allow button](#without-the-allow-button)), so the Allow button of step 3 is **not tested**.
 
 You need the release folder. It contains `RedNavi.kext`, `RedNaviFB.kext`, `RedNaviAccel2.kext`, `RedNaviMTLDriver.bundle` and `install.sh`. To make it yourself, see [Building the release folder](#building-the-release-folder).
 
