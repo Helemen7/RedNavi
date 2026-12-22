@@ -4,7 +4,7 @@ For whoever takes on the next step: more than one monitor at a time on the RX 78
 
 ## What works with one monitor
 
-Needs `rednavi_hdmi=1 rednavi_dp_switch=3 rednavi_hpd_watch=1 rednavi_dmub_load=1 rednavi_dmub_psp=1`, besides the PSP and framebuffer boot-args, and a build with the DMCUB firmware header.
+Needs `rednavi_hdmi=1 rednavi_dp_switch=3 rednavi_hpd_watch=1 rednavi_dmub_load=1 rednavi_dmub_psp=1`, besides the PSP and framebuffer boot-args (all of them defaults now, [BOOT_ARGS.md](BOOT_ARGS.md)), and a build with the DMCUB firmware header.
 
 - Hot swap between the two HDMI and the two DisplayPort connectors.
 - Refresh rate changes on all four (1920x1080 at 60, 120 and 144 Hz tried).

@@ -18,7 +18,7 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 
 </div>
 
-> **For developers only.** This is a research prototype, not a driver you can install and use. It needs OpenCore, SIP turned off and boot-args, it writes to the GPU from the kernel, and it can hang or crash your machine. Run it only on a system whose display does not depend on this card, with a backup EFI. Vulkan (Mesa's RADV, through a bridge to the kext) runs on the card in test programs. Metal is at an early stage: on the development machine WindowServer composes the desktop on the GPU through our plug-in, and since 2026-11-21 without the visual glitches it had.
+> **For developers only.** This is a research prototype, not a driver you can install and use. It needs OpenCore and SIP turned off, it writes to the GPU from the kernel, and it can hang or crash your machine. Keep a backup EFI on a USB stick. Vulkan (Mesa's RADV, through a bridge to the kext) runs on the card in test programs. Metal is at an early stage: on the development machine WindowServer composes the desktop on the GPU through our plug-in, and since 2026-11-21 without the visual glitches it had.
 
 **Join the community:** [Discord](https://discord.gg/7G3bVnKgQM) for questions, test results and hardware support (RX 7600, RX 7700 XT, APUs), and the [issues](https://github.com/Helemen7/RedNavi/issues) for the work itself. Testers with a Linux or Hackintosh machine are welcome: the first step, a read-only capture, is in [docs/ADDING_A_GPU.md](docs/ADDING_A_GPU.md).
 
@@ -61,10 +61,10 @@ RedNavi is built from scratch in my spare time. If this driver saves you time or
 
 **Pre-alpha.** On the development machine (RX 7800 XT, macOS Sequoia):
 
-- **Display:** our own kext drives the DCN 3.2 display engine, with no GOP/VESA framebuffer; DisplayPort, and HDMI as an opt-in, modes from the EDID up to 1920x1080 at 144 Hz, changed live from System Settings.
+- **Display:** our own kext drives the DCN 3.2 display engine, with no GOP/VESA framebuffer; DisplayPort and HDMI, modes from the EDID up to 1920x1080 at 144 Hz, changed live from System Settings.
 - **Acceleration:** PSP, SMU, GFX, MES and SDMA firmware loaded by the kext; compute and graphics queues; Mesa's RADV (Vulkan) runs on top.
 - **Metal:** WindowServer composes the desktop on the GPU through our plug-in; Brave with WebGL, Geekbench and DaVinci Resolve run. Not stable and not complete.
-- **Video:** VCN 4.0 decoding for applications that call VideoToolbox, opt-in.
+- **Video:** VCN 4.0 decoding for applications that call VideoToolbox. The kext side is still in the branch `feat/vcn`.
 
 Full status, milestone table, dates and known problems: [docs/STATUS.md](docs/STATUS.md).
 
@@ -89,9 +89,11 @@ sh scripts/bootstrap.sh
 make DEBUG=1
 ```
 
-## Trying it
+## Installing
 
-Load `RedNavi.kext` on a machine where the 7800 XT is **not** the display you depend on. By default the probe only reads:
+**RX 7800 XT: follow [docs/INSTALL.md](docs/INSTALL.md).** No `rednavi_*` boot-arg is needed; every one of them, with its default, is in [docs/BOOT_ARGS.md](docs/BOOT_ARGS.md). `rednavi_safe=1` turns the driver off for recovery.
+
+A build with the firmware headers writes to the RX 7800 XT **without being asked**. On any other card, and in a build without firmware (the CI artifacts), the probe only reads:
 
 ```
 ioreg -rn RedNaviProbe -l -x > probe.txt
@@ -100,15 +102,15 @@ python3 tools/decode_discovery.py probe.txt
 
 It publishes the IP discovery table (`ip-discovery`), PSP/SMU registers (`mailbox-regs`), MMHUB and DMCUB registers and the VBIOS read from the PCI ROM as properties. `IOLog` output may not show up in `log show` (cause unknown), so read the properties.
 
-The stages that **write to the GPU** (PSP load, ring, TMR, DMCUB load, DisplayPort training, the display replay) are off unless enabled with `rednavi_*` boot-args, and need firmware headers generated locally from linux-firmware (`tools/gen_psp_fw_header.py`, `tools/gen_dmub_fw_header.py`); firmware is not redistributed here. The boot-args are listed in [docs/PSP_BRINGUP.md](docs/PSP_BRINGUP.md), [docs/DMUB_BRINGUP.md](docs/DMUB_BRINGUP.md) and [docs/DP_BRINGUP.md](docs/DP_BRINGUP.md). They can hang the machine: use a system whose display does not depend on this card, with a USB copy of your EFI.
+The stages that **write to the GPU** need firmware headers generated locally from linux-firmware (`tools/gen_*_fw_header.py`, commands in [docs/INSTALL.md](docs/INSTALL.md#building-the-release-folder)); firmware is not in this repository. How each stage was brought up is in [docs/PSP_BRINGUP.md](docs/PSP_BRINGUP.md), [docs/DMUB_BRINGUP.md](docs/DMUB_BRINGUP.md) and [docs/DP_BRINGUP.md](docs/DP_BRINGUP.md). They can hang the machine: for development use a system whose display does not depend on this card.
 
 ### Vulkan (RADV)
 
-Needs `boot-args` for the acceleration stages (`rednavi_mes_step=5 rednavi_gc_init=1 rednavi_gc_awake=1 rednavi_mmhub=1`, plus `rednavi_gfx_queue=1` for the graphics queue; the full list is in [docs/COMPAT.md](docs/COMPAT.md)), the firmware headers for the GC, MES and SDMA files (`tools/gen_gc_fw_header.py`), and an administrator account. The Mesa side is built from a Mesa checkout with `mesa-bridge/patches/0001-radv-darwin-iokit.patch` (recipe in [docs/M5_MESA_BUILD.md](docs/M5_MESA_BUILD.md)); `mesa-bridge/tools/` has the ICD manifest and run scripts. Then `vulkaninfo`, and the programs in `mesa-bridge/test/`: `vk_dispatch` (compute), `vk_stress` (bursts, barriers, VRAM), `vk_draw` (a triangle), `vk_present` (a triangle, `scene` for depth, texture and 4x MSAA, `spin` for an animation) and `vk_swapchain` (the cubes through `VK_KHR_swapchain`). `tools/desktop_test.sh` deploys the kext to a test machine over SSH, reboots it and runs the kernel-level tests of `tools/rn_test.c`.
+Needs a kext built with the firmware headers. The Mesa side is built from a Mesa checkout with `mesa-bridge/patches/0001-radv-darwin-iokit.patch` (recipe in [docs/M5_MESA_BUILD.md](docs/M5_MESA_BUILD.md)); `mesa-bridge/tools/` has the ICD manifest and run scripts. Then `vulkaninfo`, and the programs in `mesa-bridge/test/`: `vk_dispatch` (compute), `vk_stress` (bursts, barriers, VRAM), `vk_draw` (a triangle), `vk_present` (a triangle, `scene` for depth, texture and 4x MSAA, `spin` for an animation) and `vk_swapchain` (the cubes through `VK_KHR_swapchain`). `tools/desktop_test.sh` deploys the kext to a test machine over SSH, reboots it and runs the kernel-level tests of `tools/rn_test.c`.
 
 ### The framebuffer
 
-With `rednavi_fb=1` (and `rednavi_dcn_replay=14`) the probe publishes where the scanout surface is, and a second kext, `RedNaviFB.kext`, hands it to WindowServer. It is a separate kext because it links against IOGraphicsFamily, which lives in the system kernel collection, so OpenCore cannot inject it. Install it through the auxiliary kernel collection (SIP off, `codesign -f -s -`, `kmutil load -p`), as described in [docs/DP_BRINGUP.md](docs/DP_BRINGUP.md). If macOS also shows a second, nameless display, that is the stock firmware boot framebuffer, not a second output. Boot-arg `-wegnoigpu` (WhateverGreen) switches the Intel iGPU off so the card is the only display.
+The probe publishes where the scanout surface is, and a second kext, `RedNaviFB.kext`, hands it to WindowServer. It is a separate kext because it links against IOGraphicsFamily, which lives in the system kernel collection, so OpenCore cannot inject it. Install it through the auxiliary kernel collection (SIP off, `codesign -f -s -`, `kmutil load -p`) ([docs/INSTALL.md](docs/INSTALL.md)). If macOS also shows a second, nameless display, that is the stock firmware boot framebuffer, not a second output. Boot-arg `-wegnoigpu` (WhateverGreen) switches the Intel iGPU off so the card is the only display.
 
 **Linux owners (no macOS needed):** `sudo python3 tools/linux_collect.py` from a text console with the monitor lit writes one `rednavi_report_*.tar.gz` (IP blocks, connectors, amdgpu log lines, the display registers of the connector that is lit; no EDID, no serial numbers) to attach to an issue.
 
