@@ -1,6 +1,6 @@
 # RX 7700 XT (Navi 32): the bring-up ladder
 
-State (2026-12-22): **rungs 1 to 3 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Rung 4 has not run on it.
+State (2026-12-22): **rungs 1 to 4 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Compute runs on the card; the graphics queue and the display have not.
 
 The row of the board has `write_ok` 0, so the probe only reads. `rednavi_ladder32=N` opens the write stages up to rung N, one boot at a time, without touching a display block. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
 
@@ -89,6 +89,8 @@ rednavi_gc_init=1 rednavi_gfx_test=1 rednavi_compute_test=1 rednavi_gc_awake=1 r
 ```
 
 Right: `ladder32` = `rung4-done`, `gfx-test` `ok` 1, `mes-start` with `hw_res_ok`, `add_ok` and `q_active` 1. `collect 4` then builds `tools/rn_test.c` and runs it (it asks for the administrator password): a first shader, the same in its own address space (`vm`), and what the kext tells RADV about the card (`info`, 54 CU). The first two should say PASS; a FAIL of `info` alone is a wrong answer or a stale expectation in the test, not a broken GPU. `ladder32-args` shows what the kernel parsed; 0xffffffff means not set, usually a mistyped name.
+
+**Result (2026-12-22, one boot):** `rung4-done`, `gfx-test` `ok` 1 (`scratch` 0xdeadbeef), `mes-start` `step` 5 with `hw_res_ok`, `add_ok` and `q_active` 1, `fault_status` 0. `rn_test`, `rn_test vm` and `rn_test info` say PASS: a shader stored 0x600dc0de, also in VMID 1 at addresses across the window; 54 CU, 9837 MB of device-local VRAM. `compute-test` is all zero because with `rednavi_mes_clean=1` no queue is made by hand. Idle: 64 W socket, 81 W board, memory 81 °C, fan stopped.
 
 Leave `rednavi_mmhub`, `rednavi_fb`, `rednavi_hdmi`, `rednavi_dcn_replay`, `rednavi_dmub_*` and `rednavi_accel2` unset in all four.
 
