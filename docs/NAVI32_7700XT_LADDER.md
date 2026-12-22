@@ -1,6 +1,6 @@
 # RX 7700 XT (Navi 32): the bring-up ladder
 
-State (2026-12-22): **rungs 1 and 2 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Rungs 3 and 4 have not run on it.
+State (2026-12-22): **rungs 1 to 3 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Rung 4 has not run on it, and neither has the clock gating of rungs 2 and up (see rung 3).
 
 The row of the board has `write_ok` 0, so the probe only reads. `rednavi_ladder32=N` opens the write stages up to rung N, one boot at a time, without touching a display block. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
 
@@ -50,14 +50,14 @@ Right: `ladder32` = `rung1-done`, and in `smu-info` the three messages have `_rc
 **Rung 2: GC firmware and the RLC autoload.**
 
 ```
-rednavi_ladder32=2 rednavi_psp_load=1 rednavi_psp_ring=1 rednavi_psp_cmd=1 rednavi_psp_toc=1 rednavi_psp_tmr=2 rednavi_smu_load=1 rednavi_smu=1 rednavi_smu_enable=1 rednavi_gc_load=1
+rednavi_ladder32=2 rednavi_psp_load=1 rednavi_psp_ring=1 rednavi_psp_cmd=1 rednavi_psp_toc=1 rednavi_psp_tmr=2 rednavi_smu_load=1 rednavi_smu=1 rednavi_smu_enable=1 rednavi_gc_load=1 rednavi_gfx_cg=1
 ```
 
 Right: `ladder32` = `rung2-done`, `gc-load` with `loaded` = `images`, `gc-status-late` with `bootload_status` bit 31 set. This is the first rung that lets the SMU manage clocks with the picture on: look for flicker or a black screen, and say so.
 
 **Result (2026-12-22):** `rung2-done`, 26 of 26 images, `bootload_status` 0xc000001f, `rlc_cntl` 1, `SDMA0_VERSION` 0x600, running features 0x71ffffff / 0x3ebbc. `allow_hi_rc` and `allow_lo_rc` are 0xffffffdd (-EAGAIN, the SMU's CmdRejectedPrereq): the PSP owns the allowed mask on these cards, and the RX 7800 XT and RX 7600 answer the same. The `gc-load` property shows `bootload_status` 0 because it is read before the SMU features are on.
 
-The tester heard fans go to what sounded like full speed when the login screen appeared, and is not sure whether they were the case fans. Cause not known. A suspect: from this rung on GFXOFF is disallowed and no graphics clock gating is on, a state in which the RX 7800 XT drew about 180 W at an idle desktop (`docs/COMPAT.md`, "Power and GPU time"). Since then the ladder also starts the telemetry, so `smu-power` (temperatures, watts, clocks, `fan_rpm`) tells whether it is the card. That property has not been read on this board.
+The tester heard fans go to what sounded like full speed when the login screen appeared, and is not sure whether they were the case fans. Rung 3 measured the card: see its result below.
 
 **Rung 3: memory hub and an SDMA write.** Rung 2 with `rednavi_ladder32=3`, plus:
 
@@ -66,6 +66,10 @@ rednavi_sdma_test=1
 ```
 
 Right: `ladder32` = `rung3-done`, `sdma-test` with `ok` 1 and `value` 0xdeadbeef.
+
+**Result (2026-12-22):** `rung3-done`, `sdma-test` `ok` 1, `value` 0xdeadbeef, `fault_status` 0.
+
+**Power.** The same report has the telemetry of an idle desktop: socket 208 W, board 244 W, graphics clock 2774 MHz, activity 100 %, edge 61 °C, hotspot 97 °C, memory 74 °C, fan 1856 rpm. `GRBM_STATUS` and `CP_STAT` read idle, so the graphics block does no work: it is the state the RX 7800 XT was in before `rednavi_gfx_cg=1` (180 W socket, about 64 W with it; `docs/COMPAT.md`, "Power and GPU time"). There the gating is set after the graphics queue is mapped, which the ladder does not do, so the ladder now sets it as its last step (trace `ladder32: gfx clock gating`, property `gfx-cg`). **Setting it with no queue mapped has not run on any card.** If `socket_power_w` stays high with it, `rednavi_gfxclk=500` caps the graphics clock through the SMU (not run on this board).
 
 **Rung 4: graphics ring, compute ring, MES.** Rung 3 with `rednavi_ladder32=4`, plus:
 

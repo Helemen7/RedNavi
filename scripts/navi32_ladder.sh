@@ -18,7 +18,7 @@ rung() { case "${1:-}" in 1|2|3|4) ;; *) usage ;; esac; }
 
 args() {
     a="rednavi_ladder32=$1 rednavi_psp_load=1 rednavi_psp_ring=1 rednavi_psp_cmd=1 rednavi_psp_toc=1 rednavi_psp_tmr=2 rednavi_smu_load=1 rednavi_smu=1"
-    [ "$1" -lt 2 ] || a="$a rednavi_smu_enable=1 rednavi_gc_load=1"
+    [ "$1" -lt 2 ] || a="$a rednavi_smu_enable=1 rednavi_gc_load=1 rednavi_gfx_cg=1"
     [ "$1" -lt 3 ] || a="$a rednavi_sdma_test=1"
     [ "$1" -lt 4 ] || a="$a rednavi_gc_init=1 rednavi_gfx_test=1 rednavi_compute_test=1 rednavi_gc_awake=1 rednavi_doorbell_test=1 rednavi_doorbell_s2a=1 rednavi_mes_clean=1 rednavi_mes_step=5"
     echo "$a"
@@ -52,7 +52,7 @@ collect)
         # The VBIOS image is vendor firmware and an EDID carries the monitor's serial number: both stay out.
         echo "== probe"; ioreg -rn RedNaviProbe -l -x -w 0 | grep -viE '"[^"]*(vbios|edid)[^"]*" = ' || true
     } > "$out"
-    grep -E '"(model|write-stages|ladder32|smu-info|gc-load|gc-status-late|smu-power|ladder32-args|sdma-skip|sdma-test|gfx-test|mes-start)" = ' "$out" || echo "no RedNaviProbe result: the kext did not load"
+    grep -E '"(model|write-stages|ladder32|smu-info|gc-load|gc-status-late|smu-power|gfx-cg|ladder32-args|sdma-skip|sdma-test|gfx-test|mes-start)" = ' "$out" || echo "no RedNaviProbe result: the kext did not load"
     echo "Send this file: $out"
     ;;
 *) usage ;;

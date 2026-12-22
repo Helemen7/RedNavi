@@ -5768,7 +5768,7 @@ bool RedNaviProbe::start(IOService *provider) {
     return true;
 }
 
-// Bring-up ladder of a board without write_ok. `key` is "ladder33" (RX 7600, docs/NAVI33_LADDER.md, where the rungs have run) or "ladder32" (RX 7700 XT, docs/NAVI32_7700XT_LADDER.md, rungs 1 and 2 have run):
+// Bring-up ladder of a board without write_ok. `key` is "ladder33" (RX 7600, docs/NAVI33_LADDER.md, where the rungs have run) or "ladder32" (RX 7700 XT, docs/NAVI32_7700XT_LADDER.md, rungs 1 to 3 have run):
 // it names the boot-arg, the result property and the trace steps. On the RX 7700 XT the die, the firmware and the register tables are those of the RX 7800 XT and the card is also the boot display,
 // which keeps showing the firmware's picture: no rung touches a display block.
 // First rung of the RX 7600 (Navi 33) bring-up, opt-in with rednavi_ladder33=1 on top of the stage boot-args (rednavi_psp_load, rednavi_psp_ring, rednavi_psp_cmd, rednavi_psp_toc,
@@ -5840,6 +5840,18 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
         }
     } else {
         result("rung1-stopped: no PSP ring");
+    }
+    // rednavi_gfx_cg=1 on the ladder: the clock gating sdmaTest() sets only after the graphics queue, which the ladder does not map. Without it the SMU reads an idle GC as 100 % busy
+    // and holds the top clock: 208 W socket power on the RX 7700 XT at an idle desktop (rung 3, 2026-12-22). Last, so that no test runs with it on; only with the RLC up.
+    uint32_t cg = 0;
+    if (smuEnabled && !getProperty("gfx-cg") && PE_parse_boot_argn("rednavi_gfx_cg", &cg, sizeof(cg)) && cg == 1) {
+        step("gfx clock gating");
+        if (rd((gpu.reg_offset[RN_GC_HWIP][0][1] + 0x4e82) * 4) & 0x80000000u) {   // regRLC_RLCS_BOOTLOAD_STATUS: boot complete
+            uint32_t cv[4] = {};
+            rn_gfx_clock_gating(&gpu, cv);
+            static const char *const cn[] = {"cgtt_override", "cgcg_cgls_ctrl", "cp_int_cntl", "cp_int_cntl_ring0"};
+            rnPublish(this, "gfx-cg", cn, cv, 4);
+        }
     }
     powerStart();   // from rung 2 on: "smu-power", with the temperatures, the clocks and the fan. Returns at once when the SMU features are off
     step("done");
