@@ -538,7 +538,7 @@ private:
     void applyMode(const rn_mode &m);
     void quiescePipe();
     void trace(const char *what);
-    void runLadder33(uint32_t rung);
+    void runLadder(uint32_t rung, const char *key);
     bool programLive(const rn_mode &m);
     IOReturn setModeLive(uint32_t index);
     // Hardware cursor: the HUBP0 cursor plane and the DPP0 cursor input, fed by RedNaviFB through the platform functions "rednavi-cursor-image" and "rednavi-cursor-state". The image is
@@ -796,7 +796,7 @@ void RedNaviProbe::publishAsic() {
         str("write-stages", board->write_ok ? "yes" : "no (known from a Linux capture, constants of this board not in the kext)");
         str("firmware", asic->firmware);
         str("reg-headers", asic->reg_headers);
-        str("dev-info", asic->dev_info);
+        str("dev-info", board->dev_info ? "DEV_INFO of this board, the rest of the ASIC" : asic->dev_info);
         str("display-ref", asic->display_ref);
     }
     setProperty("asic", out);
@@ -3597,7 +3597,12 @@ class IOAccelRedNaviClient : public IOUserClient {
         const uint64_t gttTotal = gpuOwner->boBudget, gttUsed = gpuOwner->boBytes;      // the host memory that can be wired for buffers, and what is
         switch (r->query) {
         case AMDGPU_INFO_ACCEL_WORKING: { const uint32_t v = 1; putOut(out, outSize, &v, sizeof(v)); return kIOReturnSuccess; }
-        case AMDGPU_INFO_DEV_INFO: putOut(out, outSize, li->dev_info, li->dev_info_size); return kIOReturnSuccess;
+        case AMDGPU_INFO_DEV_INFO: {                                         // the board's own answer where it differs from the ASIC's (compute units, clocks)
+            const struct rn_asic_board *bd = gpuOwner->board;
+            if (bd && bd->dev_info) putOut(out, outSize, bd->dev_info, bd->dev_info_size);
+            else putOut(out, outSize, li->dev_info, li->dev_info_size);
+            return kIOReturnSuccess;
+        }
         case AMDGPU_INFO_HW_IP_COUNT: {                                      // only what the kext can submit to: one compute queue (Linux says 4 compute, 1 graphics, 2 SDMA)
             const uint32_t v = r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE ? 1 : (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk) ? 1 : 0;
             putOut(out, outSize, &v, sizeof(v));
@@ -5664,10 +5669,14 @@ bool RedNaviProbe::start(IOService *provider) {
         registerService();
         return true;
     }
+    // The bring-up ladder of a board without write_ok, opt-in: rednavi_ladder33 for the RX 7600, rednavi_ladder32 for the RX 7700 XT. A name per die, so that boot-args left from one card do nothing on another.
+    const char *const ladderKey = asic == &kRNAsicNavi33 ? "ladder33" : "ladder32";
+    char ladderArg[24];
+    snprintf(ladderArg, sizeof(ladderArg), "rednavi_%s", ladderKey);
     uint32_t ladder = 0;
-    if (!board->write_ok && asic == &kRNAsicNavi33 && PE_parse_boot_argn("rednavi_ladder33", &ladder, sizeof(ladder)) && (ladder >= 1 && ladder <= 4)) {
+    if (!board->write_ok && PE_parse_boot_argn(ladderArg, &ladder, sizeof(ladder)) && ladder >= 1 && ladder <= 4) {
         enableAtomicOps();
-        runLadder33(ladder);     // rung 1 of the RX 7600 bring-up: PSP and SMU only; rung 2 adds the GC firmware and the RLC autoload. No display block is read or written
+        runLadder(ladder, ladderKey);     // rung 1 PSP and SMU only; rung 2 adds the GC firmware and the RLC autoload. No display block is read or written
         registerService();
         return true;
     }
@@ -5759,47 +5768,52 @@ bool RedNaviProbe::start(IOService *provider) {
     return true;
 }
 
+// Bring-up ladder of a board without write_ok. `key` is "ladder33" (RX 7600, docs/NAVI33_LADDER.md, where the rungs have run) or "ladder32" (RX 7700 XT, docs/NAVI32_7700XT_LADDER.md, not run yet):
+// it names the boot-arg, the result property and the trace steps. On the RX 7700 XT the die, the firmware and the register tables are those of the RX 7800 XT and the card is also the boot display,
+// which keeps showing the firmware's picture: no rung touches a display block.
 // First rung of the RX 7600 (Navi 33) bring-up, opt-in with rednavi_ladder33=1 on top of the stage boot-args (rednavi_psp_load, rednavi_psp_ring, rednavi_psp_cmd, rednavi_psp_toc,
 // rednavi_psp_tmr=2, rednavi_smu_load, rednavi_smu). It is the start() sequence of the verified boards cut after the SMU: no DCN register is read or written (the display of the tester is on
 // another GPU, so the display blocks of this card are gated and reading them hangs it), and no GC, SDMA, MES or compute stage runs. Every step is written to the NVRAM variable
-// rednavi-trace first, so after a hang and a power cycle `nvram rednavi-trace` names the last step reached. Nothing here has run on a Navi 33: it is the Navi 32 sequence with the row's
+// rednavi-trace first, so after a hang and a power cycle `nvram rednavi-trace` names the last step reached. It is the Navi 32 sequence with the row's
 // TMR offset and the 13.0.7 firmware (docs/NAVI33_LADDER.md).
-void RedNaviProbe::runLadder33(uint32_t rung) {
-    IOLog("RedNavi: Navi 33 ladder, rung %u: %s\n", rung, rung == 4 ? "PSP, SMU, GC firmware, GFXHUB, SDMA0, the graphics and compute ring tests and the MES" : rung == 3 ? "PSP, SMU, GC firmware, GFXHUB and an SDMA0 write test" : rung == 2 ? "PSP, SMU, GC firmware and RLC autoload" : "PSP and SMU only");
-    setProperty("ladder33", rung == 4 ? "rung4-start" : rung == 3 ? "rung3-start" : rung == 2 ? "rung2-start" : "rung1-start");
-    trace("ladder33: vbios");
+void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
+    auto step = [&](const char *what) { char t[64]; snprintf(t, sizeof(t), "%s: %s", key, what); trace(t); };
+    auto result = [&](const char *what) { setProperty(key, what); };
+    IOLog("RedNavi: %s, rung %u: %s\n", key, rung, rung == 4 ? "PSP, SMU, GC firmware, GFXHUB, SDMA0, the graphics and compute ring tests and the MES" : rung == 3 ? "PSP, SMU, GC firmware, GFXHUB and an SDMA0 write test" : rung == 2 ? "PSP, SMU, GC firmware and RLC autoload" : "PSP and SMU only");
+    result(rung == 4 ? "rung4-start" : rung == 3 ? "rung3-start" : rung == 2 ? "rung2-start" : "rung1-start");
+    step("vbios");
     dumpVbios();
-    trace("ladder33: mailbox-regs");
+    step("mailbox-regs");
     dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
-    trace("ladder33: mmhub-regs");
+    step("mmhub-regs");
     if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
     else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
-    trace("ladder33: smu-info-early");
+    step("smu-info-early");
     smuProbe("smu-info-early", false);
-    trace("ladder33: psp chain");
+    step("psp chain");
     loadPspChain();
-    trace("ladder33: psp ring");
+    step("psp ring");
     if (createPspRing()) {
-        trace("ladder33: psp boot cfg");
+        step("psp boot cfg");
         sendPspBootCfgGet();
-        trace("ladder33: psp toc");
+        step("psp toc");
         sendPspLoadToc();
-        trace("ladder33: psp tmr");
+        step("psp tmr");
         sendPspSetupTmr();
-        trace("ladder33: smu firmware");
+        step("smu firmware");
         loadSmuFw();
         if (rung >= 2) {
             // Rung 2 (opt-in with rednavi_ladder33=2, rednavi_gc_load=1 and rednavi_smu_enable=1, a build with the gc_11_0_2 firmware headers): the GC firmware goes in through the PSP and
             // the RLC autoload is asked for, then the SMU features are enabled (the RLC boot waits for them on the 7800 XT) and the GC is only read: CP_STAT, RLC_RLCS_BOOTLOAD_STATUS, SDMA0_VERSION.
             // No SDMA, MES, ring or memory hub register is written. Not run on a Navi 33 yet.
-            trace("ladder33: gc firmware");
+            step("gc firmware");
             loadGcFw();
-            trace("ladder33: smu messages");
+            step("smu messages");
             smuProbe("smu-info", true);
-            trace("ladder33: gc status");
+            step("gc status");
             OSDictionary *gs = OSDictionary::withCapacity(16);
             if (gs) { gcStatus(gs, "", 3000); setProperty("gc-status-late", gs); gs->release(); }
-            setProperty("ladder33", "rung2-done");
+            result("rung2-done");
             if (rung >= 3) {
                 // Rung 4 (rednavi_ladder33=4) is rung 3 with the later stages that sdmaTest() chains on their own boot-args: rednavi_gc_init, rednavi_gfx_test, rednavi_compute_test,
                 // rednavi_gc_awake, rednavi_mes_clean and rednavi_mes_step=5 (the 7800 XT order). "ladder33-args" publishes what the kernel parsed of them, so a typo in a name shows up as unset.
@@ -5808,24 +5822,26 @@ void RedNaviProbe::runLadder33(uint32_t rung) {
                     static const char *const bn[] = {"rednavi_sdma_test", "rednavi_gc_init", "rednavi_gfx_test", "rednavi_compute_test", "rednavi_gc_awake", "rednavi_mes_clean", "rednavi_mes_step", "rednavi_mmhub", "rednavi_mes_host"};
                     uint32_t av[9];
                     for (int i = 0; i < 9; i++) { uint32_t x = 0; av[i] = PE_parse_boot_argn(bn[i], &x, sizeof(x)) ? x : 0xffffffffu; }   // 0xffffffff: not set
-                    rnPublish(this, "ladder33-args", an, av, 9);
+                    char argsKey[24];
+                    snprintf(argsKey, sizeof(argsKey), "%s-args", key);
+                    rnPublish(this, argsKey, an, av, 9);
                 }
                 // Rung 3 (rednavi_ladder33=3 and rednavi_sdma_test=1): sdmaTest() as on the 7800 XT, without the MMHUB stage (rednavi_mmhub must stay unset: its register table is that of MMHUB 3.0.0,
                 // the Navi 33 one is MMHUB 3.0.2, kRNMmhubRegs302): the GC memory hub (GFXHUB) is switched on with the 11.0.0 offsets, SDMA0 gets a ring in VRAM and writes a magic value that the CPU reads.
                 // The device-local VRAM pool now ends 256 MB below the PSP TMR of the board (7.69 GB on the RX 7600).
-                trace("ladder33: sdma test");
+                step("sdma test");
                 sdmaTest();
-                setProperty("ladder33", getProperty("sdma-skip") ? "rung3-skipped: see sdma-skip" : rung == 4 ? "rung4-done" : "rung3-done");
+                result(getProperty("sdma-skip") ? "rung3-skipped: see sdma-skip" : rung == 4 ? "rung4-done" : "rung3-done");
             }
         } else {
-            trace("ladder33: smu messages");
+            step("smu messages");
             smuProbe("smu-info", true);
-            setProperty("ladder33", "rung1-done");
+            result("rung1-done");
         }
     } else {
-        setProperty("ladder33", "rung1-stopped: no PSP ring");
+        result("rung1-stopped: no PSP ring");
     }
-    trace("ladder33: done");
+    step("done");
 }
 
 void RedNaviProbe::stop(IOService *provider) {

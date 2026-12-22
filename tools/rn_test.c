@@ -590,7 +590,7 @@ gfxdone:;
             devId = d->device_id;
             // The numbers are those of the Linux capture of each board (RX 7800 XT 0x747e, RX 7600 0x7480): a card outside these two is only printed.
             if (kr || d->family != 145 || d->virtual_address_offset != 0x10000) ok = 0;
-            if (devId == 0x747e && (d->num_shader_engines != 3 || d->cu_active_number != 60)) ok = 0;
+            if (devId == 0x747e && (d->num_shader_engines != 3 || d->cu_active_number != (d->pci_rev == 0xff ? 54u : 60u))) ok = 0;   // revision 0xff is the RX 7700 XT
             if (devId == 0x7480 && (d->num_shader_engines != 2 || d->cu_active_number != 32)) ok = 0;
         }
         {   // firmware versions, as the kernel reports the ones it loaded (the kext loads the same set)

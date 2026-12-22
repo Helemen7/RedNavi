@@ -7,17 +7,21 @@
 #include "dcn_replay.h"
 #include "dcn_replay_navi32_747e_7700xt.h"
 #include "linux_info_navi32.h"
+#include "linux_info_rx7700xt.h"
 
 // Verified on the RX 7800 XT (docs/TEST_MACHINES.md). The RX 7700 XT is the same die and reports the same PCI device ID; it has 12 GB, which tells the two
-// apart (rn_asic_lookup). Nobody has run the kext on it: its row is data read from a Linux capture (docs/logs/navi32/rx7700xt-gigabyte), write_ok is 0, and the probe stays read-only.
+// apart (rn_asic_lookup). It has run read-only on macOS (docs/logs/navi32/rx7700xt-gigabyte/macOS); the rest of its row is data read from Linux captures, write_ok is 0, and the write stages run only
+// through the opt-in ladder (rednavi_ladder32, docs/NAVI32_7700XT_LADDER.md).
 static const struct rn_asic_board kNavi32Boards[] = {
     // VBIOS path: DisplayPort on UNIPHY2 (transmitter E, phy id 4), HPD pin 5, AUX 4, 4 lanes. The second DisplayPort path is
     // UNIPHY (transmitter A, phy id 0), HPD pin 4, AUX 3, DIG 0, as in the Linux hot-plug trace of this card.
     {0x747E, "AMD Radeon RX 7800 XT", 16384, kRNReplay, sizeof(kRNReplay) / sizeof(kRNReplay[0]), {4, 4, 5, 19, 4, 4}, 15872, 1, {3, 0, 4, 19, 4, 0}},
-    // Nominal 12 GB (the Linux log says 12272M, the register 16 MB under the nominal size like on the 7800 XT). The TMR offset is from the Linux log of the board ("reserve 0xa700000 from 0x82e0000000"),
-    // not run on macOS. The replay table is the test pattern part (groups 1 to 9) of the pipe capture, DIG front end 0 / SYMCLKA, made with tools/gen_dcn_replay.py --dig 0 --max-group 9: the capture has
-    // no plane registers (so no scanout groups) and was taken at 3840x2160 with a custom EDID. The DisplayPort path is known only as far as the DIG (0); AUX, PHY id and HPD pin are not in the capture.
-    {0x747E, "AMD Radeon RX 7700 XT", 12288, kRNReplay_navi32_747e_7700xt, sizeof(kRNReplay_navi32_747e_7700xt) / sizeof(kRNReplay_navi32_747e_7700xt[0]), {0, 0, 0, 0, 0, 0}, 11776, 0},
+    // Nominal 12 GB (the Linux log says 12272M, the register 16 MB under the nominal size like on the 7800 XT). The TMR offset is from the Linux log of the board ("reserve 0xa700000 from 0x82e0000000").
+    // The replay table is the whole pipe (test pattern and linear plane) of the 1920x1080 at 60 Hz capture with the monitor's own EDID, made with tools/gen_dcn_replay.py --dig 0; its hubbub
+    // registers come from a second boot of the same setup. DisplayPort paths from the VBIOS object table (vbios_objects.txt): DP-1 is UNIPHY (transmitter A, phy id 0), HPD pin 4, DDC 0x93 (AUX 3), DIG 0
+    // in the capture, the same as the second DisplayPort path of the RX 7800 XT; DP-2 is the second UNIPHY (transmitter B, phy id 1), HPD pin 3, DDC 0x92 (AUX 2), DIG 1. Not run on macOS (unverified).
+    {0x747E, "AMD Radeon RX 7700 XT", 12288, kRNReplay_navi32_747e_7700xt, sizeof(kRNReplay_navi32_747e_7700xt) / sizeof(kRNReplay_navi32_747e_7700xt[0]), {3, 0, 4, 19, 4, 0}, 11776, 0, {2, 1, 3, 19, 4, 1},
+     kRNLinuxDevInfo_rx7700xt, sizeof(kRNLinuxDevInfo_rx7700xt)},
     {0, nullptr, 0, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0},
 };
 

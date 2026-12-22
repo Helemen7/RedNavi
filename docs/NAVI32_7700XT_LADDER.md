@@ -1,0 +1,84 @@
+# RX 7700 XT (Navi 32): the bring-up ladder
+
+State (2026-12-22): built and host-tested. **No rung has run on an RX 7700 XT.** What has run on the card is the read-only path (`docs/logs/navi32/rx7700xt-gigabyte/macOS/`, issue #48).
+
+The row of the board has `write_ok` 0, so the probe only reads. `rednavi_ladder32=N` opens the write stages up to rung N, one boot at a time, without touching a display block. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
+
+## What is the same as the RX 7800 XT, and what is not
+
+Same die: the five IP versions, the register offsets, the firmware files and the VBIOS size (57856 bytes) are those of the RX 7800 XT. What differs is in the row:
+
+| Item | RX 7800 XT | RX 7700 XT | Source |
+| --- | --- | --- | --- |
+| VRAM | 16 GB | 12 GB | `RCC_CONFIG_MEMSIZE` |
+| PSP TMR | 15872 MB | 11776 MB | "reserve 0xa700000 from 0x82e0000000" in the Linux log |
+| `DEV_INFO` (what RADV sees) | 60 CU | 54 CU, own clocks and memory width | `linux_info_rx7700xt.h`, from `amdgpu_info_raw.txt` |
+| DisplayPort paths | UNIPHY2 and UNIPHY | UNIPHY (DP-1: PHY 0, AUX 3, HPD pin 4, DIG 0) and the second UNIPHY (DP-2: PHY 1, AUX 2, HPD pin 3, DIG 1) | `vbios_objects.txt`, the 1080p60 capture |
+
+The firmware versions the kext reports stay those of the RX 7800 XT snapshot: they describe the files the kext loads, not the older ones of the Linux machine that made the capture.
+
+The tester's monitor is on the card and there is no other GPU. The picture during the ladder is the one the firmware (GOP) lit; loading the PSP and SMU firmware under a lit pipe is what the RX 7800 XT does on HDMI. The fixed VRAM offsets the rungs write (192 MB, 1 GB and above) are clear of the firmware framebuffer, which sits at the start of VRAM.
+
+## Build
+
+`scripts/navi32_ladder.sh` does it on any Mac with the Xcode command line tools and Python 3:
+
+```
+sh scripts/navi32_ladder.sh build        # fetch the firmware, generate the headers, build build/Debug/RedNavi.kext
+sh scripts/navi32_ladder.sh args 1       # the boot-args of a rung
+sh scripts/navi32_ladder.sh collect 1    # after the boot: rednavi-rung1.txt, the file to send back
+```
+
+The firmware comes from the linux-firmware tag `20260309`. Its PSP, SMU, GC and SDMA files give the same headers, byte for byte, as the set the RX 7800 XT runs with; later tags have newer ones that have not been tried. The firmware and the generated headers are git-ignored: never commit them, and do not pass on a kext built with them without AMD's `LICENSE.amdgpu`.
+
+The kext the CI builds has no firmware in it: with it `ladder32` stops at `rung1-stopped: no PSP ring`.
+
+## The rungs
+
+Replace the `rednavi_*` boot-args of the previous rung with the whole line, one rung per boot. Go to the next one only when the result is right.
+
+**Rung 1: PSP and SMU.**
+
+```
+rednavi_ladder32=1 rednavi_psp_load=1 rednavi_psp_ring=1 rednavi_psp_cmd=1 rednavi_psp_toc=1 rednavi_psp_tmr=2 rednavi_smu_load=1 rednavi_smu=1
+```
+
+Right: `ladder32` = `rung1-done`, and in `smu-info` the three messages have `_rc` 0 and `test_arg` 0x12345679 (the argument sent plus one, as on the RX 7800 XT).
+
+**Rung 2: GC firmware and the RLC autoload.**
+
+```
+rednavi_ladder32=2 rednavi_psp_load=1 rednavi_psp_ring=1 rednavi_psp_cmd=1 rednavi_psp_toc=1 rednavi_psp_tmr=2 rednavi_smu_load=1 rednavi_smu=1 rednavi_smu_enable=1 rednavi_gc_load=1
+```
+
+Right: `ladder32` = `rung2-done`, `gc-load` with `loaded` = `images`, `gc-status-late` with `bootload_status` bit 31 set. This is the first rung that lets the SMU manage clocks with the picture on: look for flicker or a black screen, and say so.
+
+**Rung 3: memory hub and an SDMA write.** Rung 2 with `rednavi_ladder32=3`, plus:
+
+```
+rednavi_sdma_test=1
+```
+
+Right: `ladder32` = `rung3-done`, `sdma-test` with `ok` 1 and `value` 0xdeadbeef.
+
+**Rung 4: graphics ring, compute ring, MES.** Rung 3 with `rednavi_ladder32=4`, plus:
+
+```
+rednavi_gc_init=1 rednavi_gfx_test=1 rednavi_compute_test=1 rednavi_gc_awake=1 rednavi_doorbell_test=1 rednavi_doorbell_s2a=1 rednavi_mes_clean=1 rednavi_mes_step=5
+```
+
+Right: `ladder32` = `rung4-done`, `gfx-test` `ok` 1, `mes-start` with `hw_res_ok`, `add_ok` and `q_active` 1. After that `tools/rn_test.c` runs a first shader. `ladder32-args` shows what the kernel parsed; 0xffffffff means not set, usually a mistyped name.
+
+Leave `rednavi_mmhub`, `rednavi_fb`, `rednavi_hdmi`, `rednavi_dcn_replay`, `rednavi_dmub_*` and `rednavi_accel2` unset in all four.
+
+## After each boot
+
+```
+sh scripts/navi32_ladder.sh collect N
+```
+
+It writes the boot-args, the NVRAM trace and the properties of the probe to one file, without the VBIOS image and any EDID. After a hang, `nvram rednavi-trace` from the recovery EFI names the last step (`ladder32: psp chain`, `ladder32: psp tmr`, `sdma: gfxhub enable`, ...), if it reached the flash. The board also freezes on some read-only boots with no boot-arg at all (issue #48, cause unknown, intermittent): repeat a rung that hangs two or three times before calling it a failure of that rung.
+
+## Display
+
+Not part of the ladder. The row now has the DisplayPort paths and a replay table of the whole pipe (209 registers, the same list as the RX 7800 XT's), from the 1920x1080 at 60 Hz capture; nothing uses them while `write_ok` is 0. Before that changes, the display code has to take the HDMI connectors from the row: it has those of the RX 7800 XT, and this board has them on other PHYs (`vbios_objects.txt`).

@@ -79,8 +79,10 @@ static void testLookup() {
     bd = nullptr;
     CHECK(rn_asic_lookup(t.data(), len, 0x747E, &bd, 16368) && bd && !strcmp(bd->model, "AMD Radeon RX 7800 XT") && bd->write_ok == 1);
     bd = nullptr;
-    CHECK(rn_asic_lookup(t.data(), len, 0x747E, &bd, 12272) && bd && !strcmp(bd->model, "AMD Radeon RX 7700 XT") && bd->vram_mb == 12288 && bd->psp_tmr_mb == 11776 && bd->write_ok == 0 && bd->replay && bd->replay_count == 57 && !strncmp(bd->replay[0].name, "DP_DTO0_PHASE", 13) && bd->dp.dig == 0);
-    for (uint32_t i = 0; bd && bd->replay && i < bd->replay_count; i++) CHECK(!strstr(bd->replay[i].name, "DIG4") && !strstr(bd->replay[i].name, "DP4_") && bd->replay[i].group <= 9);
+    CHECK(rn_asic_lookup(t.data(), len, 0x747E, &bd, 12272) && bd && !strcmp(bd->model, "AMD Radeon RX 7700 XT") && bd->vram_mb == 12288 && bd->psp_tmr_mb == 11776 && bd->write_ok == 0 && bd->replay && board && bd->replay_count == board->replay_count && !strncmp(bd->replay[0].name, "DP_DTO0_PHASE", 13) && bd->dp.dig == 0 && bd->dp.phy_id == 0 && bd->dp.aux == 3 && bd->dp.hpd_sel == 4);
+    // Its own DEV_INFO: 54 compute units (offset 0x30) where the ASIC's snapshot, the RX 7800 XT's, says 60.
+    CHECK(bd && bd->dev_info && bd->dev_info_size == 440 && bd->dev_info[0x30] == 54 && a && a->drm_info->dev_info[0x30] == 60 && !board->dev_info);
+    for (uint32_t i = 0; bd && bd->replay && i < bd->replay_count; i++) CHECK(!strstr(bd->replay[i].name, "DIG4") && !strstr(bd->replay[i].name, "DP4_"));
     CHECK(!rn_asic_lookup(t.data(), len, 0x747E, nullptr, 8176));        // a size that is no board of the ID
     CHECK(!rn_asic_lookup(t.data(), len, 0x747E, nullptr, 24560));
     CHECK(rn_asic_lookup(t.data(), len, 0x747E, nullptr, 16384) && rn_asic_lookup(t.data(), len, 0x747E, nullptr, 12288));

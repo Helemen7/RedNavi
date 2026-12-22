@@ -67,6 +67,10 @@ struct rn_asic_board {
     // 0: the board is known (it is named in the "asic" property and its Linux data is kept in the row) and the probe stays read-only on it.
     uint8_t write_ok;
     struct rn_dp_path dp_other;   // another DisplayPort connector the cable can move to from HDMI (lanes 0: none known)
+    // DEV_INFO of this board where it is not the one in the drm_info of the ASIC (compute units, clocks, memory width differ between boards of one die); NULL: the ASIC's.
+    // Only DEV_INFO: the firmware versions stay those of the ASIC's snapshot, because they describe the files the kext loads and not the ones a Linux machine had.
+    const uint8_t *dev_info;
+    uint32_t dev_info_size;
 };
 
 struct rn_asic {

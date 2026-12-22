@@ -72,7 +72,7 @@ $(OUT)/asic.o: RedNavi/asic.cpp RedNavi/asic.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(OUT)/asic_navi32.o: RedNavi/asic_navi32.cpp RedNavi/asic.h RedNavi/dcn_replay.h RedNavi/linux_info_navi32.h
+$(OUT)/asic_navi32.o: RedNavi/asic_navi32.cpp RedNavi/asic.h RedNavi/dcn_replay.h RedNavi/dcn_replay_navi32_747e_7700xt.h RedNavi/linux_info_navi32.h RedNavi/linux_info_rx7700xt.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
