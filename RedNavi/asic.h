@@ -54,6 +54,12 @@ struct rn_dp_path {
 // dcn_3_2_0_offset.h places DIG0..DIG4 and DP0..DP4 at a stride of 0x100 dwords (DIG0_DIG_FE_CNTL 0x208b, DIG4_DIG_FE_CNTL 0x248b).
 static inline uint32_t rn_dig_off(uint32_t dig4_offset, uint8_t dig) { return dig4_offset + (static_cast<int32_t>(dig) - 4) * 0x100; }
 
+// The DIG4/DP4 offset of a DIG or DP register of any instance (0x208b is DIG0_DIG_FE_CNTL, the first register of the block that is used), 0 for a register outside the five blocks.
+static inline uint32_t rn_dig4_off(uint32_t offset) { return offset >= 0x208b && offset < 0x258b ? 0x248b + (offset - 0x208b) % 0x100 : 0; }
+
+// One HDMI connector: the UNIPHY (A = 0 ... E = 4, also the DIG back end), the stream encoder the firmware pairs with it, the HPD pin (0-based).
+struct rn_hdmi_path { uint8_t phy, fe, hpd; };
+
 // One board of an ASIC that somebody has run the driver on.
 struct rn_asic_board {
     uint16_t pci_device;      // PCI device ID (vendor 0x1002); 0 ends the list
@@ -71,6 +77,7 @@ struct rn_asic_board {
     // Only DEV_INFO: the firmware versions stay those of the ASIC's snapshot, because they describe the files the kext loads and not the ones a Linux machine had.
     const uint8_t *dev_info;
     uint32_t dev_info_size;
+    struct rn_hdmi_path hdmi[2];  // the HDMI connectors the link can move between
 };
 
 struct rn_asic {

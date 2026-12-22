@@ -119,4 +119,4 @@ After removing code from a kext, run `nm -u` on the binary: an unresolved symbol
 
 ## Safety
 
-Test on a machine whose display does not depend on the card under test, keep SSH enabled and keep a USB copy of the OpenCore EFI without the kexts. Every stage that writes to the card stays opt-in through a `rednavi_*` boot-arg until it is proven. Do not read whole register lists of the display block: clock- or power-gated blocks hang the machine.
+Test on a machine whose display does not depend on the card under test, keep SSH enabled and keep a USB copy of the OpenCore EFI without the kexts. Every stage that writes to the card starts as opt-in through a `rednavi_*` boot-arg, read with `rn_boot_arg()` and listed in [docs/BOOT_ARGS.md](docs/BOOT_ARGS.md). It becomes a default in `RedNavi/rn_boot_args.h` once it is proven on the board. Do not read whole register lists of the display block: clock- or power-gated blocks hang the machine.

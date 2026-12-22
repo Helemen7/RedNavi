@@ -80,6 +80,15 @@ static void testLookup() {
     CHECK(rn_asic_lookup(t.data(), len, 0x747E, &bd, 16368) && bd && !strcmp(bd->model, "AMD Radeon RX 7800 XT") && bd->write_ok == 1);
     bd = nullptr;
     CHECK(rn_asic_lookup(t.data(), len, 0x747E, &bd, 12272) && bd && !strcmp(bd->model, "AMD Radeon RX 7700 XT") && bd->vram_mb == 12288 && bd->psp_tmr_mb == 11776 && bd->write_ok == 0 && bd->replay && board && bd->replay_count == board->replay_count && !strncmp(bd->replay[0].name, "DP_DTO0_PHASE", 13) && bd->dp.dig == 0 && bd->dp.phy_id == 0 && bd->dp.aux == 3 && bd->dp.hpd_sel == 4);
+    // The HDMI connectors are the board's, and the DIG and DP registers of both replay tables land on the same DIG4 offsets, whichever instance the capture used.
+    CHECK(board && board->hdmi[0].phy == 1 && board->hdmi[0].fe == 1 && board->hdmi[0].hpd == 2 && board->hdmi[1].phy == 3 && board->hdmi[1].fe == 3 && board->hdmi[1].hpd == 0);
+    CHECK(bd && bd->hdmi[0].phy == 4 && bd->hdmi[0].fe == 4 && bd->hdmi[0].hpd == 4 && bd->hdmi[1].phy == 3 && bd->hdmi[1].fe == 3 && bd->hdmi[1].hpd == 0);
+    for (uint32_t i = 0; bd && board && i < bd->replay_count; i++) {
+        const RNReplayReg &x = bd->replay[i], &y = board->replay[i];
+        const uint32_t dx = x.baseIdx == 2 ? rn_dig4_off(x.dword) : 0, dy = y.baseIdx == 2 ? rn_dig4_off(y.dword) : 0;
+        const bool dig = !strncmp(y.name, "DIG4_", 5) || !strncmp(y.name, "DP4_", 4);
+        CHECK(dx == dy && (dig ? dy == y.dword : dy == 0));
+    }
     // Its own DEV_INFO: 54 compute units (offset 0x30) where the ASIC's snapshot, the RX 7800 XT's, says 60.
     CHECK(bd && bd->dev_info && bd->dev_info_size == 440 && bd->dev_info[0x30] == 54 && a && a->drm_info->dev_info[0x30] == 60 && !board->dev_info);
     for (uint32_t i = 0; bd && bd->replay && i < bd->replay_count; i++) CHECK(!strstr(bd->replay[i].name, "DIG4") && !strstr(bd->replay[i].name, "DP4_"));

@@ -1,8 +1,8 @@
 # RX 7700 XT (Navi 32): the bring-up ladder
 
-State (2026-12-22): **rungs 1 to 4 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Compute runs on the card; the graphics queue and the display have not.
+State (2026-12-22): **rungs 1 to 4 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Compute runs on the card. Rung 5 (the graphics queue and a look at the lit display pipe) has not run yet.
 
-The row of the board has `write_ok` 0, so the probe only reads. `rednavi_ladder32=N` opens the write stages up to rung N, one boot at a time, without touching a display block. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
+The row of the board has `write_ok` 0, so the probe only reads. `rednavi_ladder32=N` opens the write stages up to rung N, one boot at a time, without changing the picture. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
 
 ## What is the same as the RX 7800 XT, and what is not
 
@@ -92,7 +92,17 @@ Right: `ladder32` = `rung4-done`, `gfx-test` `ok` 1, `mes-start` with `hw_res_ok
 
 **Result (2026-12-22, one boot):** `rung4-done`, `gfx-test` `ok` 1 (`scratch` 0xdeadbeef), `mes-start` `step` 5 with `hw_res_ok`, `add_ok` and `q_active` 1, `fault_status` 0. `rn_test`, `rn_test vm` and `rn_test info` say PASS: a shader stored 0x600dc0de, also in VMID 1 at addresses across the window; 54 CU, 9837 MB of device-local VRAM. `compute-test` is all zero because with `rednavi_mes_clean=1` no queue is made by hand. Idle: 64 W socket, 81 W board, memory 81 °C, fan stopped.
 
-Leave `rednavi_mmhub`, `rednavi_fb`, `rednavi_hdmi`, `rednavi_dcn_replay`, `rednavi_dmub_*` and `rednavi_accel2` unset in all four.
+**Rung 5: graphics queue, and a look at the lit display pipe.** Rung 4 with `rednavi_ladder32=5`, plus:
+
+```
+rednavi_mmhub=1 rednavi_gfx_queue=1 rednavi_dp_switch=3
+```
+
+It switches on the MMHUB (the memory hub of the display and the video blocks), maps the graphics queue through the MES, and then does what the driver does on an RX 7800 XT before it takes the picture over: it finds the connector the firmware lit, checks the size and the layout of its framebuffer, reads the monitor's EDID and matches the refresh rate to one of its modes. There it stops. The picture stays the firmware's.
+
+Right: `ladder32` = `rung5-done`, `gfx-queue` with `step` 7 or more and `add_ok` 1, `hdmi-inherit` with `ok` 1 and `step` 4 (the name is historical, it covers DisplayPort too), and PASS for the four runs of `rn_test` that `collect 5` makes (`gfx` puts dispatches on the graphics queue). `hdmi-inherit` with `ok` 0 names the check that refused in `step`: 1 the lit connector, 2 the framebuffer layout, 3 the EDID, 4 the mode. Not run on an RX 7700 XT yet.
+
+Leave `rednavi_fb`, `rednavi_hdmi`, `rednavi_dcn_replay`, `rednavi_dmub_*` and `rednavi_accel2` unset in all rungs, and `rednavi_mmhub` in the first four.
 
 ## After each boot
 
@@ -100,8 +110,10 @@ Leave `rednavi_mmhub`, `rednavi_fb`, `rednavi_hdmi`, `rednavi_dcn_replay`, `redn
 sh scripts/navi32_ladder.sh collect N
 ```
 
-It writes the boot-args, the NVRAM trace and the properties of the probe to one file, without the VBIOS image and any EDID. After a hang, `nvram rednavi-trace` from the recovery EFI names the last step (`ladder32: psp chain`, `ladder32: psp tmr`, `sdma: gfxhub enable`, ...), if it reached the flash. The board also freezes on some read-only boots with no boot-arg at all (issue #48, cause unknown, intermittent): repeat a rung that hangs two or three times before calling it a failure of that rung.
+It writes the boot-args, the NVRAM trace and the properties of the probe to one file, without the VBIOS image and any EDID. For rungs 4 and 5 it also runs `rn_test`. After a hang, `nvram rednavi-trace` from the recovery EFI names the last step (`ladder32: psp chain`, `ladder32: psp tmr`, `sdma: gfxhub enable`, ...), if it reached the flash. The board also freezes on some read-only boots with no boot-arg at all (issue #48, cause unknown, intermittent): repeat a rung that hangs two or three times before calling it a failure of that rung.
 
 ## Display
 
-Not part of the ladder. The row now has the DisplayPort paths and a replay table of the whole pipe (209 registers, the same list as the RX 7800 XT's), from the 1920x1080 at 60 Hz capture; nothing uses them while `write_ok` is 0. Before that changes, the display code has to take the HDMI connectors from the row: it has those of the RX 7800 XT, and this board has them on other PHYs (`vbios_objects.txt`).
+The row has the DisplayPort paths, the HDMI connectors and a replay table of the whole pipe (209 registers, the same list as the RX 7800 XT's), from the 1920x1080 at 60 Hz capture. No register of it is written while `write_ok` is 0. The HDMI connectors come from the VBIOS objects: UNIPHY E with HPD pin 5 and UNIPHY D with HPD pin 1; that the firmware pairs each with the stream encoder of the same number is assumed from the RX 7800 XT.
+
+When rung 5 passes, `write_ok` can go to 1. The board then boots like an RX 7800 XT, with no boot-args: the driver takes over the firmware's picture, and acceleration follows. `rednavi_safe=1` is the way back.

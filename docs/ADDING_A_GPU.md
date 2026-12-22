@@ -68,16 +68,7 @@ Commit the report to `docs/logs/<chip>/` in its own pull request, with the machi
 
 **RX 7700 XT and RX 7600 testers:** your device IDs are already in `IOPCIPrimaryMatch` and your boards have rows (`write_ok` 0), so there is nothing to add. Build, load the kext as below (display not on the card), and send `ioreg -rn RedNaviProbe -l -x > ioreg.txt` plus the output of `python3 tools/compare_discovery.py ioreg.txt <your ip_discovery.txt>`. What the `asic` property should show: RX 7700 XT `name` Navi 32, `model` AMD Radeon RX 7700 XT, `write-stages` starting with `no`; RX 7600 `name` Navi 33, `model` AMD Radeon RX 7600, `write-stages` starting with `no`. A `model` of the 7800 XT on a 7700 XT would be a bug in the VRAM lookup: say so. No boot-arg is needed and none should be set. The tracking issue is Helemen7/RedNavi#7.
 
-**If the read-only boot freezes.** A read-only board gets no PCIe AtomicOps config write: `enableAtomicOps` runs only on the paths that write to the card (since 2026-12-22, after a freeze on an RX 7700 XT that was also the boot display, issue #48; not yet run on that card, unverified). The steps the probe still runs before it knows the board can each be switched off with the bit mask `rednavi_ro_skip`, one boot per value, to find the one that freezes:
-
-| Value | What is switched off |
-| --- | --- |
-| 1 | `probe()`: memory enable and the read of `RCC_CONFIG_MEMSIZE` through BAR5 during matching |
-| 2 | the NVRAM breadcrumbs `rednavi-trace` and `rednavi-trace-prev` |
-| 4 | `setMemoryEnable` in `start()` |
-| 8 | the expansion ROM decode in `dumpVbios` (no `vbios` property) |
-
-Values add up (15 switches off all four). Before each boot clear the old breadcrumbs (`sudo nvram -d rednavi-trace; sudo nvram -d rednavi-trace-prev`), and after a frozen boot read `nvram rednavi-trace` from the recovery EFI: `start: asic`, `start: read-only vbios` and `start: read-only done` say how far `start()` got. Nothing at all means it did not start, or that the variable was not written to flash before the freeze. The property `ro-skip` shows the mask the kernel parsed.
+**If the read-only boot freezes.** Try the same boot again two or three times. The RX 7700 XT of issue #48 froze on some read-only boots and not on others; the cause is not known. A read-only board gets no PCIe AtomicOps config write (since 2026-12-22). `nvram rednavi-trace` from the recovery EFI names the last step, if it reached the flash.
 
 Add the PCI device ID to `IOPCIPrimaryMatch` in `RedNavi/Info.plist.in`, build, and load the kext on a machine whose display does not depend on the card (`CONTRIBUTING.md`, "Safety"). The card is not in the table, so the probe only reads. Check:
 

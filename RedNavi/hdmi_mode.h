@@ -135,11 +135,6 @@ struct Link {
     uint8_t hpd;        // HPD pin, 0-based
 };
 
-// The two HDMI connectors of the RX 7800 XT reference board, from its VBIOS display objects (docs/DC_PLAN.md) and what the
-// firmware does when it lights them (seen on hardware): HDMI-A-3 is UNIPHY B, stream encoder 1, HPD2; HDMI-A-4 is UNIPHY D,
-// stream encoder 3, HPD0.
-constexpr Link kNavi32Hdmi[2] = {{1, 1, 2}, {3, 3, 0}};
-
 // Stream encoder registers (offsets of DIG0, 0x100 apart) a move to another stream encoder carries over from the one in use:
 // DIG_FE_CNTL (with the timing generator it takes its pixels from), DIG_CLOCK_PATTERN, HDMI_CONTROL, HDMI_VBI_PACKET_CONTROL,
 // HDMI_INFOFRAME_CONTROL0 and 1, HDMI_GC.

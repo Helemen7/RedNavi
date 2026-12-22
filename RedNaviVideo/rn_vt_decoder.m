@@ -17,6 +17,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
+#import <IOKit/IOKitLib.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <mach/mach_time.h>
@@ -277,11 +278,20 @@ static OSStatus rn_register(FourCharCode codec, CFStringRef name) {
 
 // VideoToolbox does not load third-party decoder bundles for codecs it decodes itself, but it keeps a per-process table of registered decoders, and a decoder
 // registered as hardware accelerated is picked for sessions that want one (VTIsHardwareDecodeSupported turns true). The Metal plug-in is loaded into every Metal
-// client, VTDecoderXPCService included, so it registers the decoder at load. Opt-in while it is new: the file /Users/Shared/rednavi-vtdec. WindowServer never.
+// client, VTDecoderXPCService included, so it registers the decoder at load. Only where the kext says the VCN works (vcn-ready on the probe),
+// so that everywhere else VideoToolbox keeps its own software decoder. The file /Users/Shared/rednavi-vtdec-off turns it off. WindowServer never.
+static BOOL rn_vcn_ready(void) {
+    io_service_t probe = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("RedNaviProbe"));
+    if (!probe) return NO;
+    CFTypeRef v = IORegistryEntryCreateCFProperty(probe, CFSTR("vcn-ready"), kCFAllocatorDefault, 0);
+    IOObjectRelease(probe);
+    const BOOL ready = v == kCFBooleanTrue;
+    if (v) CFRelease(v);
+    return ready;
+}
 __attribute__((constructor)) static void rn_vt_decoder_register(void) {
     if (strcmp(getprogname(), "WindowServer") == 0) return;
-    const int on = access("/Users/Shared/rednavi-vtdec", F_OK) == 0;
-    if (!on) return;
+    if (access("/Users/Shared/rednavi-vtdec-off", F_OK) == 0 || !rn_vcn_ready()) return;
     OSStatus h = rn_register('hvc1', CFSTR("hvc1"));
     OSStatus a = rn_register('avc1', CFSTR("avc1"));
     rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, avc1 %d)", getprogname(), (int)h, (int)a);
