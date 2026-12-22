@@ -1,0 +1,196 @@
+--- a/RedNavi/kern_probe.cpp
++++ b/RedNavi/kern_probe.cpp
+@@ -293,6 +293,10 @@
+ 
+ class RedNaviProbe : public IOService {
+     OSDeclareDefaultStructors(RedNaviProbe)
++
++    bool readOnly7700 {false};
++    const char *readDiscovery7700();
++    bool startReadOnly7700();
+ 
+     IOPCIDevice *pci {nullptr};
+     IOMemoryMap *regs {nullptr};
+@@ -607,12 +611,143 @@
+ 
+ OSDefineMetaClassAndStructors(RedNaviProbe, IOService)
+ 
++
++// This particular (subsystem-qualified) RX 7700 XT has only been verified for
++// discovery reads. No framebuffer takeover, PCI command writes or firmware init.
++static bool rnIsGigabyte7700(IOPCIDevice *dev) {
++    return dev && dev->configRead16(0x00) == 0x1002 &&
++        dev->configRead16(0x02) == 0x747e &&
++        dev->configRead16(0x2c) == 0x1458 &&
++        dev->configRead16(0x2e) == 0x2414;
++}
++
++// Check all entry extents before giving the blob to the original ASIC lookup.
++// Support just the observed v1 binary / v3 (32-bit bases) IP table on this board.
++static bool rn7700DiscoveryValid(const uint8_t *b, uint32_t len) {
++    if (!b || len < 96 || len > kRNDiscoveryTmrSize) return false;
++    auto u16 = [&](uint32_t off) -> uint32_t {
++        return uint32_t(b[off]) | (uint32_t(b[off+1]) << 8);
++    };
++    if (u16(0) != 0x1407 || u16(2) != 0x2821 ||
++        u16(4) != 1 || u16(10) != len) return false;
++    uint32_t sum = 0;
++    for (uint32_t i=10; i<len; ++i) sum += b[i];
++    if ((sum & 0xffffu) != u16(8)) return false;
++    const uint32_t ip = u16(12);
++    if (ip < 16 || ip > len-80 || u16(ip)!=0x5049 ||
++        u16(ip+2)!=0x5344 || u16(ip+4)!=3 || u16(ip+12)!=1) return false;
++    const uint32_t extent=u16(ip+6);
++    if (extent<80 || extent>len-ip) return false;
++    const uint32_t end=ip+extent;
++    const uint32_t die=u16(ip+16);
++    if (die<ip+80 || die>end-4) return false;
++    const uint32_t count=u16(die+2);
++    if (count != 51) return false; // Linux capture for this exact board
++    uint32_t pos=die+4;
++    for (uint32_t i=0; i<count; ++i) {
++        if (pos>end || end-pos<8) return false;
++        const uint32_t bytes=8u+4u*uint32_t(b[pos+3]);
++        if (bytes>end-pos) return false;
++        pos+=bytes;
++    }
++    return pos==end;
++}
++
++const char *RedNaviProbe::readDiscovery7700() {
++    // All map lifetime is local to startReadOnly7700; same selectors as TEST-3C.
++    if (!regs || !regs->getVirtualAddress() ||
++        regs->getLength() < uint64_t(kRNMp0C2pmsg33)+4) return "BAR5_INVALID";
++    setProperty("bar5-length", uint64_t(regs->getLength()), 64);
++    const uint32_t mb=rd(kRNRccConfigMemsize);
++    setProperty("vram-raw-mb", uint64_t(mb), 32);
++    if (mb != 0x2ff0) return "VRAM_CHANGED";
++    const uint32_t ifwi=rd(kRNMp0C2pmsg33);
++    setProperty("c2pmsg33-raw", uint64_t(ifwi), 32);
++    if (ifwi==0xffffffffu || !(ifwi&0x80000000u)) return "IFWI_NOT_READY";
++    const uint64_t base=(uint64_t(mb)<<20)-kRNDiscoveryTmrOffset;
++    setProperty("discovery-offset",base,64);
++    if (base!=0x2feff0000ULL) return "OFFSET_UNEXPECTED";
++    IODeviceMemory *bar=pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
++    setProperty("bar0-length",uint64_t(bar?bar->getLength():0),64);
++    setProperty("diagnostic-step","discovery");
++    IOLog("RedNavi FIX-6: indirect discovery read\n");
++    uint32_t h[3];
++    h[0]=vramRead(base);
++    if (h[0]!=kRNBinarySignature) return "DISCOVERY_MISMATCH";
++    h[1]=vramRead(base+4);
++    h[2]=vramRead(base+8);
++    const uint32_t size=h[2]>>16;
++    setProperty("discovery-size",uint64_t(size),32);
++    if (size<96 || size>kRNDiscoveryTmrSize) return "BAD_SIZE";
++    OSData *blob=OSData::withCapacity(size);
++    if (!blob) return "NO_MEMORY";
++    auto fail=[&](const char *s) { blob->release(); return s; };
++    if (!blob->appendBytes(h,sizeof(h))) return fail("COPY_FAILED");
++    unsigned ones=0;
++    for (uint32_t off=12; off<size; off+=4) {
++        const uint32_t v=vramRead(base+off);
++        ones=v==0xffffffffu?ones+1:0;
++        if (ones>=4) return fail("READ_ABORT");
++        if (!blob->appendBytes(&v,size-off<4?size-off:4)) return fail("COPY_FAILED");
++    }
++    const uint8_t *b=static_cast<const uint8_t *>(blob->getBytesNoCopy());
++    if (blob->getLength()!=size || !rn7700DiscoveryValid(b,size))
++        return fail("DISCOVERY_INVALID");
++    if (!setProperty("ip-discovery",blob)) return fail("PUBLISH_FAILED");
++    disc=blob; // owned until stop()
++    vramMbytes=mb;
++    setProperty("diagnostic-step","asic-lookup");
++    const rn_asic_board *candidate=nullptr;
++    const rn_asic *profile=rn_asic_lookup(b,size,pci->configRead16(kIOPCIConfigDeviceID),&candidate,mb);
++    if (!profile || !candidate || strcmp(candidate->model,"AMD Radeon RX 7700 XT") ||
++        candidate->write_ok || candidate->vram_mb!=12288) return "ASIC_UNEXPECTED";
++    asic=profile;
++    board=candidate;
++    publishAsic(); // Original upstream asic dictionary (no PCI property changes).
++    setProperty("asic-model",board->model);
++    setProperty("asic-write-ok",uint64_t(board->write_ok),32);
++    setProperty("asic-vram-mb",uint64_t(board->vram_mb),32);
++    return "UPSTREAM_READ_ONLY_OK";
++}
++
++bool RedNaviProbe::startReadOnly7700() {
++    readOnly7700=true;
++    OSString *category=OSDynamicCast(OSString,getProperty(gIOMatchCategoryKey));
++    if (!category || !category->isEqualTo("RedNaviProbe")) return false;
++    setProperty("diagnostic-version","FIX-6");
++    setProperty("write-stages","no initialization; discovery address selectors only");
++    setProperty("diagnostic-step","pci");
++    setProperty("rom-status","SKIPPED_DECODE_UNCHANGED");
++    setProperty("pcie-atomics","SKIPPED_REQUESTER_UNCHANGED");
++    IOLog("RedNavi FIX-6: subsystem-matched, preserving firmware framebuffer\n");
++    const char *stage="MEMORY_DISABLED";
++    const uint16_t cmd=pci->configRead16(4);
++    if (cmd!=0xffffu && (cmd&2)) {
++        setProperty("diagnostic-step","bar5-map");
++        IOLog("RedNavi FIX-6: map BAR5\n");
++        regs=pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0+kRNRegBar*4);
++        stage=regs?readDiscovery7700():"BAR5_MAP_FAILED";
++        if (regs) { regs->release(); regs=nullptr; }
++    }
++    setProperty("diagnostic-stage",stage);
++    setProperty("diagnostic-step","registered");
++    IOLog("RedNavi FIX-6: %s\n",stage);
++    registerService();
++    return true;
++}
++
++
+ // Info.plist has two personalities of this class for the same device IDs: one in the IOFramebuffer category (score 30000, it replaces the boot framebuffer)
+ // and one in a category of its own (the boot framebuffer stays). Only the one that fits the board accepts: a board the kext drives the display of takes the
+ // framebuffer slot; any other board keeps the GOP framebuffer, because without an iGPU WindowServer would otherwise have no framebuffer at all.
+ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
+     IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
+     if (!dev || !IOService::probe(provider, score)) return nullptr;
++    if (rnIsGigabyte7700(dev)) {
++        // Do not touch the register BAR in matching; never claim IOFramebuffer.
++        OSString *cat = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
++        return cat && cat->isEqualTo("RedNaviProbe") ? this : nullptr;
++    }
+     uint32_t vramMB = 0;
+     dev->setMemoryEnable(true);
+     if (IOMemoryMap *map = dev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNRegBar * 4)) {
+@@ -2976,6 +3111,7 @@
+ }
+ 
+ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
++    if (readOnly7700) return kIOReturnNotReady;
+     if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF);
+     if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
+     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
+@@ -4240,7 +4376,7 @@
+ }
+ 
+ IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
+-    if (!gpuLive || !doorbellKeep || !handler) return kIOReturnNotReady;
++    if (readOnly7700 || !gpuLive || !doorbellKeep || !handler) return kIOReturnNotReady;
+     uint32_t anyone = 0;
+     if (!(PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
+         IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+@@ -5557,6 +5693,7 @@
+     if (!IOService::start(provider)) return false;
+     pci = OSDynamicCast(IOPCIDevice, provider);
+     if (!pci) return false;
++    if (rnIsGigabyte7700(pci)) return startReadOnly7700();
+     {   // Keep the last stage of the previous boot: a boot that stopped on the splash is overwritten by the next boot that works. `nvram rednavi-trace-prev` after any boot.
+         IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+         if (opt) {
+@@ -5803,6 +5940,13 @@
+ }
+ 
+ void RedNaviProbe::stop(IOService *provider) {
++    if (readOnly7700) {
++        // This path never created global compute state, locks, timers or queues.
++        if (disc) { disc->release(); disc=nullptr; }
++        if (regs) { regs->release(); regs=nullptr; }
++        IOService::stop(provider);
++        return;
++    }
+     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
+     if (smuLock) { IOLockFree(smuLock); smuLock = nullptr; }
+     rn_compute_lock_free();

@@ -1,0 +1,18 @@
++-o RedNaviProbe  <class RedNaviProbe, id 0x10000039e, registered, matched, active, busy 0 (0 ms), retain 5>
+    {
+      "IOClass" = "RedNaviProbe"
+      "CFBundleIdentifier" = "org.rednavi.RedNavi"
+      "IOProviderClass" = "IOPCIDevice"
+      "diagnostic-stage" = "VRAM_12GB_OK"
+      "write-stages" = "no"
+      "IOProbeScore" = 0x0
+      "IOMatchedAtBoot" = Yes
+      "IOMatchCategory" = "RedNaviProbe"
+      "diagnostic-version" = "TEST-2"
+      "device-id-diag" = 0x747e
+      "bar5-length" = 0x100000
+      "vram-raw-mb" = 0x2ff0
+      "IOPCIPrimaryMatch" = "0x747e1002"
+      "CFBundleIdentifierKernel" = "org.rednavi.RedNavi"
+      "vendor-id-diag" = 0x1002
+    }

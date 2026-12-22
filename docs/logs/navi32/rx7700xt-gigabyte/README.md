@@ -1,10 +1,10 @@
-# Gigabyte Radeon RX 7700 XT 12GB (`1002:747E`, Subsystem `1458:2414`) — Linux Capture
+# Gigabyte Radeon RX 7700 XT 12GB (`1002:747E`, Subsystem `1458:2414`) — Linux and macOS Captures
 
 Read-only Linux evidence collected on Ubuntu 24.04.5 LTS (kernel `7.0.0-43-generic`) for a Gigabyte Radeon RX 7700 XT 12GB (`1002:747E`, subsystem `1458:2414`).
 
 ## Verification status
 
-- **Hardware / OS:** Linux read-only register and log capture only. No `RedNavi` macOS kext or replay code has been executed on this card yet (Run 1 on macOS is still pending). The machine remained completely healthy after the `dcio` abort described below, with no hang or crash.
+- **Hardware / OS:** The earlier Linux capture completed apart from the `dcio` abort described below; the machine remained healthy. Subsequent Linux one-monitor captures and macOS diagnostic runs are documented below. Unmodified macOS main appeared to stall; the custom tests and a board-specific experimental full-kext patch (FIX-6) booted successfully. No hardware acceleration or PSP/SMU bring-up is claimed.
 
 ## Commands used to produce each file
 
@@ -25,3 +25,38 @@ Read-only Linux evidence collected on Ubuntu 24.04.5 LTS (kernel `7.0.0-43-gener
 
 - `amdgpu_dmesg.txt`: kernel command line and `unique_id` lines removed.
 - `system.txt`: `lspci -vvnn` trimmed to the GPU PCIe bridges/endpoints (`01:00.0`..`03:00.1`) with the `Device Serial Number` capability removed.
+
+## Follow-up capture (issue #48, 2026-12-22)
+
+- GPU: Gigabyte RX 7700 XT (1002:747e / 1458:2414), 12 GB, Navi 32.
+- Linux: Ubuntu 24.04.5 LTS, kernel 7.0.0-44-generic. One DisplayPort monitor
+  on DP-1, stock EDID, 1920x1080 at 60 Hz (148.5 MHz pixel clock).
+  GDM stopped, linear fbcon. No EDID or dcfeaturemask overrides reported.
+- macOS: Tahoe 26.7.5 (25G450), MacPro7,1, OpenCore 1.0.8;
+  Ryzen 5 7500F, no other GPU. All macOS diagnostic builds and FIX-6
+  were based on commit `1b095b4`.
+
+### New Linux evidence
+
+- [VBIOS object table](vbios_objects.txt), [ROM size in bytes](vbios_size.txt)
+  (57,856 bytes). No raw vendor ROM or EDID provided.
+- [Single DP-1 pipe capture](linux-1080p60/dcn_pipe_1080p.txt) and
+  [DRM state](linux-1080p60/drm_state_1080p.txt): 1,038 entries across
+  clocks, hpd_aux0, dig0_dp0, otg0, opp0, mpc, hubp0, dpp0 and dcnvm.
+- [Hubbub](linux-1080p60/hubbub_1080p.txt): 91 entries from a separate
+  console boot, not the same snapshot. No second DRM state was saved.
+- The two extended dumps exclude dcio and have no ABORT markers. Five
+  register reads returned 0xffffffff; see [capture notes](linux-1080p60/README.md).
+- Other Linux collector outputs are in linux-1080p60/; ip_discovery.txt
+  from the existing repository is byte-for-byte identical to the new reference.
+
+Physical bracket port numbering and HDMI 1080p60 are still unverified
+(no HDMI cable was available).
+
+### macOS evidence
+
+See [macOS/README.md](macOS/README.md) for diagnostic Tests 1–5, original
+boot-stall observations, the successful experimental FIX-6 run, and
+reproducible source excerpts. FIX-6 is supplied **as a reference patch
+only**, not applied to the driver in this PR. No PSP/SMU initialization,
+display takeover or acceleration has been tested by these builds.
