@@ -1,0 +1,498 @@
+colorop[49]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=54
+colorop[54]:
+	type=Multiplier
+	bypass=1
+	multiplier=0
+	next=59
+colorop[59]:
+	type=3x4 Matrix
+	bypass=1
+	data blob id=0
+	next=64
+colorop[64]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB Inverse EOTF
+	next=69
+colorop[69]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=76
+colorop[76]:
+	type=3D LUT
+	bypass=1
+	size=17
+	interpolation=Tetrahedral
+	data blob id=0
+	next=83
+colorop[83]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=88
+colorop[88]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=0
+colorop[102]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=107
+colorop[107]:
+	type=Multiplier
+	bypass=1
+	multiplier=0
+	next=112
+colorop[112]:
+	type=3x4 Matrix
+	bypass=1
+	data blob id=0
+	next=117
+colorop[117]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB Inverse EOTF
+	next=122
+colorop[122]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=129
+colorop[129]:
+	type=3D LUT
+	bypass=1
+	size=17
+	interpolation=Tetrahedral
+	data blob id=0
+	next=136
+colorop[136]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=141
+colorop[141]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=0
+colorop[155]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=160
+colorop[160]:
+	type=Multiplier
+	bypass=1
+	multiplier=0
+	next=165
+colorop[165]:
+	type=3x4 Matrix
+	bypass=1
+	data blob id=0
+	next=170
+colorop[170]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB Inverse EOTF
+	next=175
+colorop[175]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=182
+colorop[182]:
+	type=3D LUT
+	bypass=1
+	size=17
+	interpolation=Tetrahedral
+	data blob id=0
+	next=189
+colorop[189]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=194
+colorop[194]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=0
+colorop[208]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=213
+colorop[213]:
+	type=Multiplier
+	bypass=1
+	multiplier=0
+	next=218
+colorop[218]:
+	type=3x4 Matrix
+	bypass=1
+	data blob id=0
+	next=223
+colorop[223]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB Inverse EOTF
+	next=228
+colorop[228]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=235
+colorop[235]:
+	type=3D LUT
+	bypass=1
+	size=17
+	interpolation=Tetrahedral
+	data blob id=0
+	next=242
+colorop[242]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=247
+colorop[247]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=0
+colorop[261]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=266
+colorop[266]:
+	type=Multiplier
+	bypass=1
+	multiplier=0
+	next=271
+colorop[271]:
+	type=3x4 Matrix
+	bypass=1
+	data blob id=0
+	next=276
+colorop[276]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB Inverse EOTF
+	next=281
+colorop[281]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=288
+colorop[288]:
+	type=3D LUT
+	bypass=1
+	size=17
+	interpolation=Tetrahedral
+	data blob id=0
+	next=295
+colorop[295]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=300
+colorop[300]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=0
+colorop[314]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=319
+colorop[319]:
+	type=Multiplier
+	bypass=1
+	multiplier=0
+	next=324
+colorop[324]:
+	type=3x4 Matrix
+	bypass=1
+	data blob id=0
+	next=329
+colorop[329]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB Inverse EOTF
+	next=334
+colorop[334]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=341
+colorop[341]:
+	type=3D LUT
+	bypass=1
+	size=17
+	interpolation=Tetrahedral
+	data blob id=0
+	next=348
+colorop[348]:
+	type=1D Curve
+	bypass=1
+	curve_1d_type=sRGB EOTF
+	next=353
+colorop[353]:
+	type=1D LUT
+	bypass=1
+	size=4096
+	interpolation=Linear
+	data blob id=0
+	next=0
+plane[43]: plane-0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=2
+	color-encoding=ITU-R BT.709 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+plane[96]: plane-1
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=2
+	color-encoding=ITU-R BT.709 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+plane[149]: plane-2
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=2
+	color-encoding=ITU-R BT.709 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+plane[202]: plane-3
+	crtc=crtc-0
+	fb=393
+		allocated by = [fbcon]
+		refcount=2
+		format=XR24 little-endian (0x34325258)
+		modifier=0x0
+		size=1920x1080
+		layers:
+			size[0]=1920x1080
+			pitch[0]=7680
+			offset[0]=0
+			obj[0]:
+				name=0
+				refcount=4
+				start=00100041
+				size=8294400
+				imported=no
+	crtc-pos=1920x1080+0+0
+	src-pos=1920.000000x1080.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=0
+	color-encoding=ITU-R BT.709 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+plane[255]: plane-4
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=7
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+plane[308]: plane-5
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=8
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+plane[361]: plane-6
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=ff
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+plane[365]: plane-7
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=ff
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+plane[369]: plane-8
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=ff
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+plane[373]: plane-9
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=ff
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+	color-pipeline=0
+crtc[364]: crtc-0
+	enable=1
+	active=1
+	self_refresh_active=0
+	planes_changed=1
+	mode_changed=0
+	active_changed=0
+	connectors_changed=0
+	color_mgmt_changed=0
+	plane_mask=8
+	connector_mask=2
+	encoder_mask=2
+	mode: "1920x1080": 60 148500 1920 2008 2052 2200 1080 1084 1089 1125 0x60 0xa
+crtc[368]: crtc-1
+	enable=0
+	active=0
+	self_refresh_active=0
+	planes_changed=0
+	mode_changed=0
+	active_changed=0
+	connectors_changed=0
+	color_mgmt_changed=0
+	plane_mask=0
+	connector_mask=0
+	encoder_mask=0
+	mode: "": 0 0 0 0 0 0 0 0 0 0 0x0 0x0
+crtc[372]: crtc-2
+	enable=0
+	active=0
+	self_refresh_active=0
+	planes_changed=0
+	mode_changed=0
+	active_changed=0
+	connectors_changed=0
+	color_mgmt_changed=0
+	plane_mask=0
+	connector_mask=0
+	encoder_mask=0
+	mode: "": 0 0 0 0 0 0 0 0 0 0 0x0 0x0
+crtc[376]: crtc-3
+	enable=0
+	active=0
+	self_refresh_active=0
+	planes_changed=0
+	mode_changed=0
+	active_changed=0
+	connectors_changed=0
+	color_mgmt_changed=0
+	plane_mask=0
+	connector_mask=0
+	encoder_mask=0
+	mode: "": 0 0 0 0 0 0 0 0 0 0 0x0 0x0
+connector[378]: HDMI-A-1
+	crtc=(null)
+	self_refresh_aware=0
+	interlace_allowed=0
+	ycbcr_420_allowed=1
+	max_requested_bpc=16
+	colorspace=Default
+	broadcast_rgb=Automatic
+	is_limited_range=n
+	output_bpc=0
+	output_format=RGB
+	tmds_char_rate=0
+connector[387]: DP-1
+	crtc=crtc-0
+	self_refresh_aware=0
+	interlace_allowed=0
+	ycbcr_420_allowed=1
+	max_requested_bpc=16
+	colorspace=Default
+connector[395]: DP-2
+	crtc=(null)
+	self_refresh_aware=0
+	interlace_allowed=0
+	ycbcr_420_allowed=1
+	max_requested_bpc=16
+	colorspace=Default
+connector[401]: HDMI-A-2
+	crtc=(null)
+	self_refresh_aware=0
+	interlace_allowed=0
+	ycbcr_420_allowed=1
+	max_requested_bpc=16
+	colorspace=Default
+	broadcast_rgb=Automatic
+	is_limited_range=n
+	output_bpc=0
+	output_format=RGB
+	tmds_char_rate=0
+connector[407]: Writeback-1
+	crtc=(null)
+	self_refresh_aware=0
+	interlace_allowed=0
+	ycbcr_420_allowed=0
+	max_requested_bpc=8
+	colorspace=Default

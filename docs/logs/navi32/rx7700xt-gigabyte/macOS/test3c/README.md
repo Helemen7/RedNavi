@@ -1,0 +1,1 @@
+Gigabyte RX 7700 XT 1458:2414. Custom diagnostic TEST-3C based on 1b095b4. Filtered IORegistry properties. Indirect reads via MM_INDEX and MM_INDEX_HI. No VBIOS or ASIC model probe. Linux reference from the local RedNavi checkout.

@@ -1,0 +1,23 @@
+User terminal excerpts, normalized whitespace. 2026-12-22
+macOS Tahoe 26.7.5 (25G450), MacPro7,1, OpenCore 1.0.8
+boot-args: -v keepsyms=1 debug=0x100 revpatch=sbvmm msgbuf=1048576
+Baseline before RedNavi: AMD 1002:747e rev 00ff, x16, 18 MB, No Kext Loaded, 3440 x 1440.
+Original probe attempt: verbose boot appeared to stall. SSH failed. No confirmed panic or proof of probe entry.
+NVRAM after USB recovery (possibly stale):
+rednavi-trace ladder33: done%00
+rednavi-trace-prev ladder33: done%00
+rednavi-trace-accel-prev accel2: registerService (after bring-up)%00
+rednavi-trace-accel accel2: registerService (after bring-up)%00
+
+TEST-1 / kmutil showloaded
+93 0 0xffffff8004237000 0xe000 0xe000 org.rednavi.RedNavi (0.0.1) 717B6566-E68F-36CC-87C7-03E4F1B5BE00 <19 7 6 3>
+TEST-2 / codesign
+build/Debug-Diag2/RedNavi.kext: valid on disk
+build/Debug-Diag2/RedNavi.kext: satisfies its Designated Requirement
+TEST-2 / strings (selected)
+RedNavi-DIAG2: PCI %04x:%04x detected
+BAR5_MAP_FAILED
+VRAM_12GB_OK
+VRAM_UNEXPECTED
+BAR5_INVALID
+RedNavi-DIAG2: completed

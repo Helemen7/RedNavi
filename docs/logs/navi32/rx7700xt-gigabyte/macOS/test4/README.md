@@ -1,0 +1,1 @@
+Gigabyte RX 7700 XT 1458:2414. Custom diagnostic TEST-4 based on 1b095b4. Filtered IORegistry properties. Indirect reads via MM_INDEX and MM_INDEX_HI. Original ASIC lookup linked into diagnostic. ROM resource and endpoint PCIe capability survey only; no ROM contents or AtomicOps enable. Linux reference from the local RedNavi checkout.
