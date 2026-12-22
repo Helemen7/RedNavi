@@ -607,6 +607,20 @@ public:
 
 OSDefineMetaClassAndStructors(RedNaviProbe, IOService)
 
+// rednavi_ro_skip: a bit mask that switches off steps the probe runs before it knows whether the card may be written to. It exists to find which one froze the boot
+// of an RX 7700 XT that is also the boot display (issue #48; the tester's patch skipped several at once and booted). Diagnostic only: with any bit set the write stages
+// still run on a board with write_ok, minus the step that was switched off.
+enum : uint32_t {
+    kRNSkipProbeBar = 1u << 0,    // probe(): no memory enable and no read of RCC_CONFIG_MEMSIZE through BAR5 during matching (the card then takes the read-only personality)
+    kRNSkipNvram = 1u << 1,       // start(): no write to the NVRAM variables rednavi-trace and rednavi-trace-prev
+    kRNSkipMemEnable = 1u << 2,   // start(): no setMemoryEnable (the firmware has memory decoding on already when it lights the display)
+    kRNSkipRom = 1u << 3,         // dumpVbios(): the expansion ROM decode is not switched on and the "vbios" property is not published
+};
+static uint32_t rnRoSkip() {
+    uint32_t v = 0;
+    return PE_parse_boot_argn("rednavi_ro_skip", &v, sizeof(v)) ? v : 0;
+}
+
 // Info.plist has two personalities of this class for the same device IDs: one in the IOFramebuffer category (score 30000, it replaces the boot framebuffer)
 // and one in a category of its own (the boot framebuffer stays). Only the one that fits the board accepts: a board the kext drives the display of takes the
 // framebuffer slot; any other board keeps the GOP framebuffer, because without an iGPU WindowServer would otherwise have no framebuffer at all.
@@ -614,11 +628,14 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || !IOService::probe(provider, score)) return nullptr;
     uint32_t vramMB = 0;
-    dev->setMemoryEnable(true);
-    if (IOMemoryMap *map = dev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNRegBar * 4)) {
-        if (map->getLength() > kRNRccConfigMemsize)
-            vramMB = *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + kRNRccConfigMemsize);
-        map->release();
+    // With kRNSkipProbeBar vramMB stays 0: rn_board_drives_display says no, and only the personality that keeps the boot framebuffer accepts.
+    if (!(rnRoSkip() & kRNSkipProbeBar)) {
+        dev->setMemoryEnable(true);
+        if (IOMemoryMap *map = dev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNRegBar * 4)) {
+            if (map->getLength() > kRNRccConfigMemsize)
+                vramMB = *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + kRNRccConfigMemsize);
+            map->release();
+        }
     }
     const bool display = rn_board_drives_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
     OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
@@ -815,6 +832,7 @@ void RedNaviProbe::dumpRegs(const RNMailboxReg *list, size_t count, const char *
 // Copy one component into the VRAM staging buffer and run the bootloader handshake.
 // Read the legacy x86 image of the PCI expansion ROM (amdgpu_read_bios / amdgpu_read_platform_bios).
 void RedNaviProbe::dumpVbios() {
+    if (rnRoSkip() & kRNSkipRom) { setProperty("vbios-skip", "rednavi_ro_skip: ROM decode not switched on"); return; }
     uint32_t romReg = pci->configRead32(0x30);
     IODeviceMemory *rom = pci->getDeviceMemoryWithRegister(0x30);
     IOLog("RedNavi: ROM BAR register = 0x%08x, device memory %s\n", romReg, rom ? "present" : "absent");
@@ -2660,6 +2678,7 @@ void RedNaviProbe::applyMode(const rn_mode &m) {
 // Breadcrumbs for hangs during a live mode change: the last step reached is kept in the NVRAM variable rednavi-trace, which
 // survives a power cycle (read it with `nvram rednavi-trace` after the reboot). Only used on the live path.
 void RedNaviProbe::trace(const char *what) {
+    if (rnRoSkip() & kRNSkipNvram) return;
     IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
     if (!opt) return;
     OSString *str = OSString::withCString(what);
@@ -5558,7 +5577,7 @@ bool RedNaviProbe::start(IOService *provider) {
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     {   // Keep the last stage of the previous boot: a boot that stopped on the splash is overwritten by the next boot that works. `nvram rednavi-trace-prev` after any boot.
-        IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+        IORegistryEntry *opt = (rnRoSkip() & kRNSkipNvram) ? nullptr : IORegistryEntry::fromPath("/options", gIODTPlane);
         if (opt) {
             auto savePrev = [&](const char *srcKey, const char *dstKey) {
                 OSObject *obj = opt->copyProperty(srcKey);
@@ -5594,9 +5613,10 @@ bool RedNaviProbe::start(IOService *provider) {
     queueLock = IOLockAlloc();
     { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_hang_ms", &v, sizeof(v)) && v >= 100 && v <= 9000) hangMs = v; }
     rn_compute_lock_init();
-    pci->setMemoryEnable(true);
+    if (const uint32_t skip = rnRoSkip()) setProperty("ro-skip", static_cast<uint64_t>(skip), 32);
+    if (!(rnRoSkip() & kRNSkipMemEnable)) pci->setMemoryEnable(true);
     dumpPci();
-    enableAtomicOps();
+    // PCIe AtomicOps are switched on only on the paths that write to the card (below), not before the board is known: a read-only board gets no config write.
 
     regs = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNRegBar * 4);
     if (!regs) {
@@ -5620,6 +5640,7 @@ bool RedNaviProbe::start(IOService *provider) {
     if (!asic) board = nullptr;
     if (asic) rn_gc_select(asic->gc);                 // the GC register offsets of this ASIC's GC version (gc_regs.h)
     publishAsic();
+    trace("start: asic");
     if (!asic) {
         IOLog("RedNavi: device 0x%04x with %u MB of VRAM is not in the ASIC table, read-only: IP discovery and VBIOS only\n", pciDevice, vramMbytes);
         dumpVbios();
@@ -5645,17 +5666,22 @@ bool RedNaviProbe::start(IOService *provider) {
     }
     uint32_t ladder = 0;
     if (!board->write_ok && asic == &kRNAsicNavi33 && PE_parse_boot_argn("rednavi_ladder33", &ladder, sizeof(ladder)) && (ladder >= 1 && ladder <= 4)) {
+        enableAtomicOps();
         runLadder33(ladder);     // rung 1 of the RX 7600 bring-up: PSP and SMU only; rung 2 adds the GC firmware and the RLC autoload. No display block is read or written
         registerService();
         return true;
     }
     if (!board->write_ok) {      // a board known from a Linux capture: named and published, but the constants below are those of another board
         IOLog("RedNavi: %s (%s) is in the ASIC table without write stages: read-only, IP discovery and VBIOS only\n", board->model, asic->name);
+        trace("start: read-only vbios");
         dumpVbios();
+        trace("start: read-only done");
         registerService();
         return true;
     }
 
+    trace("start: atomics");
+    enableAtomicOps();
     trace("start: vbios");
     dumpVbios();
     trace("start: reg dumps");
