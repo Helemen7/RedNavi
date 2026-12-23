@@ -265,3 +265,13 @@ State that the draw before has already set is not set again, and a stage that re
 Measured with `tools/bench_browser.py` on the RX 7800 XT in Brave: 5000 draws went from 26 to 51-54 frames per second, WebGL Aquarium with 10000 fish from 7.4 to 14. A heavy fragment shader did not change (67-70), because the card limits it. The picture is the same: `gl_state`, a scene that changes state at every draw, gives the same pixel hashes as before, and so does the PNG of `tools/ca_renderer_test.m`.
 
 Still open: the commit thread waits for the card after each submit, 35 to 40 % of its time in these tests. The barrier between draws (`RN_VK_DRAWSYNC`) costs about a fifth of Aquarium's frame rate, but the window shadows need it. In WindowServer the build has run since a reboot on 2026-12-23: over a 14 s run of `tools/rn_minimize_bench.m` the main thread spent 0.16 s in commits, against 3.2 s with the synchronous flush, and flushed 2044 times against 1215.
+
+### Copies between the card and host memory (2026-12-23)
+
+RADV copies between an image and a buffer, or a linear image, with a shader that touches one texel at a time. When the other side is host memory, which the card does not cache, each texel is a PCIe transaction of its own, and a luma plane has one byte per texel. During a Discord screen share the card was busy about 60 % of the time for Discord alone, and WindowServer spent 56 % of its main thread waiting behind that work.
+
+The plug-in now copies through a buffer in VRAM (`bounce_for` in `rn_vk.c`; `dev_buf` in the encoder and `xfer_dev_buf` in the decoder), so that the bytes cross the bus as one buffer copy. `tools/rn_surface_copy_bench.m` repeats Discord's conversion of a 1080p surface into a 1440p 4:2:0 one: 8.6 ms before, 2.0 ms after (fastest of 200, with a share running at the same time). The results are identical: the converted planes at six sizes, the decoded pictures of a 1440p movie, and the H.264 streams of the encoder. The switch `/Users/Shared/rednavi-nobounce` brings the direct copy back for Metal surfaces, not for video.
+
+In a real share with Discord restarted on this build (2560x1440, 60 frames encoded a second): Discord's share of the card fell from about 60 % to 13 %, and WindowServer's wait from 56 % to 6 % of its main thread. The user reports the desktop as smooth.
+
+Not changed: the encoder's colour conversion of BGRA pictures still reads them from host memory texel by texel, and WindowServer still draws into the surfaces of a display stream directly.

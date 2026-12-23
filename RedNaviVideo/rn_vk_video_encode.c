@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
-// Written by darrenintr for RedNavi_navi33; taken over unchanged on 2026-12-23.
+// Written by darrenintr for RedNavi_navi33; taken over on 2026-12-23; since then: the picture goes through a buffer in VRAM (dev_buf).
 //
 // RedNaviVideo: Vulkan Video (RADV VCN 4.0.4) hardware encode backend.
 // Implements capability probing, GOP/rate-control/DPB planning, Annex-B <-> AVCC/HVCC
@@ -534,6 +534,8 @@ typedef struct {
     VkBuffer        upload_buf;
     VkDeviceMemory  upload_mem;
     void           *upload_ptr;
+    VkBuffer        dev_buf;        // the packed picture in VRAM, see submit_slot_work; NULL: upload_buf is used directly
+    VkDeviceMemory  dev_mem;
     VkBuffer        rgb_stage_buf;
     VkDeviceMemory  rgb_stage_mem;
     void           *rgb_stage_ptr;
@@ -613,6 +615,7 @@ struct rn_vk_venc_ctx {
     PFN_vkGetQueryPoolResults pfnGetQueryResults;
     PFN_vkCmdPipelineBarrier pfnCmdBarrier;
     PFN_vkCmdCopyBufferToImage pfnCmdCopyBufToImg;
+    PFN_vkCmdCopyBuffer pfnCmdCopyBuf;
     PFN_vkCmdResetQueryPool pfnCmdResetQueryPool;
     PFN_vkCmdBeginQuery pfnCmdBeginQuery;
     PFN_vkCmdEndQuery pfnCmdEndQuery;
@@ -930,6 +933,7 @@ rn_vk_venc_ctx_t *rn_vk_venc_open_shared(const rn_vk_video_shared_device_t *shar
     LOAD_D(pfnGetQueryResults, vkGetQueryPoolResults);
     LOAD_D(pfnCmdBarrier, vkCmdPipelineBarrier);
     LOAD_D(pfnCmdCopyBufToImg, vkCmdCopyBufferToImage);
+    LOAD_D(pfnCmdCopyBuf, vkCmdCopyBuffer);
     LOAD_D(pfnCmdResetQueryPool, vkCmdResetQueryPool);
     LOAD_D(pfnCmdBeginQuery, vkCmdBeginQuery);
     LOAD_D(pfnCmdEndQuery, vkCmdEndQuery);
@@ -1086,6 +1090,27 @@ static int alloc_host_buffer(rn_vk_venc_ctx_t *c, size_t size, VkBufferUsageFlag
     return 0;
 }
 
+// A buffer in VRAM. Leaves both handles NULL when it cannot be made.
+static void alloc_device_buffer(rn_vk_venc_ctx_t *c, size_t size, VkBufferUsageFlags usage, VkBuffer *buf_out, VkDeviceMemory *mem_out) {
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    *buf_out = VK_NULL_HANDLE;
+    *mem_out = VK_NULL_HANDLE;
+    if (c->pfnCreateBuffer(c->device, &bci, NULL, &buf) != VK_SUCCESS) return;
+    VkMemoryRequirements req;
+    c->pfnGetBufMemReqs(c->device, buf, &req);
+    const int mt = find_mem_type(&c->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = (uint32_t)mt };
+    if (mt >= 0 && c->pfnAllocMem(c->device, &mai, NULL, &mem) == VK_SUCCESS && c->pfnBindBufMem(c->device, buf, mem, 0) == VK_SUCCESS) {
+        *buf_out = buf;
+        *mem_out = mem;
+        return;
+    }
+    c->pfnDestroyBuffer(c->device, buf, NULL);
+    if (mem) c->pfnFreeMem(c->device, mem, NULL);
+}
+
 static void fill_video_profile(const rn_vk_venc_session_t *s,
                                VkVideoProfileInfoKHR *prof,
                                VkVideoEncodeH264ProfileInfoKHR *h264_prof,
@@ -1143,6 +1168,8 @@ static void destroy_ring_slot(rn_vk_venc_ctx_t *c, rn_vk_venc_ring_slot_t *slot)
     if (slot->upload_ptr && c->pfnUnmapMem) c->pfnUnmapMem(c->device, slot->upload_mem);
     if (slot->upload_buf && c->pfnDestroyBuffer) c->pfnDestroyBuffer(c->device, slot->upload_buf, NULL);
     if (slot->upload_mem && c->pfnFreeMem) c->pfnFreeMem(c->device, slot->upload_mem, NULL);
+    if (slot->dev_buf && c->pfnDestroyBuffer) c->pfnDestroyBuffer(c->device, slot->dev_buf, NULL);
+    if (slot->dev_mem && c->pfnFreeMem) c->pfnFreeMem(c->device, slot->dev_mem, NULL);
     if (slot->rgb_stage_ptr && c->pfnUnmapMem) c->pfnUnmapMem(c->device, slot->rgb_stage_mem);
     if (slot->rgb_stage_buf && c->pfnDestroyBuffer) c->pfnDestroyBuffer(c->device, slot->rgb_stage_buf, NULL);
     if (slot->rgb_stage_mem && c->pfnFreeMem) c->pfnFreeMem(c->device, slot->rgb_stage_mem, NULL);
@@ -1268,6 +1295,8 @@ static int ensure_ring_slot(rn_vk_venc_session_t *s, uint32_t idx) {
         alloc_host_buffer(ctx, s->bs_size, VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR, &prof_list,
                           &slot->bs_buf, &slot->bs_mem, &slot->bs_ptr) != 0)
         goto fail;
+    if (ctx->pfnCmdCopyBuf)
+        alloc_device_buffer(ctx, s->upload_size, upload_usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &slot->dev_buf, &slot->dev_mem);
 
     if (s->csc_ready) {
         VkDescriptorSetAllocateInfo dsai;
@@ -2143,11 +2172,12 @@ static int prepare_rgb_csc_input(rn_vk_venc_session_t *s,
 static void record_gpu_csc_dispatch(rn_vk_venc_session_t *s,
                                     rn_vk_venc_ring_slot_t *slot,
                                     VkCommandBuffer cmd,
+                                    VkBuffer dst,
                                     const rn_venc_csc_dispatch_t *disp) {
     rn_vk_venc_ctx_t *c = s->ctx;
     VkDescriptorBufferInfo dbis[2] = {
         { disp->src_buf, 0u, disp->src_size },
-        { slot->upload_buf, 0u, s->upload_size },
+        { dst, 0u, s->upload_size },
     };
     VkWriteDescriptorSet writes[2];
     memset(writes, 0, sizeof(writes));
@@ -2174,7 +2204,7 @@ static void record_gpu_csc_dispatch(rn_vk_venc_session_t *s,
     bbar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
     bbar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     bbar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    bbar.buffer = slot->upload_buf;
+    bbar.buffer = dst;
     bbar.offset = 0u;
     bbar.size = s->upload_size;
     c->pfnCmdBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -2198,7 +2228,7 @@ static int run_gpu_csc_only(rn_vk_venc_session_t *s, const rn_vk_venc_rgb_frame_
                                      VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
     c->pfnResetCmdBuf(cmd, 0);
     if (c->pfnBeginCmdBuf(cmd, &cbi) != VK_SUCCESS) { clear_slot_tmp_import(c, slot); return -EIO; }
-    record_gpu_csc_dispatch(s, slot, cmd, &disp);
+    record_gpu_csc_dispatch(s, slot, cmd, slot->upload_buf, &disp);
     if (c->pfnEndCmdBuf(cmd) != VK_SUCCESS) { clear_slot_tmp_import(c, slot); return -EIO; }
 
     c->pfnResetFences(c->device, 1u, &f);
@@ -2236,8 +2266,16 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
     c->pfnResetCmdBuf(upload_cmd, 0);
     if (c->pfnBeginCmdBuf(upload_cmd, &cbi) != VK_SUCCESS) return -EIO;
 
+    // RADV copies a buffer into an image with a shader that reads one texel at a time, and from host memory each of those reads crosses PCIe on its own (the luma plane has one byte per texel).
+    // So the picture is brought into VRAM as one buffer copy, or converted straight into VRAM, and the image is filled from there.
+    const VkBuffer pic = slot->dev_buf ? slot->dev_buf : slot->upload_buf;
     if (csc_disp && csc_disp->enabled) {
-        record_gpu_csc_dispatch(s, slot, upload_cmd, csc_disp);
+        record_gpu_csc_dispatch(s, slot, upload_cmd, pic, csc_disp);
+    } else if (slot->dev_buf) {
+        const VkBufferCopy whole = { 0u, 0u, s->upload_size };
+        c->pfnCmdCopyBuf(upload_cmd, slot->upload_buf, slot->dev_buf, 1u, &whole);
+        const VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT };
+        c->pfnCmdBarrier(upload_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     }
 
     // Transition src_image UNDEFINED -> TRANSFER_DST, copy Y + UV planes, transition -> VIDEO_ENCODE_SRC.
@@ -2266,7 +2304,7 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
     copies[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
     copies[1].imageSubresource.layerCount = 1u;
     copies[1].imageExtent = (VkExtent3D){ s->img_w / 2u, s->img_h / 2u, 1u };
-    c->pfnCmdCopyBufToImg(upload_cmd, slot->upload_buf, slot->src_image,
+    c->pfnCmdCopyBufToImg(upload_cmd, pic, slot->src_image,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2u, copies);
 
     bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;

@@ -99,6 +99,7 @@ struct rn_vk {
     int bda;                                   // VK_KHR_buffer_device_address is enabled: every buffer has a 64-bit GPU address (rn_vk_buffer_address) and its memory is allocated for it
     int ssc;                                   // VK_EXT_subgroup_size_control is enabled (only with RN_W32): wave32 can be asked for per pipeline
     int hostimport;                            // the device has VK_EXT_external_memory_host: host memory (an IOSurface's) can back an image
+    struct rn_vk_buffer *bounce; int bounceUsed; size_t bounceWant;   // copies between an image and host memory go through this buffer in VRAM (bounce_for); used by the recorded batch: it cannot be replaced before the submit
     struct rn_vk_image *clrScratch[8]; unsigned clrScratchNext;   // attachments that stand in for a cleared target its own first draw samples (scratch_for_cleared_target)
 #define X(n) PFN_vk##n n;
     FUNCS(X)
@@ -107,7 +108,7 @@ struct rn_vk {
 };
 
 struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
-struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; uint32_t listed; };   // listed: see image_first_in_list; memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
+struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; rn_vk_buffer *over; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; uint32_t listed; };   // listed: see image_first_in_list; memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 // Every submit goes through here. The CPU writes CPU-visible VRAM (setBytes arena, small buffers) through the BAR, which is write-combined: those stores can still sit in the
 // core's write-combining buffers when the card starts, and the card then reads older bytes (Geekbench's Feature Matching failed its validation about every second run). sfence drains them.
 static inline VkResult rn_qsubmit(rn_vk *vk, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) { __builtin_ia32_sfence(); return vk->QueueSubmit(q, n, si, f); }
@@ -348,6 +349,7 @@ fail:
 void rn_vk_close(rn_vk *vk) {
     if (!vk) return;
     for (unsigned i = 0; i < 8; i++) if (vk->clrScratch[i]) rn_vk_image_destroy(vk, vk->clrScratch[i]);
+    if (vk->bounce) rn_vk_buffer_destroy(vk, vk->bounce);
     if (vk->dev && vk->pcache)vk->DestroyPipelineCache(vk->dev, vk->pcache, NULL);
     if (vk->dev && vk->pool) vk->DestroyCommandPool(vk->dev, vk->pool, NULL);
     if (vk->dev) vk->DestroyDevice(vk->dev, NULL);
@@ -1512,6 +1514,7 @@ static void image_really_destroy(rn_vk *vk, rn_vk_image *im) {
 static void image_destroy_now(rn_vk *vk, rn_vk_image *im) {
     if (im->view0 && im->view0 != im->view) vk->DestroyImageView(vk->dev, im->view0, NULL);
     if (im->view) vk->DestroyImageView(vk->dev, im->view, NULL);
+    if (im->over) { vk->DestroyBuffer(vk->dev, im->over->buf, NULL); free(im->over); }      // it owns no memory
     if (im->img) vk->DestroyImage(vk->dev, im->img, NULL);
     if (im->mem && !(im->memsize && image_mem_keep(vk, im->mem, im->memsize, im->memtype))) vk->FreeMemory(vk->dev, im->mem, NULL);
     rn_vk_buffer_destroy(vk, im->stage);
@@ -1777,7 +1780,7 @@ static int batch_flush(rn_vk *vk) {
     for (unsigned i = 0; i < vk->nbfb; i++) vk->DestroyFramebuffer(vk->dev, vk->bfb[i], NULL);
     vk->nbfb = 0;
     for (unsigned i = 0; i < vk->nbimg; i++) vk->bimg[i]->pending = 0;
-    vk->nbimg = 0;
+    vk->nbimg = 0; vk->bounceUsed = 0;
     // The sets of the batch go with it. The pool is reset here and not at the next first dispatch or pass: a copy can be the first thing recorded after a flush.
     if (vk->rpool) {
         if (!rc) vk->ResetDescriptorPool(vk->dev, vk->rpool, 0);
@@ -2003,9 +2006,24 @@ int rn_vk_batch_image_buffer(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint
     return 0;
 }
 // The same for a buffer over host pages (rn_vk_buffer_from_host), also in a process that does not batch its dispatches (WindowServer): the copy is recorded in the open batch.
+// RADV copies between an image and a buffer with a shader that reads or writes the buffer one texel at a time. In host memory, which the card does not cache, every texel is then a PCIe transaction
+// of its own: the luma plane of a 2560x1440 picture has one byte per texel, and Discord's screen share converts 60 pictures a second into such planes (2026-12-23). Through a buffer in VRAM the
+// shader works in the card's memory and the bytes cross the bus as one buffer copy. Whole rows only: the padding at the end of a row is copied too. Switch /Users/Shared/rednavi-nobounce.
+// Call under the batch lock, before the command buffer is taken. NULL: copy directly. Two copies in one batch may share the buffer: the barrier at the start of each orders them.
+static int g_sw_nobounce = -1;
+static rn_vk_buffer *bounce_for(rn_vk *vk, const rn_vk_image *im, size_t bpr, uint32_t x, uint32_t w, uint32_t h) {
+    const size_t row = (size_t)w * im->texel, bytes = bpr * h;
+    if (x || bpr < row || bpr - row >= 256 || bytes < (256u << 10) || bytes > (64u << 20) || rn_switch(&g_sw_nobounce, "/Users/Shared/rednavi-nobounce")) return NULL;
+    if (bytes > vk->bounceWant) vk->bounceWant = bytes;                       // also for a copy that comes too late in this batch: the next batch starts with a buffer large enough
+    if (vk->bounce && vk->bounce->size < vk->bounceWant && !vk->bounceUsed) { rn_vk_buffer_destroy(vk, vk->bounce); vk->bounce = NULL; }
+    if (!vk->bounce) vk->bounce = rn_vk_buffer_create_device(vk, vk->bounceWant);
+    if (vk->bounce && vk->bounce->size < bytes) return NULL;
+    return vk->bounce;
+}
 int rn_vk_batch_host_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int to_image) {
     if (!image_buffer_fits_any(vk, im, buf, off, bpr, x, y, w, h)) return 1;
     batch_lock();
+    rn_vk_buffer *via = bounce_for(vk, im, bpr, x, w, h);
     VkCommandBuffer cb = batch_cb(vk);
     if (!cb) { batch_unlock(); return 1; }
     g_readback_vk = vk;
@@ -2018,8 +2036,19 @@ int rn_vk_batch_host_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_
     VkBufferImageCopy bc = level_copy(im, 0);
     bc.bufferOffset = off; bc.bufferRowLength = (uint32_t)(bpr / im->texel);
     bc.imageOffset = (VkOffset3D){(int32_t)x, (int32_t)y, 0}; bc.imageExtent = (VkExtent3D){w, h, 1};
-    if (to_image) { vk->CmdCopyBufferToImage(cb, buf->buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc); images_mark_gpu(one, 1); }
-    else vk->CmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, buf->buf, 1, &bc);
+    const VkBufferCopy span = {.srcOffset = to_image ? off : 0, .dstOffset = to_image ? 0 : off, .size = bpr * (h - 1) + (size_t)w * im->texel};
+    const VkMemoryBarrier mid = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+    if (via) { bc.bufferOffset = 0; vk->bounceUsed = 1; }
+    if (via && to_image) {
+        vk->CmdCopyBuffer(cb, buf->buf, via->buf, 1, &span);
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mid, 0, NULL, 0, NULL);
+    }
+    if (to_image) { vk->CmdCopyBufferToImage(cb, via ? via->buf : buf->buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bc); images_mark_gpu(one, 1); }
+    else vk->CmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, via ? via->buf : buf->buf, 1, &bc);
+    if (via && !to_image) {
+        vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mid, 0, NULL, 0, NULL);
+        vk->CmdCopyBuffer(cb, via->buf, buf->buf, 1, &span);
+    }
     buf_barrier_out(vk, cb);
     batch_unlock();
     return 0;
@@ -3301,9 +3330,29 @@ done:
     return rc;
 }
 // rn_vk_batch_copy for a batch that may not be recording yet: it is begun; without an open batch the copy is submitted and waited for.
+// The pages of an image over host memory (rn_vk_image_from_host) as a buffer, made at the first use, for the copies that go through VRAM (bounce_for). Under the batch lock.
+static rn_vk_buffer *host_image_buffer(rn_vk *vk, rn_vk_image *im) {
+    if (im->over || !im->hostmem || im->base || !im->mem) return im->over;
+    rn_vk_buffer *b = calloc(1, sizeof(*b));
+    if (!b) return NULL;
+    b->size = im->hostpitch * im->h;
+    b->sub = 1;
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = b->size, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    if (vk->CreateBuffer(vk->dev, &bci, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
+    VkMemoryRequirements mr, ir;
+    vk->GetBufferMemoryRequirements(vk->dev, b->buf, &mr);
+    vk->GetImageMemoryRequirements(vk->dev, im->img, &ir);                                  // from_host checked that the image fits the surface
+    if (b->size > ir.size || vk->BindBufferMemory(vk->dev, b->buf, im->mem, 0) != VK_SUCCESS) { vk->DestroyBuffer(vk->dev, b->buf, NULL); free(b); return NULL; }
+    return im->over = b;
+}
 int rn_vk_batch_copy_open(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
     if (!src || !dst || src->w != dst->w || src->h != dst->h || src->fmt != dst->fmt || RN_IMG_MS(src) || RN_IMG_MS(dst)) return 6;
     batch_lock();
+    if (src->hostmem != dst->hostmem) {
+        rn_vk_image *host = src->hostmem ? src : dst, *card = src->hostmem ? dst : src;
+        rn_vk_buffer *b = bounce_for(vk, host, host->hostpitch, 0, host->w, host->h) ? host_image_buffer(vk, host) : NULL;
+        if (b && rn_vk_batch_host_copy(vk, card, b, 0, host->hostpitch, 0, 0, host->w, host->h, src->hostmem) == 0) { batch_hold(vk, host); batch_unlock(); return 0; }
+    }
     VkCommandBuffer cb = batch_cb(vk);
     if (cb) { record_copy(vk, cb, src, dst); batch_hold(vk, src); batch_hold(vk, dst); }
     batch_unlock();
