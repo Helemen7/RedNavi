@@ -18,6 +18,9 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 
 </div>
 
+> [!WARNING]
+> **Experimental, not a final release.** RX 7700 XT support in particular is unfinished: the bring-up steps have passed on one card, but the full start (the driver taking over the display, the desktop drawn by the GPU) has **not run on an RX 7700 XT yet**. Since 2026-12-23 a build with all the firmware headers does that start by default on this card, and the `rednavi_ladder32` boot-args no longer hold it back. Boot with `rednavi_safe=1` to keep the firmware's picture, and have a USB stick with an OpenCore EFI without the RedNavi kexts.
+
 > **For developers only.** This is a research prototype, not a driver you can install and use. It needs OpenCore and SIP turned off, it writes to the GPU from the kernel, and it can hang or crash your machine. Keep a backup EFI on a USB stick. Vulkan (Mesa's RADV, through a bridge to the kext) runs on the card in test programs. Metal is at an early stage: on the development machine WindowServer composes the desktop on the GPU through our plug-in, and since 2026-11-21 without the visual glitches it had.
 
 **Join the community:** [Discord](https://discord.gg/7G3bVnKgQM) for questions, test results and hardware support (RX 7600, RX 7700 XT, APUs), and the [issues](https://github.com/Helemen7/RedNavi/issues) for the work itself. Testers with a Linux or Hackintosh machine are welcome: the first step, a read-only capture, is in [docs/ADDING_A_GPU.md](docs/ADDING_A_GPU.md).
