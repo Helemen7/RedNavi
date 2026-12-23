@@ -48,6 +48,8 @@ static rn_vt_vk_opener_fn g_vt_vk_opener = NULL;
 static const void *g_self_image_hdr = NULL;
 static int g_decode_queue_key = 0;
 static int g_xfer_queue_key = 0;
+static int g_encode_queue_key = 0;
+static int g_encode_cb_queue_key = 0;
 
 typedef Boolean (*pfn_VTIsHardwareDecodeSupported)(CMVideoCodecType);
 typedef OSStatus (*pfn_VTDecompressionSessionCreate)(
@@ -66,14 +68,22 @@ typedef Boolean (*pfn_VTDecompressionSessionCanAcceptFormatDescription)(
 typedef OSStatus (*pfn_VTSessionCopyProperty)(VTSessionRef, CFStringRef, CFAllocatorRef, void *);
 typedef OSStatus (*pfn_VTSessionSetProperty)(VTSessionRef, CFStringRef, CFTypeRef);
 typedef OSStatus (*pfn_VTSessionCopySupportedPropertyDictionary)(VTSessionRef, CFDictionaryRef *);
+typedef OSStatus (*pfn_VTSessionSetProperties)(VTSessionRef, CFDictionaryRef);
 typedef OSStatus (*pfn_VTCompressionSessionCreate)(
     CFAllocatorRef, int32_t, int32_t, CMVideoCodecType, CFDictionaryRef, CFDictionaryRef,
     CFAllocatorRef, VTCompressionOutputCallback, void *, VTCompressionSessionRef *);
+typedef CVPixelBufferPoolRef (*pfn_VTCompressionSessionGetPixelBufferPool)(VTCompressionSessionRef);
 typedef OSStatus (*pfn_VTCompressionSessionPrepareToEncodeFrames)(VTCompressionSessionRef);
 typedef OSStatus (*pfn_VTCompressionSessionEncodeFrame)(
     VTCompressionSessionRef, CVImageBufferRef, CMTime, CMTime, CFDictionaryRef, void *, VTEncodeInfoFlags *);
+typedef OSStatus (*pfn_VTCompressionSessionEncodeFrameWithOutputHandler)(
+    VTCompressionSessionRef, CVImageBufferRef, CMTime, CMTime, CFDictionaryRef, VTEncodeInfoFlags *,
+    VTCompressionOutputHandler);
 typedef OSStatus (*pfn_VTCompressionSessionCompleteFrames)(VTCompressionSessionRef, CMTime);
 typedef void (*pfn_VTCompressionSessionInvalidate)(VTCompressionSessionRef);
+typedef OSStatus (*pfn_VTCopyVideoEncoderList)(CFDictionaryRef, CFArrayRef *);
+typedef OSStatus (*pfn_VTCopySupportedPropertyDictionaryForEncoder)(
+    int32_t, int32_t, CMVideoCodecType, CFDictionaryRef, CFStringRef *, CFDictionaryRef *);
 
 static pfn_VTIsHardwareDecodeSupported orig_VTIsHardwareDecodeSupported;
 static pfn_VTDecompressionSessionCreate orig_VTDecompressionSessionCreate;
@@ -86,11 +96,16 @@ static pfn_VTDecompressionSessionCanAcceptFormatDescription orig_VTDecompression
 static pfn_VTSessionCopyProperty orig_VTSessionCopyProperty;
 static pfn_VTSessionSetProperty orig_VTSessionSetProperty;
 static pfn_VTSessionCopySupportedPropertyDictionary orig_VTSessionCopySupportedPropertyDictionary;
+static pfn_VTSessionSetProperties orig_VTSessionSetProperties;
 static pfn_VTCompressionSessionCreate orig_VTCompressionSessionCreate;
+static pfn_VTCompressionSessionGetPixelBufferPool orig_VTCompressionSessionGetPixelBufferPool;
 static pfn_VTCompressionSessionPrepareToEncodeFrames orig_VTCompressionSessionPrepareToEncodeFrames;
 static pfn_VTCompressionSessionEncodeFrame orig_VTCompressionSessionEncodeFrame;
+static pfn_VTCompressionSessionEncodeFrameWithOutputHandler orig_VTCompressionSessionEncodeFrameWithOutputHandler;
 static pfn_VTCompressionSessionCompleteFrames orig_VTCompressionSessionCompleteFrames;
 static pfn_VTCompressionSessionInvalidate orig_VTCompressionSessionInvalidate;
+static pfn_VTCopyVideoEncoderList orig_VTCopyVideoEncoderList;
+static pfn_VTCopySupportedPropertyDictionaryForEncoder orig_VTCopySupportedPropertyDictionaryForEncoder;
 
 // -----------------------------------------------------------------------------
 // Toll-free bridged session class + weak-box registry
@@ -732,16 +747,6 @@ static int rn_vt_attach_vk(rn_vk *vk) {
 
     g_vt_caps = caps;
     g_vt_vk_ctx = vctx;
-    if (haveShared && getenv("RN_VT_ENCODE_ENABLE") && strcmp(getenv("RN_VT_ENCODE_ENABLE"), "0") != 0) {
-        rn_vk_venc_caps_t ecaps;
-        memset(&ecaps, 0, sizeof(ecaps));
-        g_vt_venc_ctx = rn_vk_venc_open_shared(&shared, &ecaps);
-        if (g_vt_venc_ctx) {
-            g_vt_venc_caps = ecaps;
-            rn_log("rn_vt_bridge: hardware encode ready (codecs=0x%x qf_enc=%u)",
-                   ecaps.codecs_mask, ecaps.encode_queue_family);
-        }
-    }
     atomic_store_explicit(&g_vt_ctx_ready, 1, memory_order_release);
     rn_log("rn_vt_bridge: active on %s (codecs=0x%x qf_tx=%u qf_dec=%u zero extra VMIDs)",
            caps.device_name, caps.codecs_mask, caps.transfer_queue_family, caps.video_queue_family);   // "zero extra VMIDs" holds only with a shared device
@@ -772,6 +777,112 @@ static uint32_t rn_vt_current_codec_mask(void) {
     if (atomic_load_explicit(&g_vt_ctx_ready, memory_order_acquire)) return g_vt_caps.codecs_mask;
     if (atomic_load_explicit(&g_vt_ctx_failed, memory_order_acquire)) return 0;
     return atomic_load_explicit(&g_vt_probed_codec_mask, memory_order_acquire);
+}
+
+// -----------------------------------------------------------------------------
+// The encoder's own Vulkan device
+// -----------------------------------------------------------------------------
+// The shared device is opened without video queues, and its graphics queue is used by the Metal code under a lock of its own. The encoder therefore opens a device in the same process: a graphics
+// queue for the picture's upload and colour conversion and the encode queue. It is opened by the first session that wants it and kept.
+// On by default where the kext says the VCN works. RN_VT_ENCODE_DISABLE=1 or the file /Users/Shared/rednavi-vtenc-off turns it off. WindowServer never.
+
+static BOOL rn_vt_encode_disabled(void) {
+    static int off = -1;
+    if (off < 0) off = rn_vt_bridge_disabled() || getenv("RN_VT_ENCODE_DISABLE") != NULL || access("/Users/Shared/rednavi-vtenc-off", F_OK) == 0;
+    return off;
+}
+
+static rn_vk_venc_ctx_t *rn_vt_open_encoder(void) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/libvulkan_radeon.dylib", rn_vk_dir());
+    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    PFN_vkGetInstanceProcAddr gipa = lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr") : NULL;
+    PFN_vkCreateInstance createInstance = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : NULL;
+    if (!createInstance) { rn_log("rn_vt_bridge: encoder: RADV not loaded"); return NULL; }
+    const VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "RedNavi encoder", .apiVersion = VK_API_VERSION_1_3};
+    const VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstance inst = VK_NULL_HANDLE;
+    if (createInstance(&ici, NULL, &inst) != VK_SUCCESS) { rn_log("rn_vt_bridge: encoder: no Vulkan instance"); return NULL; }
+#define RN_I(n) PFN_##n n##_ = (PFN_##n)gipa(inst, #n)
+    RN_I(vkDestroyInstance); RN_I(vkEnumeratePhysicalDevices); RN_I(vkEnumerateDeviceExtensionProperties);
+    RN_I(vkGetPhysicalDeviceQueueFamilyProperties); RN_I(vkCreateDevice); RN_I(vkDestroyDevice);
+#undef RN_I
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    rn_vk_venc_ctx_t *ctx = NULL;
+    VkExtensionProperties *have = NULL;
+    uint32_t n = 1, nhave = 0, nq = 16;
+    const VkResult er = vkEnumeratePhysicalDevices_(inst, &n, &phys);
+    if (er < 0 || !n || !phys) goto done;
+
+    static const char *const want[] = {
+        VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME,
+        VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+    };
+    const char *on[sizeof(want) / sizeof(want[0])];
+    uint32_t non = 0;
+    vkEnumerateDeviceExtensionProperties_(phys, NULL, &nhave, NULL);
+    have = calloc(nhave ? nhave : 1, sizeof(*have));
+    if (!have) goto done;
+    vkEnumerateDeviceExtensionProperties_(phys, NULL, &nhave, have);
+    for (size_t k = 0; k < sizeof(want) / sizeof(want[0]); k++)
+        for (uint32_t i = 0; i < nhave; i++)
+            if (!strcmp(have[i].extensionName, want[k])) { on[non++] = want[k]; break; }
+
+    VkQueueFamilyProperties qf[16];
+    vkGetPhysicalDeviceQueueFamilyProperties_(phys, &nq, qf);
+    int tx = -1, enc = -1;
+    for (uint32_t i = 0; i < nq; i++) {
+        if (tx < 0 && (qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) tx = (int)i;
+        if (enc < 0 && (qf[i].queueFlags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)) enc = (int)i;
+    }
+    if (tx < 0 || enc < 0) { rn_log("rn_vt_bridge: encoder: the card has no encode queue here"); goto done; }
+    const float prio = 1.0f;
+    const VkDeviceQueueCreateInfo qci[2] = {
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = (uint32_t)tx, .queueCount = 1, .pQueuePriorities = &prio},
+        {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = (uint32_t)enc, .queueCount = 1, .pQueuePriorities = &prio},
+    };
+    VkPhysicalDeviceHostQueryResetFeatures hq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, .hostQueryReset = VK_TRUE};
+    VkPhysicalDeviceSynchronization2Features s2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .pNext = &hq, .synchronization2 = VK_TRUE};
+    const VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &s2, .queueCreateInfoCount = 2, .pQueueCreateInfos = qci,
+                                    .enabledExtensionCount = non, .ppEnabledExtensionNames = on};
+    if (vkCreateDevice_(phys, &dci, NULL, &dev) != VK_SUCCESS) { rn_log("rn_vt_bridge: encoder: vkCreateDevice failed"); dev = VK_NULL_HANDLE; goto done; }
+    const rn_vk_video_shared_device_t shared = {
+        .instance = inst, .physical_device = phys, .device = dev, .gipa = (void *)gipa, .tx_queue_family = tx, .decode_queue_family = -1,
+        .enabled_dev_extensions = on, .enabled_dev_extension_count = non,
+    };
+    ctx = rn_vk_venc_open_shared(&shared, &g_vt_venc_caps);
+    if (ctx && !g_vt_venc_caps.codecs_mask) { rn_log("rn_vt_bridge: encoder: %s", g_vt_venc_caps.status_reason); rn_vk_venc_close(ctx); ctx = NULL; }
+done:
+    free(have);
+    if (!ctx) {
+        if (dev) vkDestroyDevice_(dev, NULL);
+        vkDestroyInstance_(inst, NULL);
+        return NULL;
+    }
+    rn_log("rn_vt_bridge: hardware encode ready in %s (codecs=0x%x qf_enc=%u)", getprogname(), g_vt_venc_caps.codecs_mask, g_vt_venc_caps.encode_queue_family);
+    return ctx;
+}
+
+// NULL when the encoder is off or cannot be opened, and after a picture that the card did not finish: later sessions then get VideoToolbox's own encoder.
+static atomic_int g_vt_venc_dead = 0;
+static rn_vk_venc_ctx_t *rn_vt_ensure_enc_ctx(void) {
+    static dispatch_once_t once;
+    if (rn_vt_encode_disabled() || atomic_load(&g_vt_venc_dead)) return NULL;
+    dispatch_once(&once, ^{ g_vt_venc_ctx = rn_vt_open_encoder(); });
+    return g_vt_venc_ctx;
+}
+
+static uint32_t rn_vt_current_enc_codec_mask(void) {
+    return rn_vt_ensure_enc_ctx() ? g_vt_venc_caps.codecs_mask : 0;
+}
+
+// The sessions of a process share the encoder's two queues, and vkQueueSubmit wants them used by one thread at a time.
+static pthread_mutex_t g_vt_venc_mu = PTHREAD_MUTEX_INITIALIZER;
+static void rn_vt_venc_destroy(rn_vk_venc_session_t *s) {
+    pthread_mutex_lock(&g_vt_venc_mu);
+    rn_vk_venc_session_destroy(s);
+    pthread_mutex_unlock(&g_vt_venc_mu);
 }
 
 // -----------------------------------------------------------------------------
@@ -1185,15 +1296,41 @@ static Boolean hook_VTDecompressionSessionCanAcceptFormatDescription(
     VTCompressionOutputCallback _outputCallback;
     void                 *_outputRefCon;
     CMVideoFormatDescriptionRef _fmtDesc;
+    NSDictionary         *_srcAttrs;
+    OSType                _srcPixelFormat;
+    CVPixelBufferPoolRef  _srcPool;
+    NSString             *_profileLevel;
     dispatch_queue_t      _encodeQueue;
+    dispatch_queue_t      _callbackQueue;     // the client's callback runs here, never on the queue the session's own calls wait for
+    dispatch_semaphore_t  _room;              // pictures accepted and not yet encoded
     uint8_t              *_annexbBuf;
     size_t                _annexbCap;
     uint8_t              *_lpBuf;
     size_t                _lpCap;
+    uint8_t              *_nv12Scratch;
+    size_t                _nv12ScratchCap;
     BOOL                  _realTime;
+    BOOL                  _hasDataRateLimit;
+    BOOL                  _allowReordering;
+    CMTimeScale           _lastTimeScale;
+    CMTime                _lastDuration;
     atomic_int            _invalidated;
 }
 @end
+
+static void rn_vt_enc_sync(RedNaviVTEncodeSession *s, dispatch_block_t block) {
+    if (!s || !s->_encodeQueue || !block) return;
+    if (dispatch_get_specific(&g_encode_queue_key) == (__bridge void *)s) {
+        block();
+    } else {
+        dispatch_sync(s->_encodeQueue, block);
+    }
+}
+
+static void rn_vt_enc_drain(RedNaviVTEncodeSession *s) {
+    rn_vt_enc_sync(s, ^{});
+    if (dispatch_get_specific(&g_encode_cb_queue_key) != (__bridge void *)s) dispatch_sync(s->_callbackQueue, ^{});
+}
 
 static os_unfair_lock g_enc_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<RNVTEncWeakBox *> *g_enc_boxes = nil;
@@ -1238,57 +1375,250 @@ static RedNaviVTEncodeSession *rn_vt_lookup_enc_session(const void *ref) {
 - (void)dealloc {
     rn_vt_unregister_enc_ptr((uintptr_t)(__bridge void *)self);
     atomic_store(&_invalidated, 1);
-    if (_encodeQueue) dispatch_sync(_encodeQueue, ^{});
-    if (_encSession) { rn_vk_venc_session_destroy(_encSession); _encSession = NULL; }
+    if (_encodeQueue && dispatch_get_specific(&g_encode_queue_key) != (__bridge void *)self) {
+        dispatch_sync(_encodeQueue, ^{});
+    }
+    if (_encSession) { rn_vt_venc_destroy(_encSession); _encSession = NULL; }
+    if (_srcPool) { CVPixelBufferPoolRelease(_srcPool); _srcPool = NULL; }
     if (_fmtDesc) { CFRelease(_fmtDesc); _fmtDesc = NULL; }
     free(_annexbBuf); _annexbBuf = NULL;
     free(_lpBuf); _lpBuf = NULL;
+    free(_nv12Scratch); _nv12Scratch = NULL;
 }
 @end
 
 static BOOL rn_vt_enc_codec_from_fourcc(CMVideoCodecType ct, rn_vk_venc_codec_t *out) {
     if (ct == kCMVideoCodecType_H264) { *out = RN_VENC_H264; return YES; }
     if (ct == kCMVideoCodecType_HEVC) { *out = RN_VENC_HEVC; return YES; }
-    if (ct == (CMVideoCodecType)'av01') { *out = RN_VENC_AV1; return YES; }
+    if (ct == kCMVideoCodecType_AV1 || ct == (CMVideoCodecType)'av01') { *out = RN_VENC_AV1; return YES; }
     return NO;
+}
+
+static NSString *rn_vt_enc_id_for_codec(rn_vk_venc_codec_t codec) {
+    switch (codec) {
+        case RN_VENC_H264: return @"org.rednavi.vcn4.h264";
+        case RN_VENC_HEVC: return @"org.rednavi.vcn4.hevc";
+        case RN_VENC_AV1:  return @"org.rednavi.vcn4.av1";
+        default:           return nil;
+    }
+}
+
+static NSDictionary *rn_vt_enc_supported_props_dict(void) {
+    NSMutableDictionary *d = [@{
+        (__bridge NSString *)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_DataRateLimits: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_RealTime: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_AllowOpenGOP: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_AllowTemporalCompression: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxFrameDelayCount: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: @{},
+        (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel: @{},
+    } mutableCopy];
+    if (@available(macOS 15.0, *)) {
+        d[(__bridge NSString *)kVTCompressionPropertyKey_MaximumRealTimeFrameRate] = @{};
+    }
+    return d;
+}
+
+static BOOL rn_vt_enc_pixel_format_supported(OSType pf, rn_vk_venc_codec_t codec, uint32_t *bitDepthOut) {
+    switch (pf) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+        case kCVPixelFormatType_420YpCbCr8Planar:
+        case kCVPixelFormatType_420YpCbCr8PlanarFullRange:
+        case kCVPixelFormatType_32BGRA:
+        case kCVPixelFormatType_32ARGB:
+            if (bitDepthOut) *bitDepthOut = 8u;
+            return YES;
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+            if (codec == RN_VENC_H264) return NO; // VCN 4.0 H.264 encode is 8-bit
+            if (bitDepthOut) *bitDepthOut = 10u;
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static BOOL rn_vt_enc_choose_source_pixel_format(CFDictionaryRef srcAttrs, rn_vk_venc_codec_t codec,
+                                                 OSType *pfOut, uint32_t *bdOut) {
+    if (!srcAttrs) {
+        if (pfOut) *pfOut = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        if (bdOut) *bdOut = 8u;
+        return YES;
+    }
+    id req = ((__bridge NSDictionary *)srcAttrs)[(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey];
+    if (!req) {
+        if (pfOut) *pfOut = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        if (bdOut) *bdOut = 8u;
+        return YES;
+    }
+    if ([req isKindOfClass:[NSNumber class]]) {
+        OSType pf = (OSType)[req unsignedIntValue];
+        uint32_t bd = 8u;
+        if (!rn_vt_enc_pixel_format_supported(pf, codec, &bd)) return NO;
+        if (pfOut) *pfOut = pf;
+        if (bdOut) *bdOut = bd;
+        return YES;
+    }
+    if ([req isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)req) {
+            if (![item isKindOfClass:[NSNumber class]]) continue;
+            OSType pf = (OSType)[item unsignedIntValue];
+            uint32_t bd = 8u;
+            if (rn_vt_enc_pixel_format_supported(pf, codec, &bd)) {
+                if (pfOut) *pfOut = pf;
+                if (bdOut) *bdOut = bd;
+                return YES;
+            }
+        }
+        return NO;
+    }
+    return YES;
+}
+
+static void rn_vt_rgb32_to_nv12_bt709(const uint8_t *rgb, size_t rgbStride,
+                                      uint32_t w, uint32_t h, BOOL isArgb,
+                                      uint8_t *yDst, uint8_t *uvDst) {
+    const size_t rOff = isArgb ? 1u : 2u;
+    const size_t gOff = isArgb ? 2u : 1u;
+    const size_t bOff = isArgb ? 3u : 0u;
+    // Video-range BT.709 RGB32 -> NV12 (Y in [16..235], Cb/Cr in [16..240]).
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *row = rgb + (size_t)y * rgbStride;
+        uint8_t *yRow = yDst + (size_t)y * w;
+        for (uint32_t x = 0; x < w; x++) {
+            const int r = row[x * 4u + rOff];
+            const int g = row[x * 4u + gOff];
+            const int b = row[x * 4u + bOff];
+            int yv = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+            if (yv < 16) yv = 16; else if (yv > 235) yv = 235;
+            yRow[x] = (uint8_t)yv;
+        }
+    }
+    const uint32_t uvH = h / 2u;
+    const uint32_t uvW = w / 2u;
+    for (uint32_t y = 0; y < uvH; y++) {
+        const uint8_t *r0 = rgb + (size_t)(y * 2u) * rgbStride;
+        const uint8_t *r1 = rgb + (size_t)(y * 2u + 1u) * rgbStride;
+        uint8_t *uvRow = uvDst + (size_t)y * w;
+        for (uint32_t x = 0; x < uvW; x++) {
+            const size_t o0 = (size_t)(x * 2u) * 4u;
+            const size_t o1 = o0 + 4u;
+            const int r = (r0[o0 + rOff] + r0[o1 + rOff] + r1[o0 + rOff] + r1[o1 + rOff] + 2) >> 2;
+            const int g = (r0[o0 + gOff] + r0[o1 + gOff] + r1[o0 + gOff] + r1[o1 + gOff] + 2) >> 2;
+            const int b = (r0[o0 + bOff] + r0[o1 + bOff] + r1[o0 + bOff] + r1[o1 + bOff] + 2) >> 2;
+            int u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
+            int v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+            if (u < 16) u = 16; else if (u > 240) u = 240;
+            if (v < 16) v = 16; else if (v > 240) v = 240;
+            uvRow[x * 2u + 0u] = (uint8_t)u;
+            uvRow[x * 2u + 1u] = (uint8_t)v;
+        }
+    }
+}
+
+static void rn_vt_i420_interleave_uv(const uint8_t *uPlane, size_t uStride,
+                                     const uint8_t *vPlane, size_t vStride,
+                                     uint32_t w, uint32_t h, uint8_t *uvDst) {
+    const uint32_t uvH = h / 2u;
+    const uint32_t uvW = w / 2u;
+    for (uint32_t y = 0; y < uvH; y++) {
+        const uint8_t *ur = uPlane + (size_t)y * uStride;
+        const uint8_t *vr = vPlane + (size_t)y * vStride;
+        uint8_t *dst = uvDst + (size_t)y * w;
+        for (uint32_t x = 0; x < uvW; x++) {
+            dst[x * 2u + 0u] = ur[x];
+            dst[x * 2u + 1u] = vr[x];
+        }
+    }
+}
+
+static CVPixelBufferPoolRef rn_vt_enc_ensure_src_pool_locked(RedNaviVTEncodeSession *s) {
+    if (s->_srcPool) return s->_srcPool;
+    NSMutableDictionary *pbAttrs = [NSMutableDictionary dictionary];
+    if (s->_srcAttrs) [pbAttrs addEntriesFromDictionary:s->_srcAttrs];
+    OSType pf = s->_srcPixelFormat ? s->_srcPixelFormat : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    pbAttrs[(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey] = @(pf);
+    pbAttrs[(__bridge NSString *)kCVPixelBufferWidthKey] = @(s->_cfg.width);
+    pbAttrs[(__bridge NSString *)kCVPixelBufferHeightKey] = @(s->_cfg.height);
+    if (!pbAttrs[(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey]) {
+        pbAttrs[(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey] = @{};
+    }
+    pbAttrs[(__bridge NSString *)kCVPixelBufferMetalCompatibilityKey] = @YES;
+    NSDictionary *poolAttrs = @{
+        (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @6,
+    };
+    CVPixelBufferPoolRef pool = NULL;
+    if (CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs,
+                                (__bridge CFDictionaryRef)pbAttrs, &pool) == kCVReturnSuccess && pool) {
+        s->_srcPool = pool;
+    }
+    return s->_srcPool;
 }
 
 static OSStatus rn_vt_enc_ensure_session(RedNaviVTEncodeSession *s) {
     if (s->_encSession) return noErr;
     if (!g_vt_venc_ctx) return kVTCouldNotFindVideoEncoderErr;
-    if (rn_vk_venc_session_create(g_vt_venc_ctx, &s->_cfg, &s->_encSession) != 0 || !s->_encSession)
+    pthread_mutex_lock(&g_vt_venc_mu);
+    const int crc = rn_vk_venc_session_create(g_vt_venc_ctx, &s->_cfg, &s->_encSession);
+    pthread_mutex_unlock(&g_vt_venc_mu);
+    if (crc != 0 || !s->_encSession) {
+        rn_log("rn_vt_bridge: encode session %ux%u not made (%d)", s->_cfg.width, s->_cfg.height, crc);
         return kVTVideoEncoderMalfunctionErr;
+    }
     uint8_t hdr[4096];
     size_t hdrLen = 0;
     if (rn_vk_venc_get_headers(s->_encSession, hdr, sizeof(hdr), &hdrLen) == 0 && hdrLen > 2) {
-        uint8_t box[4096];
-        int boxLen = 0;
-        NSString *atomKey = nil;
-        if (s->_cfg.codec == RN_VENC_AV1) {
-            if (4u + hdrLen <= sizeof(box)) {
-                box[0] = 0x81u; // marker=1, version=1
-                box[1] = 0x0du; // seq_profile=0 (Main), seq_level_idx_0=13 (5.1)
-                box[2] = (uint8_t)(((s->_cfg.bit_depth == 10u) ? 0x40u : 0x00u) | 0x0cu); // 4:2:0 subsampling_x/y=1
-                box[3] = 0x00u;
-                memcpy(box + 4, hdr, hdrLen);
-                boxLen = (int)(4u + hdrLen);
-                atomKey = @"av1C";
+        if (s->_cfg.codec == RN_VENC_H264) {
+            const uint8_t *psPtrs[8] = {0};
+            size_t psLens[8] = {0};
+            int psCnt = rn_vk_venc_extract_param_sets(RN_VENC_H264, hdr, hdrLen, psPtrs, psLens, 8u);
+            if (psCnt >= 2) {
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    kCFAllocatorDefault, (size_t)psCnt, psPtrs, psLens, 4, &s->_fmtDesc);
             }
-        } else {
-            boxLen = (s->_cfg.codec == RN_VENC_HEVC)
-                ? rn_vk_venc_build_hvcc_from_annexb(hdr, hdrLen, box, sizeof(box))
-                : rn_vk_venc_build_avcc_from_annexb(hdr, hdrLen, box, sizeof(box));
-            atomKey = (s->_cfg.codec == RN_VENC_HEVC) ? @"hvcC" : @"avcC";
-        }
-        if (boxLen > 0 && atomKey) {
-            NSDictionary *ext = @{
-                (__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: @{
-                    atomKey: [NSData dataWithBytes:box length:(NSUInteger)boxLen]
+        } else if (s->_cfg.codec == RN_VENC_HEVC) {
+            if (__builtin_available(macOS 10.13, *)) {
+                const uint8_t *psPtrs[12] = {0};
+                size_t psLens[12] = {0};
+                int psCnt = rn_vk_venc_extract_param_sets(RN_VENC_HEVC, hdr, hdrLen, psPtrs, psLens, 12u);
+                if (psCnt >= 3) {
+                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        kCFAllocatorDefault, (size_t)psCnt, psPtrs, psLens, 4, NULL, &s->_fmtDesc);
                 }
-            };
-            CMVideoFormatDescriptionCreate(kCFAllocatorDefault, s->_codecType,
-                                           (int32_t)s->_cfg.width, (int32_t)s->_cfg.height,
-                                           (__bridge CFDictionaryRef)ext, &s->_fmtDesc);
+            }
+        }
+        if (!s->_fmtDesc) {
+            uint8_t box[4096];
+            int boxLen = 0;
+            NSString *atomKey = nil;
+            if (s->_cfg.codec == RN_VENC_AV1) {
+                boxLen = rn_vk_venc_build_av1c(hdr, hdrLen, s->_cfg.bit_depth,
+                                               rn_vk_venc_session_av1_level(s->_encSession),
+                                               box, sizeof(box));
+                atomKey = @"av1C";
+            } else {
+                boxLen = (s->_cfg.codec == RN_VENC_HEVC)
+                    ? rn_vk_venc_build_hvcc_from_annexb(hdr, hdrLen, box, sizeof(box))
+                    : rn_vk_venc_build_avcc_from_annexb(hdr, hdrLen, box, sizeof(box));
+                atomKey = (s->_cfg.codec == RN_VENC_HEVC) ? @"hvcC" : @"avcC";
+            }
+            if (boxLen > 0 && atomKey) {
+                NSDictionary *ext = @{
+                    (__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: @{
+                        atomKey: [NSData dataWithBytes:box length:(NSUInteger)boxLen]
+                    }
+                };
+                CMVideoFormatDescriptionCreate(kCFAllocatorDefault, s->_codecType,
+                                               (int32_t)s->_cfg.width, (int32_t)s->_cfg.height,
+                                               (__bridge CFDictionaryRef)ext, &s->_fmtDesc);
+            }
         }
     }
     return noErr;
@@ -1300,17 +1630,44 @@ static OSStatus hook_VTCompressionSessionCreate(
     CFAllocatorRef compressedDataAllocator, VTCompressionOutputCallback outputCallback,
     void *outputCallbackRefCon, VTCompressionSessionRef *compressionSessionOut) {
     rn_vk_venc_codec_t encCodec = RN_VENC_H264;
-    if (getenv("RN_VT_ENCODE_ENABLE") && strcmp(getenv("RN_VT_ENCODE_ENABLE"), "0") != 0 &&
-        compressionSessionOut && width > 0 && height > 0 &&
-        rn_vt_enc_codec_from_fourcc(codecType, &encCodec)) {
-        (void)rn_vt_ensure_ctx();
-        if (g_vt_venc_ctx && (g_vt_venc_caps.codecs_mask & (1u << encCodec))) {
+    BOOL encoderIdCompatible = YES;
+    BOOL lowLatency = NO;
+    if (encoderSpecification) {
+        CFTypeRef enHw = CFDictionaryGetValue(encoderSpecification,
+                                              kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder);
+        if (enHw && CFGetTypeID(enHw) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)enHw)) {
+            encoderIdCompatible = NO;
+        }
+        CFTypeRef reqId = CFDictionaryGetValue(encoderSpecification, kVTVideoEncoderSpecification_EncoderID);
+        if (reqId && CFGetTypeID(reqId) == CFStringGetTypeID()) {
+            NSString *idStr = (__bridge NSString *)reqId;
+            if (![idStr hasPrefix:@"org.rednavi."]) encoderIdCompatible = NO;
+        }
+        if (__builtin_available(macOS 11.3, *)) {
+            CFTypeRef ll = CFDictionaryGetValue(encoderSpecification,
+                                                kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
+            if (ll && CFGetTypeID(ll) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)ll)) {
+                lowLatency = YES;
+            }
+        }
+    }
+    OSType srcPixFmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    uint32_t srcBitDepth = 8u;
+    if (!rn_vt_encode_disabled() && encoderIdCompatible &&
+        compressionSessionOut && width >= 64 && height >= 64 && !(width & 1) && !(height & 1) &&
+        rn_vt_enc_codec_from_fourcc(codecType, &encCodec) &&
+        (rn_vt_current_enc_codec_mask() & (1u << encCodec)) &&
+        rn_vt_enc_choose_source_pixel_format(sourceImageBufferAttributes, encCodec, &srcPixFmt, &srcBitDepth)) {
+        rn_vk_venc_ctx_t *ectx = rn_vt_ensure_enc_ctx();
+        if (ectx && (g_vt_venc_caps.codecs_mask & (1u << encCodec)) &&
+            (uint32_t)width <= g_vt_venc_caps.max_width[encCodec] &&
+            (uint32_t)height <= g_vt_venc_caps.max_height[encCodec]) {
             RedNaviVTEncodeSession *s = [[RedNaviVTEncodeSession alloc] init];
             memset(&s->_cfg, 0, sizeof(s->_cfg));
             s->_cfg.codec = encCodec;
             s->_cfg.width = (uint32_t)width;
             s->_cfg.height = (uint32_t)height;
-            s->_cfg.bit_depth = 8u;
+            s->_cfg.bit_depth = srcBitDepth;
             s->_cfg.fps_num = 60u;
             s->_cfg.fps_den = 1u;
             s->_cfg.gop_length = 60u;
@@ -1318,10 +1675,18 @@ static OSStatus hook_VTCompressionSessionCreate(
             s->_cfg.target_bitrate_bps = 8000000ull;
             s->_cfg.max_bitrate_bps = 12000000ull;
             s->_cfg.constant_qp = 26;
+            s->_cfg.low_latency = lowLatency ? true : false;
+            s->_realTime = lowLatency;
             s->_codecType = codecType;
             s->_outputCallback = outputCallback;
             s->_outputRefCon = outputCallbackRefCon;
+            s->_srcAttrs = sourceImageBufferAttributes ? [(__bridge NSDictionary *)sourceImageBufferAttributes copy] : nil;
+            s->_srcPixelFormat = srcPixFmt;
             s->_encodeQueue = dispatch_queue_create("org.rednavi.vt.encode", DISPATCH_QUEUE_SERIAL);
+            dispatch_queue_set_specific(s->_encodeQueue, &g_encode_queue_key, (__bridge void *)s, NULL);
+            s->_callbackQueue = dispatch_queue_create("org.rednavi.vt.encode.callback", DISPATCH_QUEUE_SERIAL);
+            dispatch_queue_set_specific(s->_callbackQueue, &g_encode_cb_queue_key, (__bridge void *)s, NULL);
+            s->_room = dispatch_semaphore_create(3);
             s->_annexbCap = (size_t)width * (size_t)height * 2u + 65536u;
             s->_annexbBuf = (uint8_t *)malloc(s->_annexbCap);
             s->_lpCap = s->_annexbCap;
@@ -1329,6 +1694,8 @@ static OSStatus hook_VTCompressionSessionCreate(
             if (s->_annexbBuf && s->_lpBuf) {
                 rn_vt_register_enc_session(s);
                 *compressionSessionOut = (VTCompressionSessionRef)CFBridgingRetain(s);
+                rn_log("rn_vt_bridge: created hardware VCN encode session %p codec=0x%08x %dx%d %u-bit, source format 0x%08x%s",
+                       s, (unsigned)codecType, width, height, srcBitDepth, (unsigned)srcPixFmt, lowLatency ? ", low latency" : "");
                 return noErr;
             }
         }
@@ -1340,12 +1707,30 @@ static OSStatus hook_VTCompressionSessionCreate(
          : kVTCouldNotFindVideoEncoderErr;
 }
 
+static CVPixelBufferPoolRef hook_VTCompressionSessionGetPixelBufferPool(VTCompressionSessionRef session) {
+    RedNaviVTEncodeSession *s = rn_vt_lookup_enc_session(session);
+    if (s) {
+        if (atomic_load(&s->_invalidated)) return NULL;
+        __block CVPixelBufferPoolRef pool = NULL;
+        rn_vt_enc_sync(s, ^{
+            if (!atomic_load(&s->_invalidated)) pool = rn_vt_enc_ensure_src_pool_locked(s);
+        });
+        return pool;
+    }
+    return orig_VTCompressionSessionGetPixelBufferPool
+         ? orig_VTCompressionSessionGetPixelBufferPool(session)
+         : NULL;
+}
+
 static OSStatus hook_VTCompressionSessionPrepareToEncodeFrames(VTCompressionSessionRef session) {
     RedNaviVTEncodeSession *s = rn_vt_lookup_enc_session(session);
     if (s) {
         if (atomic_load(&s->_invalidated)) return kVTInvalidSessionErr;
         __block OSStatus st = noErr;
-        dispatch_sync(s->_encodeQueue, ^{ st = rn_vt_enc_ensure_session(s); });
+        rn_vt_enc_sync(s, ^{
+            (void)rn_vt_enc_ensure_src_pool_locked(s);
+            st = rn_vt_enc_ensure_session(s);
+        });
         return st;
     }
     return orig_VTCompressionSessionPrepareToEncodeFrames
@@ -1353,6 +1738,299 @@ static OSStatus hook_VTCompressionSessionPrepareToEncodeFrames(VTCompressionSess
          : kVTInvalidSessionErr;
 }
 
+static CMSampleBufferRef rn_vt_enc_build_sample_buffer(
+    RedNaviVTEncodeSession *s, const rn_vk_venc_frame_out_t *fout,
+    CMTimeScale timeScale, CMTime duration, OSStatus *outErr) {
+    if (outErr) *outErr = noErr;
+    const uint8_t *samplePtr = NULL;
+    size_t sampleSize = 0;
+    if (s->_cfg.codec == RN_VENC_AV1) {
+        samplePtr = fout->bitstream;
+        sampleSize = fout->bitstream_size;
+    } else {
+        uint32_t naluCount = 0;
+        // Match Apple VideoToolbox CMSampleBuffer format: parameter sets (SPS/PPS/VPS)
+        // live in CMVideoFormatDescription, while CMBlockBuffer holds VCL/slice NALUs.
+        int lpLen = rn_vk_venc_annexb_to_length_prefixed_vcl(fout->bitstream, fout->bitstream_size,
+                                                             s->_cfg.codec, s->_lpBuf, s->_lpCap, &naluCount);
+        if (lpLen <= 0) {
+            lpLen = rn_vk_venc_annexb_to_length_prefixed(fout->bitstream, fout->bitstream_size,
+                                                         s->_lpBuf, s->_lpCap, &naluCount);
+        }
+        if (lpLen <= 0) {
+            if (outErr) *outErr = kVTVideoEncoderMalfunctionErr;
+            return NULL;
+        }
+        samplePtr = s->_lpBuf;
+        sampleSize = (size_t)lpLen;
+    }
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus berr = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, sampleSize,
+                                                       kCFAllocatorDefault, NULL, 0, sampleSize,
+                                                       kCMBlockBufferAssureMemoryNowFlag, &blockBuf);
+    if (berr != noErr || !blockBuf) {
+        if (outErr) *outErr = berr ? berr : kVTVideoEncoderMalfunctionErr;
+        return NULL;
+    }
+    CMBlockBufferReplaceDataBytes(samplePtr, blockBuf, 0, sampleSize);
+    CMTimeScale effScale = timeScale > 0 ? timeScale : 1000000;
+    CMSampleTimingInfo timing = {
+        .duration = duration,
+        .presentationTimeStamp = CMTimeMake(fout->pts, effScale),
+        .decodeTimeStamp = CMTimeMake(fout->dts, effScale),
+    };
+    CMSampleBufferRef sbuf = NULL;
+    OSStatus serr = CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, s->_fmtDesc, 1,
+                                              1, &timing, 1, &sampleSize, &sbuf);
+    CFRelease(blockBuf);
+    if (serr != noErr || !sbuf) {
+        if (outErr) *outErr = serr ? serr : kVTVideoEncoderMalfunctionErr;
+        return NULL;
+    }
+    // Always populate the sample attachments dictionary (even on keyframes) so
+    // callers such as WebRTC/StarDesk that test
+    //   atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, false);
+    //   isKey = (atts && count > 0) && !CFDictionaryContainsKey(atts[0], kCMSampleAttachmentKey_NotSync);
+    // recognize keyframes reliably.
+    CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, true);
+    if (atts && CFArrayGetCount(atts) > 0) {
+        CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
+        CFDictionarySetValue(d, kCMSampleAttachmentKey_DependsOnOthers,
+                             fout->is_keyframe ? kCFBooleanFalse : kCFBooleanTrue);
+        if (!fout->is_keyframe) {
+            CFDictionarySetValue(d, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+        }
+    }
+    return sbuf;
+}
+
+// One picture, on the session's encode queue.
+static void rn_vt_encode_picture(
+    RedNaviVTEncodeSession *s, CVImageBufferRef imageBuffer, OSType pf, uint32_t bd, BOOL isRgb, BOOL isArgb, BOOL isI420, BOOL forceKey,
+    CMTime presentationTimeStamp, CMTime duration, void *sourceFrameRefCon, VTCompressionOutputHandler outputHandler) {
+    (void)pf;
+    CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+    __block OSStatus st = noErr;
+    CMSampleBufferRef outSbufs[6] = { NULL };
+    CMSampleBufferRef *outSbufPtr = outSbufs;
+    __block uint32_t outSbufCount = 0u;
+    __block VTCompressionOutputCallback outCb = NULL;
+    __block void *outRef = NULL;
+    rn_vt_enc_sync(s, ^{
+        if (atomic_load(&s->_invalidated)) { st = kVTInvalidSessionErr; return; }
+        if (s->_encSession && s->_cfg.bit_depth != bd) {
+            rn_vt_venc_destroy(s->_encSession);
+            s->_encSession = NULL;
+            if (s->_fmtDesc) { CFRelease(s->_fmtDesc); s->_fmtDesc = NULL; }
+        }
+        if (!s->_encSession) {
+            s->_cfg.bit_depth = bd;
+            st = rn_vt_enc_ensure_session(s);
+            if (st != noErr) return;
+        }
+        if (!s->_fmtDesc) { st = kVTVideoEncoderMalfunctionErr; return; }
+        const uint32_t fw = (uint32_t)CVPixelBufferGetWidth(imageBuffer);
+        const uint32_t fh = (uint32_t)CVPixelBufferGetHeight(imageBuffer);
+        s->_lastTimeScale = presentationTimeStamp.timescale;
+        s->_lastDuration = duration;
+
+        rn_vk_venc_frame_out_t fout;
+        memset(&fout, 0, sizeof(fout));
+        fout.bitstream = s->_annexbBuf;
+        fout.bitstream_cap = s->_annexbCap;
+
+        int encRc = 0;
+        if (isRgb) {
+            // Fast path: route packed BGRA8/ARGB8 directly through VCN4 GPU compute CSC
+            // (zero-copy VK_EXT_external_memory_host import for IOSurface-backed CVPixelBuffers).
+            const uint8_t *rgb = (const uint8_t *)CVPixelBufferGetBaseAddress(imageBuffer);
+            const size_t rStride = CVPixelBufferGetBytesPerRow(imageBuffer);
+            IOSurfaceRef ioSurf = CVPixelBufferGetIOSurface(imageBuffer);
+            const size_t allocSize = ioSurf ? IOSurfaceGetAllocSize(ioSurf) : CVPixelBufferGetDataSize(imageBuffer);
+            rn_vk_venc_rgb_frame_in_t rgbin;
+            memset(&rgbin, 0, sizeof(rgbin));
+            rgbin.width = fw;
+            rgbin.height = fh;
+            rgbin.format = isArgb ? RN_VENC_RGB_ARGB8 : RN_VENC_RGB_BGRA8;
+            rgbin.bt601 = false;
+            rgbin.rgb_plane = rgb;
+            rgbin.rgb_stride = rStride;
+            rgbin.rgb_alloc_size = allocSize;
+            rgbin.pts = presentationTimeStamp.value;
+            rgbin.force_keyframe = forceKey ? true : false;
+            if (rn_vk_venc_session_uses_gpu_csc(s->_encSession)) {
+                pthread_mutex_lock(&g_vt_venc_mu);
+                encRc = rn_vk_venc_encode_frame_rgb(s->_encSession, &rgbin, &fout);
+                pthread_mutex_unlock(&g_vt_venc_mu);
+            } else {
+                const size_t yBytes = (size_t)fw * (size_t)fh;
+                const size_t need = yBytes + (size_t)fw * (size_t)(fh / 2u);
+                if (s->_nv12ScratchCap < need) {
+                    uint8_t *nb = (uint8_t *)realloc(s->_nv12Scratch, need);
+                    if (!nb) { st = memFullErr; return; }
+                    s->_nv12Scratch = nb;
+                    s->_nv12ScratchCap = need;
+                }
+                rn_vt_rgb32_to_nv12_bt709(rgb, rStride, fw, fh, isArgb, s->_nv12Scratch, s->_nv12Scratch + yBytes);
+                rn_vk_venc_frame_in_t fin;
+                memset(&fin, 0, sizeof(fin));
+                fin.width = fw; fin.height = fh; fin.bit_depth = bd;
+                fin.y_plane = s->_nv12Scratch; fin.y_stride = fw;
+                fin.uv_plane = s->_nv12Scratch + yBytes; fin.uv_stride = fw;
+                fin.pts = presentationTimeStamp.value;
+                fin.force_keyframe = forceKey ? true : false;
+                pthread_mutex_lock(&g_vt_venc_mu);
+                encRc = rn_vk_venc_encode_frame(s->_encSession, &fin, &fout);
+                pthread_mutex_unlock(&g_vt_venc_mu);
+            }
+        } else {
+            rn_vk_venc_frame_in_t fin;
+            memset(&fin, 0, sizeof(fin));
+            fin.width = fw;
+            fin.height = fh;
+            fin.bit_depth = bd;
+            if (isI420) {
+                const size_t uvBytes = (size_t)fw * (size_t)(fh / 2u);
+                if (s->_nv12ScratchCap < uvBytes) {
+                    uint8_t *nb = (uint8_t *)realloc(s->_nv12Scratch, uvBytes);
+                    if (!nb) { st = memFullErr; return; }
+                    s->_nv12Scratch = nb;
+                    s->_nv12ScratchCap = uvBytes;
+                }
+                const uint8_t *uPtr = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1);
+                const size_t uStride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1);
+                const uint8_t *vPtr = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 2);
+                const size_t vStride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 2);
+                rn_vt_i420_interleave_uv(uPtr, uStride, vPtr, vStride, fw, fh, s->_nv12Scratch);
+                fin.y_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0);
+                fin.y_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
+                fin.uv_plane = s->_nv12Scratch;
+                fin.uv_stride = fw;
+            } else {
+                fin.y_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0);
+                fin.y_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
+                fin.uv_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1);
+                fin.uv_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1);
+            }
+            fin.pts = presentationTimeStamp.value;
+            fin.force_keyframe = forceKey ? true : false;
+            pthread_mutex_lock(&g_vt_venc_mu);
+            encRc = rn_vk_venc_encode_frame(s->_encSession, &fin, &fout);
+            pthread_mutex_unlock(&g_vt_venc_mu);
+        }
+        if (encRc != 0 || (fout.bitstream_size == 0 && s->_cfg.max_b_frames == 0u)) {
+            rn_log("rn_vt_bridge: encode of a %ux%u picture failed (%d, %zu bytes); new sessions get VideoToolbox's own encoder", fw, fh, encRc, fout.bitstream_size);
+            atomic_store(&g_vt_venc_dead, 1);
+            st = kVTVideoEncoderMalfunctionErr;
+            return;
+        }
+        if (fout.bitstream_size > 0 && outSbufCount < 6u) {
+            OSStatus bSt = noErr;
+            CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, presentationTimeStamp.timescale, duration, &bSt);
+            if (!sb) { st = bSt; return; }
+            outSbufPtr[outSbufCount++] = sb;
+        }
+        while (s->_cfg.max_b_frames > 0u && outSbufCount < 6u) {
+            memset(&fout, 0, sizeof(fout));
+            fout.bitstream = s->_annexbBuf;
+            fout.bitstream_cap = s->_annexbCap;
+            pthread_mutex_lock(&g_vt_venc_mu);
+            int got = rn_vk_venc_flush_next(s->_encSession, false, &fout);
+            pthread_mutex_unlock(&g_vt_venc_mu);
+            if (got < 0) { st = kVTVideoEncoderMalfunctionErr; return; }
+            if (got == 0 || fout.bitstream_size == 0) break;
+            OSStatus bSt = noErr;
+            CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, presentationTimeStamp.timescale, duration, &bSt);
+            if (!sb) { st = bSt; return; }
+            outSbufPtr[outSbufCount++] = sb;
+        }
+        outCb = s->_outputCallback;
+        outRef = s->_outputRefCon;
+    });
+    CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+    // An error is reported through the callback too: the caller frees its refcon there.
+    CFMutableArrayRef ready = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    for (uint32_t i = 0; i < outSbufCount; i++) {
+        if (st == noErr) CFArrayAppendValue(ready, outSbufs[i]);
+        CFRelease(outSbufs[i]);
+    }
+    if (!outCb) { outCb = s->_outputCallback; outRef = s->_outputRefCon; }
+    VTCompressionOutputCallback cb = outCb;
+    void *ref = outRef;
+    const OSStatus result = st;
+    dispatch_async(s->_callbackQueue, ^{
+        const CFIndex count = CFArrayGetCount(ready);
+        for (CFIndex i = 0; i < (result == noErr ? count : 1); i++) {
+            CMSampleBufferRef sb = result == noErr ? (CMSampleBufferRef)CFArrayGetValueAtIndex(ready, i) : NULL;
+            if (outputHandler) outputHandler(result, 0, sb);
+            else if (cb) cb(ref, sourceFrameRefCon, result, 0, sb);
+        }
+        CFRelease(ready);
+    });
+}
+
+static OSStatus rn_vt_encode_common(
+    RedNaviVTEncodeSession *s, CVImageBufferRef imageBuffer,
+    CMTime presentationTimeStamp, CMTime duration,
+    CFDictionaryRef frameProperties, void *sourceFrameRefCon,
+    VTEncodeInfoFlags *infoFlagsOut, VTCompressionOutputHandler outputHandler) {
+    if (atomic_load(&s->_invalidated) || !imageBuffer) return kVTInvalidSessionErr;
+    const OSType pf = CVPixelBufferGetPixelFormatType(imageBuffer);
+    uint32_t bd = 0;
+    BOOL isBgra = NO, isArgb = NO, isI420 = NO;
+    if (pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        bd = 8u;
+    } else if (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+               pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+        if (s->_cfg.codec == RN_VENC_H264) return kVTPixelTransferNotSupportedErr;
+        bd = 10u;
+    } else if (pf == kCVPixelFormatType_420YpCbCr8Planar ||
+               pf == kCVPixelFormatType_420YpCbCr8PlanarFullRange) {
+        bd = 8u;
+        isI420 = YES;
+    } else if (pf == kCVPixelFormatType_32BGRA) {
+        bd = 8u;
+        isBgra = YES;
+    } else if (pf == kCVPixelFormatType_32ARGB) {
+        bd = 8u;
+        isArgb = YES;
+    } else {
+        return kVTPixelTransferNotSupportedErr;
+    }
+    const BOOL isRgb = isBgra || isArgb;
+    if (isI420 && CVPixelBufferGetPlaneCount(imageBuffer) != 3) return kVTPixelTransferNotSupportedErr;
+    if (!isRgb && !isI420 && CVPixelBufferGetPlaneCount(imageBuffer) != 2) return kVTPixelTransferNotSupportedErr;
+    BOOL forceKey = NO;
+    if (frameProperties) {
+        CFTypeRef fk = CFDictionaryGetValue(frameProperties, kVTEncodeFrameOptionKey_ForceKeyFrame);
+        if (fk) {
+            if (CFGetTypeID(fk) == CFBooleanGetTypeID()) {
+                forceKey = CFBooleanGetValue((CFBooleanRef)fk);
+            } else if (CFGetTypeID(fk) == CFNumberGetTypeID()) {
+                int v = 0;
+                if (CFNumberGetValue((CFNumberRef)fk, kCFNumberIntType, &v)) forceKey = (v != 0);
+            }
+        }
+    }
+    if (CVPixelBufferGetWidth(imageBuffer) != s->_cfg.width || CVPixelBufferGetHeight(imageBuffer) != s->_cfg.height) {
+        static atomic_uint said;
+        if (atomic_fetch_add(&said, 1) < 8)
+            rn_log("rn_vt_bridge: picture %zux%zu for a %ux%u encode session refused", CVPixelBufferGetWidth(imageBuffer), CVPixelBufferGetHeight(imageBuffer), s->_cfg.width, s->_cfg.height);
+        return kVTPixelTransferNotSupportedErr;
+    }
+    // Like VideoToolbox's own sessions: the call returns when the picture is accepted, and the result reaches the callback on another thread. At most three pictures wait.
+    if (dispatch_get_specific(&g_encode_queue_key) != (__bridge void *)s) dispatch_semaphore_wait(s->_room, DISPATCH_TIME_FOREVER);
+    CVPixelBufferRetain(imageBuffer);
+    VTCompressionOutputHandler handler = [outputHandler copy];
+    dispatch_async(s->_encodeQueue, ^{
+        rn_vt_encode_picture(s, imageBuffer, pf, bd, isRgb, isArgb, isI420, forceKey, presentationTimeStamp, duration, sourceFrameRefCon, handler);
+        CVPixelBufferRelease(imageBuffer);
+        dispatch_semaphore_signal(s->_room);
+    });
+    if (infoFlagsOut) *infoFlagsOut = kVTEncodeInfo_Asynchronous;
+    return noErr;
+}
 static OSStatus hook_VTCompressionSessionEncodeFrame(
     VTCompressionSessionRef session, CVImageBufferRef imageBuffer,
     CMTime presentationTimeStamp, CMTime duration,
@@ -1365,105 +2043,101 @@ static OSStatus hook_VTCompressionSessionEncodeFrame(
                                                     duration, frameProperties, sourceFrameRefCon, infoFlagsOut)
              : kVTInvalidSessionErr;
     }
-    if (atomic_load(&s->_invalidated) || !imageBuffer) return kVTInvalidSessionErr;
-    const OSType pf = CVPixelBufferGetPixelFormatType(imageBuffer);
-    uint32_t bd = 0;
-    if (pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-        pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-        bd = 8u;
-    } else if (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-               pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
-        bd = 10u;
-    } else {
-        return kVTPixelTransferNotSupportedErr;
-    }
-    if (CVPixelBufferGetPlaneCount(imageBuffer) != 2) return kVTPixelTransferNotSupportedErr;
-    BOOL forceKey = NO;
-    if (frameProperties) {
-        CFTypeRef fk = CFDictionaryGetValue(frameProperties, kVTEncodeFrameOptionKey_ForceKeyFrame);
-        if (fk && CFGetTypeID(fk) == CFBooleanGetTypeID()) forceKey = CFBooleanGetValue((CFBooleanRef)fk);
-    }
-    CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
-    __block OSStatus st = noErr;
-    __block CMSampleBufferRef outSbuf = NULL;
-    __block VTCompressionOutputCallback outCb = NULL;
-    __block void *outRef = NULL;
-    dispatch_sync(s->_encodeQueue, ^{
-        if (atomic_load(&s->_invalidated)) { st = kVTInvalidSessionErr; return; }
-        if (s->_encSession && s->_cfg.bit_depth != bd) {
-            rn_vk_venc_session_destroy(s->_encSession);
-            s->_encSession = NULL;
-            if (s->_fmtDesc) { CFRelease(s->_fmtDesc); s->_fmtDesc = NULL; }
-        }
-        if (!s->_encSession) {
-            s->_cfg.bit_depth = bd;
-            st = rn_vt_enc_ensure_session(s);
-            if (st != noErr) return;
-        }
-        if (!s->_fmtDesc) { st = kVTVideoEncoderMalfunctionErr; return; }
-        rn_vk_venc_frame_in_t fin;
-        memset(&fin, 0, sizeof(fin));
-        fin.width = (uint32_t)CVPixelBufferGetWidth(imageBuffer);
-        fin.height = (uint32_t)CVPixelBufferGetHeight(imageBuffer);
-        fin.bit_depth = bd;
-        fin.y_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0);
-        fin.y_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
-        fin.uv_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1);
-        fin.uv_stride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1);
-        fin.pts = presentationTimeStamp.value;
-        fin.force_keyframe = forceKey ? true : false;
+    return rn_vt_encode_common(s, imageBuffer, presentationTimeStamp, duration,
+                               frameProperties, sourceFrameRefCon, infoFlagsOut, nil);
+}
 
-        rn_vk_venc_frame_out_t fout;
-        memset(&fout, 0, sizeof(fout));
-        fout.bitstream = s->_annexbBuf;
-        fout.bitstream_cap = s->_annexbCap;
-        if (rn_vk_venc_encode_frame(s->_encSession, &fin, &fout) != 0 || fout.bitstream_size == 0) {
-            st = kVTVideoEncoderMalfunctionErr;
-            return;
-        }
-        const uint8_t *samplePtr = NULL;
-        size_t sampleSize = 0;
-        if (s->_cfg.codec == RN_VENC_AV1) {
-            samplePtr = fout.bitstream;
-            sampleSize = fout.bitstream_size;
-        } else {
-            uint32_t naluCount = 0;
-            int lpLen = rn_vk_venc_annexb_to_length_prefixed(fout.bitstream, fout.bitstream_size,
-                                                             s->_lpBuf, s->_lpCap, &naluCount);
-            if (lpLen <= 0) { st = kVTVideoEncoderMalfunctionErr; return; }
-            samplePtr = s->_lpBuf;
-            sampleSize = (size_t)lpLen;
-        }
-        CMBlockBufferRef blockBuf = NULL;
-        OSStatus berr = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, sampleSize,
-                                                           kCFAllocatorDefault, NULL, 0, sampleSize,
-                                                           kCMBlockBufferAssureMemoryNowFlag, &blockBuf);
-        if (berr != noErr || !blockBuf) { st = berr ? berr : kVTVideoEncoderMalfunctionErr; return; }
-        CMBlockBufferReplaceDataBytes(samplePtr, blockBuf, 0, sampleSize);
-        CMSampleTimingInfo timing = { .duration = duration, .presentationTimeStamp = presentationTimeStamp, .decodeTimeStamp = presentationTimeStamp };
-        CMSampleBufferRef sbuf = NULL;
-        OSStatus serr = CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, s->_fmtDesc, 1,
-                                                  1, &timing, 1, &sampleSize, &sbuf);
-        CFRelease(blockBuf);
-        if (serr != noErr || !sbuf) { st = serr ? serr : kVTVideoEncoderMalfunctionErr; return; }
-        if (!fout.is_keyframe) {
-            CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, true);
-            if (atts && CFArrayGetCount(atts) > 0) {
-                CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
-                CFDictionarySetValue(d, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+static OSStatus hook_VTCompressionSessionEncodeFrameWithOutputHandler(
+    VTCompressionSessionRef session, CVImageBufferRef imageBuffer,
+    CMTime presentationTimeStamp, CMTime duration,
+    CFDictionaryRef frameProperties, VTEncodeInfoFlags *infoFlagsOut,
+    VTCompressionOutputHandler outputHandler) {
+    RedNaviVTEncodeSession *s = rn_vt_lookup_enc_session(session);
+    if (!s) {
+        return orig_VTCompressionSessionEncodeFrameWithOutputHandler
+             ? orig_VTCompressionSessionEncodeFrameWithOutputHandler(session, imageBuffer, presentationTimeStamp,
+                                                                     duration, frameProperties, infoFlagsOut, outputHandler)
+             : kVTInvalidSessionErr;
+    }
+    return rn_vt_encode_common(s, imageBuffer, presentationTimeStamp, duration,
+                               frameProperties, NULL, infoFlagsOut, outputHandler);
+}
+
+static OSStatus hook_VTCopyVideoEncoderList(CFDictionaryRef options, CFArrayRef *listOfVideoEncodersOut) {
+    OSStatus st = orig_VTCopyVideoEncoderList
+                ? orig_VTCopyVideoEncoderList(options, listOfVideoEncodersOut)
+                : noErr;
+    if (st != noErr || !listOfVideoEncodersOut) return st;
+    const uint32_t encMask = rn_vt_current_enc_codec_mask();
+    if (!encMask) return st;
+
+    NSMutableArray *list = *listOfVideoEncodersOut
+                         ? [((__bridge NSArray *)*listOfVideoEncodersOut) mutableCopy]
+                         : [NSMutableArray array];
+    if (*listOfVideoEncodersOut) CFRelease(*listOfVideoEncodersOut);
+
+    struct {
+        rn_vk_venc_codec_t codec;
+        CMVideoCodecType fourcc;
+        NSString *codecName;
+        NSString *encoderName;
+    } entries[] = {
+        { RN_VENC_AV1,  kCMVideoCodecType_AV1,  @"AV1",  @"RedNavi VCN 4.0 AV1 (Hardware)" },
+        { RN_VENC_HEVC, kCMVideoCodecType_HEVC, @"HEVC", @"RedNavi VCN 4.0 HEVC (Hardware)" },
+        { RN_VENC_H264, kCMVideoCodecType_H264, @"H.264", @"RedNavi VCN 4.0 H.264 (Hardware)" },
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+        if (!(encMask & (1u << entries[i].codec))) continue;
+        NSString *encId = rn_vt_enc_id_for_codec(entries[i].codec);
+        NSDictionary *info = @{
+            (__bridge NSString *)kVTVideoEncoderList_CodecType: @((uint32_t)entries[i].fourcc),
+            (__bridge NSString *)kVTVideoEncoderList_EncoderID: encId,
+            (__bridge NSString *)kVTVideoEncoderList_CodecName: entries[i].codecName,
+            (__bridge NSString *)kVTVideoEncoderList_EncoderName: entries[i].encoderName,
+            (__bridge NSString *)kVTVideoEncoderList_DisplayName: entries[i].encoderName,
+            (__bridge NSString *)kVTVideoEncoderList_IsHardwareAccelerated: @YES,
+            (__bridge NSString *)kVTVideoEncoderList_SupportsFrameReordering: @YES,
+        };
+        [list addObject:info];
+    }
+    *listOfVideoEncodersOut = (__bridge_retained CFArrayRef)list;
+    return noErr;
+}
+
+static OSStatus hook_VTCopySupportedPropertyDictionaryForEncoder(
+    int32_t width, int32_t height, CMVideoCodecType codecType,
+    CFDictionaryRef encoderSpecification, CFStringRef *encoderIDOut,
+    CFDictionaryRef *supportedPropertiesOut) {
+    rn_vk_venc_codec_t encCodec = RN_VENC_H264;
+    if (!rn_vt_encode_disabled() &&
+        width >= 64 && height >= 64 &&
+        rn_vt_enc_codec_from_fourcc(codecType, &encCodec) &&
+        (rn_vt_current_enc_codec_mask() & (1u << encCodec))) {
+        const uint32_t maxW = (encCodec == RN_VENC_H264) ? 4096u : 8192u;
+        const uint32_t maxH = (encCodec == RN_VENC_H264) ? 4096u : 4352u;
+        BOOL match = ((uint32_t)width <= maxW && (uint32_t)height <= maxH);
+        if (match && encoderSpecification) {
+            CFTypeRef enHw = CFDictionaryGetValue(encoderSpecification,
+                                                  kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder);
+            if (enHw && CFGetTypeID(enHw) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)enHw)) {
+                match = NO;
+            }
+            CFTypeRef reqId = CFDictionaryGetValue(encoderSpecification, kVTVideoEncoderSpecification_EncoderID);
+            if (reqId && CFGetTypeID(reqId) == CFStringGetTypeID() &&
+                ![((__bridge NSString *)reqId) hasPrefix:@"org.rednavi."]) {
+                match = NO;
             }
         }
-        outSbuf = sbuf;
-        outCb = s->_outputCallback;
-        outRef = s->_outputRefCon;
-    });
-    CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
-    if (st == noErr && outSbuf) {
-        if (infoFlagsOut) *infoFlagsOut = 0;
-        if (outCb) outCb(outRef, sourceFrameRefCon, noErr, 0, outSbuf);
-        CFRelease(outSbuf);
+        if (match) {
+            if (encoderIDOut) *encoderIDOut = (__bridge_retained CFStringRef)rn_vt_enc_id_for_codec(encCodec);
+            if (supportedPropertiesOut) *supportedPropertiesOut = (__bridge_retained CFDictionaryRef)rn_vt_enc_supported_props_dict();
+            return noErr;
+        }
     }
-    return st;
+    return orig_VTCopySupportedPropertyDictionaryForEncoder
+         ? orig_VTCopySupportedPropertyDictionaryForEncoder(width, height, codecType, encoderSpecification,
+                                                            encoderIDOut, supportedPropertiesOut)
+         : kVTCouldNotFindVideoEncoderErr;
 }
 
 static OSStatus hook_VTCompressionSessionCompleteFrames(VTCompressionSessionRef session, CMTime completeUntilPTS) {
@@ -1471,7 +2145,34 @@ static OSStatus hook_VTCompressionSessionCompleteFrames(VTCompressionSessionRef 
     RedNaviVTEncodeSession *s = rn_vt_lookup_enc_session(session);
     if (s) {
         if (atomic_load(&s->_invalidated)) return kVTInvalidSessionErr;
-        dispatch_sync(s->_encodeQueue, ^{});
+        rn_vt_enc_drain(s);
+        CMSampleBufferRef flushed[8] = { NULL };
+        CMSampleBufferRef *flushedPtr = flushed;
+        __block uint32_t flushedCount = 0u;
+        __block VTCompressionOutputCallback outCb = NULL;
+        __block void *outRef = NULL;
+        rn_vt_enc_sync(s, ^{
+            if (!s->_encSession || !s->_fmtDesc) return;
+            while (flushedCount < 8u) {
+                rn_vk_venc_frame_out_t fout;
+                memset(&fout, 0, sizeof(fout));
+                fout.bitstream = s->_annexbBuf;
+                fout.bitstream_cap = s->_annexbCap;
+                pthread_mutex_lock(&g_vt_venc_mu);
+                int got = rn_vk_venc_flush_next(s->_encSession, true, &fout);
+                pthread_mutex_unlock(&g_vt_venc_mu);
+                if (got <= 0 || fout.bitstream_size == 0) break;
+                CMSampleBufferRef sb = rn_vt_enc_build_sample_buffer(s, &fout, s->_lastTimeScale, s->_lastDuration, NULL);
+                if (!sb) break;
+                flushedPtr[flushedCount++] = sb;
+            }
+            outCb = s->_outputCallback;
+            outRef = s->_outputRefCon;
+        });
+        for (uint32_t i = 0; i < flushedCount; i++) {
+            if (outCb) outCb(outRef, NULL, noErr, 0, flushed[i]);
+            CFRelease(flushed[i]);
+        }
         return noErr;
     }
     return orig_VTCompressionSessionCompleteFrames
@@ -1482,8 +2183,19 @@ static OSStatus hook_VTCompressionSessionCompleteFrames(VTCompressionSessionRef 
 static void hook_VTCompressionSessionInvalidate(VTCompressionSessionRef session) {
     RedNaviVTEncodeSession *s = rn_vt_lookup_enc_session(session);
     if (s) {
-        atomic_store(&s->_invalidated, 1);
-        if (s->_encodeQueue) dispatch_sync(s->_encodeQueue, ^{});
+        if (atomic_load(&s->_invalidated) == 0 && s->_encodeQueue) {
+            rn_vt_enc_drain(s);                                   // no callback comes after this call
+            atomic_store(&s->_invalidated, 1);
+            void (^cleanup)(void) = ^{
+                if (s->_encSession) { rn_vt_venc_destroy(s->_encSession); s->_encSession = NULL; }
+                if (s->_srcPool) { CVPixelBufferPoolRelease(s->_srcPool); s->_srcPool = NULL; }
+            };
+            if (dispatch_get_specific(&g_encode_queue_key) == (__bridge void *)s) {
+                cleanup();
+            } else {
+                dispatch_sync(s->_encodeQueue, cleanup);
+            }
+        }
         return;
     }
     if (orig_VTCompressionSessionInvalidate) orig_VTCompressionSessionInvalidate(session);
@@ -1502,18 +2214,52 @@ static OSStatus hook_VTSessionCopyProperty(VTSessionRef session, CFStringRef pro
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_AverageBitRate)) {
             if (propertyValueOut) {
                 __block int64_t bps = 0;
-                dispatch_sync(enc->_encodeQueue, ^{ bps = (int64_t)enc->_cfg.target_bitrate_bps; });
+                rn_vt_enc_sync(enc, ^{ bps = (int64_t)enc->_cfg.target_bitrate_bps; });
                 *(CFTypeRef *)propertyValueOut = CFNumberCreate(allocator, kCFNumberSInt64Type, &bps);
+            }
+            return noErr;
+        }
+        if (CFEqual(propertyKey, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
+            if (propertyValueOut) {
+                __block int32_t gop = 0;
+                rn_vt_enc_sync(enc, ^{ gop = (int32_t)enc->_cfg.gop_length; });
+                *(CFTypeRef *)propertyValueOut = CFNumberCreate(allocator, kCFNumberSInt32Type, &gop);
+            }
+            return noErr;
+        }
+        if (CFEqual(propertyKey, kVTCompressionPropertyKey_ExpectedFrameRate)) {
+            if (propertyValueOut) {
+                __block double fps = 60.0;
+                rn_vt_enc_sync(enc, ^{
+                    fps = enc->_cfg.fps_den ? ((double)enc->_cfg.fps_num / (double)enc->_cfg.fps_den) : 60.0;
+                });
+                *(CFTypeRef *)propertyValueOut = CFNumberCreate(allocator, kCFNumberDoubleType, &fps);
+            }
+            return noErr;
+        }
+        if (CFEqual(propertyKey, kVTCompressionPropertyKey_AllowFrameReordering)) {
+            if (propertyValueOut) {
+                __block BOOL reord = NO;
+                rn_vt_enc_sync(enc, ^{ reord = enc->_allowReordering; });
+                *(CFTypeRef *)propertyValueOut = CFRetain(reord ? kCFBooleanTrue : kCFBooleanFalse);
             }
             return noErr;
         }
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_RealTime)) {
             if (propertyValueOut) {
                 __block BOOL rt = NO;
-                dispatch_sync(enc->_encodeQueue, ^{ rt = enc->_realTime; });
+                rn_vt_enc_sync(enc, ^{ rt = enc->_realTime; });
                 *(CFTypeRef *)propertyValueOut = CFRetain(rt ? kCFBooleanTrue : kCFBooleanFalse);
             }
             return noErr;
+        }
+        if (CFEqual(propertyKey, kVTCompressionPropertyKey_ProfileLevel)) {
+            __block NSString *pl = nil;
+            rn_vt_enc_sync(enc, ^{ pl = enc->_profileLevel; });
+            if (pl) {
+                if (propertyValueOut) *(CFTypeRef *)propertyValueOut = (__bridge_retained CFStringRef)pl;
+                return noErr;
+            }
         }
         return kVTPropertyNotSupportedErr;
     }
@@ -1553,41 +2299,142 @@ static OSStatus hook_VTSessionSetProperty(VTSessionRef session, CFStringRef prop
             CFGetTypeID(propertyValue) == CFNumberGetTypeID()) {
             int64_t bps = 0;
             if (CFNumberGetValue((CFNumberRef)propertyValue, kCFNumberSInt64Type, &bps) && bps > 0) {
-                dispatch_sync(enc->_encodeQueue, ^{
+                rn_vt_enc_sync(enc, ^{
                     enc->_cfg.target_bitrate_bps = (uint64_t)bps;
-                    if (enc->_cfg.max_bitrate_bps < enc->_cfg.target_bitrate_bps)
-                        enc->_cfg.max_bitrate_bps = enc->_cfg.target_bitrate_bps;
+                    if (!enc->_hasDataRateLimit || enc->_cfg.max_bitrate_bps < enc->_cfg.target_bitrate_bps)
+                        enc->_cfg.max_bitrate_bps = (enc->_cfg.target_bitrate_bps * 3ull) / 2ull;
+                    if (enc->_encSession) {
+                        rn_vk_venc_update_rate_control(enc->_encSession, (uint64_t)bps,
+                                                       enc->_cfg.max_bitrate_bps, 0u, 0u, 0u);
+                    }
                 });
+            }
+            return noErr;
+        }
+        if (CFEqual(propertyKey, kVTCompressionPropertyKey_DataRateLimits) && propertyValue &&
+            CFGetTypeID(propertyValue) == CFArrayGetTypeID()) {
+            CFArrayRef arr = (CFArrayRef)propertyValue;
+            if (CFArrayGetCount(arr) >= 2) {
+                CFTypeRef bRef = CFArrayGetValueAtIndex(arr, 0);
+                CFTypeRef sRef = CFArrayGetValueAtIndex(arr, 1);
+                double bytes = 0.0, secs = 0.0;
+                if (bRef && sRef && CFGetTypeID(bRef) == CFNumberGetTypeID() &&
+                    CFGetTypeID(sRef) == CFNumberGetTypeID() &&
+                    CFNumberGetValue((CFNumberRef)bRef, kCFNumberDoubleType, &bytes) &&
+                    CFNumberGetValue((CFNumberRef)sRef, kCFNumberDoubleType, &secs) &&
+                    bytes > 0.0 && secs > 0.0) {
+                    const uint64_t maxBps = (uint64_t)((bytes * 8.0) / secs);
+                    if (maxBps > 0ull) {
+                        rn_vt_enc_sync(enc, ^{
+                            enc->_hasDataRateLimit = YES;
+                            enc->_cfg.max_bitrate_bps = maxBps < enc->_cfg.target_bitrate_bps
+                                                      ? enc->_cfg.target_bitrate_bps : maxBps;
+                            if (enc->_encSession) {
+                                rn_vk_venc_update_rate_control(enc->_encSession, 0ull, enc->_cfg.max_bitrate_bps, 0u, 0u, 0u);
+                            }
+                        });
+                    }
+                }
             }
             return noErr;
         }
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_MaxKeyFrameInterval) && propertyValue &&
             CFGetTypeID(propertyValue) == CFNumberGetTypeID()) {
             int32_t gop = 0;
-            if (CFNumberGetValue((CFNumberRef)propertyValue, kCFNumberSInt32Type, &gop) && gop > 0) {
-                dispatch_sync(enc->_encodeQueue, ^{ enc->_cfg.gop_length = (uint32_t)gop; });
+            if (CFNumberGetValue((CFNumberRef)propertyValue, kCFNumberSInt32Type, &gop) && gop >= 0) {
+                const uint32_t effGop = (gop == 0) ? 36000u : (uint32_t)gop;
+                rn_vt_enc_sync(enc, ^{
+                    enc->_cfg.gop_length = effGop;
+                    if (enc->_encSession) {
+                        rn_vk_venc_update_rate_control(enc->_encSession, 0ull, 0ull, 0u, 0u, effGop);
+                    }
+                });
             }
             return noErr;
         }
-        if (CFEqual(propertyKey, kVTCompressionPropertyKey_ExpectedFrameRate) && propertyValue &&
+        if (CFEqual(propertyKey, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration) && propertyValue &&
+            CFGetTypeID(propertyValue) == CFNumberGetTypeID()) {
+            double secs = 0.0;
+            if (CFNumberGetValue((CFNumberRef)propertyValue, kCFNumberDoubleType, &secs) && secs > 0.0) {
+                rn_vt_enc_sync(enc, ^{
+                    const double fps = enc->_cfg.fps_den ? ((double)enc->_cfg.fps_num / (double)enc->_cfg.fps_den) : 60.0;
+                    uint32_t effGop = (uint32_t)(secs * fps + 0.5);
+                    if (effGop < 1u) effGop = 1u;
+                    enc->_cfg.gop_length = effGop;
+                    if (enc->_encSession) {
+                        rn_vk_venc_update_rate_control(enc->_encSession, 0ull, 0ull, 0u, 0u, effGop);
+                    }
+                });
+            }
+            return noErr;
+        }
+        BOOL isFpsProp = CFEqual(propertyKey, kVTCompressionPropertyKey_ExpectedFrameRate);
+        if (!isFpsProp) {
+            if (@available(macOS 15.0, *)) {
+                isFpsProp = CFEqual(propertyKey, kVTCompressionPropertyKey_MaximumRealTimeFrameRate);
+            }
+        }
+        if (isFpsProp && propertyValue &&
             CFGetTypeID(propertyValue) == CFNumberGetTypeID()) {
             double fps = 0.0;
             if (CFNumberGetValue((CFNumberRef)propertyValue, kCFNumberDoubleType, &fps) && fps >= 1.0) {
-                dispatch_sync(enc->_encodeQueue, ^{
-                    enc->_cfg.fps_num = (uint32_t)(fps + 0.5);
+                const uint32_t fpsNum = (uint32_t)(fps + 0.5);
+                rn_vt_enc_sync(enc, ^{
+                    enc->_cfg.fps_num = fpsNum;
                     enc->_cfg.fps_den = 1u;
+                    if (enc->_encSession) {
+                        rn_vk_venc_update_rate_control(enc->_encSession, 0ull, 0ull, fpsNum, 1u, 0u);
+                    }
                 });
             }
+            return noErr;
+        }
+        if (CFEqual(propertyKey, kVTCompressionPropertyKey_AllowFrameReordering) && propertyValue &&
+            CFGetTypeID(propertyValue) == CFBooleanGetTypeID()) {
+            BOOL allow = CFBooleanGetValue((CFBooleanRef)propertyValue);
+            rn_vt_enc_sync(enc, ^{
+                enc->_allowReordering = (allow && !enc->_realTime) ? YES : NO;
+                if (!enc->_encSession) {
+                    enc->_cfg.allow_frame_reordering = enc->_allowReordering ? true : false;
+                    enc->_cfg.max_b_frames = enc->_allowReordering ? 2u : 0u;
+                }
+            });
             return noErr;
         }
         if (CFEqual(propertyKey, kVTCompressionPropertyKey_RealTime) && propertyValue &&
             CFGetTypeID(propertyValue) == CFBooleanGetTypeID()) {
             BOOL rt = CFBooleanGetValue((CFBooleanRef)propertyValue);
-            dispatch_sync(enc->_encodeQueue, ^{
+            rn_vt_enc_sync(enc, ^{
                 enc->_realTime = rt;
                 enc->_cfg.low_latency = rt ? true : false;
+                if (rt) {
+                    enc->_allowReordering = NO;
+                    if (!enc->_encSession) {
+                        enc->_cfg.allow_frame_reordering = false;
+                        enc->_cfg.max_b_frames = 0u;
+                    }
+                }
             });
             return noErr;
+        }
+        if (CFEqual(propertyKey, kVTCompressionPropertyKey_ProfileLevel) && propertyValue &&
+            CFGetTypeID(propertyValue) == CFStringGetTypeID()) {
+            NSString *pl = (__bridge NSString *)propertyValue;
+            if ([pl containsString:@"444"] || [pl containsString:@"422"]) {
+                return kVTPropertyNotSupportedErr;
+            }
+            __block OSStatus pst = noErr;
+            rn_vt_enc_sync(enc, ^{
+                if ([pl containsString:@"Main10"] || [pl containsString:@"10Bit"]) {
+                    if (enc->_cfg.codec == RN_VENC_H264) {
+                        pst = kVTPropertyNotSupportedErr;
+                        return;
+                    }
+                    if (!enc->_encSession) enc->_cfg.bit_depth = 10u;
+                }
+                enc->_profileLevel = [pl copy];
+            });
+            return pst;
         }
         return noErr;
     }
@@ -1610,19 +2457,30 @@ static OSStatus hook_VTSessionSetProperty(VTSessionRef session, CFStringRef prop
          : kVTInvalidSessionErr;
 }
 
+static OSStatus hook_VTSessionSetProperties(VTSessionRef session, CFDictionaryRef propertyDictionary) {
+    if (rn_vt_lookup_enc_session(session) || rn_vt_lookup_session(session)) {
+        if (!propertyDictionary) return noErr;
+        NSDictionary *dict = (__bridge NSDictionary *)propertyDictionary;
+        OSStatus firstErr = noErr;
+        for (id key in dict) {
+            if (![key isKindOfClass:[NSString class]]) continue;
+            OSStatus st = hook_VTSessionSetProperty(session, (__bridge CFStringRef)key,
+                                                    (__bridge CFTypeRef)dict[key]);
+            if (st != noErr && firstErr == noErr) firstErr = st;
+        }
+        return firstErr;
+    }
+    return orig_VTSessionSetProperties
+         ? orig_VTSessionSetProperties(session, propertyDictionary)
+         : kVTInvalidSessionErr;
+}
+
 static OSStatus hook_VTSessionCopySupportedPropertyDictionary(
     VTSessionRef session, CFDictionaryRef *supportedPropertyDictionaryOut) {
     RedNaviVTEncodeSession *enc = rn_vt_lookup_enc_session(session);
     if (enc) {
         if (!supportedPropertyDictionaryOut) return paramErr;
-        NSDictionary *props = @{
-            (__bridge NSString *)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: @{},
-            (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @{},
-            (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @{},
-            (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @{},
-            (__bridge NSString *)kVTCompressionPropertyKey_RealTime: @{},
-        };
-        *supportedPropertyDictionaryOut = (__bridge_retained CFDictionaryRef)props;
+        *supportedPropertyDictionaryOut = (__bridge_retained CFDictionaryRef)rn_vt_enc_supported_props_dict();
         return noErr;
     }
     RedNaviVTSession *s = rn_vt_lookup_session(session);
@@ -1650,7 +2508,7 @@ typedef struct {
     void *hook_ptr;
 } rn_got_hook_t;
 
-static rn_got_hook_t g_got_hooks[20];
+static rn_got_hook_t g_got_hooks[32];
 static size_t g_got_hook_count = 0;
 static os_unfair_lock g_got_lock = OS_UNFAIR_LOCK_INIT;
 
@@ -1725,23 +2583,21 @@ static void rn_rebind_image(const struct mach_header *mh, intptr_t slide) {
 }
 
 static void rn_dyld_image_added(const struct mach_header *mh, intptr_t slide) {
-    if (!atomic_load(&g_vt_bridge_on)) return;
-    uint32_t n = _dyld_image_count();
-    const char *path = NULL;
-    for (uint32_t i = 0; i < n; i++) {
-        if (_dyld_get_image_header(i) == mh) {
-            path = _dyld_get_image_name(i);
-            break;
-        }
-    }
+    Dl_info info;
+    const char *path = dladdr(mh, &info) ? info.dli_fname : NULL;
     if (rn_should_skip_image(path, mh)) return;
     os_unfair_lock_lock(&g_got_lock);
     rn_rebind_image(mh, slide);
     os_unfair_lock_unlock(&g_got_lock);
 }
 
-static void rn_install_got_hooks(void) {
+// The encode hooks are installed at load in every process; the decode ones only with the bridge (the registered VideoToolbox decoder, RedNaviVideo/rn_vt_decoder.m, serves
+// everybody else). Both come through here, so each group is added once and the images are walked again.
+static void rn_install_got_hooks(BOOL decode) {
     Dl_info selfInfo;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static BOOL encodeIn, decodeIn, watching;
+    pthread_mutex_lock(&mu);
     if (dladdr((const void *)rn_install_got_hooks, &selfInfo)) {
         g_self_image_hdr = selfInfo.dli_fbase;
     }
@@ -1751,43 +2607,57 @@ static void rn_install_got_hooks(void) {
         void *orig = dlsym(RTLD_DEFAULT, #sym);                                      \
         if (orig && g_got_hook_count < sizeof(g_got_hooks) / sizeof(g_got_hooks[0])) { \
             *(void **)(&orig_##sym) = orig;                                          \
+            os_unfair_lock_lock(&g_got_lock);                                        \
             g_got_hooks[g_got_hook_count++] = (rn_got_hook_t){orig, (void *)hook_##sym}; \
+            os_unfair_lock_unlock(&g_got_lock);                                      \
         }                                                                            \
     } while (0)
 
-    RN_ADD_VT_HOOK(VTIsHardwareDecodeSupported);
-    RN_ADD_VT_HOOK(VTDecompressionSessionCreate);
-    RN_ADD_VT_HOOK(VTDecompressionSessionCreateWithOptions);
-    RN_ADD_VT_HOOK(VTDecompressionSessionDecodeFrame);
-    RN_ADD_VT_HOOK(VTDecompressionSessionDecodeFrameWithOutputHandler);
-    RN_ADD_VT_HOOK(VTDecompressionSessionInvalidate);
-    RN_ADD_VT_HOOK(VTDecompressionSessionWaitForAsynchronousFrames);
-    RN_ADD_VT_HOOK(VTDecompressionSessionFinishDelayedFrames);
-    RN_ADD_VT_HOOK(VTDecompressionSessionCanAcceptFormatDescription);
-    RN_ADD_VT_HOOK(VTSessionCopyProperty);
-    RN_ADD_VT_HOOK(VTSessionSetProperty);
-    RN_ADD_VT_HOOK(VTSessionCopySupportedPropertyDictionary);
-    RN_ADD_VT_HOOK(VTCompressionSessionCreate);
-    RN_ADD_VT_HOOK(VTCompressionSessionPrepareToEncodeFrames);
-    RN_ADD_VT_HOOK(VTCompressionSessionEncodeFrame);
-    RN_ADD_VT_HOOK(VTCompressionSessionCompleteFrames);
-    RN_ADD_VT_HOOK(VTCompressionSessionInvalidate);
+    if (!encodeIn) {
+        encodeIn = YES;
+        RN_ADD_VT_HOOK(VTSessionCopyProperty);
+        RN_ADD_VT_HOOK(VTSessionSetProperty);
+        RN_ADD_VT_HOOK(VTSessionSetProperties);
+        RN_ADD_VT_HOOK(VTSessionCopySupportedPropertyDictionary);
+        RN_ADD_VT_HOOK(VTCompressionSessionCreate);
+        RN_ADD_VT_HOOK(VTCompressionSessionGetPixelBufferPool);
+        RN_ADD_VT_HOOK(VTCompressionSessionPrepareToEncodeFrames);
+        RN_ADD_VT_HOOK(VTCompressionSessionEncodeFrame);
+        RN_ADD_VT_HOOK(VTCompressionSessionEncodeFrameWithOutputHandler);
+        RN_ADD_VT_HOOK(VTCompressionSessionCompleteFrames);
+        RN_ADD_VT_HOOK(VTCompressionSessionInvalidate);
+        RN_ADD_VT_HOOK(VTCopyVideoEncoderList);
+        RN_ADD_VT_HOOK(VTCopySupportedPropertyDictionaryForEncoder);
+    }
+    if (decode && !decodeIn) {
+        decodeIn = YES;
+        RN_ADD_VT_HOOK(VTIsHardwareDecodeSupported);
+        RN_ADD_VT_HOOK(VTDecompressionSessionCreate);
+        RN_ADD_VT_HOOK(VTDecompressionSessionCreateWithOptions);
+        RN_ADD_VT_HOOK(VTDecompressionSessionDecodeFrame);
+        RN_ADD_VT_HOOK(VTDecompressionSessionDecodeFrameWithOutputHandler);
+        RN_ADD_VT_HOOK(VTDecompressionSessionInvalidate);
+        RN_ADD_VT_HOOK(VTDecompressionSessionWaitForAsynchronousFrames);
+        RN_ADD_VT_HOOK(VTDecompressionSessionFinishDelayedFrames);
+        RN_ADD_VT_HOOK(VTDecompressionSessionCanAcceptFormatDescription);
+    }
 #undef RN_ADD_VT_HOOK
 
-    atomic_store(&g_vt_bridge_on, 1);
+    if (decode) atomic_store(&g_vt_bridge_on, 1);
 
-    os_unfair_lock_lock(&g_got_lock);
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const struct mach_header *mh = _dyld_get_image_header(i);
-        const char *path = _dyld_get_image_name(i);
-        if (!rn_should_skip_image(path, mh)) {
-            rn_rebind_image(mh, _dyld_get_image_vmaddr_slide(i));
+    // dyld calls rn_dyld_image_added for the images that are loaded already when it is registered, so only a later group has to walk them. No dyld call is made under g_got_lock:
+    // the callback takes that lock while dyld holds its own.
+    if (watching) {
+        const uint32_t count = _dyld_image_count();
+        for (uint32_t i = 0; i < count; i++) {
+            const struct mach_header *mh = _dyld_get_image_header(i);
+            if (mh) rn_dyld_image_added(mh, _dyld_get_image_vmaddr_slide(i));
         }
     }
-    os_unfair_lock_unlock(&g_got_lock);
-
-    _dyld_register_func_for_add_image(rn_dyld_image_added);
+    const BOOL watch = !watching;
+    watching = YES;
+    pthread_mutex_unlock(&mu);
+    if (watch) _dyld_register_func_for_add_image(rn_dyld_image_added);
 }
 
 // -----------------------------------------------------------------------------
@@ -1797,8 +2667,14 @@ static void rn_install_got_hooks(void) {
 static void rn_vt_install_hooks_once(void) {
     static dispatch_once_t hooks_once;
     dispatch_once(&hooks_once, ^{
-        rn_install_got_hooks();
+        rn_install_got_hooks(YES);
     });
+}
+
+// The card's encoder for the apps that use VideoToolbox (Discord's screen share, WebRTC in the browsers, OBS). VideoToolbox has only Apple's software encoders here, and it refuses the
+// low latency sessions of WebRTC without a hardware one (-12902).
+void rn_vt_encoder_install(void) {
+    if (!rn_vt_encode_disabled()) rn_install_got_hooks(NO);
 }
 
 int rn_vt_bridge_install_lazy(uint32_t video_codec_ops, const char *device_name, rn_vt_vk_opener_fn opener) {

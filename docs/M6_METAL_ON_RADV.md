@@ -225,7 +225,7 @@ All verified by eye on the desktop (RX 7800 XT, macOS 26.7.3), not on other card
 
 - **Account picture on the lock screen.** QuartzCore makes it with `newTiledTextureWithBytesNoCopy`: a 144 x 144 texture over client memory that declares a full mip chain, drawn at 40 x 40 through a sampler with linear mipmaps. The memory holds level 0 only, so the other levels sampled as transparent. When level 0 changes, the plug-in now makes the lower levels from it on the card (`rn_clientMips` in `compute.m`).
 - **WindowServer crash while minimizing.** `rn_direct_copy_ok` trusted a memory range for 200 ms after one `mach_vm_region` lookup. CoreAnimation unmapped a window's backing store within that time and the copy faulted (SIGSEGV in `rn_copy_from_caller`). The range is now looked up on every copy.
-- **Dock previews of minimized windows** were transparent, showing only the app badge, and changed on every minimize. The cause was the experiment switch `/Users/Shared/rednavi-asyncflush`: with it, `commitAndWaitUntilSubmitted/Scheduled` return before the GPU result is copied into the IOSurface (`syncToSurface`), so the window capture read an empty surface. Leave that switch off. It needs a wait for the surface copy before it can come back.
+- **Dock previews of minimized windows** were transparent, showing only the app badge, and changed on every minimize. The cause was the experiment switch `/Users/Shared/rednavi-asyncflush`: with it, `commitAndWaitUntilSubmitted/Scheduled` return before the GPU result is copied into the IOSurface (`syncToSurface`), so the window capture read an empty surface. Since 2026-12-07 a buffer that writes any IOSurface other than the display's own is flushed synchronously, which fixed the previews (checked by eye). The asynchronous flush is on by default since 2026-12-23; `/Users/Shared/rednavi-noasyncflush` turns it off.
 - **Notes** crashed at launch in Core Image (`CIKernel kernelWithFunctionName:fromMetalLibraryData:`, PencilKit's six-channel filter). Core Image keys its kernel cache on `-[MTLFunction bitCodeHash]`, a pointer to 32 bytes, and reads it without a NULL check. `RedNaviMTLFunction` now answers the SHA-256 of its bitcode.
 - **Photos** crashed at launch (assert in `PXGMetalRenderer`): its `fragment_main` takes `array<texture2d<float>, 3>` and an array of 3D textures, which the translator's C API refused (`resource kind TextureArray`). An array is now reported as one entry per element: Metal index n + k, the same Vulkan binding, and `array_element` and `array_count` (new last fields of `rn_air_binding`). `rn_vk` gives the binding `array_count` descriptors and writes element k with `dstArrayElement`. The plug-in and the translator library must be updated together, because the struct grew.
 - **Video wallpapers.** The wallpaper processes are no longer kept off the device. VideoToolbox hands WindowServer 4K `x420` frames: biplanar IOSurfaces with luma as R16Unorm and chroma as RG16Unorm. Each use copied both planes on the CPU, about 24 MB a frame under the batch lock, and the lock screen froze after half a second of video. A plane with a page-aligned start is now imported like a single-plane surface: zero copy over its own pages. The video plays smoothly enough. What remains is `VTDecoderXPCService` decoding HEVC in software (about 120% CPU), because there is no hardware decoder (VCN) driver yet.
@@ -240,3 +240,38 @@ Measured on the desktop (RX 7800 XT) with Brave minimizing, Notes dragging and s
 - **Diagnostics** (all file switches in `/Users/Shared/`): `rednavi-log` (log in `/private/var/tmp/rednavi-metal-0.log`: "commit time", "frames:", "passes:", "pass kind:", "zero copy images:", "slow commit" for commits over 12 ms), `rednavi-prof` (GPU timestamps per pass kind), `rednavi-probe-pass`.
 - **Tried and dropped:** copying big WindowServer surfaces on the card (`rednavi-wsgpucopy`, off by default) was slower than letting the GPU read host memory.
 - **Open:** minimize and show desktop still wait about 16 ms on the card per frame (about 42 passes; the GPU rereads window surfaces over PCIe). A lock screen with every app open froze once (0 frames in 5 s, about 13000 passes) and did not repeat. Video wallpaper after a WindowServer restart and on lock with many windows: being fixed.
+
+## Translation cache after a translator update (2026-12-15)
+
+The plug-in keeps each translated function on disk (`RedNaviMTL/rn_air.c`), keyed by the translator library's build UUID and everything the function's SPIR-V depends on. A new `librn_air2spirv.dylib` therefore misses every entry, and the translation runs synchronously while the pipeline is built, seconds per function: after the reboot WindowServer glitches until the cache is full again.
+
+Each cache now also keeps what produced each entry: `in-<key>.rcp` (stage, entry, function constants, threadgroup lengths, bitcode hash, without the translator's identity) and the bitcode once per content, `bc-<hash>.bc`. Entries found in the cache get their recipe too, so a cache written before recipes existed collects them at its next use. `rn_air_warm` (`make build/Release/rn_air_warm`, installed next to the translator in the bundle's `vk` folder) translates every recipe of one cache again with the library installed now and, with `-p`, removes the SPIR-V the run did not write or hit. `scripts/rn_install_plugin.sh` runs it after it replaces the translator, for every cache under `/private/var/folders` and `/private/var/tmp`, as the user that owns it (the plug-in reads only its own user's files), before WindowServer restarts.
+
+The translator's identity is now read from the image the process has loaded, not from the file: a process that translated between an install and the next restart stored the old translator's SPIR-V under the new key.
+
+Unverified on hardware so far: that the glitches after a translator update are gone, and the time `rn_air_warm` needs for WindowServer's cache.
+
+## Cost per draw in a browser (2026-12-23)
+
+Pages with thousands of draws per frame were limited by the commit thread, not by the card. A profile of Brave's GPU process with 5000 draws per frame showed four causes, all removed:
+
+- `setBytes` constants were written one by one into the arena in VRAM. Each write was a partly filled write-combined line over PCIe, about a quarter of the thread's time. They are now collected in RAM and copied once per submit (`arena_send`).
+- Every command buffer was scanned several times over the 62 slots per draw. Repeats of the draw before are now skipped, and the scans that look for written textures no longer visit the draws, which never write one.
+- `images_in` and `images_out` compared each image with all the ones before it. A stamp on the image replaces the search.
+- Tables were allocated for 64 bindings per stage and draw. They now have the size the pipelines need.
+
+State that the draw before has already set is not set again, and a stage that reads the same resources keeps its descriptor set (the idea comes from darrenintr's `6b7bd19`).
+
+Measured with `tools/bench_browser.py` on the RX 7800 XT in Brave: 5000 draws went from 26 to 51-54 frames per second, WebGL Aquarium with 10000 fish from 7.4 to 14. A heavy fragment shader did not change (67-70), because the card limits it. The picture is the same: `gl_state`, a scene that changes state at every draw, gives the same pixel hashes as before, and so does the PNG of `tools/ca_renderer_test.m`.
+
+Still open: the commit thread waits for the card after each submit, 35 to 40 % of its time in these tests. The barrier between draws (`RN_VK_DRAWSYNC`) costs about a fifth of Aquarium's frame rate, but the window shadows need it. In WindowServer the build has run since a reboot on 2026-12-23: over a 14 s run of `tools/rn_minimize_bench.m` the main thread spent 0.16 s in commits, against 3.2 s with the synchronous flush, and flushed 2044 times against 1215.
+
+### Copies between the card and host memory (2026-12-23)
+
+RADV copies between an image and a buffer, or a linear image, with a shader that touches one texel at a time. When the other side is host memory, which the card does not cache, each texel is a PCIe transaction of its own, and a luma plane has one byte per texel. During a Discord screen share the card was busy about 60 % of the time for Discord alone, and WindowServer spent 56 % of its main thread waiting behind that work.
+
+The plug-in now copies through a buffer in VRAM (`bounce_for` in `rn_vk.c`; `dev_buf` in the encoder and `xfer_dev_buf` in the decoder), so that the bytes cross the bus as one buffer copy. `tools/rn_surface_copy_bench.m` repeats Discord's conversion of a 1080p surface into a 1440p 4:2:0 one: 8.6 ms before, 2.0 ms after (fastest of 200, with a share running at the same time). The results are identical: the converted planes at six sizes, the decoded pictures of a 1440p movie, and the H.264 streams of the encoder. The switch `/Users/Shared/rednavi-nobounce` brings the direct copy back for Metal surfaces, not for video.
+
+In a real share with Discord restarted on this build (2560x1440, 60 frames encoded a second): Discord's share of the card fell from about 60 % to 13 %, and WindowServer's wait from 56 % to 6 % of its main thread. The user reports the desktop as smooth.
+
+Not changed: the encoder's colour conversion of BGRA pictures still reads them from host memory texel by texel, and WindowServer still draws into the surfaces of a display stream directly.

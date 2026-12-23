@@ -309,6 +309,7 @@ struct rn_vk_video_ctx {
     PFN_vkEndCommandBuffer                   vkEndCommandBuffer;
     PFN_vkCmdPipelineBarrier2                vkCmdPipelineBarrier2;
     PFN_vkCmdCopyImageToBuffer               vkCmdCopyImageToBuffer;
+    PFN_vkCmdFillBuffer                      vkCmdFillBuffer;
     PFN_vkCmdCopyBuffer                      vkCmdCopyBuffer;
     PFN_vkQueueSubmit2                       vkQueueSubmit2;
     PFN_vkCreateFence                        vkCreateFence;
@@ -354,6 +355,10 @@ struct rn_vk_video_session {
     size_t                xfer_bounce_size;
     bool                  xfer_bounce_coherent;
     bool                  xfer_bounce_failed;
+    VkBuffer              xfer_dev_buf;        // a picture's planes in VRAM on their way to host memory (rn_video_dev_ensure_locked)
+    VkDeviceMemory        xfer_dev_mem;
+    size_t                xfer_dev_size;
+    bool                  xfer_dev_fresh;      // not filled yet
     bool                  xfer_vk_init;
     bool                  xfer_vk_failed;
     rn_video_host_entry_t host_cache[RN_VIDEO_HOST_CACHE_MAX];
@@ -695,6 +700,7 @@ static int rn_init_ff_hwdevice(rn_vk_video_ctx_t *ctx,
         RN_RESOLVE_VK(vkEndCommandBuffer);
         RN_RESOLVE_VK(vkCmdPipelineBarrier2);
         RN_RESOLVE_VK(vkCmdCopyImageToBuffer);
+        RN_RESOLVE_VK(vkCmdFillBuffer);
         RN_RESOLVE_VK(vkCmdCopyBuffer);
         RN_RESOLVE_VK(vkQueueSubmit2);
         RN_RESOLVE_VK(vkCreateFence);
@@ -1236,10 +1242,57 @@ static void rn_video_bounce_free_locked(rn_vk_video_session_t *s) {
     s->xfer_bounce_coherent = false;
 }
 
+static void rn_video_dev_free_locked(rn_vk_video_session_t *s) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx || ctx->vk_dev == VK_NULL_HANDLE) return;
+    if (s->xfer_dev_buf != VK_NULL_HANDLE) ctx->vkDestroyBuffer(ctx->vk_dev, s->xfer_dev_buf, NULL);
+    if (s->xfer_dev_mem != VK_NULL_HANDLE) ctx->vkFreeMemory(ctx->vk_dev, s->xfer_dev_mem, NULL);
+    s->xfer_dev_buf = VK_NULL_HANDLE;
+    s->xfer_dev_mem = VK_NULL_HANDLE;
+    s->xfer_dev_size = 0;
+}
+
+// RADV copies an image into a buffer with a shader that writes one texel at a time, and into host memory each of those writes crosses PCIe on its own (one byte each for the luma plane).
+// So the planes are copied into this buffer in VRAM first and cross the bus as buffer copies. Returns false when there is no such buffer: the caller copies directly.
+static bool rn_video_dev_ensure_locked(rn_vk_video_session_t *s, size_t need) {
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx->vkCmdCopyBuffer || !ctx->vkCmdFillBuffer) return false;
+    if (s->xfer_dev_buf != VK_NULL_HANDLE && s->xfer_dev_size >= need) return true;
+    rn_video_dev_free_locked(s);
+    const VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = (VkDeviceSize)((need + 65535u) & ~(size_t)65535u),
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    if (ctx->vkCreateBuffer(ctx->vk_dev, &bci, NULL, &s->xfer_dev_buf) != VK_SUCCESS) {
+        s->xfer_dev_buf = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements mr;
+    ctx->vkGetBufferMemoryRequirements(ctx->vk_dev, s->xfer_dev_buf, &mr);
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = UINT32_MAX};
+    for (uint32_t i = 0; i < ctx->mem_props.memoryTypeCount && mai.memoryTypeIndex == UINT32_MAX; i++)
+        if ((mr.memoryTypeBits & (1u << i)) && (ctx->mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) mai.memoryTypeIndex = i;
+    if (mai.memoryTypeIndex == UINT32_MAX || ctx->vkAllocateMemory(ctx->vk_dev, &mai, NULL, &s->xfer_dev_mem) != VK_SUCCESS) {
+        s->xfer_dev_mem = VK_NULL_HANDLE;
+        rn_video_dev_free_locked(s);
+        return false;
+    }
+    if (ctx->vkBindBufferMemory(ctx->vk_dev, s->xfer_dev_buf, s->xfer_dev_mem, 0) != VK_SUCCESS) {
+        rn_video_dev_free_locked(s);
+        return false;
+    }
+    s->xfer_dev_size = (size_t)bci.size;
+    s->xfer_dev_fresh = true;
+    return true;
+}
+
 static void rn_video_xfer_cleanup_locked(rn_vk_video_session_t *s) {
     rn_vk_video_ctx_t *ctx = s->ctx;
     rn_video_host_cache_clear_locked(s);
     rn_video_bounce_free_locked(s);
+    rn_video_dev_free_locked(s);
     if (ctx && ctx->vk_dev != VK_NULL_HANDLE) {
         if (s->xfer_fence != VK_NULL_HANDLE && ctx->vkDestroyFence)
             ctx->vkDestroyFence(ctx->vk_dev, s->xfer_fence, NULL);
@@ -1695,8 +1748,27 @@ static int rn_video_copy_hwframe_to_vkbuf_locked(
     };
     ctx->vkCmdPipelineBarrier2(s->xfer_cmd, &dep_pre);
 
+    // Through VRAM (rn_video_dev_ensure_locked), whole rows with their padding, unless the rows are far apart.
+    const size_t y_len = y_pitch * (height - 1u) + width * bytes, uv_len = uv_pitch * (uv_h - 1u) + uv_w * 2u * bytes;
+    const size_t dev_uv = (y_len + 255u) & ~(size_t)255u;
+    const bool via = y_pitch - width * bytes < 256u && uv_pitch - uv_w * 2u * bytes < 256u && rn_video_dev_ensure_locked(s, dev_uv + uv_len);
+    const VkBuffer img_dst = via ? s->xfer_dev_buf : dst_buf;
+    VkMemoryBarrier2 mid = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    };
+    const VkDependencyInfo dep_mid = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mid};
+    if (via && s->xfer_dev_fresh) {      // the padding must not carry what the memory held before
+        ctx->vkCmdFillBuffer(s->xfer_cmd, s->xfer_dev_buf, 0, VK_WHOLE_SIZE, 0);
+        ctx->vkCmdPipelineBarrier2(s->xfer_cmd, &dep_mid);
+        s->xfer_dev_fresh = false;
+    }
+
     VkBufferImageCopy y_copy = {
-        .bufferOffset = (VkDeviceSize)y_off,
+        .bufferOffset = via ? 0u : (VkDeviceSize)y_off,
         .bufferRowLength = (uint32_t)(y_pitch / bytes),
         .bufferImageHeight = height,
         .imageSubresource = {
@@ -1707,10 +1779,10 @@ static int rn_video_copy_hwframe_to_vkbuf_locked(
         .imageExtent = {width, height, 1},
     };
     ctx->vkCmdCopyImageToBuffer(s->xfer_cmd, vkf->img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                dst_buf, 1, &y_copy);
+                                img_dst, 1, &y_copy);
 
     VkBufferImageCopy uv_copy = {
-        .bufferOffset = (VkDeviceSize)uv_off,
+        .bufferOffset = (VkDeviceSize)(via ? dev_uv : uv_off),
         .bufferRowLength = (uint32_t)(uv_pitch / (2u * bytes)),
         .bufferImageHeight = uv_h,
         .imageSubresource = {
@@ -1723,7 +1795,12 @@ static int rn_video_copy_hwframe_to_vkbuf_locked(
     ctx->vkCmdCopyImageToBuffer(s->xfer_cmd,
                                 (nb_imgs == 1u) ? vkf->img[0] : vkf->img[1],
                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                dst_buf, 1, &uv_copy);
+                                img_dst, 1, &uv_copy);
+    if (via) {
+        const VkBufferCopy out[2] = {{0, y_off, y_len}, {dev_uv, uv_off, uv_len}};
+        ctx->vkCmdPipelineBarrier2(s->xfer_cmd, &dep_mid);
+        ctx->vkCmdCopyBuffer(s->xfer_cmd, s->xfer_dev_buf, dst_buf, 2, out);
+    }
 
     VkMemoryBarrier2 host_barrier = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,

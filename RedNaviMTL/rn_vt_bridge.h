@@ -27,6 +27,9 @@ uint32_t rn_vt_codec_mask_from_vk_ops(uint32_t video_codec_ops);
 // Safe to call multiple times (idempotent); returns 1 if armed/active, 0 otherwise.
 int rn_vt_bridge_install_lazy(uint32_t video_codec_ops, const char *device_name, rn_vt_vk_opener_fn opener);
 
+// Offer the card's H.264 and HEVC encoder to the VideoToolbox clients of this process (VTCompressionSession), without the decode bridge. Nothing is opened until a session is created.
+void rn_vt_encoder_install(void);
+
 // Install the VideoToolbox bridge backed by the shared rn_vk device.
 // Safe to call multiple times (idempotent). No-op in WindowServer, when
 // RN_VIDEO_DISABLE=1 or RN_VT_BRIDGE_DISABLE=1, or when VCN decode is absent.

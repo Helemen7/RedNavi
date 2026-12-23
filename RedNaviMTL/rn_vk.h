@@ -71,6 +71,7 @@ rn_vk_image *rn_vk_image_view(rn_vk *vk, rn_vk_image *base, int format, const un
 rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count);   // levels first .. first + count - 1; NULL outside the image
 int rn_vk_image_set_swizzle(rn_vk *vk, rn_vk_image *im, const unsigned swizzle[4]);   // a descriptor swizzle: sampling only, attachments keep the identity
 void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *img);
+void rn_vk_image_discard(rn_vk *vk, rn_vk_image *img);                // the same for an image no command has used yet: does not wait for the batch lock, which a thread that waits for the card can hold
 // Multisampling. rn_vk_sample_counts: the sample counts (VkSampleCountFlags: 1, 2, 4, 8 ...) a multisample image can have here (rendered into with colour and depth, and sampled).
 // A multisample image is a 2D render target and sampled texture (texture2d_ms) that the host never reads or writes: it starts at zero and reaches a plain image only through a resolve (rn_vk_target).
 uint32_t rn_vk_sample_counts(const rn_vk *vk);
@@ -177,6 +178,7 @@ typedef struct {
 void rn_vk_latency_probe(rn_vk *vk, unsigned n, double *min_us, double *avg_us, double *max_us);   // submit + wait of an empty command buffer, in microseconds
 void rn_vk_bandwidth_probe(rn_vk *vk, int format, unsigned n, double *up_ms, double *down_ms);   // 1080p BGRA copy host to card and back, ms each
 void *rn_vk_symbol(rn_vk *vk, const char *name);   // dlsym in the Vulkan driver library
+int rn_vk_gpu_span(rn_vk *vk, double *start, double *end);   // the card's span of the batch submits since the last call (CACurrentMediaTime seconds); 0 when none
 void rn_vk_batch_begin(rn_vk *vk);      // render passes are recorded and submitted together at rn_vk_batch_end (0, or the failure of the submit); calls that need the card's results submit earlier
 int rn_vk_batch_end(rn_vk *vk);
 void rn_vk_batch_lock(void);          // the (recursive) lock a batch is recorded and run under, for work that has to be ordered against it without opening a batch
