@@ -174,6 +174,10 @@ $(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c Red
 	$(call SIGN,$(MTLBUNDLE))
 	@echo "built $(MTLBUNDLE)"
 
+$(OUT)/rn_air_warm: tools/rn_air_warm.c RedNaviMTL/rn_air.c RedNaviMTL/rn_air.h
+	@mkdir -p $(OUT)
+	clang -arch x86_64 -mmacosx-version-min=12.0 -O2 -IRedNaviMTL tools/rn_air_warm.c RedNaviMTL/rn_air.c -o $@
+
 $(OUT)/mtl_probe: RedNaviMTL/mtl_probe.m
 	@mkdir -p $(OUT)
 	clang -arch x86_64 -mmacosx-version-min=12.0 -framework Metal -framework Foundation $< -o $@
@@ -189,7 +193,7 @@ $(VTDECBUNDLE): RedNaviVideo/rn_vt_decoder.m RedNaviVideo/VTDecoder-Info.plist R
 	$(call SIGN,$(VTDECBUNDLE))
 	@echo "built $(VTDECBUNDLE)"
 
-mtl: $(MTLBUNDLE) $(OUT)/mtl_probe
+mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_air_warm
 
 clean:
 	rm -rf build
