@@ -565,6 +565,7 @@ private:
     IOMemoryMap *progressMap {nullptr};
     thread_call_t progressCall {nullptr};
     bool progressStop {false};
+    bool keepConsole {false};            // rednavi_progress=2: the plane stays on the firmware's surface, where the kernel writes its verbose log and a panic
     volatile SInt32 progressFlips {0}, progressClients {0}, progressCalls {0};
     void progressAdd(const char *what);
     void progressStart();
@@ -2407,10 +2408,12 @@ bool RedNaviProbe::hdmiInherit(bool look) {
     // 5. The splash into surface 0, then the plane's address (the low half latches the pair at the next vertical update).
     step = 5;
     fillScanout();
-    const uint64_t mc = kRNVramMcBase + kRNScanoutVramOff;
-    wr((b2 + 0x061b) * 4, R(0x061b) & ~(1u << 1));
-    wr((b2 + 0x060b) * 4, static_cast<uint32_t>(mc >> 32));
-    wr((b2 + 0x060a) * 4, static_cast<uint32_t>(mc));
+    if (!keepConsole) {
+        const uint64_t mc = kRNVramMcBase + kRNScanoutVramOff;
+        wr((b2 + 0x061b) * 4, R(0x061b) & ~(1u << 1));
+        wr((b2 + 0x060b) * 4, static_cast<uint32_t>(mc >> 32));
+        wr((b2 + 0x060a) * 4, static_cast<uint32_t>(mc));
+    }
     hdmiPipe = true;
     pipeReady = true;
     if (!dp) {
@@ -2783,6 +2786,7 @@ static uint32_t rnUptimeMs() {
 
 // A step for the screen. The steps before the pipe is taken over are kept and drawn when it is.
 void RedNaviProbe::progressAdd(const char *what) {
+    if (keepConsole) IOLog("RedNavi: step: %s\n", what);
     if (!progressLock) return;
     IOLockLock(progressLock);
     const uint32_t cap = sizeof(progressLog) / sizeof(progressLog[0]);
@@ -6258,7 +6262,12 @@ bool RedNaviProbe::start(IOService *provider) {
             opt->release();
         }
     }
-    { uint32_t v = 0; if (bootArg("rednavi_progress", &v, sizeof(v)) && v == 1) progressLock = IOLockAlloc(); }     // before the first step
+    {
+        uint32_t v = 0;                                                     // before the first step
+        bootArg("rednavi_progress", &v, sizeof(v));
+        if (v == 1) progressLock = IOLockAlloc();
+        keepConsole = v == 2;
+    }
     trace("start: enter");
 
     modeLock = IOLockAlloc();
