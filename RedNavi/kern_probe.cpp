@@ -1069,7 +1069,7 @@ void RedNaviProbe::dpTrain(bool requested) {
     // was captured in (DP_DTO0, VID_M/N); rednavi_dp_rate=0x14 selects HBR2 as before.
     uint32_t rateArg = selRate;                                             // from the selected mode (RBR for 1080p60)
     bootArg("rednavi_dp_rate", &rateArg, sizeof(rateArg));
-    const uint32_t aux = dpNow().aux, lanes = dpNow().lanes, rateCode = rateArg, symclk10k = rateCode * 27000 / 10;
+    const uint32_t aux = dpNow().aux, rateCode = rateArg, symclk10k = rateCode * 27000 / 10;
     uint32_t dmu = dmubDmu;
     // DP and DIG back end registers of the board's DIG instance (dcn_3_2_0_offset.h, base index 2; the literals are the DP4/DIG4 ones, rn_dig_off moves them)
     const uint8_t dig = dpNow().dig;
@@ -1082,6 +1082,9 @@ void RedNaviProbe::dpTrain(bool requested) {
     if (requested) dpStep("dp train: DPCD read");
     uint8_t caps[16] = {};
     if (!dpcdRead(aux, 0, caps, 16)) { IOLog("RedNavi: DP training: no DPCD\n"); return; }
+    const uint32_t sinkLanes = caps[2] & 0x1f;                               // MAX_LANE_COUNT: a cable or an adapter may carry two
+    const uint32_t lanes = (sinkLanes == 1 || sinkLanes == 2) && sinkLanes < dpNow().lanes ? sinkLanes : dpNow().lanes;
+    dpLanes = lanes;
     bool tps3 = (caps[2] & 0x40) != 0 && rateCode >= 0x14, enhanced = (caps[2] & 0x80) != 0;
     const bool tps4 = rateCode >= 0x1e;                                      // dpCaps allows HBR3 only with TPS4
     const uint32_t eqWait = (caps[14] & 0x7f) >= 1 && (caps[14] & 0x7f) <= 4 ? (caps[14] & 0x7f) * 4u : 1u;      // TRAINING_AUX_RD_INTERVAL, ms
@@ -1176,7 +1179,7 @@ void RedNaviProbe::dpTrain(bool requested) {
         dpcdWrite(aux, 0x102, tr, 5);
         IOSleep(1);                                                         // TRAINING_AUX_RD_INTERVAL: 100 us minimum
         readStatus();
-        crOk = (st[0] & 1) && (st[0] & 0x10) && (st[1] & 1) && (st[1] & 0x10);
+        crOk = rn_dp::lanesHave(st, lanes, 1);
         if (!crOk) adjust();
     }
     if (requested) dpStep("dp train: equalisation");
@@ -1190,10 +1193,7 @@ void RedNaviProbe::dpTrain(bool requested) {
             dpcdWrite(aux, 0x102, tr, 5);
             IOSleep(tps4 ? eqWait : 1);                                     // 400 us default interval
             readStatus();
-            bool cr = (st[0] & 1) && (st[0] & 0x10) && (st[1] & 1) && (st[1] & 0x10);
-            bool eq = (st[0] & 2) && (st[0] & 0x20) && (st[1] & 2) && (st[1] & 0x20);
-            bool sl = (st[0] & 4) && (st[0] & 0x40) && (st[1] & 4) && (st[1] & 0x40);
-            eqOk = cr && eq && sl && (st[2] & 1);
+            eqOk = rn_dp::lanesHave(st, lanes, 7) && (st[2] & 1);
             if (!eqOk) adjust();
         }
     }
@@ -2063,7 +2063,7 @@ void RedNaviProbe::dpProbe() {
             dpTrain(true);
             memset(lane, 0, sizeof(lane));
             dpcdRead(dp.aux, 0x202, lane, 3);
-            trained = lane[0] == 0x77 && lane[1] == 0x77 && (lane[2] & 1);
+            trained = rn_dp::lanesHave(lane, dpLanes, 7) && (lane[2] & 1);
             // The DIG and DP registers of this try, if the DMCUB took the commands (else the block may be unclocked).
             const auto dg = [&](uint32_t dig4) -> uint32_t { return getProperty("dp-tx-fail") ? 0 : rd((b2 + rn_dig_off(dig4, dp.dig)) * 4); };
             size_t at = strlen(dpLog);
@@ -2110,7 +2110,7 @@ void RedNaviProbe::dpCaps(uint32_t eng) {
     }
     setProperty("dp-caps", text);
     const uint8_t *const use = (caps[14] & 0x80) && ext[1] ? ext : caps;      // EXTENDED_RECEIVER_CAPABILITY_FIELD_PRESENT
-    dpMaxRate = use[1] >= 0x1e && (use[3] & 0x80) ? 0x1e : 0x14;             // HBR3 trains with TPS4
+    dpMaxRate = rn_dp::maxRateOf(use[1], use[3] & 0x80);
     uint32_t limit = 0;
     if (bootArg("rednavi_dp_max_rate", &limit, sizeof(limit)) && limit >= 0x14 && limit < dpMaxRate) dpMaxRate = 0x14;
     setProperty("dp-max-rate", static_cast<uint64_t>(dpMaxRate), 32);
@@ -2122,7 +2122,7 @@ void RedNaviProbe::dpCaps(uint32_t eng) {
     for (unsigned i = 0; i < edidInfo.mode_count && at < sizeof(list) - 48; i++) {
         const rn_mode &m = edidInfo.modes[i];
         rn_dp::Try t[3] = {};
-        const unsigned n = rn_dp::tries(m, dpMaxRate, t);
+        const unsigned n = rn_dp::tries(m, dpMaxRate, t, dpLanes);
         at += static_cast<size_t>(snprintf(list + at, sizeof(list) - at, "%ux%u@%u %u %x/%u; ", m.hactive, m.vactive, m.refresh_hz, m.pclk_khz, n ? t[0].rate : 0, n ? t[0].bpc : 0));
     }
     setProperty("dp-modes", list);
@@ -2130,7 +2130,7 @@ void RedNaviProbe::dpCaps(uint32_t eng) {
 
 // How a mode can be sent (rn_dp::tries), nothing for a mode above the HDMI limit unless rednavi_dp_modes=1.
 unsigned RedNaviProbe::dpTries(const rn_mode &m, rn_dp::Try out[3]) const {
-    unsigned n = dpFast || rn_hdmi::modeSupported(m) ? rn_dp::tries(m, dpMaxRate, out) : 0;
+    unsigned n = dpFast || rn_hdmi::modeSupported(m) ? rn_dp::tries(m, dpMaxRate, out, dpLanes) : 0;
     return n;
 }
 
@@ -2163,10 +2163,11 @@ bool RedNaviProbe::dpProgram(const rn_mode &m) {
 }
 
 // dp-unlock from user space (IORegistryEntrySetCFProperties): whether the modes above the HDMI limit may be switched to. Changing the
-// display mode needs no privilege either.
+// display mode needs no privilege either. dp-clock-ask can stop the SMU until the next restart, so it is for root only.
 IOReturn RedNaviProbe::setProperties(OSObject *properties) {
     OSDictionary *d = OSDynamicCast(OSDictionary, properties);
     if (OSNumber *ask = d && d->getCount() == 1 ? OSDynamicCast(OSNumber, d->getObject("dp-clock-ask")) : nullptr) {
+        if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
         if (ask->unsigned32BitValue() > 3) return kIOReturnBadArgument;
         dpClockAsk = ask->unsigned32BitValue();
         setProperty("dp-clock-ask", static_cast<uint64_t>(dpClockAsk), 32);
@@ -2285,7 +2286,7 @@ bool RedNaviProbe::dpRelink() {
         dpTrain(true);
         memset(lane, 0, sizeof(lane));
         dpcdRead(dp.aux, 0x202, lane, 3);
-        trained = lane[0] == 0x77 && lane[1] == 0x77 && (lane[2] & 1);
+        trained = rn_dp::lanesHave(lane, dpLanes, 7) && (lane[2] & 1);
     }
     char note[96];
     snprintf(note, sizeof(note), "relink %u: %02x %02x %02x rate %x tries %u clock %u", trained, lane[0], lane[1], lane[2], selRate, tries, dpClocked());
@@ -2309,7 +2310,8 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
         for (unsigned i = 0; i < ms; i++) { if ((R(d) & mask) == want) return true; IOSleep(1); }
         return false;
     };
-    if (!modeSet) dpTry = {static_cast<uint8_t>(selRate), 10, false};      // the cable moved here: the table's own format
+    if (!modeSet)                                           // the cable moved here: the table's own format, or 8 bits when that does not fit the link
+        dpTry = {static_cast<uint8_t>(selRate), static_cast<uint8_t>(rn_dp::fits(selMode, selRate, 10, dpLanes) ? 10 : 8), false};
     const rn_mode m = selMode;
     rn_hdmi::PipeRegs r = rn_hdmi::computeRegs(hdmiBase, m);
     uint32_t prefetch = dpPrefetchBase;

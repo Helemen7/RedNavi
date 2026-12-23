@@ -27,6 +27,15 @@ int main() {
     CHECK(rn_dp::tries(w240, 0x1e, t) == 2 && t[0].rate == 0x1e && t[0].bpc == 6 && !t[0].onePixel && t[1].bpc == 6);
     CHECK(rn_dp::tries(w240, 0x14, t) == 0);                                   // not on HBR2
     CHECK(!rn_dp::fits(w240, 0x1e, 8) && !rn_dp::fits(w120, 0x14, 10));        // ten bits at 120 Hz do not fit the firmware's link
+    // A monitor of DisplayPort 1.1 (HBR, no HBR2) and a link of two lanes: never faster than the monitor, never more than the lanes carry.
+    const rn_mode hd60 = mode(148500, 1920, 2200, 88, 44, 1080, 1125, 4, 5, 60);
+    CHECK(rn_dp::maxRateOf(0x0a, false) == 0x0a && rn_dp::maxRateOf(0x06, false) == 0x06 && rn_dp::maxRateOf(0x14, false) == 0x14);
+    CHECK(rn_dp::maxRateOf(0x1e, true) == 0x1e && rn_dp::maxRateOf(0x1e, false) == 0x14);
+    CHECK(rn_dp::tries(hd60, 0x0a, t) == 2 && t[0].rate == 0x0a && t[0].bpc == 10 && t[1].rate == 0x0a && t[1].bpc == 8);
+    CHECK(rn_dp::tries(w120, 0x0a, t) == 0);
+    CHECK(rn_dp::tries(w120, 0x14, t, 2) == 0 && rn_dp::tries(w60, 0x14, t, 2) == 1 && t[0].bpc == 8);
+    const uint8_t two[] = {0x77, 0x00}, four[] = {0x77, 0x77}, cr[] = {0x11, 0x11};
+    CHECK(rn_dp::lanesHave(two, 2, 7) && !rn_dp::lanesHave(two, 4, 7) && rn_dp::lanesHave(four, 4, 7) && rn_dp::lanesHave(cr, 4, 1) && !rn_dp::lanesHave(cr, 4, 7));
     rn_mode bad = w240; bad.hbp++;
     CHECK(rn_dp::tries(bad, 0x1e, t) == 0);
 
