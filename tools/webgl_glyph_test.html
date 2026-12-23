@@ -34,7 +34,7 @@ void main() { int page = ${flat ? 'v_texpage' : 'int(v_texpage + 0.5)'}; ${o.sol
     const d = g.getExtension('WEBGL_debug_shaders'); if (d) (window.translated ||= {})[(t === g.VERTEX_SHADER ? 'v' : 'f') + n + (flat ? 'i' : 'f')] = [h, d];
   }
   g.linkProgram(p); if (!g.getProgramParameter(p, g.LINK_STATUS)) return 'link: ' + g.getProgramInfoLog(p);
-  if (window.wantSource) for (const k in translated) if (Array.isArray(translated[k])) translated[k] = translated[k][1].getTranslatedShaderSource(translated[k][0]);
+  if (window.wantSource || location.search === "?source") for (const k in translated) if (Array.isArray(translated[k])) translated[k] = translated[k][1].getTranslatedShaderSource(translated[k][0]);
   g.bindVertexArray(g.createVertexArray());
   g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, new Float32Array([0,0,1,0,0,1,1,1]), g.STATIC_DRAW);
   g.enableVertexAttribArray(0); g.vertexAttribPointer(0, 2, g.FLOAT, false, 0, 0);
@@ -81,7 +81,8 @@ const tests = [['as xterm.js', {}], ['two pages', {pages: 2}], ['one sampler', {
   ['atlas from bytes', {source: 'bytes'}], ['atlas from a CPU canvas', {source: 'cpu canvas'}], ['one sampler, bytes', {samplers: 1, source: 'bytes'}],
   ['one sampler, bytes, float, 16-bit', {samplers: 1, source: 'bytes', page: 'float', index: 'u16'}], ['no texture', {solid: true}], ['no texture, float', {solid: true, page: 'float'}]];
 function all() {
-  window.results = tests.map(([name, o]) => { let r; try { r = run({...base, ...o}); } catch (e) { r = 'exception ' + e; } return name.padEnd(36) + r; });
+  const only = location.hash.slice(1);                 // #2 runs only the third line: after one failure Chromium may refuse the page a new context
+  window.results = tests.filter((_, i) => !only || i === +only).map(([name, o]) => { let r; try { r = run({...base, ...o}); } catch (e) { r = 'exception ' + e; } return name.padEnd(36) + r; });
   const i = document.createElement('canvas').getContext('webgl2'), d = i && i.getExtension('WEBGL_debug_renderer_info');
   results.unshift('renderer: ' + (d ? i.getParameter(d.UNMASKED_RENDERER_WEBGL) : '?'));
   document.getElementById('out').textContent = results.join('\n'); return results.join('\n');
