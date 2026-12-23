@@ -72,6 +72,8 @@ uint32_t rn_dispclk_register(uint32_t current, const struct rn_mode *mode, int *
     return (did << 24) | (current & 0x00FF0000u) | (did << 8) | did;
 }
 
+uint32_t rn_dispclk_khz(uint32_t value) { return static_cast<uint32_t>(kDentistVcoQuarterKhz / unitsFromDid(value & 0x7F)); }
+
 const struct rn_mode *rn_base_mode(void) { return &kBase; }
 
 unsigned rn_pitch_pixels(unsigned width) { return (width + 63u) & ~63u; }
