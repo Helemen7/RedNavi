@@ -131,6 +131,8 @@ Used only with `rednavi_hdmi=0`: it trains the link itself instead of taking ove
 | `rednavi_edid` | Reads the monitor's EDID over AUX. |
 | `rednavi_dp_train` | Trains the link. |
 | `rednavi_dp_rate` | Link rate code: 0x06 RBR, 0x14 HBR2. |
+| `rednavi_dp_max_rate` | 0x14: a DisplayPort link taken over from the firmware is never trained faster than HBR2. Default: HBR3 when the monitor has it. |
+| `rednavi_dp_modes` | 1: on a DisplayPort link taken over from the firmware, offer every mode the link carries, down to 6 bits per colour (switching to them also needs the property `dp-unlock`). Default: only modes up to 340 MHz pixel clock. |
 | `rednavi_dcn_replay` | 1 to 14, how many register groups of the Linux capture are replayed. The framebuffer needs 14. |
 | `rednavi_mode` | Start mode, for example `1920x1080@60`. |
 | `rednavi_progress` | 1: writes the steps of the start and a running counter over the splash screen. For a boot that stops there: a photo names the step, and a counter that stands still means the machine hangs. 2: leaves the firmware's picture on the screen instead of the splash until the first GPU frame, so that with `-v debug=0x100 keepsyms=1` the text of a panic can be photographed (diagnosis only: without GPU composition the desktop does not show). |

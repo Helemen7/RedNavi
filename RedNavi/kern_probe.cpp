@@ -106,6 +106,7 @@
 #include "rn_boot_args.h"
 #include "rn_progress.h"
 #include "rn_scanout_layout.h"
+#include "rn_dp_stream.h"
 
 // The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
 // second die does not touch the headers of the first; start() refuses the write stages when the card's die is not the one the headers were made for.
@@ -520,6 +521,22 @@ private:
     unsigned dpSavedCount {0};
     char dpLog[1500] {};           // one line per training try of this boot, newest last (property "dp-log")
     bool dpEnter(bool modeSet = false);
+    bool dpRelink();
+    void dpCaps(uint32_t eng);
+    void dpPublishRegs(const char *key);
+    unsigned dpTries(const rn_mode &m, rn_dp::Try out[3]) const;
+    bool dpProgram(const rn_mode &m);
+    IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+    rn_dp::Try dpTry {0x14, 10, false};        // how dpEnter sends the stream
+    uint32_t dpPrefetchBase {0};   // HUBPREQ0_PREFETCH_SETTINGS as the firmware left it
+    bool dpUnlocked {false};       // property dp-unlock=1 set from user space: the modes of rednavi_dp_modes may be switched to
+    bool dispclkFloor(const rn_mode &m);
+    uint32_t dpClockAsk {0};       // property dp-clock-ask: which display clock messages dispclkFloor sends the SMU
+    uint32_t dpMaxRate {0x14};     // the fastest rate code the monitor and the transmitter both do (dpCaps); HBR2 unless the monitor says HBR3 with TPS4
+    bool dpFast {false};           // rednavi_dp_modes=1: offer every mode the link can carry, not only those of the HDMI limit
+    uint32_t dispMinMhz {0};       // the display clock the SMU was last asked to support
+    bool dpClocked();
+    bool dpSinkSync {false};       // the monitor reported a valid stream after the last dpEnter (DPCD 205h bit 0)
     void dispclkRaise(const rn_mode &m);
     void pipeTiming(const rn_hdmi::PipeRegs &r);
     void dpLeave();
@@ -1066,6 +1083,8 @@ void RedNaviProbe::dpTrain(bool requested) {
     uint8_t caps[16] = {};
     if (!dpcdRead(aux, 0, caps, 16)) { IOLog("RedNavi: DP training: no DPCD\n"); return; }
     bool tps3 = (caps[2] & 0x40) != 0 && rateCode >= 0x14, enhanced = (caps[2] & 0x80) != 0;
+    const bool tps4 = rateCode >= 0x1e;                                      // dpCaps allows HBR3 only with TPS4
+    const uint32_t eqWait = (caps[14] & 0x7f) >= 1 && (caps[14] & 0x7f) <= 4 ? (caps[14] & 0x7f) * 4u : 1u;      // TRAINING_AUX_RD_INTERVAL, ms
 
     // Sink and source setup (dp_enable_link_phy, enc1_configure_encoder, dcn10_link_encoder_setup)
     // A requested training (the HDMI switch) follows the order of the Linux trace: sink to D3, transmitter on, sink to
@@ -1163,13 +1182,13 @@ void RedNaviProbe::dpTrain(bool requested) {
     if (requested) dpStep("dp train: equalisation");
     if (crOk) {
         // Channel equalisation: TPS3 when the sink has it (HBR2), else TPS2
-        U(DP_PATTERN_SEL, 3, tps3 ? 2 : 1);
-        uint8_t pat = tps3 ? 0x23 : 0x22;
+        U(DP_PATTERN_SEL, 3, tps4 ? 3 : tps3 ? 2 : 1);
+        uint8_t pat = tps4 ? 0x07 : tps3 ? 0x23 : 0x22;                     // TPS4 is sent scrambled
         for (eqTries = 1; eqTries <= 6 && !eqOk; eqTries++) {
             applyDrive();
             uint8_t tr[5] = {pat, laneSet(0), laneSet(1), laneSet(2), laneSet(3)};
             dpcdWrite(aux, 0x102, tr, 5);
-            IOSleep(1);                                                     // 400 us default interval
+            IOSleep(tps4 ? eqWait : 1);                                     // 400 us default interval
             readStatus();
             bool cr = (st[0] & 1) && (st[0] & 0x10) && (st[1] & 1) && (st[1] & 0x10);
             bool eq = (st[0] & 2) && (st[0] & 0x20) && (st[1] & 2) && (st[1] & 0x20);
@@ -1753,7 +1772,10 @@ void RedNaviProbe::dispclkRaise(const rn_mode &m) {
     const uint32_t dentist = rd((b1 + 0x64) * 4);
     int changed = 0;
     const uint32_t raised = rn_dispclk_register(dentist, &m, &changed);
-    if (changed) { wr((b1 + 0x64) * 4, raised); IOSleep(5); }
+    if (!changed) return;
+    wr((b1 + 0x64) * 4, raised);
+    IOSleep(5);
+    for (int i = 0; i < 50 && (rd((b1 + 0x64) * 4) & 0x00180000u) != 0x00180000u; i++) IOSleep(1);     // DISPCLK and DPPCLK _CHG_DONE
 }
 
 // Timing generator and plane of pipe 0 for the mode of r, the plane at surface 0. The timing generator must be off.
@@ -2066,6 +2088,212 @@ void RedNaviProbe::dpProbe() {
     rnPublish(this, "dp-probe", n, v, 9);
 }
 
+// What the monitor on a DisplayPort connector can do, read while the firmware's picture is still on: "dp-caps" has the DPCD ranges
+// 000 (receiver), 060 (DSC), 090 (FEC), 100 (the link as the firmware set it up), 120 (FEC on), 160 (DSC on), 200 (link and sink
+// status with a good picture) and 2200 (extended receiver capabilities, which name HBR3). Reads only. Sets dpMaxRate.
+void RedNaviProbe::dpCaps(uint32_t eng) {
+    static const struct { uint16_t addr; uint8_t len; } ranges[] = {{0x000, 16}, {0x060, 16}, {0x090, 2}, {0x100, 16}, {0x120, 1}, {0x160, 1},
+                                                                     {0x200, 8}, {0x2200, 16}, {0x2210, 4}};
+    static char text[640];
+    uint8_t caps[16] = {}, ext[16] = {};
+    size_t at = 0;
+    for (const auto &r : ranges) {
+        uint8_t d[16] = {};
+        bool ok = false;
+        for (int i = 0; i < 3 && !ok; i++) { if (i) IOSleep(2); ok = dpcdRead(eng, r.addr, d, r.len); }
+        at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "%x:", r.addr));
+        if (!ok) { at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "- ")); continue; }
+        for (uint32_t i = 0; i < r.len && at < sizeof(text) - 8; i++) at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "%02x", d[i]));
+        at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, " "));
+        if (r.addr == 0x000) memcpy(caps, d, 16);
+        if (r.addr == 0x2200) memcpy(ext, d, 16);
+    }
+    setProperty("dp-caps", text);
+    const uint8_t *const use = (caps[14] & 0x80) && ext[1] ? ext : caps;      // EXTENDED_RECEIVER_CAPABILITY_FIELD_PRESENT
+    dpMaxRate = use[1] >= 0x1e && (use[3] & 0x80) ? 0x1e : 0x14;             // HBR3 trains with TPS4
+    uint32_t limit = 0;
+    if (bootArg("rednavi_dp_max_rate", &limit, sizeof(limit)) && limit >= 0x14 && limit < dpMaxRate) dpMaxRate = 0x14;
+    setProperty("dp-max-rate", static_cast<uint64_t>(dpMaxRate), 32);
+    uint32_t fast = 0;                                                       // opt-in: macOS may pick a fast mode by itself at login
+    dpFast = bootArg("rednavi_dp_modes", &fast, sizeof(fast)) && fast == 1;
+    // Which modes the link could carry, whether they are offered or not: "WxH@R pclk rate/bits per colour" (0/0: not without compression).
+    static char list[1200];
+    at = 0;
+    for (unsigned i = 0; i < edidInfo.mode_count && at < sizeof(list) - 48; i++) {
+        const rn_mode &m = edidInfo.modes[i];
+        rn_dp::Try t[3] = {};
+        const unsigned n = rn_dp::tries(m, dpMaxRate, t);
+        at += static_cast<size_t>(snprintf(list + at, sizeof(list) - at, "%ux%u@%u %u %x/%u; ", m.hactive, m.vactive, m.refresh_hz, m.pclk_khz, n ? t[0].rate : 0, n ? t[0].bpc : 0));
+    }
+    setProperty("dp-modes", list);
+}
+
+// How a mode can be sent (rn_dp::tries), nothing for a mode above the HDMI limit unless rednavi_dp_modes=1.
+unsigned RedNaviProbe::dpTries(const rn_mode &m, rn_dp::Try out[3]) const {
+    unsigned n = dpFast || rn_hdmi::modeSupported(m) ? rn_dp::tries(m, dpMaxRate, out) : 0;
+    return n;
+}
+
+// A mode change on the DisplayPort pipe, modeLock held: each way to send the mode in turn, until the monitor reports a valid
+// stream (DPCD 205h bit 0, which this monitor sets with the firmware's picture). The attempts of the last change are in "dp-tries".
+bool RedNaviProbe::dpProgram(const rn_mode &m) {
+    static char log[900];
+    size_t at = strlen(log);
+    if (at > sizeof(log) / 2) at = 0;                                        // keeps the change before a restore
+    log[at] = 0;
+    rn_dp::Try t[3] = {};
+    const unsigned n = dpTries(m, t);
+    uint32_t b2 = 0;
+    if (!n || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    bool ok = false;
+    for (unsigned i = 0; i < n && !ok; i++) {
+        liveSwitch = true;                                                   // no page flips while the pipe is down
+        applyMode(m);
+        selRate = t[i].rate;
+        dpTry = t[i];
+        const bool up = dpEnter(true);
+        ok = up && dpSinkSync;
+        if (at < sizeof(log) - 120)
+            at += static_cast<size_t>(snprintf(log + at, sizeof(log) - at, "%ux%u@%u %x/%u/%u: pipe %u sink %u hubp %x optc %x; ", m.hactive, m.vactive, m.refresh_hz,
+                                               t[i].rate, t[i].bpc, t[i].onePixel ? 1 : 2, up, dpSinkSync, rd((b2 + 0x05f3) * 4), rd((b2 + 0x1aca) * 4)));
+        setProperty("dp-tries", log);
+        IOLog("RedNavi: DP mode %ux%u@%u rate %x, %u bits, try %u: %s\n", m.hactive, m.vactive, m.refresh_hz, t[i].rate, t[i].bpc, i + 1, ok ? "picture" : up ? "the monitor sees no stream" : "the pipe did not start");
+    }
+    return ok;
+}
+
+// dp-unlock from user space (IORegistryEntrySetCFProperties): whether the modes above the HDMI limit may be switched to. Changing the
+// display mode needs no privilege either.
+IOReturn RedNaviProbe::setProperties(OSObject *properties) {
+    OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+    if (OSNumber *ask = d && d->getCount() == 1 ? OSDynamicCast(OSNumber, d->getObject("dp-clock-ask")) : nullptr) {
+        if (ask->unsigned32BitValue() > 3) return kIOReturnBadArgument;
+        dpClockAsk = ask->unsigned32BitValue();
+        setProperty("dp-clock-ask", static_cast<uint64_t>(dpClockAsk), 32);
+        return kIOReturnSuccess;
+    }
+    OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("dp-unlock")) : nullptr;
+    if (!n || d->getCount() != 1) return kIOReturnUnsupported;
+    dpUnlocked = n->unsigned32BitValue() == 1;
+    setProperty("dp-unlock", dpUnlocked ? 1ull : 0ull, 32);
+    return kIOReturnSuccess;
+}
+
+// The registers of the DisplayPort pipe in use as base:offset=value (DIG and DP registers under their DIG4/DP4 names). The
+// transmitter must be on.
+void RedNaviProbe::dpPublishRegs(const char *key) {
+    uint32_t base[4] = {};
+    for (uint32_t i = 0; i < 4; i++) if (!ipBase(kRNHwIdDmu, &base[i], i)) return;
+    if (!dpClocked()) return;
+    static const uint16_t kDig[] = {0x248b, 0x2491, 0x2492, 0x24b1, 0x24b2, 0x2508, 0x2509, 0x250a, 0x250b, 0x250c, 0x250d, 0x250e, 0x2510, 0x2511,
+                                    0x2512, 0x2513, 0x2515, 0x2517, 0x2518, 0x251e, 0x254c, 0x254d, 0x254e, 0x254f, 0x2552};
+    static const uint16_t kPipe[] = {0x1b2a, 0x1b2e, 0x1b2f, 0x1b41, 0x1b49, 0x1b85, 0x1aca, 0x1acb, 0x1acc, 0x1acf, 0x188c, 0x1841, 0x183f, 0x1840, 0x1845,
+                                     0x05f3, 0x0647, 0x0649, 0x0643, 0x0644, 0x0645, 0x0646, 0x0629, 0x062a, 0x1b86, 0x1b87, 0x1b88, 0x052e, 0x04ba, 0x04bb};
+    static const uint16_t kClk[] = {0x64, 0x6f, 0x80, 0x81, 0x82, 0x83, 0x99, 0xa4, 0xb6};
+    static char text[1400];
+    const uint8_t dig = dpNow().dig;
+    size_t at = 0;
+    const auto add = [&](uint32_t bank, uint32_t name, uint32_t d) {
+        if (at < sizeof(text) - 24) at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "%u:%x=%x ", bank, name, rd((base[bank] + d) * 4)));
+    };
+    for (uint16_t d : kDig) add(2, d, rn_dig_off(d, dig));
+    for (uint16_t d : kPipe) add(2, d, d);
+    for (uint16_t d : kClk) add(1, d, d);
+    setProperty(key, text);
+}
+
+// Before the display clock goes up for m. By default the SMU is only checked to be alive and its clocks and voltages are noted: dispclkRaise then
+// changes the divider alone. On an RX 7700 XT the SMU stopped answering for good after DCFCLK, DPPCLK and DISPCLK minimums sent back to back with
+// NumOfDisplays (the memory clock, which these modes keep at its top, holds the SoC voltage up meanwhile). dp-clock-ask (setProperties) turns
+// messages on: bit 0 the deep sleep minimum of DCFCLK, bit 1 DPPCLK and DISPCLK, each waited for as Linux does. The record is in "disp-clock".
+bool RedNaviProbe::dispclkFloor(const rn_mode &m) {
+    uint32_t b1 = 0;
+    if (!ipBase(kRNHwIdDmu, &b1, 1)) return false;
+    int changed = 0;
+    const uint32_t before = rd((b1 + 0x64) * 4), wanted = rn_dispclk_register(before, &m, &changed);
+    if (!changed) return true;
+    const uint32_t mhz = rn_dispclk_khz(wanted) / 1000;
+    if (!smuEnabled || !smuLock) { setProperty("disp-clock", "no SMU"); return false; }
+    static char text[600];
+    size_t at = static_cast<size_t>(snprintf(text, sizeof(text), "%u MHz, divider %x -> %x, ask %u: ", mhz, before, wanted, dpClockAsk));
+    const auto room = [&] { return at < sizeof(text) - 110; };
+    const auto send = [&](const char *what, uint32_t msg, uint32_t arg) {
+        uint32_t resp = 0, got = 0;
+        const int rc = rn_smu13_dal_send(&gpu, msg, arg, &got, &resp);
+        if (room()) at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "%s rc %d/%x %x; ", what, rc, resp, got));
+        return rc == 0;
+    };
+    const auto reached = [&](uint32_t bit) {                                 // the SMU has the clock at its minimum; Linux goes on after two seconds too
+        uint32_t resp = 0, done = 0;
+        int rc = 0;
+        unsigned i = 0;
+        for (; i < 500; i++) {
+            rc = rn_smu13_dal_send(&gpu, DALSMC_MSG_ReturnHardMinStatus, 0, &done, &resp);
+            if (rc || (done & bit)) break;
+            IOSleep(1);
+        }
+        if (room()) at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "status rc %d/%x %x after %u; ", rc, resp, done, i));
+        return rc == 0;
+    };
+    const auto look = [&](const char *when) {                                // also the test that the SMU answers
+        rn_smu13_metrics x {};
+        const int rc = rn_smu13_read_metrics(&gpu, 0x0C300000ull, &x);
+        if (room()) at += static_cast<size_t>(rc ? snprintf(text + at, sizeof(text) - at, "%s: no metrics %d; ", when, rc)
+                                                 : snprintf(text + at, sizeof(text) - at, "%s disp %u dpp %u dcf %u uclk %u fclk %u soc %u mV; ", when, x.currClock[8], x.currClock[9],
+                                                            x.currClock[11], x.currClock[2], x.currClock[3], x.voltage[1]));
+        return rc == 0;
+    };
+    IOLockLock(smuLock);
+    bool ok = mhz <= 1950 && look("before");                                 // 1950: the limit Linux keeps on DCN 3.2
+    if (ok && (dpClockAsk & 1u)) ok = send("dcf-sleep", DALSMC_MSG_SetMinDeepSleepDcfclk, rn_dp::deepSleepMhz(m));
+    if (ok && (dpClockAsk & 2u) && mhz > dispMinMhz) {
+        ok = send("dppclk", DALSMC_MSG_SetHardMinByFreq, (9u << 16) | mhz) && reached(2) &&
+             send("dispclk", DALSMC_MSG_SetHardMinByFreq, (8u << 16) | mhz) && reached(1);
+        if (ok) dispMinMhz = mhz;
+    }
+    if (ok && dpClockAsk) ok = look("after");
+    IOLockUnlock(smuLock);
+    snprintf(text + at, sizeof(text) - at, "%s", ok ? "go" : "refused");
+    setProperty("disp-clock", text);
+    IOLog("RedNavi: display clock %s\n", text);
+    return ok;
+}
+
+// The symbol clock of the path's PHY runs. Without it an access to the path's DIG and DP registers can hang the machine.
+bool RedNaviProbe::dpClocked() {
+    uint32_t b1 = 0;
+    if (!ipBase(kRNHwIdDmu, &b1, 1)) return false;
+    const uint32_t v = rd((b1 + 0xa0 + dpNow().phy_id) * 4);
+    return v != 0xffffffffu && (v & 1u);
+}
+
+// Takes the DisplayPort link down and trains it again at selRate, for a mode change: stream and timing generator stopped,
+// modeLock held. Same tries as dpProbe, but the transmitter goes off before the first one too, since the link is up. False when
+// no try locked all lanes; dpClocked() then tells whether the DIG registers may still be touched.
+bool RedNaviProbe::dpRelink() {
+    uint32_t b2 = 0;
+    if (!board || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    const struct rn_dp_path &dp = dpNow();
+    uint8_t lane[3] = {};
+    uint32_t tries = 0;
+    bool trained = false;
+    while (!trained && tries < 4) {
+        dpStep("dp relink: transmitter off");
+        if (!dpTx(0, 0, dp.lanes, 0)) break;
+        IOSleep(tries++ ? 500 : 50);
+        if ((rd((b2 + 0x1f14 + (dp.hpd_sel - 1) * 8) * 4) & 0x12) != 0x12) break;     // DC_HPDn_INT_STATUS: the monitor is gone
+        dpTrain(true);
+        memset(lane, 0, sizeof(lane));
+        dpcdRead(dp.aux, 0x202, lane, 3);
+        trained = lane[0] == 0x77 && lane[1] == 0x77 && (lane[2] & 1);
+    }
+    char note[96];
+    snprintf(note, sizeof(note), "relink %u: %02x %02x %02x rate %x tries %u clock %u", trained, lane[0], lane[1], lane[2], selRate, tries, dpClocked());
+    setProperty("dp-relink", note);
+    IOLog("RedNavi: DP %s\n", note);
+    return trained;
+}
+
 // Moves the lit pipe (OTG0 and its plane, untouched) from the HDMI encoders to DIG4/DP4, whose link is trained. The
 // clock, timing generator, formatter and stream values are those of the Linux replay table, which the DisplayPort boot
 // path runs; the timing is the one the HDMI path computes for the plane. The stream order is that of the Linux trace.
@@ -2081,14 +2309,19 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
         for (unsigned i = 0; i < ms; i++) { if ((R(d) & mask) == want) return true; IOSleep(1); }
         return false;
     };
+    if (!modeSet) dpTry = {static_cast<uint8_t>(selRate), 10, false};      // the cable moved here: the table's own format
     const rn_mode m = selMode;
-    const rn_hdmi::PipeRegs r = rn_hdmi::computeRegs(hdmiBase, m);
+    rn_hdmi::PipeRegs r = rn_hdmi::computeRegs(hdmiBase, m);
+    uint32_t prefetch = dpPrefetchBase;
+    if (modeSet && dpPrefetchBase) rn_dp::keepStartupTime(r, hdmiBase, m, dpPrefetchBase, &prefetch);
     const rn_mode_ctx ctx = {&m, selPitch, 4};
     const uint8_t dig = dpNow().dig;
     const uint32_t fifoReg = rn_dig_off(0x2491, dig), vidReg = rn_dig_off(0x250c, dig), steerReg = rn_dig_off(0x250d, dig);
     static uint8_t cmd[64];
     liveSwitch = true;                                      // no page flips while the pipe is down
-    if (modeSet) {                                          // a mode change: the stream stops, the link stays up
+    dpSinkSync = false;
+    bool relinked = true;
+    if (modeSet && dpClocked()) {                           // a mode change: the stream stops, then the link is trained again
         dpStep("dp stream: video off");
         W(vidReg, R(vidReg) & ~1u);
         waitFor(vidReg, 1u << 16, 0, 100);
@@ -2102,7 +2335,17 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
     W(0x1b41, otg | (3u << 8));
     W(0x052e, vtg & ~rn_hdmi::kVtgEnable);
     waitFor(0x1b85, 1u << 16, 0, 200);
-    if (modeSet) W(fifoReg, R(fifoReg) & ~1u);
+    if (modeSet) {
+        if (dpClocked()) W(fifoReg, R(fifoReg) & ~1u);
+        // Every DisplayPort picture seen on hardware came right after a training. On an RX 7700 XT whose link was the firmware's,
+        // restarting only the stream left the lanes trained but the monitor without a valid stream (DPCD 205h = 0).
+        relinked = dpRelink();
+        if (!dpClocked()) {                                 // no transmitter: the stream encoder must not be touched
+            dpStep("dp stream: no symbol clock");
+            liveSwitch = false;
+            return false;
+        }
+    }
     if (!hdmiRelink) {                                      // else they are apart already (DisplayPort to DisplayPort)
     dpStep("dp stream: HDMI encoders off");
     const uint32_t oldBe = 0x20b1 + hdmiLink.phy * 0x100, oldFifo = 0x2091 + hdmiLink.fe * 0x100;
@@ -2137,7 +2380,10 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
     table(1, 4, !modeSet);
     if (modeSet) {
         dispclkRaise(m);
+        // A DPP clock divided further than the display clock (DPPCLK_DTO_CTRL bit 0, phase below modulo) would not follow it: full rate, Linux's value.
+        if (rd((base[1] + 0xb6) * 4) & 1u) wr((base[1] + 0x99) * 4, 0x00ff00ffu);
         pipeTiming(r);
+        if (dpPrefetchBase) W(0x0647, prefetch);
     } else {
         const uint32_t regsOtg[][2] = {{0x1b2a, r.hTotal}, {0x1b2b, r.hBlank}, {0x1b2c, r.hSync}, {0x1b2d, r.hSyncCntl},
             {0x1b2f, r.vTotal}, {0x1b36, r.vBlank}, {0x1b37, r.vSync}, {0x1b38, r.vSyncCntl},
@@ -2146,6 +2392,19 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
     }
     dpStep("dp stream: stream encoder registers");
     table(6, 6, false);
+    // The pixel format of this stream over the table's (10 bits, two pixels a cycle). MISC1 is 0 on every board: the RX 7700 XT capture
+    // has bit 6 set, "the colour format is in a VSC packet", which Linux sent and this driver does not; the monitor showed nothing.
+    const rn_dp::Format f = rn_dp::format(m, dpTry.bpc, dpTry.onePixel);
+    wr((base[1] + 0x81) * 4, f.dtoPhase);
+    wr((base[1] + 0x6f) * 4, (rd((base[1] + 0x6f) * 4) & ~7u) | f.rateDiv);
+    W(0x183f, f.dynExp);
+    W(0x1840, f.fmtControl);
+    W(0x1841, f.fmtDepth);
+    W(rn_dig_off(0x2509, dig), f.pixelFormat);
+    W(rn_dig_off(0x250a, dig), f.msa);
+    W(rn_dig_off(0x250e, dig), 0);
+    W(rn_dig_off(0x2510, dig), f.vidTiming);
+    W(fifoReg, (R(fifoReg) & 0xffu & ~3u) | f.fifoMode);
     W(rn_dig_off(0x2512, dig), static_cast<uint32_t>(static_cast<uint64_t>(m.pclk_khz) * 0x8000 / (selRate * 27000)));   // DP_VID_M
     dpStep("dp stream: timing generator on");
     W(0x052e, r.vtgControl | rn_hdmi::kVtgEnable);
@@ -2179,30 +2438,20 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
     const char *const n[] = {"otg_on", "frames_moving", "vid_stream", "fifo", "optc", "hubp", "saved"};
     const uint32_t v[] = {otgOn, moving, R(vidReg), R(fifoReg), R(0x1aca), R(0x05f3), dpSavedCount};
     rnPublish(this, "dp-stream", n, v, 7);
-    // What the sink says and what the registers of the live blocks hold, a second into the stream: "dp-live" is DPCD
+    // What the sink says and what the registers of the live blocks hold, up to 1.5 s into the stream: "dp-live" is DPCD
     // 200..207 (205 bit 0: a valid stream is received), "dp-regs" is base:offset=value.
     dpStep("dp stream: sink status and registers");
-    IOSleep(1000);
     uint8_t sink[8] = {};
-    const bool read = dpcdRead(dpNow().aux, 0x200, sink, 8);
-    static char text[900];
+    bool read = false;
+    for (int i = 0; i < 15 && !(read && (sink[5] & 1u)); i++) { IOSleep(100); read = dpcdRead(dpNow().aux, 0x200, sink, 8); }
+    static char text[64];
     snprintf(text, sizeof(text), "%u: %02x %02x %02x %02x %02x %02x %02x %02x", read, sink[0], sink[1], sink[2], sink[3], sink[4], sink[5], sink[6], sink[7]);
     setProperty("dp-live", text);
-    static const uint16_t kDig[] = {0x248b, 0x2491, 0x2492, 0x24b1, 0x24b2, 0x2508, 0x2509, 0x250b, 0x250c, 0x250d, 0x2510, 0x2511, 0x2512,
-                                    0x2513, 0x2515, 0x2517, 0x2518, 0x251e, 0x254c, 0x254d, 0x254e, 0x254f};
-    static const uint16_t kPipe[] = {0x1b2a, 0x1b2e, 0x1b2f, 0x1b41, 0x1b49, 0x1b85, 0x1aca, 0x1acb, 0x1acc, 0x1acf, 0x188c, 0x1841};
-    static const uint16_t kClk[] = {0x64, 0x6f, 0x80, 0x81, 0x82, 0x83, 0xa4};
-    size_t at = 0;
-    const auto add = [&](uint32_t bank, uint32_t name, uint32_t d) {
-        if (at < sizeof(text) - 20) at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "%u:%x=%x ", bank, name, rd((base[bank] + d) * 4)));
-    };
-    for (uint16_t d : kDig) add(2, d, rn_dig_off(d, dig));
-    for (uint16_t d : kPipe) add(2, d, d);
-    for (uint16_t d : kClk) add(1, d, d);
-    setProperty("dp-regs", text);
+    dpSinkSync = read && (sink[5] & 1u);
+    dpPublishRegs("dp-regs");
     dpStep("dp stream: done");
     if (cursorHave) cursorProgram(true);
-    return otgOn && moving && (R(vidReg) & (1u << 16));
+    return relinked && otgOn && moving && (R(vidReg) & (1u << 16));
 }
 
 // The monitor left the DisplayPort connector: the stream and the transmitter are stopped (the DP registers only while the
@@ -2382,6 +2631,7 @@ bool RedNaviProbe::hdmiInherit(bool look) {
     }
     if (OSData *e = OSData::withBytes(edid, edidLen)) { setProperty("edid", e); e->release(); }
     publishModes(edid, edidLen);
+    if (dp) dpCaps(dp->aux);
     // 4. The frame rate over half a second, and the EDID mode with these sizes and totals that is closest to it.
     step = 4;
     uint64_t t0, t1, ns = 0;
@@ -2444,6 +2694,8 @@ bool RedNaviProbe::hdmiInherit(bool look) {
     }
     dpSaved[dpSavedCount++] = {(b2 + 0x1b41) * 4, (R(0x1b41) & 0x00006300u) | (3u << 8)};
     dpPath = dp;
+    dpPublishRegs("dp-fw-regs");                                    // with the firmware's picture on
+    dpPrefetchBase = R(0x0647);
     dpActive = true;
     dpProbed = true;
     dpWaiting = dp;
@@ -2491,7 +2743,8 @@ void RedNaviProbe::publishFramebuffer() {
     for (unsigned i = 0; i < edidInfo.mode_count; i++) {                        // modes the link can carry and that fit the scanout area
         const rn_mode &m = edidInfo.modes[i];
         int rate = rn_min_dp_link_rate(&m, 4);
-        const bool carried = hdmiPipe ? static_cast<int>(i) == selIndex || (hdmiModeset && linkCarries(m)) : rate >= 0 && rate <= 0x14;
+        rn_dp::Try ways[3];
+        const bool carried = dpActive ? static_cast<int>(i) == selIndex || (hdmiModeset && dpTries(m, ways)) : hdmiPipe ? static_cast<int>(i) == selIndex || (hdmiModeset && linkCarries(m)) : rate >= 0 && rate <= 0x14;
         if (!carried) continue;
         if (kRNScanoutVramOff + static_cast<uint64_t>(rn_pitch_pixels(m.hactive)) * 4 * m.vactive > len) continue;
         list[nModes++] = {m.hactive, m.vactive, m.refresh_hz, i};
@@ -2980,9 +3233,18 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     if (!dpActive && hdmiRelink) return kIOReturnNotReady;     // between two connectors: nothing drives the pipe
     const rn_mode m = edidInfo.modes[index];
     int rate = rn_min_dp_link_rate(&m, 4);
-    if (hdmiPipe ? !hdmiModeset || !linkCarries(m) : rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
+    if (dpActive) {                                          // the link is trained again at the rate the mode needs
+        rn_dp::Try ways[3];
+        if (!hdmiModeset || !dpTries(m, ways)) return kIOReturnUnsupportedMode;
+        if (!dpUnlocked && !rn_hdmi::modeSupported(m)) { IOLog("RedNavi: %ux%u@%u is locked (dp-unlock)\n", m.hactive, m.vactive, m.refresh_hz); return kIOReturnNotPermitted; }
+    } else if (hdmiPipe ? !hdmiModeset || !linkCarries(m) : rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
     IOLockLock(modeLock);
     IOReturn rc = kIOReturnSuccess;
+    if (dpActive && static_cast<int>(index) != selIndex && !dispclkFloor(m)) {
+        IOLog("RedNavi: live mode change to %ux%u@%u refused: no display clock\n", m.hactive, m.vactive, m.refresh_hz);
+        IOLockUnlock(modeLock);
+        return kIOReturnUnsupportedMode;
+    }
     if (static_cast<int>(index) != selIndex) {
         const int prevIndex = selIndex;
         const rn_mode prevMode = selMode;
@@ -2994,11 +3256,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
             // A stream FIFO error after a mode set has been cleared by setting the mode once more.
             hdmiCaller = "ws";
             if (!dpActive) return hdmiProgram(x) || hdmiProgram(x);
-            const uint32_t trained = selRate;
-            liveSwitch = true;                                          // no page flips while the pipe is down
-            applyMode(x);
-            selRate = trained;
-            return dpEnter(true);
+            return dpProgram(x);
         };
         bool ok = program(m);
         if (!ok) {                                                      // the stream did not come up: go back to the working mode
@@ -6013,6 +6271,10 @@ void RedNaviProbe::powerStep() {
         rnPublishOne(out, "uclk_mhz", m.uclkPostDs);
         rnPublishOne(out, "fclk_mhz", m.fclkPostDs);
         rnPublishOne(out, "socclk_mhz", m.currClock[1]);
+        rnPublishOne(out, "dispclk_mhz", m.currClock[8]);
+        rnPublishOne(out, "dppclk_mhz", m.currClock[9]);
+        rnPublishOne(out, "dcfclk_mhz", m.currClock[11]);
+        rnPublishOne(out, "soc_mv", m.voltage[1]);
         rnPublishOne(out, "gfx_activity_pct", m.gfxActivity);
         rnPublishOne(out, "uclk_activity_pct", m.uclkActivity);
         rnPublishOne(out, "temp_edge_c", m.temperature[0]);
@@ -6048,6 +6310,8 @@ void RedNaviProbe::hpdStep() {
     const uint32_t optc = rd((dmu + 0x1aca) * 4);
     optcSeen |= optc;
     setProperty("optc-ctl-now", static_cast<uint64_t>(optc), 32);
+    uint32_t dccg = 0;
+    if (ipBase(kRNHwIdDmu, &dccg, 1)) setProperty("disp-divider", static_cast<uint64_t>(rd((dccg + 0x64) * 4)), 32);     // whether the divider set for a mode stays
     setProperty("optc-ctl-seen", static_cast<uint64_t>(optcSeen), 32);
     if (hpdTimer) hpdTimer->setTimeoutMS(500);
 }
