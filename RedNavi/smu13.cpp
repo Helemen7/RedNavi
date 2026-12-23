@@ -50,6 +50,24 @@ extern "C" int rn_smu13_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out,
     return rc;
 }
 
+extern "C" int rn_smu13_dal_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out, u32 *resp) {
+    const auto wait = [adev](unsigned ms) {
+        for (unsigned i = 0; i < 100; i++) { if (u32 r = RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_52)) return r; udelay(2); }
+        for (unsigned i = 0; i < ms; i++) { if (u32 r = RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_52)) return r; msleep(1); }
+        return (u32)RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_52);
+    };
+    wait(20);
+    WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_52, 0);
+    WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_51, arg);
+    WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_74, msg);
+    const u32 r = wait(500);
+    if (resp) *resp = r;
+    if (!r) return -ETIMEDOUT;
+    const int rc = decode(r);
+    if (rc == 0 && out) *out = RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_51);
+    return rc;
+}
+
 extern "C" int rn_smu13_read_metrics(struct rn_device *adev, u64 tableVramOff, struct rn_smu13_metrics *out) {
     const int rc = rn_smu13_send(adev, PPSMC_MSG_TransferTableSmu2Dram, SMU13_TABLE_SMU_METRICS, nullptr, nullptr, 100000);
     if (rc) return rc;

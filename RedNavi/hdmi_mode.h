@@ -18,13 +18,16 @@ namespace rn_hdmi {
 // TMDS without HDMI 2.0 scrambling ends at 340 MHz; scrambling and FRL are not implemented here.
 constexpr uint32_t kMaxTmdsKhz = 340000u;
 
-inline bool modeSupported(const rn_mode &m) {
-    if (!m.pclk_khz || m.pclk_khz > kMaxTmdsKhz || !m.refresh_hz) return false;
+// The timings computeRegs can program, whatever the link.
+inline bool timingSupported(const rn_mode &m) {
+    if (!m.pclk_khz || !m.refresh_hz) return false;
     if (m.hactive < 640 || m.vactive < 480 || m.hactive > 4096 || m.vactive > 2160) return false;
     if (m.htotal <= m.hactive || m.vtotal <= m.vactive + 1 || !m.hsync || !m.vsync) return false;
     return static_cast<uint32_t>(m.hactive) + m.hfp + m.hsync + m.hbp == m.htotal &&
            static_cast<uint32_t>(m.vactive) + m.vfp + m.vsync + m.vbp == m.vtotal;
 }
+
+inline bool modeSupported(const rn_mode &m) { return m.pclk_khz <= kMaxTmdsKhz && timingSupported(m); }
 
 // The registers of pipe 0 as the firmware left them, with the mode they belong to. The firmware does not program the
 // pipe the way Linux does, so a new mode is scaled from these and not from the Linux captures in mode_regs.cpp.
@@ -134,11 +137,6 @@ struct Link {
     uint8_t fe;         // stream encoder
     uint8_t hpd;        // HPD pin, 0-based
 };
-
-// The two HDMI connectors of the RX 7800 XT reference board, from its VBIOS display objects (docs/DC_PLAN.md) and what the
-// firmware does when it lights them (seen on hardware): HDMI-A-3 is UNIPHY B, stream encoder 1, HPD2; HDMI-A-4 is UNIPHY D,
-// stream encoder 3, HPD0.
-constexpr Link kNavi32Hdmi[2] = {{1, 1, 2}, {3, 3, 0}};
 
 // Stream encoder registers (offsets of DIG0, 0x100 apart) a move to another stream encoder carries over from the one in use:
 // DIG_FE_CNTL (with the timing generator it takes its pixels from), DIG_CLOCK_PATTERN, HDMI_CONTROL, HDMI_VBI_PACKET_CONTROL,

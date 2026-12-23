@@ -71,6 +71,7 @@ struct rn_vk {
     VkDeviceSize maxStorageRange;               // maxStorageBufferRange: the longest buffer a shader can address
     VkSampleCountFlags sampleCounts;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    uint32_t computeUnits;
     VkDevice dev;
     VkQueue queue;
     int bindless;                               // the device has descriptor indexing: a global set 2 of sampled images and samplers that argument buffers index (rn_vk_bindless_*)
@@ -242,6 +243,13 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     VkPhysicalDeviceProperties props;
     vk->GetPhysicalDeviceProperties(vk->pd, &props);
     strlcpy(vk->name, props.deviceName, sizeof(vk->name));
+    {   // compute units that are not harvested (60 on the RX 7800 XT, 54 on the RX 7700 XT)
+        VkPhysicalDeviceShaderCoreProperties2AMD core = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &core};
+        PFN_vkGetPhysicalDeviceProperties2 get2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(vk->inst, "vkGetPhysicalDeviceProperties2");
+        if (get2) get2(vk->pd, &p2);
+        vk->computeUnits = core.activeComputeUnitCount;
+    }
     vk->storageAlign = props.limits.minStorageBufferOffsetAlignment ? props.limits.minStorageBufferOffsetAlignment : 4;
     vk->maxStorageRange = props.limits.maxStorageBufferRange;
     // the sample counts a multisample texture can have here: rendered into (colour and depth) and sampled
@@ -333,6 +341,7 @@ void rn_vk_close(rn_vk *vk) {
 }
 
 const char *rn_vk_device_name(const rn_vk *vk) { return vk->name; }
+uint32_t rn_vk_compute_units(const rn_vk *vk) { return vk->computeUnits; }
 
 // Small buffers come and go at a high rate (every draw with setVertexBytes / setFragmentBytes makes one): each is a Vulkan buffer, a buffer object in the kernel, a CPU mapping and a GPU
 // address, and freeing it undoes all of that, a few kernel calls each way (the sample of the compositor showed them as the largest cost of a commit). Freed small buffers are kept, by exact
