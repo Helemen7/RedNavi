@@ -93,3 +93,21 @@ Verified on the desktop (branch `feat/metal3-metal4`): a public `VTDecompression
 148 fps with `VTDecoderXPCService` idle (Apple's software decoder: about 100 fps at 600 to 700%), and its frame 200 is a clean picture;
 `WallpaperAerialsExtension` creates VCN sessions while the aerial plays, with `VTDecoderXPCService` at 0%. The aerial on the screen itself was not
 seen from SSH (screencapture has no permission there). Not done: Brave, other codecs through VideoToolbox (VP9, AV1), interrupts.
+
+## The release build, and a hang when a program is killed (2026-12-23)
+
+Verified on the RX 7800 XT with `rednavi_vcn=3` as a built-in default, macOS 26.7.3, no `rednavi_*` boot-arg: `vcn-ready` is set on every boot, a
+`VTDecompressionSession` that requires hardware decodes the 4K HEVC Main10 clip at 150 fps with 16% of one core and a 1440p clip at about 300 fps.
+
+**Hang.** A program killed (`kill -9`) in the middle of a decode could leave the VCN dead: every later decode, in any process, waited forever until the
+next boot, while the desktop went on. In a loop of "kill a decode, then run a whole one" it happened after 11 kills. The user client released the memory of
+the dead program while its jobs were still on the VCN queue. `freeAll` now waits for those jobs first, at most one second. With the fix: 219 kills over two
+boots (179 and 40), each followed by a complete decode, without a hang. An earlier hang, seen once without a kill, may have had the same cause; that is not proven.
+
+**Still open**
+
+- The VCN queue has no reset in our kext. If a job hangs for another reason, video decode is gone until the next boot. Darrenintr's Navi 33 driver has a
+  queue reset (`rn_vcn4_soft_reset`) to start from.
+- AVPlayer shows the 4K aerial at only 4 to 10 fps through the VCN, against 109 fps with Apple's software decoder (`/Users/Shared/rednavi-vtdec-off`), and
+  against the 148 fps measured on 2026-12-07. The plug-in installed before this build gave 13 fps, so this build did not cause it. The 1440p clip plays at
+  59 fps. The cause is not known; a clip with more frames per second than the VCN path decodes, so that AVPlayer drops the late ones, is a guess.

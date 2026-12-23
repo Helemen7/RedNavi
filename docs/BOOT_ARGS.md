@@ -10,7 +10,7 @@ A normal installation on the RX 7800 XT needs **no `rednavi_*` boot-arg** ([INST
 - The kernel keeps only the first **1024 characters** of the boot-args and drops the rest without a word. Check with `sysctl -n kern.bootargs`.
 - The table is `RedNavi/rn_boot_args.h`. `make test` fails when this page and the code disagree.
 
-**Verified on the RX 7800 XT (2026-12-22, macOS 26.7.3):** boots with no `rednavi_*` boot-arg at all (1920x1080 at 144 Hz, desktop drawn by the GPU, all 16 Metal tests passed), and a boot with `rednavi_safe=1` (the firmware's framebuffer, no acceleration). These boots used a build without the video decoder. **Not verified:** `rednavi_vcn=3` together with the other defaults (alone, as a boot-arg, it was verified on 2026-12-06); moving the cable between connectors with the defaults.
+**Verified on the RX 7800 XT (macOS 26.7.3):** boots with no `rednavi_*` boot-arg at all, with the video decoder on (2026-12-23: 1920x1080 at 144 Hz, desktop drawn by the GPU, all 16 Metal tests passed, H.264 and HEVC decoded by the VCN), and a boot with `rednavi_safe=1` (2026-12-22, a build without the video decoder: the firmware's framebuffer, no acceleration). **Not verified:** moving the cable between connectors with the defaults.
 
 ## Recovery
 
