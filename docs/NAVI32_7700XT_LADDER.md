@@ -2,7 +2,7 @@
 
 State (2026-12-22): **all five rungs pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Compute and the graphics queue run on the card, and the driver recognises the DisplayPort picture the firmware lit.
 
-The row of the board has `write_ok` 0, so the probe only reads. `rednavi_ladder32=N` opens the write stages up to rung N, one boot at a time, without changing the picture. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
+The ladder is finished, and the row of the board now has `write_ok` 1: the board starts like an RX 7800 XT, and `rednavi_ladder32` no longer does anything. **That full start has not run on the board yet.** What follows is how it got there, in builds where `write_ok` was 0 and the probe only read. `rednavi_ladder32=N` opened the write stages up to rung N, one boot at a time, without changing the picture. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
 
 ## What is the same as the RX 7800 XT, and what is not
 
@@ -128,6 +128,6 @@ It writes the boot-args, the NVRAM trace and the properties of the probe to one 
 
 ## Display
 
-The row has the DisplayPort paths, the HDMI connectors and a replay table of the whole pipe (209 registers, the same list as the RX 7800 XT's), from the 1920x1080 at 60 Hz capture. No register of it is written while `write_ok` is 0. The HDMI connectors come from the VBIOS objects: UNIPHY E with HPD pin 5 and UNIPHY D with HPD pin 1; that the firmware pairs each with the stream encoder of the same number is assumed from the RX 7800 XT.
+The row has the DisplayPort paths, the HDMI connectors and a replay table of the whole pipe (209 registers, the same list as the RX 7800 XT's), from the 1920x1080 at 60 Hz capture. The HDMI connectors come from the VBIOS objects: UNIPHY E with HPD pin 5 and UNIPHY D with HPD pin 1; that the firmware pairs each with the stream encoder of the same number is assumed from the RX 7800 XT.
 
-When rung 5 passes, `write_ok` can go to 1. The board then boots like an RX 7800 XT, with no boot-args: the driver takes over the firmware's picture, and acceleration follows. `rednavi_safe=1` is the way back.
+The board boots like an RX 7800 XT, with no boot-args ([INSTALL.md](INSTALL.md)): the driver takes over the firmware's picture, and acceleration follows. `rednavi_safe=1` is the way back.

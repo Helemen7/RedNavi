@@ -79,7 +79,7 @@ static void testLookup() {
     bd = nullptr;
     CHECK(rn_asic_lookup(t.data(), len, 0x747E, &bd, 16368) && bd && !strcmp(bd->model, "AMD Radeon RX 7800 XT") && bd->write_ok == 1);
     bd = nullptr;
-    CHECK(rn_asic_lookup(t.data(), len, 0x747E, &bd, 12272) && bd && !strcmp(bd->model, "AMD Radeon RX 7700 XT") && bd->vram_mb == 12288 && bd->psp_tmr_mb == 11776 && bd->write_ok == 0 && bd->replay && board && bd->replay_count == board->replay_count && !strncmp(bd->replay[0].name, "DP_DTO0_PHASE", 13) && bd->dp.dig == 0 && bd->dp.phy_id == 0 && bd->dp.aux == 3 && bd->dp.hpd_sel == 4);
+    CHECK(rn_asic_lookup(t.data(), len, 0x747E, &bd, 12272) && bd && !strcmp(bd->model, "AMD Radeon RX 7700 XT") && bd->vram_mb == 12288 && bd->psp_tmr_mb == 11776 && bd->write_ok == 1 && bd->replay && board && bd->replay_count == board->replay_count && !strncmp(bd->replay[0].name, "DP_DTO0_PHASE", 13) && bd->dp.dig == 0 && bd->dp.phy_id == 0 && bd->dp.aux == 3 && bd->dp.hpd_sel == 4);
     // The HDMI connectors are the board's, and the DIG and DP registers of both replay tables land on the same DIG4 offsets, whichever instance the capture used.
     CHECK(board && board->hdmi[0].phy == 1 && board->hdmi[0].fe == 1 && board->hdmi[0].hpd == 2 && board->hdmi[1].phy == 3 && board->hdmi[1].fe == 3 && board->hdmi[1].hpd == 0);
     CHECK(bd && bd->hdmi[0].phy == 4 && bd->hdmi[0].fe == 4 && bd->hdmi[0].hpd == 4 && bd->hdmi[1].phy == 3 && bd->hdmi[1].fe == 3 && bd->hdmi[1].hpd == 0);
@@ -116,7 +116,7 @@ static void testLookup() {
 // Which boards take the IOFramebuffer slot (RedNaviProbe::probe): only a board with write_ok and a replay, matched by device ID and memory size.
 static void testDrivesDisplay() {
     CHECK(rn_board_drives_display(0x747E, 16368));    // RX 7800 XT, RCC_CONFIG_MEMSIZE as read on the card
-    CHECK(!rn_board_drives_display(0x747E, 12272));   // RX 7700 XT: replay, but write_ok 0
+    CHECK(rn_board_drives_display(0x747E, 12272));    // RX 7700 XT
     CHECK(!rn_board_drives_display(0x7480, 8176));    // RX 7600: no display path
     CHECK(!rn_board_drives_display(0x744C, 24560));   // Navi 31: not in the table
     CHECK(!rn_board_drives_display(0x747E, 8176));    // a size that is no board of the ID

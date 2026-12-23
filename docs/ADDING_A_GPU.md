@@ -8,9 +8,9 @@ The probe reads the card's IP discovery table and looks the card up in the ASIC 
 
 Boards of one die can share a device ID: the RX 7800 XT and the RX 7700 XT are both `1002:747E` with the same five versions. The lookup then also takes the memory size the register reports (`RCC_CONFIG_MEMSIZE`: 16368 MB on the 7800 XT, about 12272 MB on the 7700 XT) and picks the board whose `vram_mb` is within 64 MB of it. A size that fits no board of the ID is a card that is not in the table.
 
-Each board has a `write_ok` flag. 1 means the constants compiled into the kext are those of this board and the write stages may run on it (the RX 7800 XT only). 0 means the board is known from a Linux capture, it is named in the `asic` property (`write-stages` says `no ...`), its Linux data is kept in the row (device ID, memory size, TMR offset, the `DRM_AMDGPU_INFO` answers), and the probe stays read-only on it exactly as on a card outside the table. Today the RX 7700 XT (`asic_navi32.cpp`) and the RX 7600 (`asic_navi33.cpp`, Navi 33) are in that state. A board gets `write_ok` 1 only in the pull request that moves the constants of its die behind the row and shows a boot on that board.
+Each board has a `write_ok` flag. 1 means the constants compiled into the kext are those of this board and the write stages may run on it (the RX 7800 XT, and since 2026-12-23 the RX 7700 XT). 0 means the board is known from a Linux capture, it is named in the `asic` property (`write-stages` says `no ...`), its Linux data is kept in the row (device ID, memory size, TMR offset, the `DRM_AMDGPU_INFO` answers), and the probe stays read-only on it exactly as on a card outside the table. Today the RX 7600 (`asic_navi33.cpp`, Navi 33) is in that state. A board gets `write_ok` 1 only in the pull request that moves the constants of its die behind the row and shows a boot on that board.
 
-A card that matches no row is read-only. The probe publishes its IP discovery table and VBIOS as properties and writes nothing to it. That is the state of every card except the RX 7800 XT today.
+A card that matches no row is read-only. The probe publishes its IP discovery table and VBIOS as properties and writes nothing to it. That is the state of every card except the RX 7800 XT and the RX 7700 XT today.
 
 The result of the lookup is the `asic` property of the probe node:
 
@@ -66,7 +66,7 @@ Commit the report to `docs/logs/<chip>/` in its own pull request, with the machi
 
 ## Step 1: read-only run on macOS
 
-**RX 7700 XT and RX 7600 testers:** your device IDs are already in `IOPCIPrimaryMatch` and your boards have rows (`write_ok` 0), so there is nothing to add. Build, load the kext as below (display not on the card), and send `ioreg -rn RedNaviProbe -l -x > ioreg.txt` plus the output of `python3 tools/compare_discovery.py ioreg.txt <your ip_discovery.txt>`. What the `asic` property should show: RX 7700 XT `name` Navi 32, `model` AMD Radeon RX 7700 XT, `write-stages` starting with `no`; RX 7600 `name` Navi 33, `model` AMD Radeon RX 7600, `write-stages` starting with `no`. A `model` of the 7800 XT on a 7700 XT would be a bug in the VRAM lookup: say so. No boot-arg is needed and none should be set. The tracking issue is Helemen7/RedNavi#7.
+**RX 7600 testers:** your device ID is already in `IOPCIPrimaryMatch` and your board has a row (`write_ok` 0), so there is nothing to add. Build, load the kext as below (display not on the card), and send `ioreg -rn RedNaviProbe -l -x > ioreg.txt` plus the output of `python3 tools/compare_discovery.py ioreg.txt <your ip_discovery.txt>`. What the `asic` property should show: `name` Navi 33, `model` AMD Radeon RX 7600, `write-stages` starting with `no`. No boot-arg is needed and none should be set. The tracking issue is Helemen7/RedNavi#7.
 
 **If the read-only boot freezes.** Try the same boot again two or three times. The RX 7700 XT of issue #48 froze on some read-only boots and not on others; the cause is not known. A read-only board gets no PCIe AtomicOps config write (since 2026-12-22). `nvram rednavi-trace` from the recovery EFI names the last step, if it reached the flash.
 
@@ -108,4 +108,4 @@ Small. The evidence commit is text logs. The row is a few lines. A generated hea
 
 ## The RX 7700 XT
 
-Same die, device ID and IP versions as the RX 7800 XT; the memory size tells the two apart. The lookup has run on the card (2026-12-22, issue #48: `model` AMD Radeon RX 7700 XT, `write-stages` no). Its write stages are opened one at a time with `rednavi_ladder32`: `docs/NAVI32_7700XT_LADDER.md`.
+Same die, device ID and IP versions as the RX 7800 XT; the memory size tells the two apart. The lookup has run on the card (2026-12-22, issue #48: `model` AMD Radeon RX 7700 XT). Its write stages were opened one at a time with `rednavi_ladder32` (`docs/NAVI32_7700XT_LADDER.md`); all five passed, and `write_ok` is 1 since 2026-12-23. The full start has not run on the card yet.
