@@ -177,6 +177,7 @@ typedef struct {
 void rn_vk_latency_probe(rn_vk *vk, unsigned n, double *min_us, double *avg_us, double *max_us);   // submit + wait of an empty command buffer, in microseconds
 void rn_vk_bandwidth_probe(rn_vk *vk, int format, unsigned n, double *up_ms, double *down_ms);   // 1080p BGRA copy host to card and back, ms each
 void *rn_vk_symbol(rn_vk *vk, const char *name);   // dlsym in the Vulkan driver library
+int rn_vk_gpu_span(rn_vk *vk, double *start, double *end);   // the card's span of the batch submits since the last call (CACurrentMediaTime seconds); 0 when none
 void rn_vk_batch_begin(rn_vk *vk);      // render passes are recorded and submitted together at rn_vk_batch_end (0, or the failure of the submit); calls that need the card's results submit earlier
 int rn_vk_batch_end(rn_vk *vk);
 void rn_vk_batch_lock(void);          // the (recursive) lock a batch is recorded and run under, for work that has to be ordered against it without opening a batch
