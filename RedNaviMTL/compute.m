@@ -2949,7 +2949,7 @@ static RNScanSet *rn_scan_set(rn_vk *vk, size_t w, size_t h) {
     pthread_mutex_lock(&mu);
     RNScanSet *r = cur && cur->w == w && cur->h == h ? cur : NULL;
     uint32_t bw = 0, bh = 0, bp = 0, n = 0;
-    if (!r && info(&bw, &bh, &bp, &n) == 0 && bw == w && bh == h && bp == bw * 4) {        // another size than the last one: only the mode the display is in now has display surfaces
+    if (!r && info(&bw, &bh, &bp, &n) == 0 && bw == w && bh == h && bp >= bw * 4) {        // another size than the last one: only the mode the display is in now has display surfaces. The rows are padded when the width is no multiple of 64 (3440 pixels, pitch 3456), as RADV pads a linear image; rn_vk_image_from_host checks that the two agree
         for (unsigned i = 0; i < count && !r; i++) if (sets[i].w == w && sets[i].h == h) r = &sets[i];
         if (!r && count < 32) {
             r = &sets[count++]; r->w = w; r->h = h;
@@ -5771,7 +5771,10 @@ void rn_compute_install(Class k, Class sup) {
             // stub took for self and crashed on). Sample counts: the ones RADV renders and samples (rn_vk_sample_counts), as supportsTextureSampleCount: answers.
             class_addMethod(k, sel_registerName("maxThreadsPerThreadgroup"), imp_implementationWithBlock(^MTLSize(id self) { return MTLSizeMake(1024, 1024, 1024); }), "{?=QQQ}16@0:8");
             class_addMethod(k, sel_registerName("supportsSampleCount:"), imp_implementationWithBlock(^BOOL(id self, NSUInteger n) { return rn_sample_count_ok(n); }), "c24@0:8Q16");
-            class_addMethod(k, sel_registerName("gpuCoreCount"), imp_implementationWithBlock(^NSUInteger(id self) { return 60; }), "Q16@0:8");   // compute units of the RX 7800 XT
+            class_addMethod(k, sel_registerName("gpuCoreCount"), imp_implementationWithBlock(^NSUInteger(id self) {
+                rn_vk *vk = rn_gate() ? rn_vk_shared() : NULL;
+                return vk ? rn_vk_compute_units(vk) : 0;
+            }), "Q16@0:8");
         }
     }
     // Buffers
