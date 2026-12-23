@@ -1,6 +1,6 @@
 # RX 7700 XT (Navi 32): the bring-up ladder
 
-State (2026-12-22): **rungs 1 to 4 pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Compute runs on the card. Rung 5 (the graphics queue and a look at the lit display pipe) has not run yet.
+State (2026-12-22): **all five rungs pass on the RX 7700 XT** (Gigabyte 1458:2414, macOS 26.7.5, one boot each; `docs/logs/navi32/rx7700xt-gigabyte/macOS/ladder/`). Compute and the graphics queue run on the card, and the driver recognises the DisplayPort picture the firmware lit.
 
 The row of the board has `write_ok` 0, so the probe only reads. `rednavi_ladder32=N` opens the write stages up to rung N, one boot at a time, without changing the picture. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
 
@@ -100,9 +100,23 @@ rednavi_mmhub=1 rednavi_gfx_queue=1 rednavi_dp_switch=3
 
 It switches on the MMHUB (the memory hub of the display and the video blocks), maps the graphics queue through the MES, and then does what the driver does on an RX 7800 XT before it takes the picture over: it finds the connector the firmware lit, checks the size and the layout of its framebuffer, reads the monitor's EDID and matches the refresh rate to one of its modes. There it stops. The picture stays the firmware's.
 
-Right: `ladder32` = `rung5-done`, `gfx-queue` with `step` 7 or more and `add_ok` 1, `hdmi-inherit` with `ok` 1 and `step` 4 (the name is historical, it covers DisplayPort too), and PASS for the four runs of `rn_test` that `collect 5` makes (`gfx` puts dispatches on the graphics queue). `hdmi-inherit` with `ok` 0 names the check that refused in `step`: 1 the lit connector, 2 the framebuffer layout, 3 the EDID, 4 the mode. Not run on an RX 7700 XT yet.
+Right: `ladder32` = `rung5-done`, `gfx-queue` with `step` 7 or more and `add_ok` 1, `hdmi-inherit` with `ok` 1 and `step` 4 (the name is historical, it covers DisplayPort too), and PASS for the four runs of `rn_test` that `collect 5` makes (`gfx` puts dispatches on the graphics queue). `hdmi-inherit` with `ok` 0 names the check that refused in `step`: 1 the lit connector, 2 the framebuffer layout, 3 the EDID, 4 the mode.
+
+**Result (2026-12-22, one boot):** `rung5-done`, `gfx-queue` `step` 7 with `add_ok` 1 and `fault_status` 0, `hdmi-inherit` `ok` 1 and `step` 4: DP-1 (DIG 0, PHY 0), 3440x1440 at 60 Hz, pitch 3456 pixels. The four runs of `rn_test` pass.
 
 Leave `rednavi_fb`, `rednavi_hdmi`, `rednavi_dcn_replay`, `rednavi_dmub_*` and `rednavi_accel2` unset in all rungs, and `rednavi_mmhub` in the first four.
+
+## Reported by the tester beyond the ladder
+
+Mateusz Bierowiec (@SzybkiPoPiwo) ran these on 2026-12-22 on the same board, with local patches on top of this branch (their reports, not repeated by anyone else):
+
+- RADV: compute dispatches up to 1,048,576 items and offscreen rendering up to 3840x2160, results checked.
+- The DisplayPort picture taken over by the driver with an experimental patch: macOS had `AMDRedNaviFB` at 3440x1440 and 60 Hz, and 600 page flips between three display surfaces were all on time. The placement of those surfaces is theirs and is now in the driver (`RedNavi/rn_scanout_layout.h`).
+- Metal compute through the plug-in, with SPIR-V kernels, in a test program run as root.
+
+Not run on the board: the desktop drawn by the GPU, the driver's own DMCUB, a mode change, hot plug, HDMI, video decoding, sleep.
+
+A width that is not a multiple of 64 pixels, like 3440, has padded rows (pitch 3456). Up to 2026-12-23 the Metal plug-in refused such display surfaces, so the desktop would have fallen back to copying every frame with the CPU. That is fixed and was checked on the RX 7800 XT at 1440x900 and 1680x1050, with surfaces 1 and 2 at `0x0D000000`; 3440x1440 itself has not run with it.
 
 ## After each boot
 
