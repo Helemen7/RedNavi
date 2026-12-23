@@ -98,7 +98,7 @@ Replace `RedNavi.kext` in `EFI/OC/Kexts`, run `sudo sh install.sh` from the new 
 
 ## Building the release folder
 
-For developers. Needs the Xcode command-line tools and these files from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) (`amdgpu/`), put in a folder `fw`: `psp_13_0_10_sos.bin`, `smu_13_0_10.bin`, `dcn_3_2_0_dmcub.bin`, `vcn_4_0_0.bin`, `sdma_6_0_3.bin`, `gc_11_0_3_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin`; and `LICENSES/LICENSE.amdgpu`, saved in `fw` as `LICENSE.amdgpu`.
+For developers. Needs the Xcode command-line tools and these files from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) (`amdgpu/`), put in a folder `fw`: `psp_13_0_10_sos.bin`, `smu_13_0_10.bin`, `dcn_3_2_0_dmcub.bin`, `vcn_4_0_0.bin`, `sdma_6_0_3.bin`, `gc_11_0_3_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin`.
 
 ```
 sh scripts/bootstrap.sh
@@ -108,10 +108,11 @@ python3 tools/gen_gc_fw_header.py   fw                               RedNavi/gc_
 python3 tools/gen_dmub_fw_header.py fw/dcn_3_2_0_dmcub.bin 57856     RedNavi/dmub_fw.h
 python3 tools/gen_vcn_fw_header.py  fw/vcn_4_0_0.bin                 RedNavi/vcn_fw.h
 make && make test
-scripts/package_release.sh path/to/RedNaviMTLDriver.bundle fw/LICENSE.amdgpu RedNavi-release
+scripts/package_release.sh path/to/RedNaviMTLDriver.bundle RedNavi-release
 ```
 
 - The tested build has VCN firmware version 0x9118010 (the generator prints it). linux-firmware now has 0x9118037, which was **not tested**.
 - `57856` is the VBIOS size of the tested card. For another card use the number in its `dmub-vbios-size` property.
 - The plug-in needs RADV ([M5_MESA_BUILD.md](M5_MESA_BUILD.md)) and the AIR to SPIR-V translator, a separate LGPL library. `scripts/build_video_ffmpeg.sh` builds the video decoder libraries. `make mtl` builds the plug-in without all these libraries and `scripts/package_metal_test.sh` puts them in (give it one folder with all of them).
-- `RedNavi.kext` then contains AMD's firmware: never publish it without `LICENSE.amdgpu`. The script refuses to package without it.
+- `RedNavi.kext` then contains AMD's firmware: never publish it without `LICENSE.amdgpu`. The script puts all the licences in `licenses/`.
+- Publish the source of the LGPL libraries (FFmpeg, libelf, libiconv, the translator) next to the release: [the list](../LICENSES/third-party/README.md#source-code-of-the-lgpl-libraries).

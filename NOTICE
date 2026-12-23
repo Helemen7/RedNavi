@@ -2,7 +2,7 @@ RedNavi licence and third-party notices
 
 0. Licence of RedNavi and files that keep BSD-3-Clause
 
-The code in this repository written by Helemen7 is licensed under the GNU General Public License, version 3 only (GPL-3.0-only); the text is in LICENSE. Those files say so in their first lines (SPDX-License-Identifier: GPL-3.0-only).
+The code in this repository written by Helemen7 is licensed under the GNU General Public License, version 3 only (GPL-3.0-only); the text is in LICENSE. Those files say so in their first lines (SPDX-License-Identifier: GPL-3.0-only). They also carry an additional permission under section 7 of the GPL, to combine RedNavi with AMD's GPU firmware and with Apple's kernel headers and support libraries: LICENSES/GPL-3.0-exception.txt.
 
 Until 2026-12-21 RedNavi was licensed under BSD-3-Clause, and outside contributors (among them darrenintr, Frame121, GGBBZZS, Naessah, arms_dealer and porcelainhorse; see the Credits in README.md) submitted their work under that licence. Their copyright and their licence stay as they were: every file below, and every part of another file that a contributor submitted under BSD-3-Clause, remains available under BSD-3-Clause (text in LICENSES/BSD-3-Clause.txt, original notice "Copyright (c) 2026, RedNavi contributors"). BSD-3-Clause is compatible with GPL-3.0, so RedNavi as a whole is distributed under GPL-3.0-only; the BSD-3-Clause notices must be kept.
 
@@ -116,11 +116,13 @@ RedNavi/dcn_reglist.h, RedNavi/dcn_replay.h (register names and offsets), tools/
 
 2. GPU firmware (not part of this repository)
 
-The PSP, DMCUB and SMU firmware files come from linux-firmware (LICENSE.amdgpu, Copyright (C) 2024 Advanced Micro Devices, Inc.). That licence allows redistribution in binary form only, requires the copyright notice and permission notice to be reproduced in the documentation, and forbids reverse engineering, decompilation and disassembly. It also subjects the software to United States export laws.
+The PSP, SMU, DMCUB, GC, SDMA and VCN firmware files come from linux-firmware (LICENSE.amdgpu, Copyright (C) 2024 Advanced Micro Devices, Inc.). That licence allows redistribution in binary form only, requires the copyright notice and permission notice to be reproduced in the documentation, and forbids reverse engineering, decompilation and disassembly. It also subjects the software to United States export laws.
 
-For that reason this repository contains no firmware, no C arrays generated from firmware, and no disassembly of it. The tools in tools/ (gen_psp_fw_header.py, gen_dmub_fw_header.py, parse_psp_fw.py) read the container headers that the Linux driver documents and turn a file the user fetched into a local, git-ignored header. Anyone who distributes a kext built with such a header is responsible for reproducing the AMD notice and permission notice (see LICENSE.amdgpu in linux-firmware) with it.
+For that reason this repository contains no firmware, no C arrays generated from firmware, and no disassembly of it. The tools in tools/ (gen_psp_fw_header.py, gen_dmub_fw_header.py, parse_psp_fw.py) read the container headers that the Linux driver documents and turn a file the user fetched into a local, git-ignored header. Anyone who distributes a kext built with such a header is responsible for reproducing the AMD notice and permission notice with it: LICENSES/third-party/LICENSE.amdgpu. The release builds contain the firmware; LICENSES/GPL-3.0-exception.txt is the permission to combine it with RedNavi's GPL code.
 
 3. Other projects
+
+The libraries that a release ships next to RedNavi (Mesa, LLVM, FFmpeg, the AIR to SPIR-V translator and others) are listed with their licences in LICENSES/third-party/README.md.
 
 RedNavi is not derived from NullMoth, NootedRed or LegacyRed and contains no code from them. The architecture follows the approach NullMoth shows for NVIDIA; the Linux and FreeBSD drivers were read as references for behaviour.
 
