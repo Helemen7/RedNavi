@@ -18,13 +18,16 @@ namespace rn_hdmi {
 // TMDS without HDMI 2.0 scrambling ends at 340 MHz; scrambling and FRL are not implemented here.
 constexpr uint32_t kMaxTmdsKhz = 340000u;
 
-inline bool modeSupported(const rn_mode &m) {
-    if (!m.pclk_khz || m.pclk_khz > kMaxTmdsKhz || !m.refresh_hz) return false;
+// The timings computeRegs can program, whatever the link.
+inline bool timingSupported(const rn_mode &m) {
+    if (!m.pclk_khz || !m.refresh_hz) return false;
     if (m.hactive < 640 || m.vactive < 480 || m.hactive > 4096 || m.vactive > 2160) return false;
     if (m.htotal <= m.hactive || m.vtotal <= m.vactive + 1 || !m.hsync || !m.vsync) return false;
     return static_cast<uint32_t>(m.hactive) + m.hfp + m.hsync + m.hbp == m.htotal &&
            static_cast<uint32_t>(m.vactive) + m.vfp + m.vsync + m.vbp == m.vtotal;
 }
+
+inline bool modeSupported(const rn_mode &m) { return m.pclk_khz <= kMaxTmdsKhz && timingSupported(m); }
 
 // The registers of pipe 0 as the firmware left them, with the mode they belong to. The firmware does not program the
 // pipe the way Linux does, so a new mode is scaled from these and not from the Linux captures in mode_regs.cpp.

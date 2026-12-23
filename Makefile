@@ -112,7 +112,7 @@ $(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/
 	@echo "built $(KEXT)"
 
 # The framebuffer is its own kext: IOGraphicsFamily is not in the boot kernel collection OpenCore injects into.
-$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/rn_boot_args.h
+$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/rn_boot_args.h RedNavi/edid.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

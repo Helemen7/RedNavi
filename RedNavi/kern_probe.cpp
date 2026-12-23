@@ -529,8 +529,11 @@ private:
     void publishFramebuffer();
     void smuProbe(const char *property, bool send);
     void publishModes(const uint8_t *edid, size_t len);
+    bool linkCarries(const rn_mode &m) const;
+    rn_mode modeForLink();
     rn_mode selMode {};            // the mode the pipe is programmed for (boot-arg rednavi_mode=WxH@R, else the EDID's preferred, else 1080p60)
     uint32_t selRate {0x06};       // DisplayPort link rate code for that mode
+    uint32_t dpLanes {4};          // lanes of the link the firmware trained
     uint32_t selPitch {1920};      // scanout pitch in pixels
     void selectMode();
     // Staged frames (RN_PRESENT_LEASE / RN_PRESENT_COMMIT): which display surface holds the finished frame of which IOSurface. modeLock guards them.
@@ -2287,7 +2290,7 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
     hdmiPresent = 0;
     hdmiLost = false;
     IOLockLock(modeLock);
-    const rn_mode m = selMode;
+    const rn_mode m = modeForLink();
     const rn_hdmi::Link same = hdmiLink;
     const bool relink = hdmiRelink;                                    // after DisplayPort the link is built as for a move
     hdmiCaller = "hpd";
@@ -2444,7 +2447,19 @@ bool RedNaviProbe::hdmiInherit(bool look) {
     dpActive = true;
     dpProbed = true;
     dpWaiting = dp;
-    selRate = 0x14;                                                 // HBR2, the rate the firmware trains
+    // The link the firmware trained, as it told the monitor (LINK_BW_SET, LANE_COUNT_SET). HBR2 on four lanes, seen on the RX 7800 XT,
+    // when the monitor does not say.
+    selRate = 0x14;
+    dpLanes = dp->lanes;
+    uint8_t bw[2] = {};
+    const bool told = dpcdRead(dp->aux, 0x100, bw, 2);
+    if (told && (bw[0] == 0x06 || bw[0] == 0x0a || bw[0] == 0x14 || bw[0] == 0x1e)) selRate = bw[0];
+    if (told && ((bw[1] & 0x1f) == 1 || (bw[1] & 0x1f) == 2 || (bw[1] & 0x1f) == 4)) dpLanes = bw[1] & 0x1f;
+    {
+        const char *const n[] = {"read", "link_bw_set", "lane_count_set", "rate", "lanes"};
+        const uint32_t v[] = {told, bw[0], bw[1], selRate, dpLanes};
+        rnPublish(this, "dp-link", n, v, 5);
+    }
     hdmiRelink = true;
     hdmiFresh = true;
     setProperty("dp-phy", static_cast<uint64_t>(dp->phy_id), 32);
@@ -2476,7 +2491,7 @@ void RedNaviProbe::publishFramebuffer() {
     for (unsigned i = 0; i < edidInfo.mode_count; i++) {                        // modes the link can carry and that fit the scanout area
         const rn_mode &m = edidInfo.modes[i];
         int rate = rn_min_dp_link_rate(&m, 4);
-        const bool carried = hdmiPipe ? static_cast<int>(i) == selIndex || (hdmiModeset && rn_hdmi::modeSupported(m)) : rate >= 0 && rate <= 0x14;
+        const bool carried = hdmiPipe ? static_cast<int>(i) == selIndex || (hdmiModeset && linkCarries(m)) : rate >= 0 && rate <= 0x14;
         if (!carried) continue;
         if (kRNScanoutVramOff + static_cast<uint64_t>(rn_pitch_pixels(m.hactive)) * 4 * m.vactive > len) continue;
         list[nModes++] = {m.hactive, m.vactive, m.refresh_hz, i};
@@ -2683,7 +2698,7 @@ void RedNaviProbe::probeAux() {
     OSData *d = OSData::withBytes(dpcd, 16);
     if (d) { setProperty("dpcd", d); d->release(); }
 
-    uint8_t edid[256] = {};
+    static uint8_t edid[512];
     uint32_t got = 0;
     if (readEdidAux(static_cast<uint32_t>(found), edid, sizeof(edid), &got)) {
         IOLog("RedNavi: EDID: %u bytes read from AUX%d\n", got, found);
@@ -2693,18 +2708,26 @@ void RedNaviProbe::probeAux() {
     } else IOLog("RedNavi: EDID: no valid base block from AUX%d\n", found);
 }
 
-// The EDID of a DisplayPort monitor (I2C over AUX): the offset set to 0 (I2C write with MOT), then 16-byte chunks. Base block
-// and at most one extension.
+// The EDID of a DisplayPort monitor (I2C over AUX), as many blocks as the monitor has and maxLen holds. Two blocks at a time: the
+// segment (E-DDC, I2C address 0x30; not sent for the first pair, old monitors do not have it), the offset set to 0 (both I2C
+// writes with MOT), then 16-byte chunks. A monitor that stops answering after the base block gives what was read. The second
+// pair is unverified: the monitors here have two blocks.
 bool RedNaviProbe::readEdidAux(uint32_t eng, uint8_t *out, uint32_t maxLen, uint32_t *outLen) {
     if (maxLen < 128) return false;
-    uint8_t zero = 0;
     uint32_t st = 0, rep = 0, total = 128, got = 0;
-    if (!auxTransfer(eng, 0x40, 0x50, &zero, 1, &st, &rep)) return false;
     while (got < total) {
-        const bool last = got + 16 >= total;
+        if (got % 256 == 0) {
+            uint8_t segment = static_cast<uint8_t>(got / 256), zero = 0;
+            if (segment && !auxTransfer(eng, 0x40, 0x30, &segment, 1, &st, &rep)) break;
+            if (!auxTransfer(eng, 0x40, 0x50, &zero, 1, &st, &rep)) break;
+        }
+        const bool last = got + 16 >= total || (got + 16) % 256 == 0;
         if (!auxTransfer(eng, last ? 0x10 : 0x50, 0x50, out + got, 16, &st, &rep)) break;
         got += 16;
-        if (got == 128 && out[126] && total == 128 && maxLen >= 256) total = 256;
+        if (got == 128) {
+            total = (out[126] + 1u) * 128u;
+            if (total > maxLen) total = maxLen & ~127u;
+        }
     }
     if (got < 128 || !edidBaseValid(out)) return false;
     *outLen = got & ~127u;
@@ -2924,6 +2947,31 @@ void RedNaviProbe::uclkApply(bool lock) {
     setProperty("uclk-locked", uclkLocked ? 1ull : 0ull, 32);
 }
 
+// Whether the link the pipe is on carries the mode: on a DisplayPort connector the link keeps the rate and the lanes it was
+// trained at, on HDMI the limit is TMDS. Pixel clocks above 325 MHz have not been run on hardware.
+bool RedNaviProbe::linkCarries(const rn_mode &m) const {
+    return dpActive ? rn_hdmi::timingSupported(m) && rn_dp_link_carries(&m, selRate, dpLanes) : rn_hdmi::modeSupported(m);
+}
+
+// The mode for a link that has just changed: the one in use, or when the new link is too slow for it the fastest one of the same
+// size, so that the surface WindowServer draws into stays as it is. With none, the one in use again (no picture).
+rn_mode RedNaviProbe::modeForLink() {
+    if (linkCarries(selMode)) return selMode;
+    int best = -1;
+    for (unsigned i = 0; i < edidInfo.mode_count; i++) {
+        const rn_mode &m = edidInfo.modes[i];
+        if (m.hactive != selMode.hactive || m.vactive != selMode.vactive || !linkCarries(m)) continue;
+        if (best < 0 || m.refresh_hz > edidInfo.modes[best].refresh_hz) best = static_cast<int>(i);
+    }
+    if (best < 0) return selMode;
+    selIndex = best;
+    const rn_mode m = edidInfo.modes[best];
+    setProperty("fb-refresh", m.refresh_hz, 32);
+    { OSData *t = OSData::withBytes(&m, sizeof(m)); if (t) { setProperty("fb-timing", t); t->release(); } }
+    setProperty("fb-current-mode", static_cast<uint64_t>(selIndex), 32);
+    return m;
+}
+
 // Live mode change for RedNaviFB (platform function "rednavi-set-mode", argument: index into the EDID mode list).
 IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     if (!pipeReady || !modeLock) return kIOReturnNotReady;
@@ -2932,9 +2980,7 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     if (!dpActive && hdmiRelink) return kIOReturnNotReady;     // between two connectors: nothing drives the pipe
     const rn_mode m = edidInfo.modes[index];
     int rate = rn_min_dp_link_rate(&m, 4);
-    if (hdmiPipe ? !hdmiModeset || !rn_hdmi::modeSupported(m) : rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
-    // On a DisplayPort connector the link keeps the rate it was trained at, which must carry the mode.
-    if (dpActive && (rate < 0 || static_cast<uint32_t>(rate) > selRate)) return kIOReturnUnsupportedMode;
+    if (hdmiPipe ? !hdmiModeset || !linkCarries(m) : rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
     IOLockLock(modeLock);
     IOReturn rc = kIOReturnSuccess;
     if (static_cast<int>(index) != selIndex) {
@@ -3203,6 +3249,8 @@ void RedNaviProbe::publishModes(const uint8_t *edid, size_t len) {
     list->release();
     OSString *name = OSString::withCString(edidInfo.name);
     if (name) { setProperty("monitor-name", name); name->release(); }
+    setProperty("monitor-width-mm", edidInfo.width_mm, 32);         // RedNaviFB: the physical size of each mode
+    setProperty("monitor-height-mm", edidInfo.height_mm, 32);
 }
 
 bool RedNaviProbe::loadComponent(uint32_t mp0, const char *name, uint32_t cmd, const uint8_t *data, uint32_t len, uint32_t version) {

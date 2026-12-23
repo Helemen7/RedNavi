@@ -121,6 +121,15 @@ Lessons:
 
 `RedNavi/edid.cpp` parses the EDID the probe reads over AUX: detailed timings (the first is the preferred mode), CTA-861 video data blocks (a table of common progressive VICs), the established timings that have a fixed DMT definition (640x480, 800x600 and 1024x768 at 60 Hz) and the standard timings, which are generated with CVT reduced blanking. Interlaced modes are skipped. The probe publishes the result as `modes` and `monitor-name` on the `RedNaviProbe` node. For the Samsung F24G3xTF it lists 17 modes, from 640x480@60 to 1920x1080@144 (325.07 MHz). `rn_min_dp_link_rate` gives the lowest link rate that carries a mode on 4 lanes at 24 bpp (RBR is enough up to 216 MHz, HBR up to 360 MHz, HBR2 up to 720 MHz).
 
+**2026-12-23, size, DisplayID and the rate of an inherited link (host tests only, not yet run on hardware):**
+
+- macOS takes the physical size of a display from `imageWidth` and `imageHeight` of `IODisplayModeInformation`, not from the EDID. `RedNaviFB` left them at 0, and macOS then assumes 72 dots per inch: a 34 inch 3440x1440 monitor showed up as 52 inches, and the 24 inch F24G3xTF as 677x381 mm. The probe now publishes `monitor-width-mm` and `monitor-height-mm` and `RedNaviFB` fills the two fields, with the shape of the mode kept (640x480 on a 16:9 panel is narrower), as Intel's driver does.
+- The EDID over AUX was read up to its first extension. All the blocks (up to four) are read now, with the E-DDC segment pointer for the third and fourth, and DisplayID detailed timings (types I and VII) are parsed. High refresh rate monitors list their fast modes there.
+- When the driver inherits a DisplayPort pipe from the firmware, the modes were limited by HDMI's 340 MHz, so 2560x1440@120 was in `modes` and not in `fb-modes`. The limit is now what the trained link carries, from the rate and the lanes in the monitor's DPCD 0x100 and 0x101 (`dp-link`). HBR2 on four lanes carries 3440x1440 up to about 120 Hz, HBR3 up to 144 Hz or a little more; 240 Hz needs stream compression (DSC), which the driver does not have.
+- Before, `VID_M` was computed for HBR2 whatever the firmware had trained, so a mode change on an inherited HBR3 link would have been wrong.
+- A cable moved from DisplayPort to HDMI while a mode above 340 MHz is on gets the fastest mode of the same size that HDMI carries.
+- Pixel clocks above 325 MHz have not been run on hardware by us.
+
 Host tests (`make test`) run the parser on the monitor's real EDID with the serial number removed and check CVT-RB against the VESA values (1080p60: 138.5 MHz, 720p60: 64.0 MHz, 1024x768: 56.0 MHz).
 
 Not done yet: programming any mode other than the replayed 1080p60. That needs the list of registers that depend on the mode (OTG timing, the DP stream and MSA registers, the pixel-rate divider and DP DTO, the plane viewport and pitch, MPC and DSCL sizes), which will be derived from Linux register captures at other modes, see `tools/linux_dcn_pipe_dump.py`.

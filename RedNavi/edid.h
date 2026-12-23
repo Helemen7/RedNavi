@@ -5,7 +5,8 @@
 // the host tests (tests/host/edid_test.cpp).
 //
 // Sources of modes, in order: detailed timing descriptors of the base block (the first is the preferred mode),
-// CTA-861 video data blocks (the VICs in the table below), established timings, standard timings (generated with CVT
+// CTA-861 video data blocks (the VICs in the table below), DisplayID detailed timings (types I and VII, where most
+// monitors list what does not fit an 18-byte descriptor), established timings, standard timings (generated with CVT
 // reduced blanking). Interlaced modes are skipped.
 #ifndef REDNAVI_EDID_H
 #define REDNAVI_EDID_H
@@ -29,7 +30,7 @@ struct rn_edid_info {
     char name[16];                     // monitor name descriptor, "" if absent
     uint16_t manufacturer;             // 3 letters packed as in the EDID
     uint16_t product;
-    uint16_t width_mm, height_mm;
+    uint16_t width_mm, height_mm;      // the picture, 0 when the monitor does not say
     unsigned mode_count;
     struct rn_mode modes[RN_EDID_MAX_MODES];
 };
@@ -49,6 +50,23 @@ int rn_cvt_rb(unsigned hactive, unsigned vactive, unsigned refresh_hz, struct rn
 // rate (with 20% headroom) code (0x06 RBR 1.62, 0x0A HBR 2.7, 0x14 HBR2 5.4, 0x1E HBR3 8.1 Gbps per lane) that carries it on 4 lanes.
 uint64_t rn_mode_bytes_per_second(const struct rn_mode *m);
 int rn_min_dp_link_rate(const struct rn_mode *m, unsigned lanes);
+// Whether a link already trained at rate code `rate` carries the mode at 24 bits per pixel: its whole payload less 3%, the
+// limit Linux uses, where rn_min_dp_link_rate chooses a rate with room to spare.
+int rn_dp_link_carries(const struct rn_mode *m, unsigned rate, unsigned lanes);
+
+// The size in millimetres of a picture of w x h pixels on a monitor of panel_w x panel_h mm that keeps its shape, 0 when the
+// monitor's is not known. Inline: RedNaviFB uses it and does not link edid.cpp.
+static inline void rn_picture_mm(unsigned w, unsigned h, unsigned panel_w, unsigned panel_h, unsigned *out_w, unsigned *out_h) {
+    *out_w = *out_h = 0;
+    if (!w || !h || !panel_w || !panel_h) return;
+    if ((uint64_t)w * panel_h < (uint64_t)panel_w * h) {               // narrower than the panel: bars at the sides
+        *out_w = (unsigned)(((uint64_t)panel_h * w + h / 2) / h);
+        *out_h = panel_h;
+    } else {
+        *out_w = panel_w;
+        *out_h = (unsigned)(((uint64_t)panel_w * h + w / 2) / w);
+    }
+}
 
 #ifdef __cplusplus
 }

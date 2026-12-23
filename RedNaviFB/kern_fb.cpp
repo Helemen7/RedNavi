@@ -23,6 +23,7 @@
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <pexpert/pexpert.h>
+#include "../RedNavi/edid.h"
 #include "../RedNavi/rn_boot_args.h"
 
 #define kRNFbMaxModes 32
@@ -676,6 +677,14 @@ public:
         info->nominalWidth = m.w;
         info->nominalHeight = m.h;
         info->refreshRate = m.refresh << 16;
+        // The size of the picture in mm. macOS takes the size of the display from here and not from the EDID; with 0 it assumes 72 dots
+        // per inch (a 34 inch 3440x1440 monitor was reported as 52 inches).
+        uint64_t panelW = 0, panelH = 0;
+        unsigned mmW = 0, mmH = 0;
+        if (getProvider() && readNumber(getProvider(), "monitor-width-mm", &panelW) && readNumber(getProvider(), "monitor-height-mm", &panelH))
+            rn_picture_mm(m.w, m.h, static_cast<unsigned>(panelW), static_cast<unsigned>(panelH), &mmW, &mmH);
+        info->imageWidth = static_cast<UInt16>(mmW);
+        info->imageHeight = static_cast<UInt16>(mmH);
         info->maxDepthIndex = 0;
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
         // Experiment (boot-arg rednavi_fb_accbacked=1): a mode the accelerator scans out carries kDisplayModeAcceleratorBackedFlag (IOGraphicsTypes.h); the accelerator's display machine
