@@ -104,6 +104,7 @@
 #include "gc_regs.h"
 #include "asic.h"
 #include "rn_boot_args.h"
+#include "rn_progress.h"
 #include "rn_scanout_layout.h"
 
 // The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
@@ -555,6 +556,20 @@ private:
     void trace(const char *what);
     void runLadder(uint32_t rung, const char *key);
     void traceKey(const char *key, const char *what);
+    // The steps on the screen (rednavi_progress=1, rn_progress.h), written through BAR0: the indexed VRAM access has no lock and the heartbeat runs beside the start.
+    struct ProgressLine { uint32_t ms; char text[kRNProgressCols - 8]; };
+    ProgressLine progressLog[kRNProgressLines - 3] {};
+    uint32_t progressCount {0}, progressBeats {0};
+    IOLock *progressLock {nullptr};
+    IOMemoryDescriptor *progressMd {nullptr};
+    IOMemoryMap *progressMap {nullptr};
+    thread_call_t progressCall {nullptr};
+    bool progressStop {false};
+    volatile SInt32 progressFlips {0}, progressClients {0}, progressCalls {0};
+    void progressAdd(const char *what);
+    void progressStart();
+    void progressDraw(bool all);
+    void progressBeat();
     bool programLive(const rn_mode &m);
     IOReturn setModeLive(uint32_t index);
     // Hardware cursor: the HUBP0 cursor plane and the DPP0 cursor input, fed by RedNaviFB through the platform functions "rednavi-cursor-image" and "rednavi-cursor-state". The image is
@@ -2756,6 +2771,94 @@ void RedNaviProbe::traceKey(const char *key, const char *what) {
     OSString *str = OSString::withCString(what);
     if (str) { opt->setProperty(key, str); str->release(); }
     opt->release();
+    progressAdd(what);
+}
+
+static uint32_t rnUptimeMs() {
+    uint64_t t, ns;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ns);
+    return static_cast<uint32_t>(ns / 1000000);
+}
+
+// A step for the screen. The steps before the pipe is taken over are kept and drawn when it is.
+void RedNaviProbe::progressAdd(const char *what) {
+    if (!progressLock) return;
+    IOLockLock(progressLock);
+    const uint32_t cap = sizeof(progressLog) / sizeof(progressLog[0]);
+    if (progressCount == cap) { memmove(&progressLog[0], &progressLog[1], sizeof(progressLog[0]) * (cap - 1)); progressCount--; }
+    progressLog[progressCount].ms = rnUptimeMs();
+    strlcpy(progressLog[progressCount].text, what, sizeof(progressLog[0].text));
+    progressCount++;
+    progressDraw(true);
+    IOLockUnlock(progressLock);
+}
+
+// Called with progressLock held. The last lines are the heartbeat's: time, what macOS asked for so far, the accelerator's last step.
+void RedNaviProbe::progressDraw(bool all) {
+    if (!progressMap || !selPitch) return;
+    volatile uint32_t *fb = reinterpret_cast<volatile uint32_t *>(progressMap->getVirtualAddress());
+    const uint32_t mapped = static_cast<uint32_t>(progressMap->getLength() / (static_cast<uint64_t>(selPitch) * 4));
+    const uint32_t rows = mapped < selMode.vactive ? mapped : selMode.vactive;
+    char line[kRNProgressCols + 1];
+    const uint32_t cap = sizeof(progressLog) / sizeof(progressLog[0]);
+    for (uint32_t i = 0; all && i < progressCount; i++) {
+        snprintf(line, sizeof(line), "%3u.%u  %s", progressLog[i].ms / 1000, progressLog[i].ms / 100 % 10, progressLog[i].text);
+        rn_progress_line(fb, selPitch, selMode.hactive, rows, i, line, i + 1 == progressCount ? 0xFFFFFF : 0xA0A0A0, 0x101010);
+    }
+    snprintf(line, sizeof(line), "%3u.%u  alive %u  clients %d  calls %d  frames %d", rnUptimeMs() / 1000, rnUptimeMs() / 100 % 10, progressBeats,
+             static_cast<int>(progressClients), static_cast<int>(progressCalls), static_cast<int>(progressFlips));
+    rn_progress_line(fb, selPitch, selMode.hactive, rows, cap + 1, line, 0x40FF40, 0x101010);
+    __asm__ volatile("sfence" ::: "memory");
+    (void)fb[0];                                       // a read back, so that the text is on the card before the step it names runs
+}
+
+void RedNaviProbe::progressBeat() {
+    char accel[48] = "no trace yet";
+    if (IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+        OSObject *o = opt->copyProperty("rednavi-trace-accel");
+        if (OSString *str = OSDynamicCast(OSString, o)) strlcpy(accel, str->getCStringNoCopy(), sizeof(accel));
+        else if (OSData *d = OSDynamicCast(OSData, o)) {
+            const uint32_t n = d->getLength() < sizeof(accel) - 1 ? d->getLength() : static_cast<uint32_t>(sizeof(accel)) - 1;
+            memcpy(accel, d->getBytesNoCopy(), n);
+            accel[n] = 0;
+        }
+        OSSafeReleaseNULL(o);
+        opt->release();
+    }
+    IOLockLock(progressLock);
+    progressBeats++;
+    progressDraw(false);
+    if (progressMap && selPitch) {
+        char line[kRNProgressCols + 1];
+        const uint32_t mapped = static_cast<uint32_t>(progressMap->getLength() / (static_cast<uint64_t>(selPitch) * 4));
+        snprintf(line, sizeof(line), "       (%s)", accel);
+        rn_progress_line(reinterpret_cast<volatile uint32_t *>(progressMap->getVirtualAddress()), selPitch, selMode.hactive, mapped < selMode.vactive ? mapped : selMode.vactive,
+                         sizeof(progressLog) / sizeof(progressLog[0]) + 2, line, 0x40FF40, 0x101010);
+        __asm__ volatile("sfence" ::: "memory");
+    }
+    IOLockUnlock(progressLock);
+    if (progressStop || progressFlips > 300 || progressBeats > 1200) return;     // the desktop is up, or ten minutes have passed: the text is left alone
+    uint64_t deadline;
+    clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
+    thread_call_enter_delayed(progressCall, deadline);
+}
+
+// Once the pipe scans surface 0 (hdmiInherit).
+void RedNaviProbe::progressStart() {
+    if (!progressLock || progressMap || !hdmiPipe) return;
+    IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    const uint64_t want = (static_cast<uint64_t>(selPitch) * 4 * kRNProgressRows + 4095) & ~4095ull;
+    if (!bar0 || kRNScanoutVramOff + want > bar0->getLength()) return;
+    progressMd = IODeviceMemory::withSubRange(bar0, kRNScanoutVramOff, want);
+    IOMemoryMap *map = progressMd ? progressMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    progressCall = map ? thread_call_allocate([](thread_call_param_t self, thread_call_param_t) { static_cast<RedNaviProbe *>(self)->progressBeat(); }, this) : nullptr;
+    if (!progressCall) { if (map) map->release(); return; }
+    IOLockLock(progressLock);
+    progressMap = map;
+    progressDraw(true);
+    IOLockUnlock(progressLock);
+    thread_call_enter(progressCall);
 }
 
 // Stop the DP video stream and the OTG so the link can be retrained and the timing reprogrammed (optc1_disable_crtc).
@@ -2969,6 +3072,7 @@ IOReturn RedNaviProbe::leaseStaged(uint32_t id, uint32_t *surface) {
 }
 
 IOReturn RedNaviProbe::commitStaged(uint32_t surface, uint32_t id) {
+    if (progressLock) OSIncrementAtomic(&progressFlips);
     if (!modeLock || surface >= 3) return kIOReturnBadArgument;
     StageLock guard(modeLock);
     if (staged[surface].id != id) return kIOReturnNotFound;      // evicted since the lease
@@ -3068,6 +3172,7 @@ IOReturn RedNaviProbe::presentStaged(uint32_t id) {
 }
 
 IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
+    if (progressLock && name && strncmp(name->getCStringNoCopy(), "rednavi-", 8) == 0) OSIncrementAtomic(name->isEqualTo("rednavi-gpu-present") ? &progressFlips : &progressCalls);
     if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF);
     if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
@@ -3492,6 +3597,7 @@ void RedNaviProbe::vcnInit() {
     // firmware, in the order of Darren's RX 7600 driver (with the load first the ring ran but no IB ever finished, 2026-12-07).
     {
         uint32_t result = 0, smuResp = 0;
+        trace("vcn: power up");
         const int rc = rn_smu13_send(&gpu, 0x2A, 0, &result, &smuResp, 1000000);     // PPSMC_MSG_PowerUpVcn
         uint32_t r1 = 0, s1 = 0;   // the second instance too: Navi 32 has two and Linux powers both (smu_v13_0_set_vcn_enable loops over them)
         rnPublishOne(out, "smu_powerup1_rc", static_cast<uint32_t>(rn_smu13_send(&gpu, 0x2A, 1u << 16, &r1, &s1, 1000000)));
@@ -3500,6 +3606,7 @@ void RedNaviProbe::vcnInit() {
         if (rc) { setProperty("vcn-init", out); out->release(); return; }
     }
     // 2. The firmware to the PSP. Its answer holds the address the PSP put it at (the TMR), which cache window 0 points at.
+    trace("vcn: firmware");
     if (kRNVcnFwSize > kRNPspBufSize) { setProperty("vcn-skip", "the firmware does not fit the PSP staging buffer"); out->release(); return; }
     for (uint32_t off = 0; off < kRNVcnFwSize; off += 4) {
         uint32_t v = 0;
@@ -3561,6 +3668,7 @@ void RedNaviProbe::vcnInit() {
     vramWrite(logOff + 0, 20); vramWrite(logOff + 4, 20); vramWrite(logOff + 8, 0x8000); vramWrite(logOff + 12, 20);
 
     const uint32_t fwWin = (kRNVcnFwSize + 8 + 4095) & ~4095u;
+    trace("vcn: start");
     if (arg == 2 || arg == 3) {
         // 4. vcn_v4_0_start_dpg_mode, the mode Linux runs this card in, with direct writes (indirect = false): each register goes through UVD_DPG_LMA_DATA and
         // UVD_DPG_LMA_CTL at its internal address (SOC15_DPG_MODE_OFFSET: the AON window at byte 0x1f800 maps to 0x30000, the video window at 0x1fb00 to 0, video first).
@@ -3660,6 +3768,7 @@ void RedNaviProbe::vcnInit() {
         P(MASTINT_EN, 0x2u, ~0x2u);
         P(STATUS, 0, ~(2u << 1));
     }
+    trace("vcn: ring");
     // the unified ring (ring_enc[0]): 4 KB
     W(RB_BASE_LO, static_cast<uint32_t>(ring)); W(RB_BASE_HI, static_cast<uint32_t>(ring >> 32)); W(RB_SIZE, 4096 / 4);
     W(RB_ENABLE, R(RB_ENABLE) & ~0x4u);
@@ -4766,6 +4875,7 @@ int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
 
 IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
     if (!gpuLive || !doorbellKeep || !handler) return kIOReturnNotReady;
+    if (progressLock) OSIncrementAtomic(&progressClients);
     uint32_t anyone = 0;
     if (!(bootArg("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
         IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
@@ -6148,6 +6258,7 @@ bool RedNaviProbe::start(IOService *provider) {
             opt->release();
         }
     }
+    { uint32_t v = 0; if (bootArg("rednavi_progress", &v, sizeof(v)) && v == 1) progressLock = IOLockAlloc(); }     // before the first step
     trace("start: enter");
 
     modeLock = IOLockAlloc();
@@ -6271,6 +6382,7 @@ bool RedNaviProbe::start(IOService *provider) {
         // With rednavi_dmub_load=1 the driver's DMCUB then replaces the firmware's and takes the mode and DisplayPort
         // commands: the firmware's never finished the transmitter ENABLE of PHY 0 (the second DisplayPort connector).
         if (hdmiInherit()) {
+            progressStart();
             trace("start: dmcub");
             loadDmcub();
             // No DMCUB runs (the driver's did not come up after the firmware's was stopped): every mode set would fail and leave the pipe
@@ -6312,7 +6424,9 @@ bool RedNaviProbe::start(IOService *provider) {
     publishFramebuffer();
     trace("start: hpd");
     hpdStart();
+    trace("start: power watch");
     powerStart();
+    trace("start: memory clock");
     if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(hdmiPipe || !rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
     trace("start: register service");
     registerService();
@@ -6421,6 +6535,12 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
 }
 
 void RedNaviProbe::stop(IOService *provider) {
+    progressStop = true;
+    if (progressCall) { thread_call_cancel_wait(progressCall); thread_call_cancel(progressCall); thread_call_free(progressCall); progressCall = nullptr; }
+    if (progressLock) IOLockLock(progressLock);
+    OSSafeReleaseNULL(progressMap);
+    OSSafeReleaseNULL(progressMd);
+    if (progressLock) { IOLockUnlock(progressLock); IOLockFree(progressLock); progressLock = nullptr; }
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
     if (smuLock) { IOLockFree(smuLock); smuLock = nullptr; }
     rn_compute_lock_free();

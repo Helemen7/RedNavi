@@ -133,6 +133,7 @@ Used only with `rednavi_hdmi=0`: it trains the link itself instead of taking ove
 | `rednavi_dp_rate` | Link rate code: 0x06 RBR, 0x14 HBR2. |
 | `rednavi_dcn_replay` | 1 to 14, how many register groups of the Linux capture are replayed. The framebuffer needs 14. |
 | `rednavi_mode` | Start mode, for example `1920x1080@60`. |
+| `rednavi_progress` | 1: writes the steps of the start and a running counter over the splash screen. For a boot that stops there: a photo names the step, and a counter that stands still means the machine hangs. |
 | `rednavi_testpattern` | 1: colour bars instead of the splash screen. |
 
 ## Diagnostics and experiments

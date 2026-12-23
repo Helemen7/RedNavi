@@ -108,4 +108,4 @@ Small. The evidence commit is text logs. The row is a few lines. A generated hea
 
 ## The RX 7700 XT
 
-Same die, device ID and IP versions as the RX 7800 XT; the memory size tells the two apart. The lookup has run on the card (2026-12-22, issue #48: `model` AMD Radeon RX 7700 XT). Its write stages were opened one at a time with `rednavi_ladder32` (`docs/NAVI32_7700XT_LADDER.md`); all five passed, and `write_ok` is 1 since 2026-12-23. The full start has not run on the card yet.
+Same die, device ID and IP versions as the RX 7800 XT; the memory size tells the two apart. The lookup has run on the card (2026-12-22, issue #48: `model` AMD Radeon RX 7700 XT). Its write stages were opened one at a time with `rednavi_ladder32` (`docs/NAVI32_7700XT_LADDER.md`); all five passed, and `write_ok` is 1 since 2026-12-23. The first full start (2026-12-23) stopped on the splash screen: `docs/NAVI32_7700XT_LADDER.md`.

@@ -20,7 +20,7 @@ clean() { grep -viE '"vbios[^"]*" = |edid|serial|DisplayAttributes|IODisplayPref
 {
     sw_vers; sysctl -n hw.model machdep.cpu.brand_string kern.bootargs
     csrutil status
-    echo "== OpenCore trace"; nvram rednavi-trace 2>&1; nvram rednavi-trace-prev 2>&1
+    echo "== OpenCore trace"; for v in "" -accel -dmcub -modeset; do nvram "rednavi-trace$v" 2>&1; nvram "rednavi-trace$v-prev" 2>&1; done
     echo "== kexts"; kmutil showloaded --list-only 2>/dev/null | grep -i rednavi
     for f in /Library/Extensions/RedNavi*.kext/Contents/MacOS/* /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/MacOS/* /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/*.dylib; do
         [ -f "$f" ] || continue
