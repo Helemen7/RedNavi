@@ -50,6 +50,21 @@
 			<key>IOMatchCategory</key>
 			<string>RedNaviProbe</string>
 		</dict>
+		<key>RedNaviAudio</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.rednavi.RedNavi</string>
+			<key>IOClass</key>
+			<string>RedNaviAudio</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0xab301002</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOMatchCategory</key>
+			<string>RedNaviAudio</string>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
