@@ -564,8 +564,9 @@ private:
     void runLadder(uint32_t rung, const char *key);
     void traceKey(const char *key, const char *what);
     // The steps on the screen (rednavi_progress=1, rn_progress.h), written through BAR0: the indexed VRAM access has no lock and the heartbeat runs beside the start.
-    struct ProgressLine { uint32_t ms; char text[kRNProgressCols - 8]; };
-    ProgressLine progressLog[kRNProgressLines - 3] {};
+    struct ProgressLine { uint32_t ms; char text[kRNProgressCols - 7]; };
+    ProgressLine progressLog[kRNProgressSteps] {};
+    char progressAccel[48] {};           // the accelerator's last step
     uint32_t progressCount {0}, progressBeats {0};
     IOLock *progressLock {nullptr};
     IOMemoryDescriptor *progressMd {nullptr};
@@ -3063,27 +3064,29 @@ void RedNaviProbe::progressAdd(const char *what) {
     IOLockUnlock(progressLock);
 }
 
-// Called with progressLock held. The last lines are the heartbeat's: time, what macOS asked for so far, the accelerator's last step.
+// Called with progressLock held: the counters, and with `all` the steps. Nothing once macOS shows frames: the surface is the desktop's then.
 void RedNaviProbe::progressDraw(bool all) {
-    if (!progressMap || !selPitch) return;
-    volatile uint32_t *fb = reinterpret_cast<volatile uint32_t *>(progressMap->getVirtualAddress());
-    const uint32_t mapped = static_cast<uint32_t>(progressMap->getLength() / (static_cast<uint64_t>(selPitch) * 4));
-    const uint32_t rows = mapped < selMode.vactive ? mapped : selMode.vactive;
+    if (!progressMap || !selPitch || progressFlips) return;
+    rn_progress_view v = {reinterpret_cast<volatile uint32_t *>(progressMap->getVirtualAddress()), selPitch, selMode.hactive, selMode.vactive,
+                          static_cast<uint32_t>(progressMap->getLength() / (static_cast<uint64_t>(selPitch) * 4))};
     char line[kRNProgressCols + 1];
-    const uint32_t cap = sizeof(progressLog) / sizeof(progressLog[0]);
-    for (uint32_t i = 0; all && i < progressCount; i++) {
-        snprintf(line, sizeof(line), "%3u.%u  %s", progressLog[i].ms / 1000, progressLog[i].ms / 100 % 10, progressLog[i].text);
-        rn_progress_line(fb, selPitch, selMode.hactive, rows, i, line, i + 1 == progressCount ? 0xFFFFFF : 0xA0A0A0, 0x101010);
+    if (all) {
+        const uint32_t fit = rn_progress_steps(&v), count = progressCount < fit ? progressCount : fit;
+        for (uint32_t i = 0; i < count; i++) {
+            const ProgressLine &l = progressLog[progressCount - count + i];
+            snprintf(line, sizeof(line), "%3u.%u  %s", l.ms / 1000, l.ms / 100 % 10, l.text);
+            rn_progress_step(&v, i, count, line);
+        }
     }
-    snprintf(line, sizeof(line), "%3u.%u  alive %u  clients %d  calls %d  frames %d", rnUptimeMs() / 1000, rnUptimeMs() / 100 % 10, progressBeats,
-             static_cast<int>(progressClients), static_cast<int>(progressCalls), static_cast<int>(progressFlips));
-    rn_progress_line(fb, selPitch, selMode.hactive, rows, cap + 1, line, 0x40FF40, 0x101010);
+    const uint32_t ms = rnUptimeMs();
+    snprintf(line, sizeof(line), "%u.%u  alive %u  clients %d  calls %d", ms / 1000, ms / 100 % 10, progressBeats, static_cast<int>(progressClients), static_cast<int>(progressCalls));
+    rn_progress_status(&v, progressBeats, progressAccel, line);
     __asm__ volatile("sfence" ::: "memory");
-    (void)fb[0];                                       // a read back, so that the text is on the card before the step it names runs
+    (void)v.fb[0];                                     // a read back, so that the text is on the card before the step it names runs
 }
 
 void RedNaviProbe::progressBeat() {
-    char accel[48] = "no trace yet";
+    char accel[sizeof(progressAccel)] = "";
     if (IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane)) {
         OSObject *o = opt->copyProperty("rednavi-trace-accel");
         if (OSString *str = OSDynamicCast(OSString, o)) strlcpy(accel, str->getCStringNoCopy(), sizeof(accel));
@@ -3097,17 +3100,10 @@ void RedNaviProbe::progressBeat() {
     }
     IOLockLock(progressLock);
     progressBeats++;
+    strlcpy(progressAccel, accel, sizeof(progressAccel));
     progressDraw(false);
-    if (progressMap && selPitch) {
-        char line[kRNProgressCols + 1];
-        const uint32_t mapped = static_cast<uint32_t>(progressMap->getLength() / (static_cast<uint64_t>(selPitch) * 4));
-        snprintf(line, sizeof(line), "       (%s)", accel);
-        rn_progress_line(reinterpret_cast<volatile uint32_t *>(progressMap->getVirtualAddress()), selPitch, selMode.hactive, mapped < selMode.vactive ? mapped : selMode.vactive,
-                         sizeof(progressLog) / sizeof(progressLog[0]) + 2, line, 0x40FF40, 0x101010);
-        __asm__ volatile("sfence" ::: "memory");
-    }
     IOLockUnlock(progressLock);
-    if (progressStop || progressFlips > 300 || progressBeats > 1200) return;     // the desktop is up, or ten minutes have passed: the text is left alone
+    if (progressStop || progressFlips || progressBeats > 1200) return;           // the desktop is up, or ten minutes have passed: the text is left alone
     uint64_t deadline;
     clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
     thread_call_enter_delayed(progressCall, deadline);
@@ -3117,7 +3113,7 @@ void RedNaviProbe::progressBeat() {
 void RedNaviProbe::progressStart() {
     if (!progressLock || progressMap || !hdmiPipe) return;
     IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
-    const uint64_t want = (static_cast<uint64_t>(selPitch) * 4 * kRNProgressRows + 4095) & ~4095ull;
+    const uint64_t want = (static_cast<uint64_t>(selPitch) * 4 * selMode.vactive + 4095) & ~4095ull;
     if (!bar0 || kRNScanoutVramOff + want > bar0->getLength()) return;
     progressMd = IODeviceMemory::withSubRange(bar0, kRNScanoutVramOff, want);
     IOMemoryMap *map = progressMd ? progressMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;

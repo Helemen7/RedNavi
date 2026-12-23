@@ -4,17 +4,19 @@
 #ifndef RN_PROGRESS_H
 #define RN_PROGRESS_H
 
-// Text on the splash screen (boot-arg rednavi_progress=1): the last steps of the start and a line that changes every half second. For a boot that stops on the splash with no SSH
-// on a machine whose NVRAM does not keep the trace after a power cycle (seen on an RX 7700 XT machine, 2026-12-23): a photo of the screen then names the step, and a line that
-// stands still tells a machine that hangs from one that only never gets to the desktop.
+// The steps of the start inside the splash screen (boot-arg rednavi_progress=1): the last steps between the title and LOADING, dots after LOADING that move every half second,
+// and the counters in the lower right corner, opposite the line on the left. For a boot that stops on the splash with no SSH on a machine whose NVRAM does not keep the trace after
+// a power cycle (seen on an RX 7700 XT machine, 2026-12-23): a photo of the screen then names the step, and a counter that stands still tells a machine that hangs from one that
+// only never gets to the desktop.
+//
+// Positions are those of assets/splash_1920x1080.png, which fillScanout puts in the middle of the mode; the character cells (6x9 dots) have the size of the image's own text.
 #include <stdint.h>
 
-#define kRNProgressLines 16u
-#define kRNProgressCols  72u
-#define kRNProgressScale 3u          // a character cell is 6x9 dots of 3x3 pixels
-#define kRNProgressX     24u
-#define kRNProgressY     24u
-#define kRNProgressRows  (kRNProgressY + kRNProgressLines * 9u * kRNProgressScale)     // rows of the surface the text can touch
+#define kRNProgressSteps 14u          // lines of steps, fewer in a mode too low for them
+#define kRNProgressCols  60u
+
+// The surface: `pitch`, `width` and `height` in pixels; `rows` is what is mapped, nothing is written past it.
+struct rn_progress_view { volatile uint32_t *fb; uint32_t pitch, width, height, rows; };
 
 // 5x7 glyphs, one byte a row, bit 4 is the left dot. Lower case is drawn as upper case, anything unknown as a box.
 static inline const uint8_t *rn_glyph(char c) {
@@ -50,23 +52,59 @@ static inline const uint8_t *rn_glyph(char c) {
     }
 }
 
-// One line of text into an XRGB8888 surface, the whole line's background included, so that a shorter text removes the longer one before it.
-// `pitch` and `width` are in pixels; `rows` is what is mapped, nothing is written past it.
-static inline void rn_progress_line(volatile uint32_t *fb, uint32_t pitch, uint32_t width, uint32_t rows, uint32_t line, const char *text, uint32_t ink, uint32_t ground) {
+// `cols` characters of text with the top left corner at x, y, the background of all of them included, so that a shorter text removes the longer one before it.
+static inline void rn_progress_text(const struct rn_progress_view *v, int32_t x, int32_t y, uint32_t cols, uint32_t scale, const char *text, uint32_t ink) {
+    const int32_t w = static_cast<int32_t>(v->width), h = static_cast<int32_t>(v->rows < v->height ? v->rows : v->height);
     bool ended = false;
-    for (uint32_t col = 0; col < kRNProgressCols; col++) {
+    for (uint32_t col = 0; col < cols; col++) {
         if (!ended && !text[col]) ended = true;
         const uint8_t *g = rn_glyph(ended ? ' ' : text[col]);
-        const uint32_t x0 = kRNProgressX + col * 6u * kRNProgressScale, y0 = kRNProgressY + line * 9u * kRNProgressScale;
-        for (uint32_t y = 0; y < 9u * kRNProgressScale; y++) {
-            const uint32_t gy = y / kRNProgressScale;
-            if (y0 + y >= rows) return;
-            for (uint32_t x = 0; x < 6u * kRNProgressScale; x++) {
-                const uint32_t gx = x / kRNProgressScale;
-                if (x0 + x >= width) break;
-                fb[(y0 + y) * pitch + x0 + x] = gy < 7u && gx < 5u && (g[gy] >> (4u - gx) & 1u) ? ink : ground;
+        for (uint32_t dy = 0; dy < 9u * scale; dy++) {
+            const int32_t py = y + static_cast<int32_t>(dy);
+            if (py < 0 || py >= h) continue;
+            for (uint32_t dx = 0; dx < 6u * scale; dx++) {
+                const int32_t px = x + static_cast<int32_t>(col * 6u * scale + dx);
+                if (px < 0 || px >= w) continue;
+                const uint32_t gx = dx / scale, gy = dy / scale;
+                v->fb[static_cast<uint32_t>(py) * v->pitch + static_cast<uint32_t>(px)] = gy < 7u && gx < 5u && (g[gy] >> (4u - gx) & 1u) ? ink : 0u;     // the splash is black there
             }
         }
+    }
+}
+
+// The two lines of counters: against the right margin of the image, or of the screen when the image is wider.
+static inline int32_t rn_progress_status_y(const struct rn_progress_view *v) {
+    const int32_t y = (static_cast<int32_t>(v->height) - 1080) / 2 + 994, low = static_cast<int32_t>(v->height) - 24 - 28 - 18;
+    return y < low ? y : low;
+}
+
+// How many steps fit above LOADING and above the counters.
+static inline uint32_t rn_progress_steps(const struct rn_progress_view *v) {
+    const int32_t top = (static_cast<int32_t>(v->height) - 1080) / 2 + 460, room = (rn_progress_status_y(v) - top) / 28;
+    return room < 1 ? 1u : room < static_cast<int32_t>(kRNProgressSteps) ? static_cast<uint32_t>(room) : kRNProgressSteps;
+}
+
+// Step `line` of `count`; the last one is white, the ones before it fade, but stay readable on a photo.
+static inline void rn_progress_step(const struct rn_progress_view *v, uint32_t line, uint32_t count, const char *text) {
+    const uint32_t age = count - 1u - line, grey = age == 0u ? 0xF2u : age < 8u ? 0xA0u - age * 6u : 0x70u;
+    rn_progress_text(v, (static_cast<int32_t>(v->width) - 1920) / 2 + 768, (static_cast<int32_t>(v->height) - 1080) / 2 + 460 + static_cast<int32_t>(line) * 28, kRNProgressCols, 2u,
+                     text, grey * 0x010101u);
+}
+
+static inline void rn_progress_status(const struct rn_progress_view *v, uint32_t beat, const char *upper, const char *lower) {
+    static const char *const dots[4] = {"", ".", "..", "..."};
+    const int32_t ox = (static_cast<int32_t>(v->width) - 1920) / 2, oy = (static_cast<int32_t>(v->height) - 1080) / 2;
+    rn_progress_text(v, ox + 1032, oy + 912, 3u, 3u, dots[beat & 3u], 0x9A9A9Au);
+    int32_t right = ox + 1880;
+    if (right > static_cast<int32_t>(v->width) - 24) right = static_cast<int32_t>(v->width) - 24;
+    const char *const text[2] = {upper, lower};
+    for (uint32_t i = 0; i < 2u; i++) {
+        char line[kRNProgressCols + 1u];
+        uint32_t n = 0;
+        while (n < kRNProgressCols && text[i][n]) n++;
+        for (uint32_t c = 0; c < kRNProgressCols; c++) line[c] = c < kRNProgressCols - n ? ' ' : text[i][c - (kRNProgressCols - n)];
+        line[kRNProgressCols] = 0;
+        rn_progress_text(v, right - static_cast<int32_t>(kRNProgressCols * 12u) + 2, rn_progress_status_y(v) + static_cast<int32_t>(i) * 28, kRNProgressCols, 2u, line, 0x9A9A9Au);
     }
 }
 

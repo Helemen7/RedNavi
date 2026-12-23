@@ -135,7 +135,7 @@ Used only with `rednavi_hdmi=0`: it trains the link itself instead of taking ove
 | `rednavi_dp_modes` | 1: on a DisplayPort link taken over from the firmware, offer every mode the link carries, down to 6 bits per colour (switching to them also needs the property `dp-unlock`). Default: only modes up to 340 MHz pixel clock. |
 | `rednavi_dcn_replay` | 1 to 14, how many register groups of the Linux capture are replayed. The framebuffer needs 14. |
 | `rednavi_mode` | Start mode, for example `1920x1080@60`. |
-| `rednavi_progress` | 1: writes the steps of the start and a running counter over the splash screen. For a boot that stops there: a photo names the step, and a counter that stands still means the machine hangs. 2: leaves the firmware's picture on the screen instead of the splash until the first GPU frame, so that with `-v debug=0x100 keepsyms=1` the text of a panic can be photographed (diagnosis only: without GPU composition the desktop does not show). |
+| `rednavi_progress` | 1: shows the steps of the start inside the splash screen, between the title and LOADING, and running counters in the lower right corner, until macOS shows its first frame. For a boot that stops there: a photo names the step, and a counter that stands still means the machine hangs. 2: leaves the firmware's picture on the screen instead of the splash until the first GPU frame, so that with `-v debug=0x100 keepsyms=1` the text of a panic can be photographed (diagnosis only: without GPU composition the desktop does not show). |
 | `rednavi_testpattern` | 1: colour bars instead of the splash screen. |
 
 ## Diagnostics and experiments
