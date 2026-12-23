@@ -157,3 +157,26 @@ Open: web "refresh rate" tests in a browser report 30 fps. The kext has no verti
 Verified on the Samsung F24G3xTF by changing the mode 19 times in a row from System Settings (1080p at 50, 60, 120 and 144 Hz, 720p at 50 and 60 Hz, 1024x768, 1680x1050 at 60 and 120 Hz and others): no crash, no black screen. The mode macOS remembers is applied again at the next boot, after the probe has lit the preferred mode. Earlier a sequence of changes had hung the machine; that was before the DIG front end was switched off in the quiesce step and before the stream check and automatic revert, and the exact cause was not captured.
 
 Limits: the DML-derived registers (watermarks, prefetch and so on) come from the 1080p60 baseline, so a mode with unusual blanking could underflow; the web refresh-rate test reports 30 because WindowServer renders on the CPU. The firmware boot framebuffer (the nameless second display, an `IONDRVFramebuffer` on the same PCI device) is registered after the RedNaviFB kext starts. Terminating it from the kext (`terminate(kIOServiceRequired)`, tried with a retrying timer) **panics the machine**: `IOFramebuffer::terminate` notifies `AppleUpstreamUserClient::fbNotificationOccurred`, which dereferences a null pointer (macOS 15.8.2). It is therefore left alone by default; boot-arg `rednavi_kill_boot_fb=1` re-enables the attempt for experiments. The extra display is harmless as long as the RedNavi display is the main one (`CGConfigureDisplayOrigin`, see the notes above).
+
+## Mode changes on a DisplayPort link taken over from the firmware (RX 7700 XT, 2026-12-23)
+
+Run on a Gigabyte RX 7700 XT with an iiyama PL3486WQ (DisplayPort 1.4, HBR3, 3440x1440 up to 240 Hz) on DP-1. The records are in `docs/logs/navi32/rx7700xt-gigabyte/macOS/displayport-modes/`. Not run on an RX 7800 XT.
+
+**The black screen.** A mode change that restarted only the stream left all four lanes trained and the monitor without a picture, also after the change back: DPCD 205h stayed 0. Two things changed together, and a change gives a picture since; which of them did it was not separated:
+
+- The link is trained again at every mode change (`dpRelink`): transmitter off, 50 ms, on, training.
+- `DP_MSA_MISC` is 0. The replay table of this board has 0x40 there from the Linux capture, "the colour format is in a VSC packet", and the driver sends no such packet.
+
+**How a mode is sent.** `rn_dp_stream.h` lists up to three ways for a mode, best first: the firmware's own format (HBR2, 10 bits per colour, one pixel per clock) up to 340 MHz, then 8 bits on HBR2, 8 bits on HBR3 (when the monitor has HBR3 and TPS4), then 6 bits with dithering. After each try the driver asks the monitor (DPCD 205h bit 0) for up to 1.5 s, and takes the next way when it sees no stream. When none works, `setModeLive` restores the old mode as before. The tries are in `dp-tries`.
+
+| Mode | Link | Bits per colour | Result |
+|---|---|---|---|
+| 1920x1080@60, 3440x1440@60 | HBR2 | 10 | picture at the first try |
+| 3440x1440@120 (676.81 MHz) | HBR2 | 8 | picture at the first try |
+| 3440x1440@240 (1283.05 MHz) | HBR3 | 6 | picture at the first try, clean by eye |
+
+**Which modes are offered.** Modes above 340 MHz are in the list only with `rednavi_dp_modes=1`, and may be switched to only after `rn_probe_set dp-unlock 1` (`tools/rn_probe_set.c`). The reason is that macOS remembers a mode and applies it at login, before anybody can revert it. This is stricter than the limit described above under "size, DisplayID and the rate of an inherited link"; it is one condition in `dpTries` and one in `setModeLive`.
+
+**Display clock.** Only the divider in `DENTIST_DISPCLK_CNTL` changes (1323 MHz for 1283 MHz). Asking the SMU over the display's mailbox (`rn_smu13_dal_send`: DCFCLK, DPPCLK and DISPCLK minimums right after `NumOfDisplays`) was answered with OK, and after that the SMU did not answer anything until the next restart. The cause is not known. The messages are off; the property `dp-clock-ask` turns them on for tests. The SoC voltage was 1.14 to 1.15 V in all modes, with the memory clock at its top.
+
+**Open:** display sleep and hot plug in the fast modes, HDMI and the other connectors with this change, any other monitor.
