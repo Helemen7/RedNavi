@@ -4,6 +4,7 @@
 // Host test of RedNavi/rn_dp_stream.h, with the timings of an iiyama PL3486WQ and the registers read on an RX 7700 XT.
 #include <stdio.h>
 #include "../../RedNavi/rn_dp_stream.h"
+#include "../../RedNavi/rn_dsc.h"
 
 static int failures;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); failures++; } } while (0)
@@ -81,6 +82,32 @@ int main() {
     // Linux on the same card at 3840x2160 at 144 Hz, 1263.7 MHz on one pipe (docs/logs/navi32/rx7700xt-gigabyte/dcn_pipe.txt): two pixels a cycle.
     f = rn_dp::format(mode(1263706, 3840, 4020, 48, 32, 2160, 2183, 2, 3, 144), 10, false);
     CHECK(f.rateDiv == (0x32 & 7) && f.pixelFormat == 0x42000000 && f.vidTiming == 0x500 && f.fifoMode == (0x11d & 0x100) && f.dtoPhase / 1000000 == 631);
+    // DSC: before the 6 bit way at 240 Hz and nowhere else.
+    CHECK(rn_dp::compressedFirst(t, rn_dp::tries(w240, 0x1e, t), 10) == 3 && t[0].dsc && t[0].rate == 0x1e && t[0].bpc == 10 && !t[0].onePixel);
+    CHECK(!t[1].dsc && t[1].bpc == 6 && t[1].rate == 0x1e && !t[2].dsc && t[2].bpc == 6);
+    CHECK(rn_dp::compressedFirst(t, rn_dp::tries(w120, 0x1e, t), 10) == 2 && !t[0].dsc && !t[1].dsc);
+    CHECK(rn_dp::compressedFirst(t, rn_dp::tries(w60, 0x1e, t), 10) == 3 && !t[0].dsc && t[0].onePixel);
+    CHECK(rn_dp::compressedFirst(t, 0, 10) == 0);
+    CHECK(static_cast<uint64_t>(w240.pclk_khz) * 16 * 100 < 0x1eull * 864000 * 97 * 95 / 100);                     // 16 bits per pixel and FEC fit HBR3
+    for (unsigned bpc = 8; bpc <= 10; bpc += 2) {
+        const rn_dsc::Setup *d = rn_dsc::find(3440, 1440, bpc);
+        CHECK(d && d->bpc == bpc && d->sliceWidth * 4 == 3440 && d->bytesPerPixel == 0x20000000);
+        if (!d) continue;
+        const uint8_t *q = d->pps;                                             // what the monitor is told is what the engine is given
+        CHECK(q[0] == 0x12 && q[3] == ((bpc << 4) | 13) && q[4] == 0x31 && q[5] == 0 && (q[6] << 8 | q[7]) == 1440 && (q[8] << 8 | q[9]) == 3440);
+        CHECK((q[10] << 8 | q[11]) == 120 && (q[12] << 8 | q[13]) == 860 && (q[14] << 8 | q[15]) == 860 * 2);
+        CHECK(d->regs[8].offset == 0x3010 && d->regs[8].value == ((1440u << 16) | 3440u) && d->regs[9].offset == 0x3011 && d->regs[9].value == ((120u << 16) | 860u));
+        CHECK(d->regs[3].offset == 0x300a && ((d->regs[3].value >> 4) & 3) == 3 && (d->regs[3].value >> 16) == 1440 / 120 - 1);
+        for (unsigned i = 0; i < 29; i++) CHECK(d->regs[i].offset >= 0x3001 && d->regs[i].offset <= 0x3024 && (!i || d->regs[i].offset > d->regs[i - 1].offset));
+        const uint32_t after = rn_dsc::dstAfterScaler(*d, 3440, 3600, 1283050);
+        CHECK((after >> 16) == 0 && (after & 0x1fff) >= 255 && (after & 0x1fff) < 281);                             // just under a line of 2.8 us
+    }
+    CHECK(!rn_dsc::find(3440, 1440, 6) && !rn_dsc::find(2560, 1440, 10));
+    // DPCD 60h..6Fh and 90h of the PL3486WQ.
+    uint8_t sink[16] = {0x05, 0x21, 0x00, 0x04, 0x0b, 0x04, 0x09, 0x00, 0x80, 0x1f, 0x0e, 0x11, 0x08, 0x00, 0x21, 0x08};
+    CHECK(rn_dsc::sinkOk(sink, 0xff, 10) && rn_dsc::sinkOk(sink, 0xff, 8) && !rn_dsc::sinkOk(sink, 0, 10));
+    sink[4] = 0x03; CHECK(!rn_dsc::sinkOk(sink, 0xff, 10)); sink[4] = 0x0b;
+    sink[1] = 0x11; CHECK(!rn_dsc::sinkOk(sink, 0xff, 10));
     printf(failures ? "dp_stream_test: %d failure(s)\n" : "dp_stream_test: ok\n", failures);
     return failures != 0;
 }
