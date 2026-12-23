@@ -180,3 +180,15 @@ Run on a Gigabyte RX 7700 XT with an iiyama PL3486WQ (DisplayPort 1.4, HBR3, 344
 **Display clock.** Only the divider in `DENTIST_DISPCLK_CNTL` changes (1323 MHz for 1283 MHz). Asking the SMU over the display's mailbox (`rn_smu13_dal_send`: DCFCLK, DPPCLK and DISPCLK minimums right after `NumOfDisplays`) was answered with OK, and after that the SMU did not answer anything until the next restart. The cause is not known. The messages are off; the property `dp-clock-ask` turns them on for tests. The SoC voltage was 1.14 to 1.15 V in all modes, with the memory clock at its top.
 
 **Open:** display sleep and hot plug in the fast modes, HDMI and the other connectors with this change, any other monitor.
+
+### Display Stream Compression for 3440x1440@240 (RX 7700 XT, 2026-12-23)
+
+3440x1440@240 fits four lanes of HBR3 with 6 bits per colour only. With DSC (16 bits per pixel, 4 by 12 slices of 860x120) and FEC it goes out with 10. `rn_dsc_tables.h` has the numbers of this one resolution at 8 and 10 bits; `tools/gen_dsc_tables.py` calculates them with the code of the Linux driver, because the rate control needs floating point. Another resolution is a line in that script.
+
+- One pipe and DSC engine 0. The engine's power gate and clock are checked before its registers are touched (`dscReady`): an access to a stopped block can hang the bus.
+- FEC is set up in the monitor and in the transmitter before the training, and turned on after it.
+- The stream encoder is switched to DSC, and the parameter packet is written, before the FIFOs are reset and the video starts. The other order started in two of four tries.
+- The driver writes DPCD 160h = 0 when it goes back to another mode, and before a shutdown or restart. A monitor that keeps the setting over a hard reset shows no firmware picture; unplugging it for ten seconds should clear that (not needed so far).
+- Off by default. `rn_probe_set dp-dsc 10` (or 8, 0 for off) applies from the next mode change on. When the monitor does not confirm the stream, the 6 bit way follows.
+
+State: `dsc-ready` (what the check found), `dsc-starts` (1: the video started at once, over 100: it did not), `dp-dsc-regs`.
