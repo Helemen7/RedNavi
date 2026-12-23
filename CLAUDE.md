@@ -34,6 +34,7 @@ make test                   # host tests for the compat layer
 - GC and SDMA registers read 0 while the GC is in GFXOFF (also on Linux, unless `amdgpu_gfxoff` is written 0). A read of 0 from a block that must have a nonzero ID register means "powered down" or "wrong offset", not "works".
 - The compat layer's `gpu.reg_offset` bases are only valid after the IP discovery table is parsed; set them just before use.
 
+- VRAM is written through one index/data register pair (`MM_INDEX`, `MM_INDEX_HI`, `MM_DATA`) that every thread shares: always go through `rn_vram_rd32`/`rn_vram_wr32`, which hold `gpu.mmio_idx_lock`. A mode change (DMCUB mailbox) and a program's page tables met 194 times in about 12,000 accesses over ten mode changes under load on the RX 7800 XT; without the lock each of those can put a value at the wrong address.
 - OpenCore refuses to inject a kext whose `OSBundleLibraries` is incomplete or names a library outside the boot kernel collection. The only trace is `Prelinked injection ... - Invalid Parameter` in the OpenCore log.
 - `IOLog` output may not show up in `log show`; read the properties on the `RedNaviProbe` node (`ioreg -rn RedNaviProbe -l -x`).
 - Reading all registers of the DCN list (`tools/dcn32_reglist.txt`) hangs the machine (clock- or power-gated blocks). Read only registers of live blocks.

@@ -12,13 +12,24 @@
 
 namespace rn_dp {
 
-// One way to send a mode: DPCD rate code on four lanes, bits per colour (RGB), one pixel per clock as the firmware does it or
+// One way to send a mode: DPCD rate code, bits per colour (RGB), one pixel per clock as the firmware does it or
 // two as Linux does it (half the DTO clock, needed above the 716 MHz reference of the DTO).
 struct Try { uint8_t rate, bpc; bool onePixel; };
 
+// Whether DPCD 202h (two lanes a byte) has every bit of mask set for each lane of the link: 1 clock recovery, 2 equalisation, 4 symbol lock.
+inline bool lanesHave(const uint8_t *status, unsigned lanes, unsigned mask) {
+    for (unsigned i = 0; i < lanes; i++) if (((status[i / 2] >> (i & 1 ? 4 : 0)) & mask) != mask) return false;
+    return lanes != 0;
+}
+
+// The rate code to train at, at most: what the monitor names in DPCD 1 (HBR3 only with TPS4, its training pattern), as a rate that exists.
+inline uint8_t maxRateOf(uint8_t dpcdRate, bool tps4) {
+    return dpcdRate >= 0x1e && tps4 ? 0x1e : dpcdRate >= 0x14 ? 0x14 : dpcdRate >= 0x0a ? 0x0a : 0x06;
+}
+
 // At most 95% of the 8b/10b payload.
-inline bool fits(const rn_mode &m, unsigned rate, unsigned bpc) {
-    return static_cast<uint64_t>(m.pclk_khz) * bpc * 3 * 100 <= static_cast<uint64_t>(rate) * 864000ull * 95;
+inline bool fits(const rn_mode &m, unsigned rate, unsigned bpc, unsigned lanes = 4) {
+    return static_cast<uint64_t>(m.pclk_khz) * bpc * 3 * 100 <= static_cast<uint64_t>(rate) * 216000ull * lanes * 95;
 }
 
 inline bool timingOk(const rn_mode &m) {
@@ -28,14 +39,15 @@ inline bool timingOk(const rn_mode &m) {
 }
 
 // The ways to try for a mode, best first, at most three; 0 when the link cannot carry it. A mode the firmware's own setup covers
-// starts with that setup, because it is the one known to give a picture.
-inline unsigned tries(const rn_mode &m, unsigned maxRate, Try out[3]) {
+// starts with that setup, because it is the one known to give a picture. A monitor without HBR2 gets its own fastest rate instead.
+inline unsigned tries(const rn_mode &m, unsigned maxRate, Try out[3], unsigned lanes = 4) {
     unsigned n = 0;
     if (!timingOk(m)) return 0;
-    if (m.pclk_khz <= 340000 && fits(m, 0x14, 10)) out[n++] = {0x14, 10, true};
-    const unsigned rates[] = {0x14, 0x1e};
-    for (unsigned r : rates) if (r <= maxRate && n < 3 && fits(m, r, 8)) out[n++] = {static_cast<uint8_t>(r), 8, false};
-    if (!n && fits(m, maxRate, 6)) { out[0] = out[1] = {static_cast<uint8_t>(maxRate), 6, false}; n = 2; }      // the same twice: training can fail once
+    const uint8_t usual = static_cast<uint8_t>(maxRate < 0x14 ? maxRate : 0x14);
+    if (m.pclk_khz <= 340000 && fits(m, usual, 10, lanes)) out[n++] = {usual, 10, true};
+    const unsigned rates[] = {usual, 0x1e};
+    for (unsigned r : rates) if (r <= maxRate && n < 3 && fits(m, r, 8, lanes)) out[n++] = {static_cast<uint8_t>(r), 8, false};
+    if (!n && fits(m, maxRate, 6, lanes)) { out[0] = out[1] = {static_cast<uint8_t>(maxRate), 6, false}; n = 2; }      // the same twice: training can fail once
     return n;
 }
 
