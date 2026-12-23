@@ -165,6 +165,9 @@ MTLBUNDLE := $(OUT)/RedNaviMTLDriver.bundle
 RN_FFMPEG_DIR ?= build/ffmpeg-video
 RN_VULKAN_HEADERS ?= build/toolchain/vulkan-headers/include
 MTL_VIDEO_CFLAGS := $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),-DRN_HAVE_FFMPEG_HEADERS=1 -I$(RN_FFMPEG_DIR)/include,-DRN_HAVE_FFMPEG_HEADERS=0)
+ifneq ($(filter %RedNaviMTLDriver.bundle,$(MAKECMDGOALS)),)
+$(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),,$(warning no FFmpeg headers in $(RN_FFMPEG_DIR): the plug-in is built WITHOUT video decode (scripts/build_video_ffmpeg.sh)))
+endif
 
 $(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vt_decoder.m $(wildcard RedNaviVideo/*.c RedNaviVideo/*.h) $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS

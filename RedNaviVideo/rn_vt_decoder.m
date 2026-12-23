@@ -291,7 +291,9 @@ static BOOL rn_vcn_ready(void) {
 }
 __attribute__((constructor)) static void rn_vt_decoder_register(void) {
     if (strcmp(getprogname(), "WindowServer") == 0) return;
-    if (access("/Users/Shared/rednavi-vtdec-off", F_OK) == 0 || !rn_vcn_ready()) return;
+    if (!rn_vcn_ready()) return;
+    rn_vt_encoder_install();
+    if (access("/Users/Shared/rednavi-vtdec-off", F_OK) == 0) return;
     OSStatus h = rn_register('hvc1', CFSTR("hvc1"));
     OSStatus a = rn_register('avc1', CFSTR("avc1"));
     rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, avc1 %d)", getprogname(), (int)h, (int)a);

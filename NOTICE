@@ -36,6 +36,7 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   RedNaviMTL/rn_vt_bridge.h
   RedNaviMTL/rn_vt_bridge.m
   RedNaviVideo/rn_cv_video.h
+  RedNaviVideo/rn_venc_csc_spv.h
   RedNaviVideo/rn_video_layout.h
   RedNaviVideo/rn_vk_video.c
   RedNaviVideo/rn_vk_video.h

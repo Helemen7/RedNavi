@@ -93,3 +93,37 @@ Verified on the desktop (branch `feat/metal3-metal4`): a public `VTDecompression
 148 fps with `VTDecoderXPCService` idle (Apple's software decoder: about 100 fps at 600 to 700%), and its frame 200 is a clean picture;
 `WallpaperAerialsExtension` creates VCN sessions while the aerial plays, with `VTDecoderXPCService` at 0%. The aerial on the screen itself was not
 seen from SSH (screencapture has no permission there). Not done: Brave, other codecs through VideoToolbox (VP9, AV1), interrupts.
+
+## Video encode (2026-12-23)
+
+The VCN of the RX 7800 XT encodes. `tools/rn_venc_test.c` opens a Vulkan device of its own on RADV, encodes a moving NV12 picture with `RedNaviVideo/rn_vk_video_encode.c` and writes the stream; FFmpeg's software decoder read every stream back. 8 Mbit/s target, one frame at a time:
+
+| Codec | Size | Time per frame | CPU per frame | Worst luma PSNR |
+| --- | --- | --- | --- | --- |
+| H.264 | 1920x1080 | 4.2 ms | 0.6 ms | 54.3 dB |
+| HEVC | 1920x1080 | 4.2 ms | 0.6 ms | 51.6 dB |
+| H.264 | 2560x1440 | 7.9 ms | 1.1 ms | 50.1 dB |
+| HEVC | 2560x1440 | 7.9 ms | 1.1 ms | 51.0 dB |
+
+The picture is synthetic and easy to predict, so the PSNR shows that the pixels come through right, not what the quality of a film would be. Compare raw frames: FFmpeg's `psnr` filter converts the colours when only one of its inputs is tagged BT.709, and then reports 27 dB for an exact copy.
+
+RADV's encode queue takes no transfer commands (queue family flags 0x40). The first copy of the encoder in this tree recorded the picture upload on it; darrenintr's current version uploads on the graphics queue, and that is the one in the tree now. The old one was never run here.
+
+### Offered to applications
+
+The plug-in offers the encoder to the VideoToolbox clients of its process (`RedNaviMTL/rn_vt_bridge.m`, after darrenintr's bridge). At load it rebinds the `VTCompressionSession` calls of the images that are not Apple's; a session is a VCN session when the codec, size and pixel format fit, and VideoToolbox's own in every other case. The encoder has a Vulkan device of its own, opened by the first session. A picture is accepted at once and its result reaches the callback on another thread, at most three wait. After a picture the card did not finish, new sessions get VideoToolbox's encoder. `RN_VT_ENCODE_DISABLE=1` or the file `/Users/Shared/rednavi-vtenc-off` turns it off. System frameworks (AVFoundation, ReplayKit, QuickTime Player) are not rebound and still encode in software.
+
+Why it matters: a WebRTC client asks for a low latency H.264 session, VideoToolbox answers -12902 without a hardware encoder, and the client falls back to VP8 on the CPU. A Discord share of 2560x1440 at 60 fps took 1.8 to 2.6 cores that way.
+
+Checked on the 7800 XT with a program that sets up the session as Discord does (H.264 Main, low latency, 9 Mbit/s, 60 pictures a second):
+
+| Input | Size | Time to the callback | Worst luma PSNR | Worst chroma PSNR |
+| --- | --- | --- | --- | --- |
+| NV12 | 1280x720 | 3.9 ms | 53.6 dB | 50.7 dB |
+| BGRA | 1280x720 | 4.7 ms | 57.3 dB | 53.9 dB |
+| NV12 | 2560x1440 | 9.6 ms | not compared | not compared |
+| BGRA | 2560x1440 | 15.4 ms | not compared | not compared |
+
+Two sessions at once (1440p BGRA and 720p NV12) both kept 60 fps. Not run: full range input (the stream is always marked video range), 10-bit, AV1, B frames, a change of size during a session.
+
+Discord with this build (2026-12-23, 2560x1440 at 60 fps, macOS 26): its log reports `H264 (VideoToolbox)`, 58 to 59 frames encoded a second, one key frame, no CPU limit, and 0.4 to 0.8 of a core in the process that encodes, where VP8 took 1.8 to 2.6. Its own picture quality measurement gave VMAF 95. The colours have not been judged by a viewer.
