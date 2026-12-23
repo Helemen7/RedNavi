@@ -71,6 +71,7 @@ rn_vk_image *rn_vk_image_view(rn_vk *vk, rn_vk_image *base, int format, const un
 rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count);   // levels first .. first + count - 1; NULL outside the image
 int rn_vk_image_set_swizzle(rn_vk *vk, rn_vk_image *im, const unsigned swizzle[4]);   // a descriptor swizzle: sampling only, attachments keep the identity
 void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *img);
+void rn_vk_image_discard(rn_vk *vk, rn_vk_image *img);                // the same for an image no command has used yet: does not wait for the batch lock, which a thread that waits for the card can hold
 // Multisampling. rn_vk_sample_counts: the sample counts (VkSampleCountFlags: 1, 2, 4, 8 ...) a multisample image can have here (rendered into with colour and depth, and sampled).
 // A multisample image is a 2D render target and sampled texture (texture2d_ms) that the host never reads or writes: it starts at zero and reaches a plain image only through a resolve (rn_vk_target).
 uint32_t rn_vk_sample_counts(const rn_vk *vk);

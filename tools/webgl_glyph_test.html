@@ -1,0 +1,90 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!-- Copyright (c) 2026 Helemen7 -->
+<!-- Text drawn the way terminal renderers do it (one quad per character, instanced, sampled from atlas textures filled from a 2D canvas).
+     Each line changes one thing and compares the pixels with what they must be. Open in a Chromium browser; results are on the page and in window.results. -->
+<meta charset="utf-8"><title>WebGL glyph test</title><body style="font:14px monospace"><pre id="out"></pre><script>
+const N = 8, CELL = 16, ATLAS = 128;
+const colour = i => [40 + i * 20, 255 - i * 25, 90 + i * 10, 255];
+function source(kind) {                                 // a cell of its own colour per glyph, the rest transparent
+  const c = document.createElement('canvas'); c.width = c.height = ATLAS;
+  const x = c.getContext('2d', {alpha: true, willReadFrequently: kind === 'cpu canvas'});
+  for (let i = 0; i < N; i++) { x.fillStyle = `rgb(${colour(i).slice(0, 3)})`; x.fillRect(i * CELL, 32, CELL, CELL); }
+  return kind === 'bytes' ? new Uint8Array(x.getImageData(0, 0, ATLAS, ATLAS).data.buffer) : c;
+}
+function run(o) {
+  const c = document.createElement('canvas'); c.width = N * CELL; c.height = CELL;
+  const g = c.getContext('webgl2', {antialias: false, depth: false, preserveDrawingBuffer: true, alpha: true});
+  if (!g) return 'no WebGL 2';
+  const n = o.samplers, flat = o.page === 'flat int';
+  const vs = `#version 300 es
+layout(location=0) in vec2 a_unitquad; layout(location=1) in vec2 a_cellpos; layout(location=2) in vec2 a_offset; layout(location=3) in vec2 a_size;
+layout(location=4) in float a_texpage; layout(location=5) in vec2 a_texcoord; layout(location=6) in vec2 a_texsize;
+uniform mat4 u_projection; uniform vec2 u_resolution; out vec2 v_texcoord; ${flat ? 'flat out int' : 'out float'} v_texpage;
+void main() { vec2 p = (a_offset / u_resolution) + a_cellpos + (a_unitquad * a_size); gl_Position = u_projection * vec4(p, 0.0, 1.0);
+  v_texpage = ${flat ? 'int(a_texpage)' : 'a_texpage'}; v_texcoord = a_texcoord + a_unitquad * a_texsize; }`;
+  let chain = ''; for (let i = 1; i < n; i++) chain += ` else if (page == ${i}) { outColor = texture(u_texture[${i}], v_texcoord); }`;
+  const fs = `#version 300 es
+precision lowp float; in vec2 v_texcoord; ${flat ? 'flat in int' : 'in float'} v_texpage; uniform sampler2D u_texture[${n}]; out vec4 outColor;
+void main() { int page = ${flat ? 'v_texpage' : 'int(v_texpage + 0.5)'}; ${o.solid ? 'outColor = vec4(float(page) / 16.0, 1.0, 0.5, 1.0);' :
+  `if (page == 0) { outColor = texture(u_texture[0], v_texcoord); }${chain}`} }`;
+  const p = g.createProgram();
+  for (const [t, s] of [[g.VERTEX_SHADER, vs], [g.FRAGMENT_SHADER, fs]]) {
+    const h = g.createShader(t); g.shaderSource(h, s); g.compileShader(h); g.attachShader(p, h);
+    const d = g.getExtension('WEBGL_debug_shaders'); if (d) (window.translated ||= {})[(t === g.VERTEX_SHADER ? 'v' : 'f') + n + (flat ? 'i' : 'f')] = [h, d];
+  }
+  g.linkProgram(p); if (!g.getProgramParameter(p, g.LINK_STATUS)) return 'link: ' + g.getProgramInfoLog(p);
+  if (window.wantSource) for (const k in translated) if (Array.isArray(translated[k])) translated[k] = translated[k][1].getTranslatedShaderSource(translated[k][0]);
+  g.bindVertexArray(g.createVertexArray());
+  g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, new Float32Array([0,0,1,0,0,1,1,1]), g.STATIC_DRAW);
+  g.enableVertexAttribArray(0); g.vertexAttribPointer(0, 2, g.FLOAT, false, 0, 0);
+  g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, g.createBuffer());
+  g.bufferData(g.ELEMENT_ARRAY_BUFFER, o.index === 'u8' ? new Uint8Array([0,1,2,3]) : new Uint16Array([0,1,2,3]), g.STATIC_DRAW);
+  const a = [];
+  for (let i = 0; i < N; i++) a.push(0, 0, 1 / N, 1, i % o.pages, i * CELL / ATLAS, 32 / ATLAS, CELL / ATLAS, CELL / ATLAS, i / N, 0);
+  g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, new Float32Array(a), g.STREAM_DRAW);
+  [[2, 2, 0], [3, 2, 8], [4, 1, 16], [5, 2, 20], [6, 2, 28], [1, 2, 36]].forEach(([l, s, off]) => {
+    g.enableVertexAttribArray(l); g.vertexAttribPointer(l, s, g.FLOAT, false, 44, off); g.vertexAttribDivisor(l, 1); });
+  g.useProgram(p); const units = new Int32Array(n); for (let i = 0; i < n; i++) units[i] = i;
+  g.uniform1iv(g.getUniformLocation(p, 'u_texture'), units);
+  g.uniformMatrix4fv(g.getUniformLocation(p, 'u_projection'), false, new Float32Array([2,0,0,0, 0,-2,0,0, 0,0,1,0, -1,1,0,1]));
+  g.uniform2f(g.getUniformLocation(p, 'u_resolution'), c.width, c.height);
+  const src = o.solid ? null : source(o.source), tex = [];
+  for (let i = 0; i < n; i++) {
+    tex[i] = g.createTexture(); g.activeTexture(g.TEXTURE0 + i); g.bindTexture(g.TEXTURE_2D, tex[i]);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE);
+    g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 1, 1, 0, g.RGBA, g.UNSIGNED_BYTE, new Uint8Array([255, 0, 0, 255]));
+  }
+  g.enable(g.BLEND); g.blendFunc(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA); g.viewport(0, 0, c.width, c.height);
+  let bad = 0, first = '';
+  for (let frame = 0; frame < 3; frame++) {             // the texture grows from 1x1 in the first frame and is filled again in the others
+    g.clearColor(0, 0, 0.2, 1); g.clear(g.COLOR_BUFFER_BIT);
+    if (!o.solid) for (let i = 0; i < o.pages; i++) {
+      g.activeTexture(g.TEXTURE0 + i); g.bindTexture(g.TEXTURE_2D, tex[i]);
+      g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
+      if (o.source === 'bytes') g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, ATLAS, ATLAS, 0, g.RGBA, g.UNSIGNED_BYTE, src);
+      else g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, src);
+    }
+    g.drawElementsInstanced(g.TRIANGLE_STRIP, 4, o.index === 'u8' ? g.UNSIGNED_BYTE : g.UNSIGNED_SHORT, 0, N);
+    const d = new Uint8Array(4);
+    for (let i = 0; i < N; i++) {
+      g.readPixels(i * CELL + 8, 8, 1, 1, g.RGBA, g.UNSIGNED_BYTE, d);
+      const e = o.solid ? [Math.round((i % o.pages) * 255 / 16), 255, 128, 255] : colour(i);
+      if (e.some((v, k) => Math.abs(v - d[k]) > 2)) { bad++; first ||= `frame ${frame} glyph ${i}: got ${[...d]}, wanted ${e}`; }
+    }
+  }
+  const err = g.getError(); g.getExtension('WEBGL_lose_context').loseContext();
+  return bad || err ? `FAIL ${bad} of ${N * 3}${err ? ', GL error ' + err : ''}; ${first}` : 'ok';
+}
+const base = {samplers: 16, pages: 1, page: 'flat int', index: 'u8', source: 'canvas'};
+const tests = [['as xterm.js', {}], ['two pages', {pages: 2}], ['one sampler', {samplers: 1}], ['15 samplers', {samplers: 15}], ['page number as float', {page: 'float'}], ['16-bit indices', {index: 'u16'}],
+  ['atlas from bytes', {source: 'bytes'}], ['atlas from a CPU canvas', {source: 'cpu canvas'}], ['one sampler, bytes', {samplers: 1, source: 'bytes'}],
+  ['one sampler, bytes, float, 16-bit', {samplers: 1, source: 'bytes', page: 'float', index: 'u16'}], ['no texture', {solid: true}], ['no texture, float', {solid: true, page: 'float'}]];
+function all() {
+  window.results = tests.map(([name, o]) => { let r; try { r = run({...base, ...o}); } catch (e) { r = 'exception ' + e; } return name.padEnd(36) + r; });
+  const i = document.createElement('canvas').getContext('webgl2'), d = i && i.getExtension('WEBGL_debug_renderer_info');
+  results.unshift('renderer: ' + (d ? i.getParameter(d.UNMASKED_RENDERER_WEBGL) : '?'));
+  document.getElementById('out').textContent = results.join('\n'); return results.join('\n');
+}
+all();
+</script>
