@@ -107,6 +107,9 @@
 #include "rn_progress.h"
 #include "rn_scanout_layout.h"
 #include "rn_dp_stream.h"
+#include "rn_dsc.h"
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOMessage.h>
 
 // The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
 // second die does not touch the headers of the first; start() refuses the write stages when the card's die is not the one the headers were made for.
@@ -523,6 +526,21 @@ private:
     bool dpFast {false};           // rednavi_dp_modes=1: offer every mode the link can carry, not only those of the HDMI limit
     uint32_t dispMinMhz {0};       // the display clock the SMU was last asked to support
     bool dpClocked();
+    // Display Stream Compression (rn_dsc.h). modeLock guards these.
+    uint32_t dpDsc {0};            // property dp-dsc: 0 off, 8 or 10 compressed with that many bits per colour where 8 bits do not fit the link; +100h see dscReady
+    bool dscLive {false};          // the DSC engine is in the pipe
+    bool dscSink {false};          // the monitor was told to expect a compressed stream (DPCD 160h)
+    bool fecSink {false};          // ... and forward error correction (DPCD 120h)
+    bool dscDto {false};           // the DTO of the engine's clock was turned on here
+    uint32_t dscVbid {0};          // DP_MSA_VBID_MISC before DSC
+    bool dscReady(const rn_mode &m, unsigned bpc);
+    void dscPipe(const rn_dsc::Setup &d, const rn_mode &m);
+    void dscStream(const rn_dsc::Setup &d);
+    void dscSinkOff();
+    void dscStop();
+    void dscPublish();
+    IONotifier *powerNote {nullptr};
+    static IOReturn powerChange(void *target, void *refCon, UInt32 message, IOService *provider, void *argument, vm_size_t size);
     bool dpSinkSync {false};       // the monitor reported a valid stream after the last dpEnter (DPCD 205h bit 0)
     void dispclkRaise(const rn_mode &m);
     void pipeTiming(const rn_hdmi::PipeRegs &r);
@@ -1126,6 +1144,11 @@ void RedNaviProbe::dpTrain(bool requested) {
         put(3, 0x107, 0x10);                                                // downspread, as Linux
         put(4, 0x101, link[1]);
         put(5, 0x100, link[0]);
+        if (dpTry.dsc || fecSink) {                                         // FEC_CONFIGURATION and the transmitter's side, before the training (dp_set_fec_ready)
+            put(6, 0x120, dpTry.dsc);
+            fecSink = dpTry.dsc;
+            U(DP_DPHY_CNTL, 3u << 4, dpTry.dsc ? 1u << 5 : 0);
+        }
         uint8_t back[2] = {}, power = 0;
         dpcdRead(aux, 0x100, back, 2);
         dpcdRead(aux, 0x600, &power, 1);
@@ -1188,6 +1211,7 @@ void RedNaviProbe::dpTrain(bool requested) {
     uint8_t off = 0;
     dpcdWrite(aux, 0x102, &off, 1);                                         // training pattern off
     if (crOk && eqOk) U(DP_LINK_CNTL, 1u << 4, 1u << 4);                    // DP_LINK_TRAINING_COMPLETE
+    if (requested && dpTry.dsc && crOk && eqOk) { IODelay(20); U(DP_DPHY_CNTL, 1u << 4, 1u << 4); }      // DPHY_FEC_EN (dp_set_fec_enable)
     readStatus();
     IOLog("RedNavi: DP training: CR %s after %u tries, EQ %s after %u tries; DPCD 202..207 = %02x %02x %02x %02x %02x %02x; drive vs %u%u%u%u pe %u%u%u%u\n",
           crOk ? "done" : "FAILED", crTries, eqOk ? "done" : "FAILED", eqTries, st[0], st[1], st[2], st[3], st[4], st[5],
@@ -2118,6 +2142,7 @@ void RedNaviProbe::dpCaps(uint32_t eng) {
 // How a mode can be sent (rn_dp::tries), nothing for a mode above the HDMI limit unless rednavi_dp_modes=1.
 unsigned RedNaviProbe::dpTries(const rn_mode &m, rn_dp::Try out[3]) const {
     unsigned n = dpFast || rn_hdmi::modeSupported(m) ? rn_dp::tries(m, dpMaxRate, out, dpLanes) : 0;
+    if (dpDsc && dpLanes == 4 && rn_dsc::find(m.hactive, m.vactive, dpDsc & 0xffu)) n = rn_dp::compressedFirst(out, n, static_cast<uint8_t>(dpDsc & 0xffu));
     return n;
 }
 
@@ -2134,6 +2159,7 @@ bool RedNaviProbe::dpProgram(const rn_mode &m) {
     if (!n || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
     bool ok = false;
     for (unsigned i = 0; i < n && !ok; i++) {
+        if (t[i].dsc && !dscReady(m, t[i].bpc)) continue;                    // the next way is without
         liveSwitch = true;                                                   // no page flips while the pipe is down
         applyMode(m);
         selRate = t[i].rate;
@@ -2141,8 +2167,8 @@ bool RedNaviProbe::dpProgram(const rn_mode &m) {
         const bool up = dpEnter(true);
         ok = up && dpSinkSync;
         if (at < sizeof(log) - 120)
-            at += static_cast<size_t>(snprintf(log + at, sizeof(log) - at, "%ux%u@%u %x/%u/%u: pipe %u sink %u hubp %x optc %x; ", m.hactive, m.vactive, m.refresh_hz,
-                                               t[i].rate, t[i].bpc, t[i].onePixel ? 1 : 2, up, dpSinkSync, rd((b2 + 0x05f3) * 4), rd((b2 + 0x1aca) * 4)));
+            at += static_cast<size_t>(snprintf(log + at, sizeof(log) - at, "%ux%u@%u %x/%u/%u%s: pipe %u sink %u hubp %x optc %x; ", m.hactive, m.vactive, m.refresh_hz,
+                                               t[i].rate, t[i].bpc, t[i].onePixel ? 1 : 2, t[i].dsc ? " DSC" : "", up, dpSinkSync, rd((b2 + 0x05f3) * 4), rd((b2 + 0x1aca) * 4)));
         setProperty("dp-tries", log);
         IOLog("RedNavi: DP mode %ux%u@%u rate %x, %u bits, try %u: %s\n", m.hactive, m.vactive, m.refresh_hz, t[i].rate, t[i].bpc, i + 1, ok ? "picture" : up ? "the monitor sees no stream" : "the pipe did not start");
     }
@@ -2158,6 +2184,14 @@ IOReturn RedNaviProbe::setProperties(OSObject *properties) {
         if (ask->unsigned32BitValue() > 3) return kIOReturnBadArgument;
         dpClockAsk = ask->unsigned32BitValue();
         setProperty("dp-clock-ask", static_cast<uint64_t>(dpClockAsk), 32);
+        return kIOReturnSuccess;
+    }
+    if (OSNumber *dsc = d && d->getCount() == 1 ? OSDynamicCast(OSNumber, d->getObject("dp-dsc")) : nullptr) {
+        const uint32_t v = dsc->unsigned32BitValue();
+        if ((v & 0xffu) != 8 && (v & 0xffu) != 10 && v) return kIOReturnBadArgument;
+        if (v & ~0x1ffu) return kIOReturnBadArgument;
+        dpDsc = v;                                                           // from the next mode change on
+        setProperty("dp-dsc", static_cast<uint64_t>(v), 32);
         return kIOReturnSuccess;
     }
     OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("dp-unlock")) : nullptr;
@@ -2255,6 +2289,182 @@ bool RedNaviProbe::dpClocked() {
     return v != 0xffffffffu && (v & 1u);
 }
 
+// Whether a mode can go out compressed: the numbers for it exist, the monitor decodes them and takes FEC, the DSC engine 0 has power
+// (dcn32_dsc_pg_control). Nothing of the picture changes here. modeLock held.
+bool RedNaviProbe::dscReady(const rn_mode &m, unsigned bpc) {
+    uint32_t b1 = 0, b2 = 0;
+    const char *why = nullptr;
+    uint8_t caps[16] = {}, fec = 0;
+    if (!board || !ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    const auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    const auto W = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    const uint32_t before = R(0x008a);                                       // DOMAIN16_PG_STATUS: 31:30 0 = on
+    if (!rn_dsc::find(m.hactive, m.vactive, bpc)) why = "no numbers for this mode";
+    else if (!dpcdRead(dpNow().aux, 0x60, caps, 16) || !dpcdRead(dpNow().aux, 0x90, &fec, 1)) why = "the monitor does not answer";
+    else if (!rn_dsc::sinkOk(caps, fec, bpc)) why = "the monitor cannot";
+    else if (before >> 30) {
+        const uint32_t request = R(0x0095);                                  // DC_IP_REQUEST_CNTL
+        W(0x0095, request | 1u);
+        W(0x0089, R(0x0089) & ~(1u << 8));                                   // DOMAIN16_PG_CONFIG: power gate off
+        for (int i = 0; i < 100 && (R(0x008a) >> 30); i++) IOSleep(1);
+        W(0x0095, request);
+        if (R(0x008a) >> 30) why = "the engine has no power";
+    }
+    // DSCCLK is a third of the display clock unless its DTO is on, which a firmware uses to stop it: the engine's registers would then hang the
+    // bus (dccg31_disable_dscclk, dccg31_enable_dscclk).
+    const uint32_t dto = rd((b1 + 0xa7) * 4), phase = rd((b1 + 0x6c) * 4);
+    // dp-dsc bit 8 turns it on at full rate instead, in case the clock without it is not the display clock's.
+    if (!why && (dpDsc & 0x100u)) {
+        wr((b1 + 0x6c) * 4, 0x00010001u);
+        wr((b1 + 0xa7) * 4, dto | 1u);
+        IOSleep(1);
+        dscDto = true;
+    } else if (!why && (dto & 1u) && (dscDto || !(phase & 0xffu))) {
+        dscDto = false;
+        wr((b1 + 0x6c) * 4, 0);
+        wr((b1 + 0xa7) * 4, dto & ~1u);
+        IOSleep(1);
+        if (rd((b1 + 0xa7) * 4) & 1u) why = "the engine has no clock";
+    }
+    char note[160];
+    snprintf(note, sizeof(note), "%s; %u bits, sink %02x %02x fec %02x, power %x -> %x, clock dto %x %x", why ? why : "ready", bpc, caps[0], caps[1], fec, before, R(0x008a), dto, phase);
+    setProperty("dsc-ready", note);
+    IOLog("RedNavi: DSC %s\n", note);
+    return !why;
+}
+
+// The DSC engine 0 behind output formatter 0, and the timing generator told what comes out of it (dsc2_set_config, dsc2_enable, optc3_set_dsc_config).
+// While the timing generator is stopped.
+void RedNaviProbe::dscPipe(const rn_dsc::Setup &d, const rn_mode &m) {
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const auto R = [&](uint32_t o) { return rd((b2 + o) * 4); };
+    const auto W = [&](uint32_t o, uint32_t v) { wr((b2 + o) * 4, v); };
+    dscLive = true;
+    for (const rn_dsc::Reg &x : d.regs) W(x.offset, x.value);
+    W(0x3000, R(0x3000) | 1u);                                               // DSC_TOP_CONTROL: clock
+    W(0x1a64, (R(0x1a64) & ~0x71u) | 1u);                                    // DSCRM_DSC_FORWARD_CONFIG: from output formatter 0
+    W(0x1acd, d.bytesPerPixel);
+    W(0x1ace, (R(0x1ace) & 0xffffu) | (static_cast<uint32_t>(d.sliceWidth) << 16));
+    W(0x1acc, (R(0x1acc) & ~0x33u) | 0x10u);                                 // OPTC_DATA_FORMAT_CONTROL: DSC, 4:4:4
+    W(0x1b38, R(0x1b38) & ~(1u << 8));                                       // OTG_V_SYNC_MODE
+    W(0x0646, rn_dsc::dstAfterScaler(d, m.hactive, m.htotal, m.pclk_khz));   // the plane has to be that much earlier
+}
+
+// The monitor's decoder and the picture parameter set in every frame (dp_set_dsc_on_rx, enc3_dp_set_dsc_pps_info_packet, vpg3_update_generic_info_packet).
+// The timing generator runs, the FIFOs of the stream encoder and the video do not yet.
+void RedNaviProbe::dscStream(const rn_dsc::Setup &d) {
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const uint8_t dig = dpNow().dig;
+    const auto R = [&](uint32_t o) { return rd((b2 + rn_dig_off(o, dig)) * 4); };
+    const auto W = [&](uint32_t o, uint32_t v) { wr((b2 + rn_dig_off(o, dig)) * 4, v); };
+    uint8_t on = 1;
+    dscSink = true;
+    for (int i = 0; i < 5 && !dpcdWrite(dpNow().aux, 0x160, &on, 1); i++) IOSleep(2);
+    W(0x2553, R(0x2553) | (1u << 28));                                       // DP_SEC_CNTL2: generic packets 11 to 14 are one PPS
+    W(0x24b0, R(0x24b0) | 1u);                                               // AFMT_CNTL: clock
+    for (uint32_t i = 0; i < 4; i++) {
+        for (int k = 0; k < 50 && (R(0x246c) & 2u); k++) IODelay(10);        // VPG_GENERIC_STATUS: conflict
+        W(0x246c, R(0x246c) | (1u << 4));
+        W(0x2468, (R(0x2468) & ~0xffu) | ((11 + i) * 9));
+        W(0x2469, 0x007f1000u);                                              // header: 0, 10h (PPS), 127, 0
+        for (uint32_t k = 0; k < 8; k++) {
+            const uint8_t *const b = d.pps + i * 32 + k * 4;
+            W(0x2469, b[0] | (static_cast<uint32_t>(b[1]) << 8) | (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24));
+        }
+        W(0x246b, R(0x246b) | (0x800u << i));                                // VPG_GSP_IMMEDIATE_UPDATE_CTRL
+    }
+    W(0x2561, (R(0x2561) & 0xffffu) | (2u << 16));                           // DP_GSP11_CNTL: sent on line 2
+    dscVbid = R(0x255a);
+    W(0x255a, (dscVbid & 0x7fffu) | (3u << 16));                             // DP_MSA_VBID_MISC: "compressed" flag from line 3
+    W(0x2561, R(0x2561) | (1u << 4));
+    W(0x252b, R(0x252b) | 1u);                                               // DP_SEC_CNTL: secondary data
+}
+
+// The monitor goes back to uncompressed video. It may keep the setting over a reset of the machine and then show nothing of the firmware's picture.
+void RedNaviProbe::dscSinkOff() {
+    if (!dscSink || !board) return;
+    uint8_t off = 0;
+    for (int i = 0; i < 5; i++) {
+        if (dpcdWrite(dpNow().aux, 0x160, &off, 1)) { dscSink = false; return; }
+        IOSleep(2);
+    }
+}
+
+// Takes the engine out of the pipe (link_set_dsc_on_stream, off). The video and the timing generator are stopped.
+void RedNaviProbe::dscStop() {
+    uint32_t b2 = 0;
+    if (!dscLive || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const auto R = [&](uint32_t o) { return rd((b2 + o) * 4); };
+    const auto W = [&](uint32_t o, uint32_t v) { wr((b2 + o) * 4, v); };
+    if (dpClocked()) {
+        const uint8_t dig = dpNow().dig;
+        const auto off = [&](uint32_t o, uint32_t bits) { W(rn_dig_off(o, dig), R(rn_dig_off(o, dig)) & ~bits); };
+        off(0x2552, 1u);
+        off(0x2561, 1u << 4);
+        off(0x252b, 1u);
+        off(0x2553, 1u << 28);
+        W(rn_dig_off(0x255a, dig), dscVbid);
+        off(0x2517, 1u << 4);                                                // DP_DPHY_CNTL: FEC off, then not ready
+        IODelay(100);
+        off(0x2517, 1u << 5);
+    }
+    W(0x1acc, R(0x1acc) & ~0x30u);
+    W(0x1acd, 0);
+    W(0x1ace, R(0x1ace) & 0xffffu);
+    W(0x1a64, R(0x1a64) & ~1u);
+    IOSleep(1);
+    W(0x3000, R(0x3000) & ~1u);
+    dscLive = false;
+}
+
+// "dp-dsc-regs": the registers of the engine and of the compressed stream, base:offset=value with the DP4/DIG4 names, and what the monitor says:
+// DPCD 120h (FEC), 160h (DSC), 205h (stream), 280h (bit 0: it saw FEC start). 1:6c, 1:a7, 1:74 and 1:7c are the DSC clock and the clock gates.
+void RedNaviProbe::dscPublish() {
+    uint32_t base[4] = {};
+    for (uint32_t i = 0; i < 4; i++) if (!ipBase(kRNHwIdDmu, &base[i], i)) return;
+    if (!dpClocked()) return;
+    static const uint16_t kDig[] = {0x24b0, 0x2468, 0x246b, 0x246c, 0x246d, 0x2517, 0x252b, 0x2552, 0x2553, 0x255a, 0x2561};
+    static const uint16_t kPipe[] = {0x0089, 0x008a, 0x0095, 0x1a64, 0x1acc, 0x1acd, 0x1ace, 0x1aca, 0x0646, 0x1b38, 0x1b9e};
+    static const uint16_t kEngine[] = {0x3000, 0x3005, 0x3006, 0x300a, 0x300b, 0x300c, 0x300d, 0x300e, 0x3024, 0x3025};
+    static const uint16_t kClk[] = {0x64, 0x6c, 0x74, 0x7c, 0xa7};
+    static char text[900];
+    size_t at = 0;
+    const auto add = [&](uint32_t bank, uint32_t name, uint32_t d) {
+        if (at < sizeof(text) - 24) at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, "%u:%x=%x ", bank, name, rd((base[bank] + d) * 4)));
+    };
+    for (uint16_t d : kDig) add(2, d, rn_dig_off(d, dpNow().dig));
+    for (uint16_t d : kPipe) add(2, d, d);
+    if (dscLive) for (uint16_t d : kEngine) add(2, d, d);
+    for (uint16_t d : kClk) add(1, d, d);
+    static const uint16_t kSink[] = {0x120, 0x160, 0x205, 0x280};
+    for (uint16_t d : kSink) {
+        uint8_t v = 0;
+        const bool ok = dpcdRead(dpNow().aux, d, &v, 1);
+        if (at < sizeof(text) - 24) at += static_cast<size_t>(snprintf(text + at, sizeof(text) - at, ok ? "sink:%x=%02x " : "sink:%x=? ", d, v));
+    }
+    setProperty("dp-dsc-regs", text);
+}
+
+// The machine is switched off or restarted: the video stops and the monitor is told to expect uncompressed video again.
+IOReturn RedNaviProbe::powerChange(void *target, void *, UInt32 message, IOService *, void *, vm_size_t) {
+    if (message != kIOMessageSystemWillPowerOff && message != kIOMessageSystemWillRestart) return kIOReturnUnsupported;
+    RedNaviProbe *const me = static_cast<RedNaviProbe *>(target);
+    uint32_t b2 = 0;
+    if (!me->modeLock || !me->dscSink || !me->ipBase(kRNHwIdDmu, &b2, 2)) return kIOReturnSuccess;
+    bool locked = false;
+    for (int i = 0; i < 200 && !(locked = IOLockTryLock(me->modeLock)); i++) IOSleep(5);
+    if (me->dpClocked()) {
+        const uint32_t video = (b2 + rn_dig_off(0x250c, me->dpNow().dig)) * 4;
+        me->wr(video, me->rd(video) & ~1u);
+        for (int i = 0; i < 50 && (me->rd(video) & (1u << 16)); i++) IOSleep(1);
+    }
+    me->dscSinkOff();
+    if (locked) IOLockUnlock(me->modeLock);
+    return kIOReturnSuccess;
+}
+
 // Takes the DisplayPort link down and trains it again at selRate, for a mode change: stream and timing generator stopped,
 // modeLock held. Same tries as dpProbe, but the transmitter goes off before the first one too, since the link is up. False when
 // no try locked all lanes; dpClocked() then tells whether the DIG registers may still be touched.
@@ -2304,6 +2514,7 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
     uint32_t prefetch = dpPrefetchBase;
     if (modeSet && dpPrefetchBase) rn_dp::keepStartupTime(r, hdmiBase, m, dpPrefetchBase, &prefetch);
     const rn_mode_ctx ctx = {&m, selPitch, 4};
+    const rn_dsc::Setup *const dsc = modeSet && dpTry.dsc ? rn_dsc::find(m.hactive, m.vactive, dpTry.bpc) : nullptr;
     const uint8_t dig = dpNow().dig;
     const uint32_t fifoReg = rn_dig_off(0x2491, dig), vidReg = rn_dig_off(0x250c, dig), steerReg = rn_dig_off(0x250d, dig);
     static uint8_t cmd[64];
@@ -2314,6 +2525,7 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
         dpStep("dp stream: video off");
         W(vidReg, R(vidReg) & ~1u);
         waitFor(vidReg, 1u << 16, 0, 100);
+        dscSinkOff();
     }
     dpStep("dp stream: blank");
     const uint32_t hubp = R(0x05f3) & 0x0b00f7f1u & ~((1u << 0) | (1u << 12));
@@ -2324,6 +2536,7 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
     W(0x1b41, otg | (3u << 8));
     W(0x052e, vtg & ~rn_hdmi::kVtgEnable);
     waitFor(0x1b85, 1u << 16, 0, 200);
+    if (dscLive) { dpStep("dp stream: DSC off"); dscStop(); }
     if (modeSet) {
         if (dpClocked()) W(fifoReg, R(fifoReg) & ~1u);
         // Every DisplayPort picture seen on hardware came right after a training. On an RX 7700 XT whose link was the firmware's,
@@ -2373,6 +2586,7 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
         if (rd((base[1] + 0xb6) * 4) & 1u) wr((base[1] + 0x99) * 4, 0x00ff00ffu);
         pipeTiming(r);
         if (dpPrefetchBase) W(0x0647, prefetch);
+        if (dsc) { dpStep("dp stream: DSC engine"); dscPipe(*dsc, m); }
     } else {
         const uint32_t regsOtg[][2] = {{0x1b2a, r.hTotal}, {0x1b2b, r.hBlank}, {0x1b2c, r.hSync}, {0x1b2d, r.hSyncCntl},
             {0x1b2f, r.vTotal}, {0x1b36, r.vBlank}, {0x1b37, r.vSync}, {0x1b38, r.vSyncCntl},
@@ -2395,6 +2609,7 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
     W(rn_dig_off(0x2510, dig), f.vidTiming);
     W(fifoReg, (R(fifoReg) & 0xffu & ~3u) | f.fifoMode);
     W(rn_dig_off(0x2512, dig), static_cast<uint32_t>(static_cast<uint64_t>(m.pclk_khz) * 0x8000 / (selRate * 27000)));   // DP_VID_M
+    if (dsc) W(rn_dig_off(0x2552, dig), 1);                 // DP_DSC_CNTL, before anything runs through the encoder
     dpStep("dp stream: timing generator on");
     W(0x052e, r.vtgControl | rn_hdmi::kVtgEnable);
     W(0x1b41, otg | 1u);
@@ -2407,14 +2622,36 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
         waitFor(fifoReg, 1u << 20, 0, 10);
         W(fifoReg, fifo | 1u);
     };
+    if (dsc) { dpStep("dp stream: DSC parameters"); dscStream(*dsc); }
     dpStep("dp stream: FIFO");
     resetFifo();
     W(vidReg, 0x00100200u);
     W(steerReg, 0x3f000001u);
     W(steerReg, 0x3f000000u);
     resetFifo();
+    if (!dsc) dscSinkOff();                                 // had the monitor not answered before the training
     dpStep("dp stream: enable");
-    W(vidReg, 0x00100201u);
+    if (dsc) {
+        // enc32_stream_encoder_dp_unblank: both FIFOs are emptied right before the video starts, with everything else in place. With the encoder switched
+        // to DSC after that, the video did not start in two of four tries on an RX 7700 XT (DP_VID_STREAM_STATUS stayed 0).
+        unsigned starts = 0;
+        bool up = false;
+        while (!up && starts < 5) {
+            starts++;
+            W(vidReg, 0x00100200u);
+            waitFor(vidReg, 1u << 16, 0, 50);
+            W(steerReg, 0x3f000001u);
+            IODelay(10);
+            W(steerReg, 0x3f000000u);
+            resetFifo();
+            IODelay(100);
+            W(vidReg, 0x00100201u);
+            up = waitFor(vidReg, 1u << 16, 1u << 16, 100);
+        }
+        setProperty("dsc-starts", static_cast<uint64_t>(up ? starts : 100 + starts), 32);    // 1: at once, over 100: never
+    } else {
+        W(vidReg, 0x00100201u);
+    }
     IOSleep(20);
     dpStep("dp stream: unblank");
     W(0x05f3, hubp | (1u << 31));
@@ -2438,6 +2675,7 @@ bool RedNaviProbe::dpEnter(bool modeSet) {
     setProperty("dp-live", text);
     dpSinkSync = read && (sink[5] & 1u);
     dpPublishRegs("dp-regs");
+    if (dsc) dscPublish();                                  // nothing of the engine is touched in a mode without it
     dpStep("dp stream: done");
     if (cursorHave) cursorProgram(true);
     return relinked && otgOn && moving && (R(vidReg) & (1u << 16));
@@ -2463,6 +2701,8 @@ void RedNaviProbe::dpLeave() {
     W(0x1b41, (R(0x1b41) & 0x00007300u) | (3u << 8));
     W(0x052e, R(0x052e) & ~rn_hdmi::kVtgEnable);
     for (int i = 0; i < 200 && (R(0x1b85) & (1u << 16)); i++) IOSleep(1);
+    dscStop();
+    dscSink = fecSink = dpTry.dsc = false;                                  // that monitor is gone
     dpStep("dp leave: encoder off");
     W(fifoReg, R(fifoReg) & ~1u);
     W(beReg, R(beReg) & ~(0x7fu << 8));
@@ -6579,6 +6819,7 @@ bool RedNaviProbe::start(IOService *provider) {
     trace("start: enter");
 
     modeLock = IOLockAlloc();
+    powerNote = registerPrioritySleepWakeInterest(&RedNaviProbe::powerChange, this, nullptr);
     smuLock = IOLockAlloc();
     boLock = IOLockAlloc();
     bos = static_cast<RNBo *>(IOMalloc(sizeof(RNBo) * kBoCap));
@@ -6852,6 +7093,7 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
 }
 
 void RedNaviProbe::stop(IOService *provider) {
+    if (powerNote) { powerNote->remove(); powerNote = nullptr; }
     progressStop = true;
     if (progressCall) { thread_call_cancel_wait(progressCall); thread_call_cancel(progressCall); thread_call_free(progressCall); progressCall = nullptr; }
     if (progressLock) IOLockLock(progressLock);
