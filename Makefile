@@ -251,8 +251,10 @@ mtl-both: $(RTBUNDLE) RedNaviMTL/rt/loader.c
 # The CoreAudio plug-in for the speakers of a DisplayPort monitor (docs/DP_AUDIO.md).
 AUDIOPLUGIN := $(OUT)/RedNaviAudio.driver
 AUDIO_FLAGS := -std=c++17 -O2 -Wall -Wextra -framework CoreFoundation -framework IOKit -framework CoreAudio
-audio: RedNaviAudio/plugin.cpp RedNaviAudio/clock.h RedNaviAudio/Info.plist RedNavi/rn_audio.h
+audio: tests/host/audio_plugin_test.cpp RedNaviAudio/plugin.cpp RedNaviAudio/clock.h RedNaviAudio/Info.plist RedNavi/rn_audio.h
 	@mkdir -p $(AUDIOPLUGIN)/Contents/MacOS
+	clang++ $(AUDIO_FLAGS) -DRN_FAKE tests/host/audio_plugin_test.cpp RedNaviAudio/plugin.cpp -o build/audio_plugin_test
+	./build/audio_plugin_test
 	clang++ $(AUDIO_FLAGS) -arch x86_64 -mmacosx-version-min=12.0 -fvisibility=hidden -bundle RedNaviAudio/plugin.cpp -o $(AUDIOPLUGIN)/Contents/MacOS/RedNaviAudio
 	cp RedNaviAudio/Info.plist $(AUDIOPLUGIN)/Contents/Info.plist
 	xattr -cr $(AUDIOPLUGIN)
