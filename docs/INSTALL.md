@@ -69,7 +69,7 @@ Hardware video decoding (H.264 and HEVC) needs nothing more: `ioreg -rn RedNaviP
 
 `rednavi_safe=1` makes all RedNavi kexts do nothing: macOS uses the firmware's plain framebuffer, without acceleration. Remove it to turn RedNavi on again. Other switches are in [BOOT_ARGS.md](BOOT_ARGS.md).
 
-Report problems on [Discord](https://discord.gg/7G3bVnKgQM) with the output of `ioreg -rn RedNaviProbe -l -x`. Remove the `edid` line first: it contains your monitor's serial number.
+Report problems on [Discord](https://discord.gg/7G3bVnKgQM) with the zip that `sh collect.sh` (in the release folder) leaves in your home folder; after a boot that went wrong use `sh collect.sh --no-test`. It contains no VBIOS image, EDID or serial numbers.
 
 ## Without the Allow button
 
