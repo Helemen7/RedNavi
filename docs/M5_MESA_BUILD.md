@@ -150,3 +150,12 @@ The Darwin patch (`mesa-bridge/patches/0001-radv-darwin-iokit.patch`) drops `-Wl
 This reduces undefined symbols in `libvulkan_radeon.dylib` from 6,863 to 260 and lets `ld` emit `LC_DYLD_CHAINED_FIXUPS` (4,840 bytes), cutting cold `dlopen` from **500.9 ms to ~2.5–3.4 ms** and cold `MTLCreateSystemDefaultDevice()` from ~540 ms to ~42 ms.
 
 Note: on Apple clang 21.0.0 x86_64, build with `-O3 -march=x86-64-v3` rather than `-march=znver2` (which triggers a `post-RA-scheduler` Mach-O TLV miscompilation on AMD targets).
+
+## Fence polling and semaphores without work, 2026-12-24
+
+Two changes to the Mesa patch, both checked on the RX 7800 XT with `mesa-bridge/test/vk_sync.c`:
+
+- `vkGetFenceStatus` and `vkWaitForFences` on unfinished work returned `VK_ERROR_UNKNOWN` (-13) instead of `VK_NOT_READY` and `VK_TIMEOUT`. Mesa's `vk_drm_syncobj` recognises a timeout by `errno == ETIME`; the bridge only returned the code. It now sets `errno` as libdrm does.
+- A submit without command buffers that waits for a semaphore went through sync files, which macOS does not have. RADV now waits for the semaphores on the host in that case (`radv_amdgpu_cs_submit_zero`).
+
+Known limit, not fixed: while one thread of a program waits in the kext, the calls of its other threads on the same connection are held back; the bridge's wait slices are up to 1 s. RADV submits from a second thread once a program enables timeline semaphores, so there a submit can be late: `vk_sync timeline` passes, but its last step took 3.6 s instead of milliseconds. Seen in a `sample` of the test (the submit thread sat in `IOConnectCallStructMethod` behind the waiting one); that macOS serialises the calls of a user client is my reading of it.

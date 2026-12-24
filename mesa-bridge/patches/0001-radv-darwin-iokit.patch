@@ -41,10 +41,10 @@ index 9741b41..8e830c8 100644
     info->scratch_wavesize_granularity_shift = info->gfx_level >= GFX11 ? 8 : 10;
 diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_apple_iokit.c
 new file mode 100644
-index 0000000..3d6c744
+index 0000000..90cb84e
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1495 @@
+@@ -0,0 +1,1498 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -183,7 +183,12 @@ index 0000000..3d6c744
 +   kern_return_t kr = IOConnectCallStructMethod(dev->conn, selector, in, in_size, out, out ? &n : NULL);
 +   if (kr != KERN_SUCCESS && getenv("RN_BRIDGE_DEBUG"))
 +      fprintf(stderr, "rn-bridge: selector %u returned 0x%x (errno %d)\n", selector, kr, errno_of(kr));
-+   return errno_of(kr);
++   /* Callers that stand in for a DRM ioctl are read as libdrm's are: Mesa's vk_drm_syncobj tells a timeout from a failure by errno == ETIME, not
++    * by the return value. Without errno a fence poll on unfinished work (vkGetFenceStatus) came back as VK_ERROR_UNKNOWN. */
++   const int r = errno_of(kr);
++   if (r)
++      errno = -r;
++   return r;
 +}
 +
 +/* ---------------------------------------------------------------------------------------------------------------------------------------------- virtual addresses */
@@ -614,9 +619,7 @@ index 0000000..3d6c744
 +{
 +   switch (device->dev_info.device_id) {
 +   case 0x7480: return "AMD Radeon RX 7600";
-+   /* Copyright (c) 2026 Mateusz Bierowiec (@SzybkiPoPiwo) - RX 7700 XT RADV patch integration.
-+    * Match the standalone RedNavi bridge for the shared Navi 32 device ID. */
-+   case 0x747e: return device->dev_info.pci_rev == 0xff ? "AMD Radeon RX 7700 XT" : "AMD Radeon RX 7800 XT";
++   case 0x747e: return "AMD Radeon RX 7800 XT";
 +   default: return "AMD Radeon Graphics";
 +   }
 +}
@@ -2586,7 +2589,7 @@ index 59348f1..2dffc46 100644
        else
  #endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
-index 0c44496..561ffce 100644
+index 0c44496..f811283 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
 @@ -6,7 +6,7 @@
@@ -2598,6 +2601,33 @@ index 0c44496..561ffce 100644
  #include <pthread.h>
  #include <stdlib.h>
  #include "drm-uapi/amdgpu_drm.h"
+@@ -1193,7 +1193,26 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
+    if (!queue_syncobj)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
++#ifdef __APPLE__
++   /* No sync files on macOS (the RedNavi bridge has syncobjs only): wait for the semaphores on the host, then hand the queue's last work on below.
++    * Waiting here is what the kernel would do before the queue syncobj could signal, only on this thread. */
+    if (sem_info->wait.syncobj_count || sem_info->wait.timeline_syncobj_count) {
++      const unsigned n = sem_info->wait.syncobj_count + sem_info->wait.timeline_syncobj_count;
++      uint64_t *points = calloc(n, sizeof(*points));
++      if (!points)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      for (unsigned i = 0; i < sem_info->wait.timeline_syncobj_count; ++i)
++         points[sem_info->wait.syncobj_count + i] = sem_info->wait.points[i];
++      ret = ac_drm_cs_syncobj_timeline_wait(ctx->ws->dev, sem_info->wait.syncobj, points, n, INT64_MAX,
++                                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
++      free(points);
++      if (ret < 0)
++         return VK_ERROR_DEVICE_LOST;
++   }
++   if (0) {
++#else
++   if (sem_info->wait.syncobj_count || sem_info->wait.timeline_syncobj_count) {
++#endif
+       int fd;
+       ret = ac_drm_cs_syncobj_export_sync_file(ctx->ws->dev, queue_syncobj, &fd);
+       if (ret < 0)
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
 index 552266e..47d49a9 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
