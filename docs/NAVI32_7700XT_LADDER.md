@@ -116,9 +116,17 @@ Mateusz Bierowiec (@SzybkiPoPiwo) ran these on 2026-12-22 on the same board, wit
 - The DisplayPort picture taken over by the driver with an experimental patch: macOS had `AMDRedNaviFB` at 3440x1440 and 60 Hz, and 600 page flips between three display surfaces were all on time. The placement of those surfaces is theirs and is now in the driver (`RedNavi/rn_scanout_layout.h`).
 - Metal compute through the plug-in, with SPIR-V kernels, in a test program run as root.
 
-Not run on the board: the desktop drawn by the GPU, the driver's own DMCUB, a mode change, hot plug, HDMI, video decoding, sleep.
+Reported by them on 2026-12-23 and 2026-12-24, on macOS 26.7.5 with `rednavi_accel2_delay=30`:
 
-A width that is not a multiple of 64 pixels, like 3440, has padded rows (pitch 3456). Up to 2026-12-23 the Metal plug-in refused such display surfaces, so the desktop would have fallen back to copying every frame with the CPU. That is fixed and was checked on the RX 7800 XT at 1440x900 and 1680x1050, with surfaces 1 and 2 at `0x0D000000`; 3440x1440 itself has not run with it.
+- The desktop drawn by the GPU through the Metal plug-in at 3440x1440, with Brave, WebGL and VS Code (#51).
+- DisplayPort mode changes between 1920x1080 at 60 Hz and 3440x1440 at 60, 120 and 240 Hz (#53), and 240 Hz with DSC at 10 bits per colour (#56).
+- H.264 and HEVC encoding through VideoToolbox at 1920x1080, with the plug-in of #51.
+
+With the default boot-args the start hung on this card on 2026-12-23. The cause is not proven.
+
+Not run on the board, as far as reported: the driver's own DMCUB, hot plug, HDMI, video decoding, sleep.
+
+A width that is not a multiple of 64 pixels, like 3440, has padded rows (pitch 3456). Up to 2026-12-23 the Metal plug-in refused such display surfaces, so the desktop would have fallen back to copying every frame with the CPU. That is fixed and was checked on the RX 7800 XT at 1440x900 and 1680x1050, with surfaces 1 and 2 at `0x0D000000`; 3440x1440 has since run on the RX 7700 XT.
 
 ## After each boot
 

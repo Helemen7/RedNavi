@@ -11,7 +11,7 @@
 
 // Verified on the RX 7800 XT (docs/TEST_MACHINES.md). The RX 7700 XT is the same die and reports the same PCI device ID; it has 12 GB, which tells the two
 // apart (rn_asic_lookup). All rungs of its ladder have passed on macOS (docs/NAVI32_7700XT_LADDER.md), so its
-// write_ok is 1 and it starts like the RX 7800 XT. That full start has not run on the board yet.
+// write_ok is 1 and it starts like the RX 7800 XT. It runs on one tester's board with rednavi_accel2_delay=30 (2026-12-23); without it the start hung there.
 static const struct rn_asic_board kNavi32Boards[] = {
     // VBIOS path: DisplayPort on UNIPHY2 (transmitter E, phy id 4), HPD pin 5, AUX 4, 4 lanes. The second DisplayPort path is
     // UNIPHY (transmitter A, phy id 0), HPD pin 4, AUX 3, DIG 0, as in the Linux hot-plug trace of this card.

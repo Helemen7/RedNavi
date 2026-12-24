@@ -1,6 +1,6 @@
 # Installing RedNavi
 
-For a **Radeon RX 7800 XT** on macOS Tahoe or Sequoia, booted with OpenCore. The **RX 7700 XT** starts the same way, but nobody has run it with these steps yet. No other card works: on an RX 7600 the driver only reads.
+For a **Radeon RX 7800 XT** on macOS Tahoe or Sequoia, booted with OpenCore. The **RX 7700 XT** runs on one tester's card, but add `rednavi_accel2_delay=30` to the boot-args: without it the start hung there. No other card works with these steps: the RX 7600 runs only with builds from other branches, and this build only reads it.
 
 > RedNavi is experimental. It writes to the GPU from the kernel and can hang the machine. Do not start without the USB stick of step 1.
 
