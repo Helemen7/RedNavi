@@ -539,6 +539,7 @@ static int rn_vk_format_of(MTLPixelFormat pf) {
     case MTLPixelFormatR32Sint: return RN_VK_R32I;
     case MTLPixelFormatRGBA8Uint: return RN_VK_RGBA8U;
     case MTLPixelFormatRG16Uint: return RN_VK_RG16U;      // QuartzCore's backdrop luma (macOS 26)
+    case MTLPixelFormatRGBA32Uint: return RN_VK_RGBA32U;  // VideoToolbox on macOS 15 writes four BGRA texels at a time through it
     default: return 0;
     }
 }
@@ -754,7 +755,10 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     if ((self = [self initWithDevice:d descriptor:desc])) {
         const size_t sw = planes ? IOSurfaceGetWidthOfPlane(io, plane) : IOSurfaceGetWidth(io), sh = planes ? IOSurfaceGetHeightOfPlane(io, plane) : IOSurfaceGetHeight(io);
         const size_t sb = planes ? IOSurfaceGetBytesPerElementOfPlane(io, plane) : IOSurfaceGetBytesPerElement(io);
-        if (w > sw || h > sh || texel != sb) {
+        // A texel may hold several of the surface's elements side by side: VideoToolbox on macOS 15 writes a BGRA surface through an RGBA32Uint texture of a quarter of its width.
+        const size_t srow = planes ? IOSurfaceGetBytesPerRowOfPlane(io, plane) : IOSurfaceGetBytesPerRow(io);
+        const bool grouped = sb && texel > sb && texel % sb == 0 && w * texel <= srow;
+        if (h > sh || !(texel == sb ? w <= sw : grouped)) {
             rn_log("texture from an IOSurface: plane %lu is %zux%zu with %zu bytes per element, the texture %lux%lu with %u", (unsigned long)plane, sw, sh, sb, (unsigned long)w, (unsigned long)h, texel);
             return nil;
         }
@@ -764,7 +768,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         // Zero copy when the surface (or the plane of a planar one) is linear and the card can use it as it is: the image is made over the surface's own pages (the kext wires them, RADV
         // imports them as host memory). A plane needs a page-aligned start. The planes of the video frames VideoToolbox decodes ('420v', 'x420', 4K for the wallpapers) were copied on the
         // CPU at every use, about 24 MB a frame under the batch lock, and the lock screen froze after half a second of video (2026-12-06). RN_METAL_NO_ZEROCOPY=1 keeps the copies.
-        if (!getenv("RN_METAL_NO_ZEROCOPY") && access("/Users/Shared/rednavi-nozerocopy", F_OK) != 0 && w == sw && h == sh) {
+        if (!getenv("RN_METAL_NO_ZEROCOPY") && access("/Users/Shared/rednavi-nozerocopy", F_OK) != 0 && w * texel == sw * sb && h == sh) {
             rn_vk *zvk = rn_vk_shared();
             const int zf = rn_vk_format_of(pf);
             uint8_t *sbase = IOSurfaceGetBaseAddress(io), *zbase = planes ? IOSurfaceGetBaseAddressOfPlane(io, plane) : sbase;
@@ -3994,10 +3998,12 @@ static NSArray<NSDictionary *> *rn_capture_constants(MTLFunctionConstantValues *
     return out;
 }
 // The C array rn_air_translate_stage_fc takes, for a function's constants (the strings stay owned by `fcs`).
-static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out, unsigned max) {
+// There is no upper limit: VideoToolbox's transfer kernels have 243 constants, and the ones past a limit of 64 were the colour matrix (HEIC pictures and video stills came out black).
+// `out` must hold rn_fc_room(fcs) entries.
+static NSUInteger rn_fc_room(NSArray<NSDictionary *> *fcs) { return MAX(fcs.count, 1); }
+static unsigned rn_fc_array(NSArray<NSDictionary *> *fcs, rn_air_const *out) {
     unsigned n = 0;
     for (NSDictionary *d in fcs) {
-        if (n >= max) break;
         NSData *data = d[@"data"];
         out[n++] = (rn_air_const){d[@"index"] ? (int32_t)[d[@"index"] intValue] : -1, d[@"name"] ? [d[@"name"] UTF8String] : NULL, (uint32_t)data.length, data.bytes};
     }
@@ -4272,14 +4278,14 @@ static NSString *rn_stitch_graph(id<MTLDevice> dev, id graph, NSArray *fnObjs, R
     }
     if (isFunction) {
         NSMutableData *dfStore = [NSMutableData dataWithLength:sizeof(rn_air_dag_fn) * MAX(fnObjs.count, 1)];
-        NSMutableData *dcStore = [NSMutableData dataWithLength:sizeof(rn_air_const) * 64 * MAX(fnObjs.count, 1)];
+        NSMutableArray<NSMutableData *> *dcStore = [NSMutableArray array];
         rn_air_dag_fn *dfs = dfStore.mutableBytes;
-        rn_air_const *dcs = dcStore.mutableBytes;
         unsigned ndf = 0;
         for (RedNaviMTLFunction *f in fnObjs) {
             if (![f isKindOfClass:[RedNaviMTLFunction class]]) return [NSString stringWithFormat:@"function %@ is not from a RedNavi library", [(id)f name]];
-            rn_air_const *c = &dcs[64 * ndf];
-            const unsigned nc = rn_fc_array(f->fcs, c, 64);
+            [dcStore addObject:[NSMutableData dataWithLength:sizeof(rn_air_const) * rn_fc_room(f->fcs)]];
+            rn_air_const *c = dcStore.lastObject.mutableBytes;
+            const unsigned nc = rn_fc_array(f->fcs, c);
             dfs[ndf++] = (rn_air_dag_fn){f.name.UTF8String, f->name.UTF8String, f->bitcode.bytes, f->bitcode.length, c, nc};
         }
         const int output = outNode ? (int)[list indexOfObjectIdenticalTo:outNode] : -1;
@@ -4402,14 +4408,14 @@ static NSString *rn_dag_function(id<MTLDevice> dev, NSString *dname, NSString *b
     }
     // the functions, under the name the DAG uses (the specialized name), with the symbol in their bitcode and their constants
     NSMutableData *fnStore = [NSMutableData dataWithLength:sizeof(rn_air_dag_fn) * MAX(fnObjs.count, 1)];
-    NSMutableData *constStore = [NSMutableData dataWithLength:sizeof(rn_air_const) * 64 * MAX(fnObjs.count, 1)];
+    NSMutableArray<NSMutableData *> *constStore = [NSMutableArray array];
     rn_air_dag_fn *fns = fnStore.mutableBytes;
-    rn_air_const *consts = constStore.mutableBytes;
     unsigned nf = 0;
     for (RedNaviMTLFunction *f in fnObjs) {
         if (![f isKindOfClass:[RedNaviMTLFunction class]]) return [NSString stringWithFormat:@"function %@ is not from a RedNavi library", [(id)f name]];
-        rn_air_const *c = &consts[64 * nf];
-        const unsigned nc = rn_fc_array(f->fcs, c, 64);
+        [constStore addObject:[NSMutableData dataWithLength:sizeof(rn_air_const) * rn_fc_room(f->fcs)]];
+        rn_air_const *c = constStore.lastObject.mutableBytes;
+        const unsigned nc = rn_fc_array(f->fcs, c);
         fns[nf++] = (rn_air_dag_fn){f.name.UTF8String, f->name.UTF8String, f->bitcode.bytes, f->bitcode.length, c, nc};
     }
     char *text = NULL, err[400] = "";
@@ -4565,8 +4571,8 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
         size_t spvBytes = 0;
         rn_air_kernel_info info;
         memset(&info, 0, sizeof(info));
-        rn_air_const fcc[64];
-    const unsigned nfc = rn_fc_array(f->fcs, fcc, 64);
+        rn_air_const fcc[rn_fc_room(f->fcs)];
+    const unsigned nfc = rn_fc_array(f->fcs, fcc);
     // WindowServer does not share pipelines: it does not batch dispatches, and a module has one descriptor set that two of its threads could rewrite.
     static int nocache = -1; if (nocache < 0) nocache = rn_is_ws() || access("/Users/Shared/rednavi-nopsocache", F_OK) == 0;
     NSData *key = nocache ? nil : rn_pso_key(dev, f, fcc, nfc, tgs, ntgs);
@@ -5003,8 +5009,8 @@ static id rn_render_pso_from_descriptor_body(id<MTLDevice> dev, MTLRenderPipelin
         size_t spvBytes = 0;
         rn_air_kernel_info info;
         memset(&info, 0, sizeof(info));
-        rn_air_const fcc[64];
-        const unsigned nfc = rn_fc_array(fn[s]->fcs, fcc, 64);
+        rn_air_const fcc[rn_fc_room(fn[s]->fcs)];
+        const unsigned nfc = rn_fc_array(fn[s]->fcs, fcc);
         if (getenv("RN_DUMP_SPV")) {                         // debugging: the specialized LLVM module next to the SPIR-V (the translator writes it where RN_AIR_DEBUG_LL says)
             static unsigned llSeq;
             setenv("RN_AIR_DEBUG_LL", [NSString stringWithFormat:@"%s/%02u_%s_%s.ll", getenv("RN_DUMP_SPV"), llSeq++, s ? "frag" : "vert", fn[s]->name.UTF8String].UTF8String, 1);

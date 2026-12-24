@@ -1029,7 +1029,7 @@ unsigned rn_vk_format_texel_bytes(int f) {
     case RN_VK_RG8: case RN_VK_R16F: case RN_VK_R16: return 2;
     case RN_VK_RGBA8: case RN_VK_BGRA8: case RN_VK_RGBA8_SRGB: case RN_VK_BGRA8_SRGB: case RN_VK_RGB10A2: case RN_VK_BGR10A2: case RN_VK_RG16F: case RN_VK_RG16: case RN_VK_R32F: case RN_VK_R32U: case RN_VK_R32I: case RN_VK_RGBA8U: case RN_VK_RG16U: return 4;
     case RN_VK_RGBA16F: case RN_VK_RG32F: case RN_VK_RGBA16: return 8;
-    case RN_VK_RGBA32F: return 16;
+    case RN_VK_RGBA32F: case RN_VK_RGBA32U: return 16;
     default: return 0;
     }
 }
@@ -1056,6 +1056,7 @@ static VkFormat vk_format(int f) {
     case RN_VK_R32I: return VK_FORMAT_R32_SINT;
     case RN_VK_RGBA8U: return VK_FORMAT_R8G8B8A8_UINT;
     case RN_VK_RG16U: return VK_FORMAT_R16G16_UINT;
+    case RN_VK_RGBA32U: return VK_FORMAT_R32G32B32A32_UINT;
     default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -2267,7 +2268,7 @@ static int make_layout(rn_vk *vk, unsigned n, const rn_vk_binding *binds, VkShad
 }
 
 static VkFormat render_vkformat(int f) { return vk_format(f); }
-int rn_vk_image_rnfmt(const rn_vk_image *img) { if (img) for (int f = 1; f <= RN_VK_RG16U; f++) if (vk_format(f) == img->fmt) return f; return 0; }
+int rn_vk_image_rnfmt(const rn_vk_image *img) { if (img) for (int f = 1; f <= RN_VK_RGBA32U; f++) if (vk_format(f) == img->fmt) return f; return 0; }
 
 
 // A shader of the translator carries no float-controls execution mode, so the driver may assume that no NaN occurs and compile Metal's half-precision clamp (the translator's NClamp)
