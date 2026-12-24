@@ -86,6 +86,14 @@ inline bool detailedTimingAt(const void *raw, size_t len, uint32_t index, uint32
     return detailedTimingFromMode(m, w, h, out);
 }
 
+// Both 8-bit and 10-bit scanouts use four bytes per pixel. A padded GOP
+// surface can have a larger stride than the driver's allocation alignment.
+inline uint32_t queryPitch(const Mode &mode, bool current, uint32_t width, uint32_t height,
+                           uint32_t pitch, uint32_t allocatedPitch) {
+    return current && mode.w == width && mode.h == height && pitch % 4 == 0 && pitch / 4 >= width
+        ? pitch : allocatedPitch;
+}
+
 // Why the framebuffer of the card is or is not published.
 enum PublishReason : uint32_t {
     kPublishOk = 0,          // it is published

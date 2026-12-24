@@ -119,6 +119,10 @@ Not needed. "If absent" is what happens without the boot-arg.
 |---|---|
 | `rednavi_ladder33` | RX 7600 only: 1 to 4, how far the bring-up goes. It takes **no defaults**: each stage's boot-arg must be given ([NAVI33_LADDER.md](NAVI33_LADDER.md)). |
 | `rednavi_psp_tmr_off_mb` | Places the TMR at this VRAM offset instead of the board's own. |
+| `rednavi_inherit_flip` | RX 7600 inherited GOP pipe: 0 keeps single-buffered GOP scanout. Default 1 enables triple-buffered `HUBP0` vsync flips (surfaces 1..2 at `kRNScanoutVramOff`). |
+| `rednavi_dcn321_edid` | RX 7600 DCN 3.2.1 only: 1 reads EDID over HDMI DDC on the inherited GOP pipe. |
+| `rednavi_dcn321_modeset` | RX 7600 DCN 3.2.1 only: 1 probes DMUB/baseline and publishes mode candidates; 2 exposes live HDMI TMDS modes fitting the inherited GOP slot. |
+| `rednavi_dcn321_hdmi_scdc` | RX 7600 DCN 3.2.1 only: 1 enables HDMI 2.0 SCDC writes during live TMDS modesets. |
 
 ## The older DisplayPort path
 

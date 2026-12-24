@@ -71,8 +71,15 @@ static void testLookup() {
     uint32_t len = static_cast<uint32_t>(t.size());
     const rn_asic_board *board = nullptr;
     const rn_asic *a = rn_asic_lookup(t.data(), len, 0x747E, &board);
-    CHECK(a && !strcmp(a->name, "Navi 32") && board && board->vram_mb == 16384 && !strcmp(board->model, "AMD Radeon RX 7800 XT"));
-    CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr));              // right versions, a device ID that is not a Navi 32 board
+    CHECK(a && !strcmp(a->name, "Navi 32") && a->gb_addr_config == 0x00000444u && board && board->vram_mb == 16384 && !strcmp(board->model, "AMD Radeon RX 7800 XT"));
+    CHECK(!rn_asic_uses_halted_rs64(a) && a && a->ladder_bringup == 0);
+    CHECK(!rn_mmhub_is_302(nullptr, 0));
+    CHECK(!rn_asic_uses_halted_rs64(nullptr));
+    CHECK(!strcmp(rn_display_mode_name(RN_DISPLAY_NONE), "none"));
+    CHECK(!strcmp(rn_display_mode_name(RN_DISPLAY_OWN), "own"));
+    CHECK(!strcmp(rn_display_mode_name(RN_DISPLAY_INHERIT), "inherit-gop"));
+    const rn_asic_board *missBoard = board;
+    CHECK(!rn_asic_lookup(t.data(), len, 0x7480, &missBoard) && !missBoard); // right versions, a device ID that is not a Navi 32 board; clears *board
     CHECK(board && board->write_ok == 1);
     // Boards that share the device ID are told apart by the memory size the register reports (16368 MB on the 7800 XT, about 12272 MB on the 7700 XT).
     const rn_asic_board *bd = nullptr;
@@ -104,13 +111,17 @@ static void testLookup() {
 
 // Which boards take the IOFramebuffer slot (RedNaviProbe::probe): only a board with write_ok and a replay, matched by device ID and memory size.
 static void testDrivesDisplay() {
-    CHECK(rn_board_drives_display(0x747E, 16368));    // RX 7800 XT, RCC_CONFIG_MEMSIZE as read on the card
-    CHECK(!rn_board_drives_display(0x747E, 12272));   // RX 7700 XT: replay, but write_ok 0
-    CHECK(!rn_board_drives_display(0x7480, 8176));    // RX 7600: no display path
-    CHECK(!rn_board_drives_display(0x744C, 24560));   // Navi 31: not in the table
-    CHECK(!rn_board_drives_display(0x747E, 8176));    // a size that is no board of the ID
-    CHECK(!rn_board_drives_display(0x747E, 0));       // unread size: not a wildcard
-    CHECK(!rn_board_drives_display(0x747E, 0xFFFFFFFF));   // a dead read of the register
+    CHECK(rn_board_display(0x747E, 16368) == RN_DISPLAY_OWN);       // RX 7800 XT, RCC_CONFIG_MEMSIZE as read on the card
+    CHECK(rn_board_display(0x747E, 12272) == RN_DISPLAY_NONE);      // RX 7700 XT: replay, but write_ok 0
+    CHECK(rn_board_display(0x7480, 8176) == RN_DISPLAY_INHERIT);    // RX 7600: no replay, inherits the pipe the GOP lit
+    CHECK(rn_board_display(0x7480, 0) == RN_DISPLAY_NONE);          // unread size: keep the boot framebuffer
+    CHECK(rn_board_display(0x744C, 24560) == RN_DISPLAY_NONE);      // Navi 31: not in the table
+    CHECK(rn_board_display(0x747E, 8176) == RN_DISPLAY_NONE);       // a size that is no board of the ID
+    CHECK(rn_board_display(0x747E, 0) == RN_DISPLAY_NONE);          // unread size: not a wildcard
+    CHECK(rn_board_display(0x747E, 0xFFFFFFFF) == RN_DISPLAY_NONE); // a dead read of the register
+    CHECK(rn_board_drives_display(0x747E, 16368));
+    CHECK(!rn_board_drives_display(0x747E, 12272));
+    CHECK(!rn_board_drives_display(0x7480, 8176));
 }
 
 static void testBad() {
@@ -142,7 +153,9 @@ static void testRealNavi33() {
     for (uint16_t dev : {0x747E, 0x744C, 0x1586}) CHECK(!rn_asic_lookup(t.data(), len, dev, nullptr));
     const rn_asic_board *board = nullptr;
     const rn_asic *a = rn_asic_lookup(t.data(), len, 0x7480, &board, 8176);
-    CHECK(a && !strcmp(a->name, "Navi 33") && board && !strcmp(board->model, "AMD Radeon RX 7600") && board->vram_mb == 8192);
+    CHECK(a && !strcmp(a->name, "Navi 33") && a->gb_addr_config == 0x00000343u && board && !strcmp(board->model, "AMD Radeon RX 7600") && board->vram_mb == 8192);
+    CHECK(rn_asic_uses_halted_rs64(a) && a && a->ladder_bringup == 1);
+    CHECK(rn_mmhub_is_302(t.data(), len));
     CHECK(board && board->write_ok == 0 && !board->replay && board->psp_tmr_mb == 8128 && (uint64_t)board->psp_tmr_mb < board->vram_mb);
     CHECK(a && a->drm_info && a->drm_info->dev_info[0] == 0x80 && a->drm_info->dev_info[1] == 0x74 && a->drm_info->fw_count == 16);
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 16368));       // right ID, the memory of another card

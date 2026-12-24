@@ -24,8 +24,10 @@
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <pexpert/pexpert.h>
 #include "../RedNavi/rn_boot_args.h"
+#include "../RedNavi/navi33_cursor.h"
+#include "../RedNavi/navi33_fb.h"
 
-#define kRNFbMaxModes 32
+#define kRNFbMaxModes 64
 
 static bool gDefaults;       // the probe's kRNDefaultsKey, read at the top of start()
 static bool bootArg(const char *name, void *value, int size) { return rn_boot_arg(gDefaults, name, value, size); }
@@ -49,6 +51,7 @@ class AMDRedNaviFB : public IOFramebuffer {
 
     struct ModeEntry { uint32_t w, h, refresh, probeIndex; };
     ModeEntry modes[kRNFbMaxModes] {};
+    bool hasModeTimings {false};
     uint32_t modeCount {0};
     uint32_t ghostTries {0};
     uint32_t pmTries {0};
@@ -259,6 +262,11 @@ public:
             memcpy(modes, list->getBytesNoCopy(), modeCount * sizeof(ModeEntry));
             for (uint32_t i = 0; i < modeCount; i++) if (modes[i].probeIndex == curIndex) curMode = i;
         }
+        if (OSData *mt = OSDynamicCast(OSData, provider->getProperty("fb-mode-timings"))) {
+            if (modeCount > 0 && mt->getLength() >= modeCount * sizeof(rn_mode)) {
+                hasModeTimings = true;
+            }
+        }
         if (modeCount == 0) {                                    // old probe: the one mode it lit
             modes[0] = {fbWidth, fbHeight, fbRefresh, 0};
             modeCount = 1;
@@ -302,6 +310,7 @@ public:
         if (diagTimer) { diagTimer->cancelTimeout(); getWorkLoop()->removeEventSource(diagTimer); diagTimer->release(); diagTimer = nullptr; }
         if (vblTimer) { vblTimer->cancelTimeout(); getWorkLoop()->removeEventSource(vblTimer); vblTimer->release(); vblTimer = nullptr; }
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
+        if (cursorBuf) { IOFree(cursorBuf, cursorBufBytes); cursorBuf = nullptr; cursorBufBytes = 0; }
         IOFramebuffer::stop(provider);
     }
 
@@ -426,38 +435,59 @@ public:
         static uint32_t on = 1, read;
         if (!read) { read = 1; uint32_t v; if (bootArg("rednavi_hwcursor", &v, sizeof(v))) on = v != 0; }
         IOService *probe = getProvider();
-        return on && probe && probe->getProperty("cursor-hw") == kOSBooleanTrue;
+        const bool have = on && probe && probe->getProperty("cursor-hw") == kOSBooleanTrue;
+        if (have) {
+            const bool allow256 = probe->getProperty("cursor-hw-256") == kOSBooleanTrue;
+            setProperty("cursor-hw", kOSBooleanTrue);
+            setProperty("cursor-max-px", static_cast<uint64_t>(allow256 ? rn_navi33::cursor::kMaxDimension : 64u), 32);
+        }
+        return have;
     }
-    uint32_t *cursorBuf {nullptr};                                   // 64 x 64 ARGB, the layout the probe copies into the cursor surface
+    uint32_t *cursorBuf {nullptr};                                   // up to 256 x 256 ARGB, freed in stop()
+    size_t cursorBufBytes {0};
     IOReturn setCursorImage(void *cursorImage) APPLE_KEXT_OVERRIDE {
         note(6, 1);
         IOService *probe = getProvider();
         if (!hwCursor()) return kIOReturnUnsupported;
-        if (!cursorBuf) { cursorBuf = static_cast<uint32_t *>(IOMalloc(64 * 64 * 4)); if (!cursorBuf) return kIOReturnNoMemory; }
-        memset(cursorBuf, 0, 64 * 64 * 4);
+        const bool allow256 = probe && probe->getProperty("cursor-hw-256") == kOSBooleanTrue;
+        const uint32_t maxDim = allow256 ? rn_navi33::cursor::kMaxDimension : 64u;
+        const size_t needBytes = static_cast<size_t>(maxDim) * maxDim * 4u;
+        if (!cursorBuf || cursorBufBytes < needBytes) {
+            if (cursorBuf) { IOFree(cursorBuf, cursorBufBytes); cursorBuf = nullptr; cursorBufBytes = 0; }
+            cursorBuf = static_cast<uint32_t *>(IOMalloc(needBytes));
+            if (!cursorBuf) return kIOReturnNoMemory;
+            cursorBufBytes = needBytes;
+        }
+        memset(cursorBuf, 0, needBytes);
         IOHardwareCursorDescriptor desc;
         memset(&desc, 0, sizeof(desc));
         desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
         desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
-        desc.height = 64; desc.width = 64;
+        desc.height = maxDim; desc.width = maxDim;
         desc.bitDepth = kIO32ARGBPixelFormat;
         IOHardwareCursorInfo info;
         memset(&info, 0, sizeof(info));
         info.majorVersion = kHardwareCursorInfoMajorVersion;
         info.minorVersion = kHardwareCursorInfoMinorVersion;
         info.hardwareCursorData = reinterpret_cast<UInt8 *>(cursorBuf);
-        if (!convertCursorImage(cursorImage, &desc, &info) || info.cursorWidth == 0 || info.cursorHeight == 0 || info.cursorWidth > 64 || info.cursorHeight > 64) {
-            probe->callPlatformFunction("rednavi-cursor-state", true, nullptr, nullptr, nullptr, nullptr);          // hide the plane, the software cursor takes over
+        if (!convertCursorImage(cursorImage, &desc, &info) || info.cursorWidth == 0 || info.cursorHeight == 0 || info.cursorWidth > maxDim || info.cursorHeight > maxDim) {
+            probe->callPlatformFunction("rednavi-cursor-state", true, nullptr, nullptr, nullptr, nullptr);
             return kIOReturnUnsupported;
         }
-        // The converter packs the rows with the cursor's own width, the plane reads a pitch of 64 pixels: spread the rows out, last row first so that nothing is overwritten before it is moved.
-        if (info.cursorWidth < 64) {
+        const uint32_t pitchPx = allow256 ? rn_navi33::cursor::selectGeometry(info.cursorWidth, info.cursorHeight).pitchPixels : 64u;
+        if (!pitchPx || info.cursorWidth > pitchPx || info.cursorHeight > pitchPx) {
+            probe->callPlatformFunction("rednavi-cursor-state", true, nullptr, nullptr, nullptr, nullptr);
+            return kIOReturnUnsupported;
+        }
+        if (info.cursorWidth < pitchPx) {
             for (int y = static_cast<int>(info.cursorHeight) - 1; y >= 0; y--) {
-                memmove(cursorBuf + y * 64, cursorBuf + y * info.cursorWidth, info.cursorWidth * 4);
-                memset(cursorBuf + y * 64 + info.cursorWidth, 0, (64 - info.cursorWidth) * 4);
+                memmove(cursorBuf + y * pitchPx, cursorBuf + y * info.cursorWidth, info.cursorWidth * 4u);
+                memset(cursorBuf + y * pitchPx + info.cursorWidth, 0, (pitchPx - info.cursorWidth) * 4u);
             }
         }
-        return probe->callPlatformFunction("rednavi-cursor-image", true, cursorBuf, reinterpret_cast<void *>(static_cast<uintptr_t>((info.cursorWidth << 16) | info.cursorHeight)), nullptr, nullptr);
+        return probe->callPlatformFunction("rednavi-cursor-image", true, cursorBuf,
+                                           reinterpret_cast<void *>(static_cast<uintptr_t>((info.cursorWidth << 16) | info.cursorHeight)),
+                                           reinterpret_cast<void *>(static_cast<uintptr_t>(pitchPx)), nullptr);
     }
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) APPLE_KEXT_OVERRIDE {
         note(6, 2);
@@ -703,10 +733,13 @@ public:
         return kIOReturnSuccess;
     }
 
-    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) APPLE_KEXT_OVERRIDE { return 0; }
+    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex depth) APPLE_KEXT_OVERRIDE {
+        return (hasModeTimings && depth == 0) ? 1ULL : 0ULL;
+    }
 
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *pi) APPLE_KEXT_OVERRIDE {
+        if (mode == 0 && hasModeTimings) mode = static_cast<IODisplayModeID>(curMode + 1);
         if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0 || aperture != kIOFBSystemAperture) return kIOReturnUnsupportedMode;
         const ModeEntry &m = modes[mode - 1];
         bzero(pi, sizeof(*pi));
@@ -716,7 +749,9 @@ public:
         pi->componentCount = 3;
         pi->bitsPerComponent = 8;
         pi->bitsPerPixel = 32;
-        pi->bytesPerRow = pitchBytes(m.w);
+        const rn_navi33::fb::Mode fm = {m.w, m.h, m.refresh, m.probeIndex};
+        pi->bytesPerRow = rn_navi33::fb::queryPitch(fm, static_cast<uint32_t>(mode - 1) == curMode,
+                                                    fbWidth, fbHeight, fbPitch, pitchBytes(m.w));
         pi->activeWidth = m.w;
         pi->activeHeight = m.h;
         pi->componentMasks[0] = 0x00ff0000;
@@ -750,7 +785,11 @@ public:
             return r;
         }
         curMode = static_cast<uint32_t>(mode - 1);
-        fbWidth = m.w; fbHeight = m.h; fbRefresh = m.refresh; fbPitch = pitchBytes(m.w);
+        fbWidth = m.w; fbHeight = m.h;
+        uint64_t v = 0;
+        if (readNumber(probe, "fb-scanout-phys", &v)) scanoutPhys = v;
+        fbPitch = readNumber(probe, "fb-pitch", &v) ? static_cast<uint32_t>(v) : pitchBytes(m.w);
+        fbRefresh = readNumber(probe, "fb-refresh", &v) ? static_cast<uint32_t>(v) : m.refresh;
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
         if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }

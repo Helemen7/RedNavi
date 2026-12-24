@@ -204,14 +204,16 @@ test:
 	./build/edid_test
 	clang++ -std=c++17 -Wall tests/host/mode_regs_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/mode_regs_test
 	./build/mode_regs_test
-	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_fb_test.cpp -o build/navi33_fb_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-include-next -IRedNavi tests/host/navi33_fb_test.cpp -o build/navi33_fb_test
 	./build/navi33_fb_test
 	clang++ -std=c++17 -Wall tests/host/hdmi_mode_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/hdmi_mode_test
 	./build/hdmi_mode_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
-	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-include-next -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
 	./build/navi33_dcn321_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-include-next -IRedNavi tests/host/navi33_modeset_test.cpp RedNavi/edid.cpp -o build/navi33_modeset_test
+	./build/navi33_modeset_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/boot_args_test.cpp -o build/boot_args_test
 	./build/boot_args_test
 	python3 -I tests/host/boot_args_doc_test.py

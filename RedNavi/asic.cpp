@@ -51,6 +51,7 @@ static bool sameVersion(const uint8_t *table, uint32_t len, uint16_t hw_id, cons
 }
 
 const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_t pci_device, const struct rn_asic_board **board, uint32_t vram_mb) {
+    if (board) *board = nullptr;
     for (const struct rn_asic *profile : kRNAsics) {
         const struct rn_asic &a = *profile;
         if (!sameVersion(table, len, RN_HWID_GC, a.gc) || !sameVersion(table, len, RN_HWID_DMU, a.dcn) ||
@@ -59,7 +60,7 @@ const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_
             continue;
         for (const struct rn_asic_board *bd = a.boards; bd->pci_device; bd++) {
             if (bd->pci_device != pci_device) continue;
-            if (vram_mb && (vram_mb + 64 < bd->vram_mb || vram_mb > bd->vram_mb + 64)) continue;
+            if (vram_mb && (vram_mb > bd->vram_mb ? vram_mb - bd->vram_mb : bd->vram_mb - vram_mb) > 64u) continue;
             if (board) *board = bd;
             return &a;
         }
@@ -67,16 +68,38 @@ const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_
     return nullptr;
 }
 
-bool rn_board_drives_display(uint16_t pci_device, uint32_t vram_mb) {
+enum rn_display_path rn_board_display(uint16_t pci_device, uint32_t vram_mb) {
     // An unread memory size (0) cannot tell boards of one ID apart (the RX 7800 XT and the RX 7700 XT are both 1002:747E): keep the boot framebuffer.
-    if (!vram_mb) return false;
+    if (!vram_mb) return RN_DISPLAY_NONE;
     for (const struct rn_asic *profile : kRNAsics)
         for (const struct rn_asic_board *bd = profile->boards; bd->pci_device; bd++) {
             if (bd->pci_device != pci_device) continue;
-            if (vram_mb && (vram_mb + 64 < bd->vram_mb || vram_mb > bd->vram_mb + 64)) continue;
-            return bd->write_ok && bd->replay;
+            if ((vram_mb > bd->vram_mb ? vram_mb - bd->vram_mb : bd->vram_mb - vram_mb) > 64u) continue;
+            if (bd->write_ok && bd->replay) return RN_DISPLAY_OWN;
+            return bd->inherit_gop ? RN_DISPLAY_INHERIT : RN_DISPLAY_NONE;
         }
-    return false;
+    return RN_DISPLAY_NONE;
+}
+
+const char *rn_display_mode_name(enum rn_display_path path) {
+    switch (path) {
+    case RN_DISPLAY_OWN: return "own";
+    case RN_DISPLAY_INHERIT: return "inherit-gop";
+    default: return "none";
+    }
+}
+
+bool rn_mmhub_is_302(const uint8_t *table, uint32_t len) {
+    struct rn_ip_version v = {};
+    return rn_disc_ip_version(table, len, RN_HWID_MMHUB, &v) && v.major == 3 && v.minor == 0 && v.rev == 2;
+}
+
+bool rn_asic_uses_halted_rs64(const struct rn_asic *asic) {
+    return asic && asic->cp_init == RN_CP_INIT_HALTED_RS64;
+}
+
+bool rn_board_drives_display(uint16_t pci_device, uint32_t vram_mb) {
+    return rn_board_display(pci_device, vram_mb) == RN_DISPLAY_OWN;
 }
 
 const struct rn_gc_offsets *rn_gc = &kRNGcOffsets_primary;

@@ -87,6 +87,7 @@
 #include "dcn_reglist.h"
 #include "dcn_replay.h"
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOPlatformExpert.h>
 #include "edid.h"
 #include "mode_regs.h"
 #include "hdmi_mode.h"
@@ -104,6 +105,9 @@
 #include "gc_regs.h"
 #include "asic.h"
 #include "rn_boot_args.h"
+#include "navi33_dcn321.h"
+#include "navi33_cursor.h"
+#include "navi33_modeset.h"
 
 // The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
 // second die does not touch the headers of the first; start() refuses the write stages when the card's die is not the one the headers were made for.
@@ -176,8 +180,8 @@ extern const struct rn_asic kRNAsicNavi33;
 #define kRNMp0C2pmsg70        0x086
 #define kRNMp0C2pmsg71        0x087
 #define kRNPspMboxMask        0x8000FFFFu      // response flag plus status bits
-#define kRNCursorVramOff      0x0A200000ull    // the hardware cursor image: 64 KB right after the scanout surfaces (scanoutSurfaces() packs them below 0x0A200000), the CPU-visible pool starts behind it
-#define kRNCursorVramSize     0x10000ull
+#define kRNCursorVramOff      0x0A200000ull    // hardware cursor image: 256 KB (up to 256x256 ARGB) right after the scanout surfaces; CPU-visible pool starts behind it
+#define kRNCursorVramSize     0x40000ull
 #define kRNScanoutVramOff     0x08000000ull    // 128 MB into VRAM, inside the 256 MB macOS maps through BAR0: MC address 0x8008000000, the value in dcn_replay.h
 #define kRNPspBufSize         (1u << 20)
 #define kRNHwIdMp1            1
@@ -348,7 +352,50 @@ class RedNaviProbe : public IOService {
     int createScanoutBo(uint32_t surface);
     uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
     uint64_t scanoutStride() const;
-    uint64_t scanoutOff(uint32_t surface) const { return kRNScanoutVramOff + static_cast<uint64_t>(surface) * scanoutStride(); }
+    uint64_t scanoutOff(uint32_t surface) const {
+        if (inheritPipe && dcn321FlipEnabled)
+            return surface == 0u ? scanoutBase : (kRNScanoutVramOff + static_cast<uint64_t>(surface - 1u) * scanoutStride());
+        return scanoutBase + static_cast<uint64_t>(surface) * scanoutStride();
+    }
+    uint64_t scanoutBase {kRNScanoutVramOff};     // VRAM offset of surface 0: ours, or the surface the GOP left on the inherited pipe
+    bool inheritPipe {false};                      // the display is the pipe the GOP lit (inherit_gop)
+    bool dcn321FlipEnabled {false};                // DCN 3.2.1 inheritPipe triple-buffered HUBP0 vsync flip (surfaces 1..2 at kRNScanoutVramOff; opt-out rednavi_inherit_flip=0)
+    uint32_t inheritFlipCount {0};
+    bool inheritGopPipe();
+    void dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2);
+    bool dcn321I2cReadBlock(uint32_t b2, uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len);
+    bool dcn321I2cTransfer(uint32_t b2, uint32_t line, uint8_t addr7, const uint8_t *wrBuf, uint32_t wrLen, uint8_t *rdBuf, uint32_t rdLen);
+    bool dcn321GuardArmed();
+    void dcn321GuardSet(const char *state);
+    bool dcn321AttachDmub(uint32_t b2);
+    bool dcn321DmubCmd(const uint8_t *cmd);
+    bool dcn321ScdcRead(uint32_t b2, uint32_t line, uint8_t reg, uint8_t *buf, uint32_t len);
+    bool dcn321ScdcWrite(uint32_t b2, uint32_t line, uint8_t reg, uint8_t val);
+    bool dcn321ScdcWriteTmds(uint32_t b2, uint32_t line, uint8_t config);
+    bool dcn321MeasureTiming(uint32_t b2, rn_mode &out);
+    void dcn321PublishModeset(uint32_t reason);
+    void dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link, uint8_t ddcLine, uint32_t edidBytes);
+    bool dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool writeSize, bool restoring);
+    IOReturn dcn321SetModeLive(uint32_t index);
+    bool dcn321ModesetReady {false};
+    bool dcn321RestoreFailed {false};
+    bool dcn321DmubUp {false};
+    uint32_t dcn321DmubDmu {0};
+    uint64_t dcn321DmubMailbox {0};
+    uint32_t dcn321DmubRbSize {0};
+    uint32_t dcn321DispclkKhz {0};
+    uint64_t dcn321SlotCapacityBytes {0};
+    uint32_t dcn321ModeCount {0};
+    uint32_t dcn321CurModeIdx {0};
+    uint32_t dcn321ModeResets {0};
+    uint32_t dcn321VBlankStart {0};
+    uint64_t dcn321FramePeriodNs {0};
+    bool dcn321PhaseValid {false};
+    rn_navi33::modeset::ActiveLink dcn321Link {};
+    rn_navi33::modeset::PipeBaseline dcn321Baseline {};
+    rn_mode dcn321ModeTimings[RN_EDID_MAX_MODES] {};
+    struct Dcn321FbMode { uint32_t w, h, refresh, probeIndex; };
+    Dcn321FbMode dcn321FbModes[RN_EDID_MAX_MODES] {};
     uint32_t frontSurface {0};                     // the one the display was last told to scan out
     int present(uint32_t surface, bool wait);      // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
@@ -553,11 +600,11 @@ private:
     IOMemoryMap *cursorMap {nullptr};
     bool cursorHave {false};                    // an image is loaded
     bool cursorAttrsDone {false};               // the plane has its address, size and format (not before the pipe is up)
-    uint32_t cursorW {0}, cursorH {0};
+    uint32_t cursorW {0}, cursorH {0}, cursorPitch {64};
     int32_t curX {0}, curY {0};
     bool curVisible {false};
     uint32_t curImages {0}, curMoves {0};
-    IOReturn cursorImage(const uint32_t *argb, uint32_t w, uint32_t h);
+    IOReturn cursorImage(const uint32_t *argb, uint32_t w, uint32_t h, uint32_t pitch = 64);
     IOReturn cursorState(int32_t x, int32_t y, bool visible);
     void cursorProgram(bool attributes);        // modeLock held
     void cursorPublish();
@@ -618,6 +665,19 @@ OSDefineMetaClassAndStructors(RedNaviProbe, IOService)
 // Info.plist has two personalities of this class for the same device IDs: one in the IOFramebuffer category (score 30000, it replaces the boot framebuffer)
 // and one in a category of its own (the boot framebuffer stays). Only the one that fits the board accepts: a board the kext drives the display of takes the
 // framebuffer slot; any other board keeps the GOP framebuffer, because without an iGPU WindowServer would otherwise have no framebuffer at all.
+static inline bool rn_dcn_is_321(const struct rn_asic *a) {
+    return a && a->dcn.major == 3 && a->dcn.minor == 2 && a->dcn.rev == 1;
+}
+
+static bool rnBootConsoleOn(IOPCIDevice *dev) {
+    PE_Video v {};
+    IOPlatformExpert *pe = IOService::getPlatform();
+    IODeviceMemory *bar0 = dev->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    if (!pe || !bar0 || pe->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr) return false;
+    const uint64_t base = static_cast<uint64_t>(bar0->getPhysicalAddress()), at = static_cast<uint64_t>(v.v_baseAddr) & ~1ull;
+    return at >= base && at < base + static_cast<uint64_t>(bar0->getLength());
+}
+
 IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || !IOService::probe(provider, score)) return nullptr;
@@ -628,7 +688,8 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
             vramMB = *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + kRNRccConfigMemsize);
         map->release();
     }
-    const bool verified = rn_board_drives_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
+    const enum rn_display_path path = rn_board_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
+    const bool verified = (path == RN_DISPLAY_OWN);
     // The bring-up needs every firmware image: a build without them (the CI artifacts) keeps the read-only behaviour.
 #if defined(RN_HAVE_PSP_FW) && defined(RN_HAVE_SMU_FW) && defined(RN_HAVE_GC_FW) && defined(RN_HAVE_DMUB_FW)
     const bool complete = !strcmp(RN_FW_ASIC, "Navi 32");      // the only die with a verified board
@@ -642,7 +703,8 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
     setProperty("rednavi-defaults-why", bootDefaults ? "on" : rn_boot_safe() ? "off: rednavi_safe=1" : !verified ? "off: this board is not verified for writing" : "off: built without all the firmware headers");
     // Take the framebuffer slot only when a framebuffer will be published: otherwise (rednavi_safe=1, rednavi_fb=0) the firmware's one must stay, or the machine has no picture.
     uint32_t fb = 0;
-    const bool display = verified && bootArg("rednavi_fb", &fb, sizeof(fb)) && fb == 1;
+    const bool display = (verified && bootArg("rednavi_fb", &fb, sizeof(fb)) && fb == 1) ||
+                         (path == RN_DISPLAY_INHERIT && !rn_boot_safe() && bootArg("rednavi_fb", &fb, sizeof(fb)) && fb == 1 && rnBootConsoleOn(dev));
     OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
     const bool fbSlot = category && category->isEqualTo("IOFramebuffer");
     return display == fbSlot ? this : nullptr;
@@ -2457,6 +2519,933 @@ void RedNaviProbe::publishFramebuffer() {
     setProperty("rednavi-fb-ready", kOSBooleanTrue);
 }
 
+struct RNFbMode { uint32_t w, h, refresh, probeIndex; };
+
+bool RedNaviProbe::inheritGopPipe() {
+    namespace dcn = rn_navi33::dcn321;
+    removeProperty("display-fixed-mode");
+    const auto fail = [this](const char *why) { IOLog("RedNavi: GOP pipe: %s, the boot framebuffer stays\n", why); setProperty("fb-inherit", why); return false; };
+    uint32_t b2 = 0, arg = 1;
+    if (bootArg("rednavi_fb", &arg, sizeof(arg)) && arg == 0) return fail("turned off with rednavi_fb=0");
+    if (!asic || !regs || !ipBase(kRNHwIdDmu, &b2, 2)) return fail("no DMU base 2 in the discovery table");
+    dcn::Device dev;
+    dev.dcnVersion = (static_cast<uint32_t>(asic->dcn.major) << 16) | (static_cast<uint32_t>(asic->dcn.minor) << 8) | asic->dcn.rev;
+    dev.segment2Dwords = b2;
+    dev.barDwords = regs->getLength() / 4;
+    dcn::Reader reader;
+    reader.context = this;
+    reader.read32 = [](void *ctx, uint64_t off, uint32_t *v) -> bool {
+        RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+        if (off + 4 > self->regs->getLength()) return false;
+        *v = self->rd(static_cast<uint32_t>(off));
+        return true;
+    };
+    // The liveness gate, two registers that are safe to read while the DCN is up: OTG_CLOCK_CONTROL (OTG_CLOCK_ON, bit 8) first, then OTG_CONTROL (OTG_MASTER_EN, bit 0).
+    uint64_t clkAt = 0, ctlAt = 0;
+    if (dcn::offset(dev, 0, dcn::kOtgClock, clkAt) != dcn::Error::Ok || dcn::offset(dev, 0, dcn::kOtgControl, ctlAt) != dcn::Error::Ok)
+        return fail("display engine is not DCN 3.2.1");
+    const uint32_t clk = rd(static_cast<uint32_t>(clkAt));
+    if (clk == 0xFFFFFFFFu || !(clk & 0x100u)) return fail("timing generator 0 is not clocked");
+    const uint32_t ctl = rd(static_cast<uint32_t>(ctlAt));
+    if (ctl == 0xFFFFFFFFu || !(ctl & 1u)) return fail("timing generator 0 is not enabled");
+    dev.livePipeKnown = dev.safeReadConfirmed = true;
+    dcn::Snapshot s;
+    if (dcn::snapshot(dev, reader, 0, s) != dcn::Error::Ok) return fail("snapshot of pipe 0 failed");
+    {
+        const char *const n[] = {"h_total", "v_total", "h_active", "v_active", "viewport_w", "viewport_h", "pitch_px", "format", "swizzle", "dcc", "surface_lo", "surface_hi", "timing_agrees"};
+        const uint32_t v[] = {s.hTotal, s.vTotal, s.hActive, s.vActive, s.viewportWidth, s.viewportHeight, s.pitchPixels, s.pixelFormat, s.swizzle, s.dccEnabled,
+                              static_cast<uint32_t>(s.surfaceMcAddress), static_cast<uint32_t>(s.surfaceMcAddress >> 32), s.timingAgrees};
+        rnPublish(this, "gop-pipe", n, v, sizeof(v) / sizeof(v[0]));
+    }
+    // A surface WindowServer can draw into as it reads it back: ARGB8888 (format 8), linear, no DCC, no TMZ, no rotation, the whole picture in the viewport.
+    if (!s.timingAgrees || s.hActive != s.viewportWidth || s.vActive != s.viewportHeight) return fail("timing of pipe 0 does not decode");
+    if (s.pixelFormat != 8u || s.swizzle || s.rotated || s.dccEnabled || s.tmzEnabled) return fail("surface of pipe 0 is not linear ARGB8888");
+    if (!s.viewportWidth || !s.viewportHeight || s.pitchPixels < s.viewportWidth) return fail("viewport of pipe 0 is empty");
+    if (s.surfaceMcAddress < kRNVramMcBase) return fail("surface of pipe 0 is not in VRAM");
+    const uint64_t off = s.surfaceMcAddress - kRNVramMcBase;
+    const uint64_t bytes = (static_cast<uint64_t>(s.pitchPixels) * 4 * s.viewportHeight + 4095) & ~4095ull;
+    // The kext's own VRAM starts at 0x02000000 (kRNPspTmrVramOffset, then the scanout, cursor and pools): a surface below it is never handed out again.
+    if (off + bytes > kRNPspTmrVramOffset) return fail("surface of pipe 0 overlaps the kext's VRAM");
+    IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    if (!bar0 || off + bytes > bar0->getLength()) return fail("surface of pipe 0 is outside BAR0");
+    // The surface pipe 0 scans out must be the one macOS was handed as the boot console, and the pipe must be scanning it out now (no flip pending, the earliest address
+    // in use is the programmed one): otherwise WindowServer would draw into memory the display does not show.
+    {
+        PE_Video v {};
+        IOPlatformExpert *pe = getPlatform();
+        if (!pe || pe->getConsoleInfo(&v) != kIOReturnSuccess) return fail("no boot console information");
+        setProperty("boot-console-phys", static_cast<uint64_t>(v.v_baseAddr), 64);
+        if ((static_cast<uint64_t>(v.v_baseAddr) & ~1ull) != static_cast<uint64_t>(bar0->getPhysicalAddress()) + off) return fail("surface of pipe 0 is not the boot console");
+    }
+    if (s.flipPending || s.earliestMcAddress != s.surfaceMcAddress) return fail("pipe 0 is not scanning out its programmed surface");
+    // The frame period, timed over four frames from an edge of the frame counter; at most about 0.3 s at 24 Hz.
+    uint64_t periodNs = 0;
+    {
+        uint32_t f0 = 0, f = 0;
+        if (dcn::readFrameCounter(dev, reader, 0, &f0) != dcn::Error::Ok) return fail("frame counter unreadable");
+        uint64_t t0 = 0, limit = rn_now_ns() + 100000000ull;
+        do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (f == f0 && rn_now_ns() < limit);
+        if (f == f0) return fail("frame counter does not advance");
+        t0 = rn_now_ns(); f0 = f;
+        limit = t0 + 250000000ull;
+        do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (((f - f0) & dcn::kFrameMask) < 4 && rn_now_ns() < limit);
+        const uint32_t frames = (f - f0) & dcn::kFrameMask;
+        if (!frames) return fail("frame counter stopped");
+        periodNs = (rn_now_ns() - t0) / frames;
+    }
+    if (periodNs < 2000000ull || periodNs > 50000000ull) return fail("frame period out of range (20 to 500 Hz)");
+    rn_mode m {};
+    m.pclk_khz = static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs);
+    m.hactive = static_cast<uint16_t>(s.hActive); m.hfp = static_cast<uint16_t>(s.hFrontPorch); m.hsync = static_cast<uint16_t>(s.hSyncWidth);
+    m.hbp = static_cast<uint16_t>(s.hBackPorch); m.htotal = static_cast<uint16_t>(s.hTotal);
+    m.vactive = static_cast<uint16_t>(s.vActive); m.vfp = static_cast<uint16_t>(s.vFrontPorch); m.vsync = static_cast<uint16_t>(s.vSyncWidth);
+    m.vbp = static_cast<uint16_t>(s.vBackPorch); m.vtotal = static_cast<uint16_t>(s.vTotal);
+    m.hsync_pos = s.hSyncPositive; m.vsync_pos = s.vSyncPositive; m.preferred = 1;
+    m.refresh_hz = static_cast<uint16_t>((1000000000ull + periodNs / 2) / periodNs);
+    selMode = m;
+    selPitch = s.pitchPixels;
+    selIndex = -1;
+    scanoutBase = off;
+    inheritPipe = true;
+    {
+        uint32_t flipArg = 1u;
+        bootArg("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
+        const uint64_t flipStride = (bytes + 0xFFFFFull) & ~0xFFFFFull;
+        dcn321FlipEnabled = (flipArg != 0u && rn_dcn_is_321(asic) && s.pitchPixels == s.hActive &&
+                             bar0 && kRNScanoutVramOff + 2u * flipStride <= kRNCursorVramOff &&
+                             kRNScanoutVramOff + 2u * flipStride <= static_cast<uint64_t>(bar0->getLength()));
+        setProperty("inherit-flip", dcn321FlipEnabled ? kOSBooleanTrue : kOSBooleanFalse);
+    }
+    dcn321VBlankStart = s.vActive;
+    dcn321FramePeriodNs = periodNs;
+    dcn321PhaseValid = s.timingAgrees;
+    const RNFbMode one = {m.hactive, m.vactive, m.refresh_hz, 0};
+    if (OSData *d = OSData::withBytes(&one, sizeof(one))) { setProperty("fb-modes", d); d->release(); }
+    setProperty("fb-current-mode", 0ull, 32);
+    setProperty("fb-width", m.hactive, 32);
+    setProperty("fb-height", m.vactive, 32);
+    setProperty("fb-pitch", selPitch * 4, 32);
+    setProperty("fb-refresh", m.refresh_hz, 32);
+    if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
+    setProperty("fb-scanout-phys", static_cast<uint64_t>(bar0->getPhysicalAddress()) + off, 64);
+    if (rn_dcn_is_321(asic)) {
+        uint32_t b1 = 0;
+        if (ipBase(kRNHwIdDmu, &b1, 1)) dcn321DetectAndReadEdid(b1, b2);
+        // Map the hardware cursor plane buffer (256 KiB at kRNCursorVramOff, well past the GOP scanout check <= kRNPspTmrVramOffset).
+        if (!cursorMap && kRNCursorVramOff + kRNCursorVramSize <= static_cast<uint64_t>(bar0->getLength())) {
+            cursorMd = IODeviceMemory::withSubRange(bar0, kRNCursorVramOff, kRNCursorVramSize);
+            cursorMap = cursorMd ? cursorMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+            if (cursorMap) {
+                setProperty("cursor-hw", kOSBooleanTrue);
+                setProperty("cursor-hw-256", kOSBooleanTrue);
+            } else {
+                if (cursorMd) { cursorMd->release(); cursorMd = nullptr; }
+                IOLog("RedNavi: GOP pipe: no mapping for cursor image, software cursor stays\n");
+            }
+        }
+    }
+    setProperty("fb-inherit", "GOP pipe 0");
+    IOLog("RedNavi: GOP pipe: %ux%u@%u, pitch %u, VRAM 0x%llx (%llu bytes), pixel clock %u kHz\n", m.hactive, m.vactive, m.refresh_hz, selPitch * 4, off, bytes, m.pclk_khz);
+    fbReady = true;
+    setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_INHERIT));
+    // Keep display-fixed-mode=true on an inherited GOP pipe: surface resolution and stride stay fixed,
+    // and rn_display::orderedInheritStart() requires it so RedNaviAccel2 and RedNaviFB stay in
+    // OrderedInherit mode. RedNaviFB's fixedModeQueryAlias still checks modeCount == 1, so multi-mode
+    // same-resolution refresh-rate lists are queried individually rather than aliased to mode 1.
+    setProperty("display-fixed-mode", kOSBooleanTrue);
+    setProperty("rednavi-fb-ready", kOSBooleanTrue);    // last: RedNaviFB matches on it
+    return true;
+}
+
+
+bool RedNaviProbe::dcn321I2cTransfer(uint32_t b2, uint32_t line, uint8_t addr7, const uint8_t *wrBuf, uint32_t wrLen,
+                                     uint8_t *rdBuf, uint32_t rdLen) {
+    using namespace rn_navi33::modeset;
+    if (line >= 5 || (wrLen == 0 && rdLen == 0) || wrLen > 64 || rdLen > 64) return false;
+    if ((wrLen && !wrBuf) || (rdLen && !rdBuf) || !regs) return false;
+    bool dead = false;
+    auto R = [&](uint32_t d) -> uint32_t {
+        const uint64_t off = (static_cast<uint64_t>(b2) + d) * 4;
+        if (off + 4 > regs->getLength()) { dead = true; return 0xffffffffu; }
+        const uint32_t v = rd(static_cast<uint32_t>(off));
+        if (v == 0xffffffffu) dead = true;
+        return v;
+    };
+    auto W = [&](uint32_t d, uint32_t v) {
+        const uint64_t off = (static_cast<uint64_t>(b2) + d) * 4;
+        if (!dead && off + 4 <= regs->getLength()) wr(static_cast<uint32_t>(off), v);
+    };
+    const uint32_t arb = R(reg::kDcI2cArbitration);
+    const uint32_t st = R(reg::kDcI2cSwStatus);
+    if (dead) return false;
+    if ((st & bit::kI2cSwStatusMask) != 0 || (arb & bit::kI2cDmcuUseReq) ||
+        (arb & bit::kI2cRegRwCntlStatusMask) == bit::kI2cRegRwDmcuOnly) return false;
+    const uint32_t speed0 = R(reg::kDcI2cDdcSpeedBase + line * 2);
+    const uint32_t setup0 = R(reg::kDcI2cDdcSetupBase + line * 2);
+    const uint32_t ctl0 = R(reg::kDcI2cControl);
+    const uint32_t pwr0 = R(reg::kDioMemPwrCtrl);
+    const uint32_t pwrSt0 = R(reg::kDioMemPwrStatus);
+    if (dead) return false;
+    const bool speedChanged = (speed0 >> 16) == 0u;
+    bool pwrChanged = false;
+    if ((pwr0 & bit::kDioI2cLightSleepForce) || (pwrSt0 & bit::kDioI2cMemPwrState)) {
+        W(reg::kDioMemPwrCtrl, (pwr0 & ~bit::kDioI2cLightSleepForce) | bit::kDioI2cLightSleepDis);
+        pwrChanged = true;
+        bool powered = false;
+        for (int i = 0; i < 5; i++) {
+            if (!(R(reg::kDioMemPwrStatus) & bit::kDioI2cMemPwrState)) { powered = true; break; }
+            IOSleep(1);
+        }
+        if (dead) return false;
+        if (!powered) { W(reg::kDioMemPwrCtrl, pwr0); return false; }
+    }
+    const uint32_t arbAcquire = (arb & ~(bit::kI2cSwDoneUsing | bit::kI2cAbortBits)) | bit::kI2cSwUseReq;
+    W(reg::kDcI2cArbitration, arbAcquire);
+    W(reg::kDcI2cArbitration, arbAcquire);
+    const uint32_t arbCheck = R(reg::kDcI2cArbitration);
+    if (dead || (arbCheck & bit::kI2cRegRwCntlStatusMask) == bit::kI2cRegRwDmcuOnly) {
+        if (pwrChanged) W(reg::kDioMemPwrCtrl, pwr0);
+        return false;
+    }
+    W(reg::kDcI2cControl, (ctl0 & ~(bit::kI2cGo | bit::kI2cSoftReset | bit::kI2cSendReset |
+                                    bit::kI2cTransactionCountMask | bit::kI2cDdcSelectMask)) |
+                          bit::kI2cSwStatusReset | (line << 8));
+    if (speedChanged) W(reg::kDcI2cDdcSpeedBase + line * 2, 0x03e80002u);
+    W(reg::kDcI2cDdcSetupBase + line * 2,
+      (setup0 & ~bit::kI2cSetupDriveAndDelayMask) | bit::kI2cSetupEnable |
+      ((setup0 & bit::kI2cSetupTimeLimitMask) ? 0u : (0x30u << 24)));
+    W(reg::kDcI2cArbitration, R(reg::kDcI2cArbitration) & ~(bit::kI2cNoQueuedSwGo | bit::kI2cSwPriorityMask |
+                                                            bit::kI2cSwDoneUsing | bit::kI2cAbortBits));
+    if (dead) return false;
+    uint32_t n = 0, written = 0;
+    auto data = [&](uint8_t byte) {
+        W(reg::kDcI2cData, (written == 0 ? bit::kI2cIndexWrite : 0u) | (static_cast<uint32_t>(byte) << 8));
+        written++;
+    };
+    if (wrLen > 0) {
+        W(reg::kDcI2cTransactionBase + n, i2cTransaction(false, rdLen == 0, wrLen));
+        data(static_cast<uint8_t>(static_cast<uint32_t>(addr7) << 1));
+        for (uint32_t i = 0; i < wrLen; i++) data(wrBuf[i]);
+        n++;
+    }
+    if (rdLen > 0) {
+        W(reg::kDcI2cTransactionBase + n, i2cTransaction(true, true, rdLen));
+        data(static_cast<uint8_t>((static_cast<uint32_t>(addr7) << 1) | 1u));
+        n++;
+    }
+    W(reg::kDcI2cControl, (R(reg::kDcI2cControl) & ~(bit::kI2cGo | bit::kI2cSoftReset | bit::kI2cSendReset |
+                                                     bit::kI2cSwStatusReset | bit::kI2cTransactionCountMask)) |
+                          ((n - 1) << 20));
+    W(reg::kDcI2cControl, R(reg::kDcI2cControl) | bit::kI2cGo);
+    uint32_t st2 = 0;
+    for (int i = 0; i < 100 && !dead; i++) {
+        IOSleep(1);
+        st2 = R(reg::kDcI2cSwStatus);
+        if ((st2 & bit::kI2cSwStatusMask) != bit::kI2cSwStatusUsedBySw &&
+            (st2 & (bit::kI2cSwDone | bit::kI2cSwFailMask))) break;
+    }
+    const bool ok = !dead && (st2 & bit::kI2cSwDone) && !(st2 & bit::kI2cSwFailMask);
+    if (ok && rdLen > 0) {
+        W(reg::kDcI2cData, bit::kI2cIndexWrite | (written << 16) | bit::kI2cDataRead);
+        for (uint32_t i = 0; i < rdLen; i++) {
+            const uint32_t v = R(reg::kDcI2cData);
+            if (v == 0xffffffffu) { dead = true; break; }
+            rdBuf[i] = static_cast<uint8_t>((v >> 8) & 0xffu);
+        }
+    }
+    const uint32_t stEnd = R(reg::kDcI2cSwStatus);
+    W(reg::kDcI2cControl, (R(reg::kDcI2cControl) & ~bit::kI2cGo) | bit::kI2cSwStatusReset |
+                          (((stEnd & bit::kI2cSwStatusMask) == bit::kI2cSwStatusUsedBySw) ? bit::kI2cSoftReset : 0u));
+    W(reg::kDcI2cControl, ctl0 & ~bit::kI2cGo);
+    W(reg::kDcI2cDdcSetupBase + line * 2, setup0);
+    if (speedChanged) W(reg::kDcI2cDdcSpeedBase + line * 2, speed0);
+    W(reg::kDcI2cArbitration, (R(reg::kDcI2cArbitration) & ~(bit::kI2cSwUseReq | bit::kI2cAbortBits)) | bit::kI2cSwDoneUsing);
+    if (pwrChanged) W(reg::kDioMemPwrCtrl, pwr0);
+    return ok && !dead;
+}
+
+bool RedNaviProbe::dcn321I2cReadBlock(uint32_t b2, uint32_t line, uint8_t segment, uint8_t offset, uint8_t *buf, uint32_t len) {
+    if (!buf || !len || len > 128) return false;
+    for (uint32_t pos = 0; pos < len; pos += 16) {
+        const uint32_t chunk = (len - pos) < 16 ? (len - pos) : 16;
+        if (segment) {
+            uint8_t seg = segment;
+            if (!dcn321I2cTransfer(b2, line, 0x30u, &seg, 1, nullptr, 0)) return false;
+        }
+        const uint8_t off = static_cast<uint8_t>(offset + pos);
+        if (!dcn321I2cTransfer(b2, line, 0x50u, &off, 1, buf + pos, chunk)) return false;
+    }
+    return true;
+}
+
+// Capability-gated DCN 3.2.1 active link inventory (always read-only) plus opt-in
+// EDID discovery over HDMI DDC (rednavi_dcn321_edid=1). Does not touch DCN 3.2.0.
+void RedNaviProbe::dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2) {
+    using namespace rn_navi33::modeset;
+    const auto read = [&](uint32_t base, uint32_t regOff) -> uint32_t {
+        const uint64_t off = (static_cast<uint64_t>(base) + regOff) * 4;
+        return off + 4 <= regs->getLength() ? rd(static_cast<uint32_t>(off)) : 0xffffffffu;
+    };
+    ActiveLink found {};
+    uint32_t linkCount = 0, activePipes = 0;
+    for (uint32_t be = 0; be < 5; be++) {
+        const uint32_t sym = read(b1, reg::kSymClkEnable[be]);
+        if (sym == 0xffffffffu || !(sym & 1u)) continue;
+        const uint32_t beCntl = read(b2, reg::kDig0BeCntl + be * reg::kDigStride);
+        const uint32_t beEn = read(b2, reg::kDig0BeEnCntl + be * reg::kDigStride);
+        const int fe = activeStreamEncoder(beCntl, beEn);
+        if (fe < 0) continue;
+        const uint32_t feCntl = read(b2, reg::kDig0FeCntl + static_cast<uint32_t>(fe) * reg::kDigStride);
+        if (feCntl != 0xffffffffu && (feCntl & 0x7u) < 4u) activePipes++;
+        ActiveLink link {};
+        if (decodeActiveDig(static_cast<uint8_t>(be), feCntl, beCntl, beEn, &link)) {
+            ++linkCount;
+            found = linkCount == 1 ? link : ActiveLink {};
+        }
+    }
+    const char *const ln[] = {"active_pipes", "links", "link_type", "dig", "hpd", "dig_mode"};
+    const uint32_t lv[] = {activePipes, linkCount, static_cast<uint32_t>(found.type), found.dig, found.hpdSel, found.digMode};
+    rnPublish(this, "dcn321-link", ln, lv, sizeof(lv) / sizeof(lv[0]));
+
+    uint32_t edidArg = 0;
+    if (!bootArg("rednavi_dcn321_edid", &edidArg, sizeof(edidArg)) || edidArg != 1u) return;
+    if (linkCount != 1 || !found.valid) return;
+    if (dpSstRoute(found)) return; // DP SST path is out of scope for this HDMI TMDS PR.
+
+    uint32_t speed[5] {};
+    for (uint32_t i = 0; i < 5; i++) speed[i] = read(b2, reg::kDcI2cDdcSpeedBase + i * 2);
+    uint8_t ddc = pickDdcLine(read(b2, reg::kDcI2cControl), speed);
+    if (ddc >= 5u) return;
+    struct EdidWork {
+        uint8_t raw[512];
+        rn_edid_info info;
+    };
+    EdidWork *work = static_cast<EdidWork *>(IOMalloc(sizeof(EdidWork)));
+    if (!work) return;
+    memset(work, 0, sizeof(EdidWork));
+    uint8_t *raw = work->raw;
+    bool ok = dcn321I2cReadBlock(b2, ddc, 0, 0, raw, 128) || dcn321I2cReadBlock(b2, ddc, 0, 0, raw, 128);
+    static const uint8_t kHeader[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    uint8_t sum = 0;
+    if (ok && memcmp(raw, kHeader, sizeof(kHeader)) == 0) {
+        for (int i = 0; i < 128; i++) sum = static_cast<uint8_t>(sum + raw[i]);
+        ok = (sum == 0);
+    } else {
+        ok = false;
+    }
+    uint32_t bytes = 0;
+    if (ok) {
+        uint32_t blocks = 1;
+        const uint32_t ext = raw[126] > 3 ? 3 : raw[126];
+        for (uint32_t b = 1; b <= ext; b++) {
+            const uint8_t seg = static_cast<uint8_t>(b / 2), off = static_cast<uint8_t>((b % 2) * 128);
+            if (!dcn321I2cReadBlock(b2, ddc, seg, off, raw + b * 128, 128) &&
+                !dcn321I2cReadBlock(b2, ddc, seg, off, raw + b * 128, 128)) break;
+            blocks++;
+        }
+        bytes = 128 * blocks;
+        if (rn_edid_parse(raw, bytes, &work->info) == 0) {
+            edidInfo = work->info;
+            if (OSData *ed = OSData::withBytes(raw, bytes)) { setProperty("edid", ed); ed->release(); }
+            if (work->info.mode_count > 0) dcn321PrepareModeset(b1, b2, found, ddc, bytes);
+        }
+    }
+    const char *const en[] = {"ok", "ddc_line", "bytes", "modes", "manufacturer", "product", "max_tmds_mhz", "max_frl_rate"};
+    const uint32_t ev[] = {ok ? 1u : 0u, ddc, bytes, work->info.mode_count, work->info.manufacturer, work->info.product, work->info.max_tmds_mhz, work->info.max_frl_rate};
+    rnPublish(this, "dcn321-edid", en, ev, sizeof(ev) / sizeof(ev[0]));
+    IOFree(work, sizeof(EdidWork));
+}
+
+bool RedNaviProbe::dcn321GuardArmed() {
+    IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opt) return false;
+    OSObject *prop = opt->getProperty("rednavi-modeset-guard");
+    bool armed = false;
+    if (OSString *s = OSDynamicCast(OSString, prop)) {
+        const char *c = s->getCStringNoCopy();
+        armed = c && strncmp(c, "armed", 5) == 0;
+    } else if (OSData *d = OSDynamicCast(OSData, prop)) {
+        const uint8_t *b = static_cast<const uint8_t *>(d->getBytesNoCopy());
+        armed = d->getLength() >= 5 && memcmp(b, "armed", 5) == 0;
+    }
+    opt->release();
+    return armed;
+}
+
+void RedNaviProbe::dcn321GuardSet(const char *state) {
+    IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opt) return;
+    if (OSString *str = OSString::withCString(state)) {
+        opt->setProperty("rednavi-modeset-guard", str);
+        str->release();
+    }
+    opt->release();
+}
+
+bool RedNaviProbe::dcn321AttachDmub(uint32_t b2) {
+    using namespace rn_navi33::modeset;
+    auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    DmubRegs d {};
+    d.cntl = R(reg::kDmubCntl);
+    d.scratch0 = R(reg::kDmubScratch0);
+    d.inboxBase = R(reg::kDmubInbox1Base);
+    d.inboxSize = R(reg::kDmubInbox1Size);
+    d.inboxWptr = R(reg::kDmubInbox1Wptr);
+    d.inboxRptr = R(reg::kDmubInbox1Rptr);
+    d.region4OffLo = R(reg::kDmubRegion4OffLo);
+    d.region4OffHi = R(reg::kDmubRegion4OffHi);
+    d.region4Top = R(reg::kDmubRegion4Top);
+    d.cw4Base = R(reg::kDmubCw4Base);
+    d.cw4Top = R(reg::kDmubCw4Top);
+    d.cw4OffLo = R(reg::kDmubCw4OffLo);
+    d.cw4OffHi = R(reg::kDmubCw4OffHi);
+    uint64_t off = 0;
+    DmubAttach result = resolveInbox(d, kRNVramMcBase, static_cast<uint64_t>(vramMbytes) << 20, &off);
+    if (result == DmubAttach::Ok) {
+        const uint32_t last = static_cast<uint32_t>((static_cast<uint64_t>(d.inboxWptr) + d.inboxSize - 64u) % d.inboxSize);
+        if ((vramRead(off + last) & 0xffu) != 128u) result = DmubAttach::NoHistory;
+    }
+    if (result == DmubAttach::Ok) {
+        dcn321DmubUp = true;
+        dcn321DmubDmu = b2;
+        dcn321DmubMailbox = off;
+        dcn321DmubRbSize = d.inboxSize;
+    }
+    const char *const n[] = {"result", "cntl", "scratch0", "inbox_base", "inbox_size", "wptr", "rptr", "mailbox_low", "mailbox_high"};
+    const uint32_t v[] = {static_cast<uint32_t>(result), d.cntl, d.scratch0, d.inboxBase, d.inboxSize,
+                          d.inboxWptr, d.inboxRptr, static_cast<uint32_t>(off & 0xffffffffu), static_cast<uint32_t>(off >> 32)};
+    rnPublish(this, "dcn321-dmub", n, v, sizeof(v) / sizeof(v[0]));
+    return dcn321DmubUp;
+}
+
+bool RedNaviProbe::dcn321DmubCmd(const uint8_t *cmd) {
+    if (!dcn321DmubUp || !cmd || !dcn321DmubRbSize || (dcn321DmubRbSize % 64u) != 0u) return false;
+    const uint32_t wpReg = (dcn321DmubDmu + rn_navi33::modeset::reg::kDmubInbox1Wptr) * 4;
+    const uint32_t rpReg = (dcn321DmubDmu + rn_navi33::modeset::reg::kDmubInbox1Rptr) * 4;
+    for (int i = 0; i < 50; i++) {
+        if (rd(wpReg) == rd(rpReg)) break;
+        IOSleep(1);
+    }
+    const uint32_t wp = rd(wpReg);
+    if (wp != rd(rpReg)) return false;
+    const uint64_t slotAddr = dcn321DmubMailbox + (wp % dcn321DmubRbSize);
+    for (uint32_t i = 0; i < 64; i += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4; k++) v |= static_cast<uint32_t>(cmd[i + k]) << (8u * k);
+        vramWrite(slotAddr + i, v);
+    }
+    const uint32_t newWp = (wp + 64u) % dcn321DmubRbSize;
+    wr(wpReg, newWp);
+    for (int i = 0; i < 1000; i++) {
+        if (rd(rpReg) == newWp) return true;
+        IOSleep(1);
+    }
+    return false;
+}
+
+bool RedNaviProbe::dcn321ScdcRead(uint32_t b2, uint32_t line, uint8_t reg, uint8_t *buf, uint32_t len) {
+    return dcn321I2cTransfer(b2, line, rn_navi33::modeset::scdc::kI2cAddr7, &reg, 1u, buf, len);
+}
+
+bool RedNaviProbe::dcn321ScdcWrite(uint32_t b2, uint32_t line, uint8_t reg, uint8_t val) {
+    const uint8_t pkt[2] = {reg, val};
+    return dcn321I2cTransfer(b2, line, rn_navi33::modeset::scdc::kI2cAddr7, pkt, 2u, nullptr, 0u);
+}
+
+bool RedNaviProbe::dcn321ScdcWriteTmds(uint32_t b2, uint32_t line, uint8_t config) {
+    using namespace rn_navi33::modeset;
+    if (line >= 5u || !dcn321Link.hdmiScdcPresent) return false;
+    return scdc::configureTmds(
+        config,
+        [&](uint8_t regAddr, uint8_t *value) {
+            return dcn321I2cTransfer(b2, line, scdc::kI2cAddr7, &regAddr, 1, value, 1);
+        },
+        [&](uint8_t regAddr, uint8_t value) {
+            const uint8_t pkt[2] = {regAddr, value};
+            return dcn321I2cTransfer(b2, line, scdc::kI2cAddr7, pkt, 2, nullptr, 0);
+        });
+}
+
+bool RedNaviProbe::dcn321MeasureTiming(uint32_t b2, rn_mode &out) {
+    namespace dcn = rn_navi33::dcn321;
+    out = {};
+    if (!asic || !regs) return false;
+    dcn::Device dev;
+    dev.dcnVersion = (static_cast<uint32_t>(asic->dcn.major) << 16) | (static_cast<uint32_t>(asic->dcn.minor) << 8) | asic->dcn.rev;
+    dev.segment2Dwords = b2;
+    dev.barDwords = regs->getLength() / 4;
+    dev.livePipeKnown = dev.safeReadConfirmed = true;
+    dcn::Reader reader;
+    reader.context = this;
+    reader.read32 = [](void *ctx, uint64_t off, uint32_t *v) -> bool {
+        RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+        if (off + 4 > self->regs->getLength()) return false;
+        *v = self->rd(static_cast<uint32_t>(off));
+        return true;
+    };
+    dcn::Snapshot s;
+    if (dcn::snapshot(dev, reader, 0, s) != dcn::Error::Ok || !s.timingAgrees) return false;
+    uint32_t f0 = 0, f = 0;
+    if (dcn::readFrameCounter(dev, reader, 0, &f0) != dcn::Error::Ok) return false;
+    uint64_t limit = rn_now_ns() + 100000000ull;
+    do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (f == f0 && rn_now_ns() < limit);
+    if (f == f0) return false;
+    const uint64_t t0 = rn_now_ns();
+    f0 = f;
+    limit = t0 + 250000000ull;
+    do { IODelay(20); dcn::readFrameCounter(dev, reader, 0, &f); } while (((f - f0) & dcn::kFrameMask) < 4 && rn_now_ns() < limit);
+    const uint32_t frames = (f - f0) & dcn::kFrameMask;
+    if (!frames) return false;
+    const uint64_t periodNs = (rn_now_ns() - t0) / frames;
+    if (periodNs < 2000000ull || periodNs > 50000000ull) return false;
+    out.pclk_khz = static_cast<uint32_t>((static_cast<uint64_t>(s.hTotal) * s.vTotal * 1000000ull + periodNs / 2) / periodNs);
+    out.hactive = static_cast<uint16_t>(s.hActive); out.hfp = static_cast<uint16_t>(s.hFrontPorch);
+    out.hsync = static_cast<uint16_t>(s.hSyncWidth); out.hbp = static_cast<uint16_t>(s.hBackPorch);
+    out.htotal = static_cast<uint16_t>(s.hTotal);
+    out.vactive = static_cast<uint16_t>(s.vActive); out.vfp = static_cast<uint16_t>(s.vFrontPorch);
+    out.vsync = static_cast<uint16_t>(s.vSyncWidth); out.vbp = static_cast<uint16_t>(s.vBackPorch);
+    out.vtotal = static_cast<uint16_t>(s.vTotal);
+    out.hsync_pos = s.hSyncPositive; out.vsync_pos = s.vSyncPositive;
+    out.refresh_hz = static_cast<uint16_t>((1000000000ull + periodNs / 2) / periodNs);
+    return true;
+}
+
+void RedNaviProbe::dcn321PublishModeset(uint32_t reason) {
+    const char *const n[] = {"ready", "reason", "link_type", "dig", "fe", "hpd", "ddc_line", "max_tmds_khz",
+                             "dispclk_khz", "dmub_ok", "dmub_rb_size", "modes", "current"};
+    const uint32_t v[] = {dcn321ModesetReady ? 1u : 0u, reason, static_cast<uint32_t>(dcn321Link.type),
+                          dcn321Link.dig, dcn321Link.fe, dcn321Link.hpdSel, dcn321Link.ddcLine,
+                          dcn321Link.maxTmdsKhz, dcn321DispclkKhz, dcn321DmubUp ? 1u : 0u,
+                          dcn321DmubRbSize, dcn321ModeCount, dcn321CurModeIdx};
+    rnPublish(this, "dcn321-modeset", n, v, sizeof(v) / sizeof(v[0]));
+}
+
+// Capability-gated DCN 3.2.1 live HDMI TMDS modeset (resolution + refresh rate):
+//   rednavi_dcn321_modeset=1: probe-only (attach DMUB, capture baseline, publish dcn321-modeset/candidates)
+//   rednavi_dcn321_modeset=2: expose multi-mode fb-modes/fb-mode-timings fitting the inherited GOP slot (keeping display-fixed-mode=true for OrderedInherit)
+// Every advertised mode fits within dcn321SlotCapacityBytes, so no VRAM reallocation is needed.
+void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link,
+                                        uint8_t ddcLine, uint32_t edidBytes) {
+    using namespace rn_navi33::modeset;
+    // Verified Linux RX 7600 capture value (DENTIST_DISPCLK_CNTL 0x2e192d2d in rx7600-gigabyte/dcn_pipe.txt).
+    constexpr uint32_t kDcn321SafeDispclkKhz = 373913u;
+    static_assert(sizeof(Dcn321FbMode) == sizeof(RNFbMode), "fb mode entry layout mismatch");
+    uint32_t arg = 0;
+    if (!bootArg("rednavi_dcn321_modeset", &arg, sizeof(arg)) || arg == 0u) return;
+    if (dcn321GuardArmed()) { dcn321PublishModeset(static_cast<uint32_t>(Reason::Guard)); return; }
+    if (!linkSwitchable(link) || !edidBytes || !selMode.hactive || !selMode.vactive) {
+        dcn321PublishModeset(static_cast<uint32_t>(Reason::UnsupportedRoute));
+        return;
+    }
+    trace("dcn321: dmub");
+    if (!dcn321AttachDmub(b2)) {
+        dcn321PublishModeset(static_cast<uint32_t>(Reason::NoDmub));
+        trace("dcn321: nodmub");
+        return;
+    }
+    trace("dcn321: baseline");
+    dcn321Link = link;
+    dcn321Link.ddcLine = ddcLine;
+    uint32_t scdcArg = 1u;
+    bootArg("rednavi_dcn321_hdmi_scdc", &scdcArg, sizeof(scdcArg));
+    dcn321Link.hdmiScdcAllowed = (scdcArg != 0u);
+    dcn321Link.hdmiScdcPresent = (edidInfo.scdc_present != 0u);
+    dcn321Link.hdmiLte340Scramble = (edidInfo.lte_340mcsc_scramble != 0u);
+    dcn321Link.maxTmdsKhz = tmdsLimitKhz(dcn321Link.type, edidInfo.max_tmds_mhz,
+                                         dcn321Link.hdmiScdcPresent && dcn321Link.hdmiScdcAllowed);
+
+    auto R1 = [&](uint32_t d) { return rd((b1 + d) * 4); };
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    dcn321Baseline = PipeBaseline {};
+    dcn321Baseline.valid = true;
+    dcn321Baseline.mode = selMode;
+    dcn321Baseline.otgHSyncCntl = R2(reg::kOtg0HSyncACntl);
+    dcn321Baseline.otgVSyncCntl = R2(reg::kOtg0VSyncACntl);
+    dcn321Baseline.otgVStartup = R2(reg::kOtg0VStartup);
+    dcn321Baseline.otgVUpdate = R2(reg::kOtg0VUpdate);
+    dcn321Baseline.otgVReady = R2(reg::kOtg0VReady);
+    dcn321Baseline.vtgControl = R2(reg::kVtg0Control);
+    dcn321Baseline.hubpreqPitch = R2(reg::kHubpreqPitch);
+    dcn321Baseline.hubpreqBlankOff0 = R2(reg::kHubpreqBlankOffset0);
+    dcn321Baseline.hubpreqBlankOff1 = R2(reg::kHubpreqBlankOffset1);
+    dcn321Baseline.hubpreqDstDim = R2(reg::kHubpreqDstDimensions);
+    dcn321Baseline.hubpreqDstAfterScaler = R2(reg::kHubpreqDstAfterScaler);
+    dcn321Baseline.hubpreqVblank1 = R2(reg::kHubpreqVblankParams1);
+    dcn321Baseline.hubpreqVblank3 = R2(reg::kHubpreqVblankParams3);
+    dcn321Baseline.hubpreqNom1 = R2(reg::kHubpreqNomParams1);
+    dcn321Baseline.hubpreqNom5 = R2(reg::kHubpreqNomParams5);
+    dcn321Baseline.hubpreqTtuQosWm = R2(reg::kHubpreqTtuQosWm);
+    dcn321Baseline.hubpreqGlobalTtuCntl = R2(reg::kHubpreqGlobalTtuCntl);
+    dcn321Baseline.hubpreqTtuCntl0 = R2(reg::kHubpreqTtuCntl0);
+    dcn321Baseline.hubpreqTtuCntl1 = R2(reg::kHubpreqTtuCntl1);
+    dcn321Baseline.hubpreqPerLineDel = R2(reg::kHubpreqPerLineDel);
+    dcn321Baseline.hubpreqPerLineDelPre = R2(reg::kHubpreqPerLineDelPre);
+    dcn321Baseline.hubpreqRefToPix = R2(reg::kHubpreqRefFreqToPix);
+    dcn321Baseline.dentistDispclk = R1(reg::kDentistDispclkCntl);
+    const bool dentistValid = dcn321Baseline.dentistDispclk != 0xffffffffu;
+    dcn321DispclkKhz = dentistValid ? dispclkKhz(dcn321Baseline.dentistDispclk) : 0u;
+    const uint32_t availDispclkKhz = dentistValid
+        ? (dcn321DispclkKhz > kDcn321SafeDispclkKhz ? dcn321DispclkKhz : kDcn321SafeDispclkKhz)
+        : 0u;
+
+    int matched = -1;
+    for (unsigned i = 0; i < edidInfo.mode_count; i++) {
+        if (sameTiming(selMode, edidInfo.modes[i])) { matched = static_cast<int>(i); break; }
+    }
+    const rn_mode e0 = (matched >= 0) ? edidInfo.modes[matched] : selMode;
+    dcn321Baseline.mode = e0;
+    dcn321ModeTimings[0] = e0;
+    dcn321FbModes[0] = {e0.hactive, e0.vactive, e0.refresh_hz, 0};
+    dcn321ModeCount = 1;
+    dcn321CurModeIdx = 0;
+
+    dcn321SlotCapacityBytes = static_cast<uint64_t>(selPitch) * 4u * selMode.vactive;
+    for (unsigned i = 0; i < edidInfo.mode_count && dcn321ModeCount < RN_EDID_MAX_MODES; i++) {
+        if (static_cast<int>(i) == matched) continue;
+        const rn_mode &em = edidInfo.modes[i];
+        if (em.refresh_hz == 0) continue;
+        if (!tmdsModeFitsLink(dcn321Link, em.pclk_khz)) continue;
+        if (!availDispclkKhz || !modeSupportedOnLink(dcn321Link, em, dcn321SlotCapacityBytes, availDispclkKhz)) continue;
+        bool dup = false;
+        for (uint32_t k = 0; k < dcn321ModeCount; k++) {
+            const rn_mode &e = dcn321ModeTimings[k];
+            if (e.hactive == em.hactive && e.vactive == em.vactive && e.refresh_hz == em.refresh_hz) { dup = true; break; }
+        }
+        if (dup) continue;
+        const uint32_t idx = dcn321ModeCount++;
+        dcn321ModeTimings[idx] = em;
+        dcn321FbModes[idx] = {em.hactive, em.vactive, em.refresh_hz, idx};
+    }
+
+    if (dcn321ModeCount > 0) {
+        if (OSData *cd = OSData::withBytes(dcn321FbModes, dcn321ModeCount * sizeof(Dcn321FbMode))) {
+            setProperty("dcn321-mode-candidates", cd);
+            cd->release();
+        }
+    }
+    if (arg >= 2u && dcn321ModeCount > 1) {
+        if (OSData *d = OSData::withBytes(dcn321FbModes, dcn321ModeCount * sizeof(Dcn321FbMode))) {
+            setProperty("fb-modes", d);
+            d->release();
+        }
+        if (OSData *mt = OSData::withBytes(dcn321ModeTimings, dcn321ModeCount * sizeof(rn_mode))) {
+            setProperty("fb-mode-timings", mt);
+            mt->release();
+        }
+        setProperty("fb-current-mode", 0ull, 32);
+        dcn321ModesetReady = true;
+    }
+    dcn321PublishModeset(static_cast<uint32_t>(Reason::Ok));
+    trace("dcn321: done");
+    IOLog("RedNavi: DCN 3.2.1 modeset: arg=%u %u mode(s) ready=%d (max_tmds=%u kHz, dispclk=%u/%u kHz, slot=%llu bytes)\n",
+          arg, dcn321ModeCount, dcn321ModesetReady ? 1 : 0, dcn321Link.maxTmdsKhz, dcn321DispclkKhz, availDispclkKhz, dcn321SlotCapacityBytes);
+}
+
+bool RedNaviProbe::dcn321ProgramMode(const rn_mode &m, rn_mode *measured, bool writeSize, bool restoring) {
+    using namespace rn_navi33::modeset;
+    if (measured) *measured = {};
+    uint32_t b1 = 0, b2 = 0;
+    const bool haveB1 = ipBase(kRNHwIdDmu, &b1, 1);
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    if (!haveB1 && static_cast<uint64_t>(m.pclk_khz) * 10175ull > static_cast<uint64_t>(dcn321DispclkKhz) * 10000ull)
+        return false;
+    auto R2 = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    auto W2 = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    auto waitFor = [&](uint32_t regOff, uint32_t mask, uint32_t want, int ms) {
+        for (int i = 0; i < ms; i++) {
+            if ((R2(regOff) & mask) == want) return true;
+            IOSleep(1);
+        }
+        return (R2(regOff) & mask) == want;
+    };
+    const uint32_t so = dcn321Link.fe * reg::kDigStride;
+    const uint32_t fifoReg = reg::kDig0FifoCtrl0 + so;
+    const uint32_t hdmiCtrlReg = reg::kDig0HdmiControl + so;
+    const uint8_t tmdsConfig = scdcTmdsConfigByte(dcn321Link, m.pclk_khz);
+    const bool scramble = (tmdsConfig & scdc::kTmdsScramblingEn) != 0u;
+    const bool highClockRatio = (tmdsConfig & scdc::kTmdsClockRatio40) != 0u;
+    if (highClockRatio && !tmdsModeFitsLink(dcn321Link, m.pclk_khz)) return false;
+
+    bool ok = true;
+    uint32_t failedStep = 0, underflow = 0, framesAdvancing = 0;
+    uint32_t dentistBefore = haveB1 ? rd((b1 + reg::kDentistDispclkCntl) * 4) : 0u;
+    uint32_t dentistAfter = dentistBefore;
+    auto failAt = [&](uint32_t step) { if (ok) { ok = false; failedStep = step; } };
+    uint8_t cmd[64] {};
+    ComputedRegs r = computeModeRegs(dcn321Baseline, m);
+    if (writeSize && dcn321Baseline.dsclLbCtrl == 0) {
+        const uint32_t lb = R2(reg::kDsclLbMemoryCtrl);
+        if (lb == 0xffffffffu) return false;
+        dcn321Baseline.dsclLbCtrl = lb;
+        r = computeModeRegs(dcn321Baseline, m);
+    }
+
+    const uint32_t hubp0 = R2(reg::kHubp0Cntl);
+    const uint32_t hubpClean = (hubp0 & bit::kHubpConfigMask) & ~(bit::kHubpBlankEn | bit::kHubpTtuDisable);
+    W2(reg::kHubp0Cntl, hubpClean | bit::kHubpBlankEn);
+    for (int i = 0; i < 50; i++) {
+        const uint32_t hc = R2(reg::kHubp0Cntl);
+        if ((hc & bit::kHubpNoOutstandingReq) && (hc & bit::kHubpInBlank)) break;
+        IOSleep(1);
+    }
+
+    const uint32_t otg0 = R2(reg::kOtg0Control);
+    const uint32_t vtg0 = R2(reg::kVtg0Control);
+    W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgDisablePointVblank);
+    W2(reg::kVtg0Control, vtg0 & ~bit::kVtgEnable);
+    if (!waitFor(reg::kOtg0ClockControl, bit::kOtgBusy, 0, 200)) {
+        W2(reg::kVtg0Control, vtg0 | bit::kVtgEnable);
+        W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
+        W2(reg::kHubp0Cntl, hubpClean);
+        failedStep = 2;
+        ok = false;
+    }
+
+    if (ok) {
+        buildTransmitterCmd(cmd, dcn321Link, kTransmitterDisable, 0);
+        if (!dcn321DmubCmd(cmd)) {
+            W2(reg::kVtg0Control, vtg0 | bit::kVtgEnable);
+            W2(reg::kOtg0Control, (otg0 & bit::kOtgConfigMask) | bit::kOtgMasterEn);
+            W2(reg::kHubp0Cntl, hubpClean);
+            failedStep = 3;
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        const uint32_t current = R2(hdmiCtrlReg);
+        const bool haveControl = current != 0xffffffffu;
+        const bool wasScrambled = haveControl && (current & (bit::kHdmiDataScrambleEn | bit::kHdmiClockChannelRate));
+        const bool requireScdc = tmdsConfig != 0u || wasScrambled;
+        const bool sinkConfigured = haveControl && dcn321ScdcWriteTmds(b2, dcn321Link.ddcLine, tmdsConfig);
+        if (requireScdc && !sinkConfigured) {
+            failAt(16);
+        } else if (haveControl) {
+            const uint32_t next = computeHdmiControlReg(current, scramble, highClockRatio);
+            if (next != current) W2(hdmiCtrlReg, next);
+        }
+        if (ok) {
+            if (haveB1) {
+                dentistBefore = rd((b1 + reg::kDentistDispclkCntl) * 4);
+                if (dentistBefore == 0xffffffffu) {
+                    failAt(17);
+                } else {
+                    int dentistChanged = 0;
+                    const uint32_t nextDentist = rn_dispclk_register(dentistBefore, &m, &dentistChanged);
+                    if (dentistChanged) {
+                        wr((b1 + reg::kDentistDispclkCntl) * 4, nextDentist);
+                        IOSleep(5);
+                    }
+                    dentistAfter = rd((b1 + reg::kDentistDispclkCntl) * 4);
+                    const uint32_t effKhz = dentistAfter != 0xffffffffu ? dispclkKhz(dentistAfter) : 0u;
+                    if (effKhz) dcn321DispclkKhz = effKhz;
+                    if (static_cast<uint64_t>(m.pclk_khz) * 10175ull > static_cast<uint64_t>(effKhz) * 10000ull)
+                        failAt(17);
+                }
+            }
+        }
+        if (ok) {
+            buildSetPixelClockCmd(cmd, dcn321Link, m.pclk_khz);
+            if (!dcn321DmubCmd(cmd)) failAt(4);
+        }
+    }
+
+    if (ok) {
+        W2(reg::kOtg0HTotal, r.otgHTotal);
+        W2(reg::kOtg0HBlankStartEnd, r.otgHBlankStartEnd);
+        W2(reg::kOtg0HSyncA, r.otgHSyncA);
+        W2(reg::kOtg0HSyncACntl, r.otgHSyncACntl);
+        W2(reg::kOtg0VTotal, r.otgVTotal);
+        W2(reg::kOtg0VBlankStartEnd, r.otgVBlankStartEnd);
+        W2(reg::kOtg0VSyncA, r.otgVSyncA);
+        W2(reg::kOtg0VSyncACntl, r.otgVSyncACntl);
+        W2(reg::kOtg0VStartup, r.otgVStartup);
+        W2(reg::kOtg0VUpdate, r.otgVUpdate);
+        W2(reg::kOtg0VReady, r.otgVReady);
+
+        W2(reg::kHubpreqBlankOffset0, r.blankOffset0);
+        W2(reg::kHubpreqBlankOffset1, r.blankOffset1);
+        W2(reg::kHubpreqDstDimensions, r.dstDimensions);
+        W2(reg::kHubpreqDstAfterScaler, r.dstAfterScaler);
+        W2(reg::kHubpreqVblankParams1, r.vblank1);
+        W2(reg::kHubpreqVblankParams3, r.vblank3);
+        W2(reg::kHubpreqNomParams1, r.nom1);
+        W2(reg::kHubpreqNomParams5, r.nom5);
+        W2(reg::kHubpreqTtuQosWm, r.ttuQosWm);
+        W2(reg::kHubpreqGlobalTtuCntl, r.globalTtuCntl);
+        const uint32_t dramCtl0 = R2(reg::kDchubbubArbDramStateCntl);
+        const uint32_t uclkWmA = R2(reg::kDchubbubArbUclkPstateWmA);
+        const uint32_t dramCtl = computeDramStateCntl(dramCtl0, r.globalTtuCntl, uclkWmA, uclkLocked);
+        if (dramCtl != dramCtl0) W2(reg::kDchubbubArbDramStateCntl, dramCtl);
+        W2(reg::kHubpreqTtuCntl0, r.ttuCntl0);
+        W2(reg::kHubpreqTtuCntl1, r.ttuCntl1);
+        W2(reg::kHubpreqPerLineDelPre, r.perLineDelPre);
+        W2(reg::kHubpreqPerLineDel, r.perLineDel);
+        W2(reg::kHubpreqRefFreqToPix, r.refFreqToPix);
+        if (writeSize) {
+            constexpr uint32_t kFlipImmediate = 1u << 1;
+            W2(reg::kHubpPriViewportDim, r.viewportDim);
+            W2(reg::kHubpSecViewportDim, r.viewportDim);
+            W2(reg::kHubpreqPitch, r.pitchReg);
+            W2(reg::kDsclRecoutSize, r.viewportDim);
+            W2(reg::kDsclMpcSize, r.viewportDim);
+            W2(reg::kDsclLbMemoryCtrl, r.dsclLbCtrl);
+            const uint64_t mc = kRNVramMcBase + scanoutBase;
+            W2(reg::kHubpreqFlipControl, R2(reg::kHubpreqFlipControl) & ~kFlipImmediate);
+            W2(reg::kHubpreqSurfaceHigh, static_cast<uint32_t>(mc >> 32));
+            W2(reg::kHubpreqSurfaceLow, static_cast<uint32_t>(mc));
+        }
+        W2(reg::kOptcInputGlobalControl, (R2(reg::kOptcInputGlobalControl) & bit::kOptcConfigMask) | bit::kOptcUnderflowClear);
+    }
+
+    W2(reg::kVtg0Control, (ok ? r.vtgControl : vtg0) | bit::kVtgEnable);
+    const uint32_t otgBase = (otg0 & bit::kOtgConfigMask) & ~bit::kOtgOutMuxMask;
+    W2(reg::kOtg0Control, otgBase | bit::kOtgOutMuxDio | bit::kOtgMasterEn);
+    if (!waitFor(reg::kOtg0Control, bit::kOtgCurrentMasterEnState, bit::kOtgCurrentMasterEnState, 200)) failAt(7);
+
+    auto fifoReset = [&]() {
+        uint32_t f = R2(fifoReg) & bit::kFifoConfigMask;
+        f = (f & ~bit::kFifoReadStartLevelMask) | bit::kFifoReadStartLevel7;
+        f &= ~bit::kFifoReset;
+        W2(fifoReg, f | bit::kFifoReset);
+        const bool reset = waitFor(fifoReg, bit::kFifoResetDone, bit::kFifoResetDone, 10);
+        W2(fifoReg, f);
+        const bool released = waitFor(fifoReg, bit::kFifoResetDone, 0, 10);
+        W2(fifoReg, f | bit::kFifoEnable);
+        return reset && released;
+    };
+    fifoReset();
+    buildTransmitterCmd(cmd, dcn321Link, kTransmitterEnable, ok ? m.pclk_khz : selMode.pclk_khz);
+    if (!dcn321DmubCmd(cmd)) failAt(8);
+    IOSleep(20);
+
+    W2(reg::kHubp0Cntl, hubpClean | bit::kHubpUnderflowClear);
+    const uint64_t frameMs = m.pclk_khz ? (static_cast<uint64_t>(m.htotal) * m.vtotal / m.pclk_khz + 1) : 1;
+    IOSleep(static_cast<uint32_t>(2 * frameMs));
+    uint32_t g = R2(reg::kOptcInputGlobalControl);
+    W2(reg::kOptcInputGlobalControl, (g & bit::kOptcConfigMask) | bit::kOptcUnderflowClear);
+    IOSleep(static_cast<uint32_t>(3 * frameMs));
+    g = R2(reg::kOptcInputGlobalControl);
+    if (g & bit::kOptcUnderflowOccurredCurrent) { underflow = 1; failAt(9); }
+    if (R2(fifoReg) & bit::kFifoError) {
+        fifoReset();
+        IOSleep(5);
+        if (R2(fifoReg) & bit::kFifoError) failAt(10);
+    }
+    const uint32_t fc0 = R2(reg::kOtg0FrameCount) & 0x00ffffffu;
+    IOSleep(static_cast<uint32_t>(2 * frameMs));
+    const uint32_t fc1 = R2(reg::kOtg0FrameCount) & 0x00ffffffu;
+    framesAdvancing = (fc0 != fc1) ? 1u : 0u;
+    if (!framesAdvancing) failAt(11);
+
+    if (measured) {
+        if (!dcn321MeasureTiming(b2, *measured) || !sameTiming(*measured, m)) failAt(12);
+    } else {
+        failAt(12);
+    }
+    const uint32_t optcNow = R2(reg::kOptcInputGlobalControl);
+    const uint32_t fifoNow = R2(fifoReg);
+    const uint32_t hubpNow = R2(reg::kHubp0Cntl);
+    const char *const ln[] = {"ok", "failed_step", "underflow", "frames_advancing", "width", "height", "pclk_khz",
+                              "measured_pclk_khz", "measured_refresh", "dentist_before", "dentist_after",
+                              "optc", "fifo", "hubp_after"};
+    const uint32_t lv[] = {ok ? 1u : 0u, failedStep, underflow, framesAdvancing, m.hactive, m.vactive, m.pclk_khz,
+                           measured ? measured->pclk_khz : 0u, measured ? measured->refresh_hz : 0u,
+                           dentistBefore, dentistAfter, optcNow, fifoNow, hubpNow};
+    rnPublish(this, restoring ? "dcn321-modeset-restore" : "dcn321-modeset-last", ln, lv, sizeof(lv) / sizeof(lv[0]));
+    IOLog("RedNavi: DCN 3.2.1 modeset %s: %ux%u@%u pclk=%u -> meas=%u@%u ok=%d step=%u dentist 0x%08x->0x%08x\n",
+          restoring ? "restore" : "switch", m.hactive, m.vactive, m.refresh_hz, m.pclk_khz,
+          measured ? measured->pclk_khz : 0u, measured ? measured->refresh_hz : 0u,
+          ok ? 1 : 0, failedStep, dentistBefore, dentistAfter);
+    return ok;
+}
+
+IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
+    if (!modeLock) return kIOReturnNotReady;
+    IOLockLock(modeLock);
+    if (index >= dcn321ModeCount) { IOLockUnlock(modeLock); return kIOReturnBadArgument; }
+    if (dcn321RestoreFailed) { IOLockUnlock(modeLock); return kIOReturnNotReady; }
+    if (index == dcn321CurModeIdx) { IOLockUnlock(modeLock); return kIOReturnSuccess; }
+    if (!dcn321ModesetReady) { IOLockUnlock(modeLock); return kIOReturnUnsupportedMode; }
+
+    const rn_mode m = dcn321ModeTimings[index];
+    const rn_mode prev = dcn321ModeTimings[dcn321CurModeIdx];
+    if (rn_navi33::modeset::surfaceBytes(m.hactive, m.vactive) > dcn321SlotCapacityBytes) {
+        IOLockUnlock(modeLock);
+        return kIOReturnUnsupportedMode;
+    }
+    const bool resChange = (m.hactive != selMode.hactive || m.vactive != selMode.vactive);
+    dcn321PhaseValid = false;
+    liveSwitch = true;                                      // no page flips while the pipe is down
+    dcn321GuardSet("armed-switch");
+    trace("dcn321: setmode start");
+    IOLog("RedNavi: DCN 3.2.1 mode change %ux%u@%u -> %ux%u@%u (writeSize=%d)\n",
+          prev.hactive, prev.vactive, prev.refresh_hz, m.hactive, m.vactive, m.refresh_hz, resChange ? 1 : 0);
+    rn_mode meas {};
+    IOReturn rc = kIOReturnSuccess;
+    if (!dcn321ProgramMode(m, &meas, resChange, false)) {
+        trace("dcn321: setmode fail");
+        IOLog("RedNavi: DCN 3.2.1 mode change failed, restoring %ux%u@%u\n",
+              prev.hactive, prev.vactive, prev.refresh_hz);
+        if (dcn321ProgramMode(prev, &meas, resChange, true)) {
+            if (meas.pclk_khz) {
+                selMode = meas;
+                dcn321VBlankStart = meas.vactive;
+                if (meas.htotal && meas.vtotal)
+                    dcn321FramePeriodNs = (static_cast<uint64_t>(meas.htotal) * meas.vtotal * 1000000ull + meas.pclk_khz / 2) / meas.pclk_khz;
+                dcn321PhaseValid = (dcn321FramePeriodNs >= 2000000ull && dcn321FramePeriodNs <= 50000000ull);
+            }
+            setProperty("fb-refresh", selMode.refresh_hz, 32);
+            if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
+            prevFront = 0; showPending = 0; frontId = 0; stagedExpiries = 0;
+            for (auto &f : staged) f = {};
+            gpuDirect = 0;
+            liveSwitch = false;
+            (void)present(0, false);
+            setProperty("dcn321-modeset-resets", ++dcn321ModeResets, 32);
+            dcn321GuardSet("idle");
+        } else {
+            dcn321RestoreFailed = true;
+            dcn321ModesetReady = false;
+        }
+        dcn321PublishModeset(static_cast<uint32_t>(dcn321RestoreFailed ? rn_navi33::modeset::Reason::RestoreFailed
+                                                                        : rn_navi33::modeset::Reason::Ok));
+        rc = kIOReturnIOError;
+    } else {
+        trace("dcn321: setmode ok");
+        dcn321CurModeIdx = index;
+        selMode = meas;
+        dcn321VBlankStart = meas.vactive;
+        if (meas.pclk_khz && meas.htotal && meas.vtotal)
+            dcn321FramePeriodNs = (static_cast<uint64_t>(meas.htotal) * meas.vtotal * 1000000ull + meas.pclk_khz / 2) / meas.pclk_khz;
+        dcn321PhaseValid = (dcn321FramePeriodNs >= 2000000ull && dcn321FramePeriodNs <= 50000000ull);
+        if (resChange) {
+            selPitch = rn_navi33::modeset::pitchPixels(m.hactive);
+            setProperty("fb-width", selMode.hactive, 32);
+            setProperty("fb-height", selMode.vactive, 32);
+            setProperty("fb-pitch", selPitch * 4, 32);
+        }
+        setProperty("fb-refresh", selMode.refresh_hz, 32);
+        setProperty("fb-current-mode", static_cast<uint64_t>(index), 32);
+        if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
+        if (cursorHave) cursorProgram(true);
+        // Reset staged-flip state and fall back to Accelerator copies until the plug-in finishes
+        // a frame in the new mode (matches applyMode()), preventing a frozen screen if WindowServer
+        // drops or recreates display surfaces across displayModeDidChange.
+        prevFront = 0; showPending = 0; frontId = 0; stagedExpiries = 0;
+        for (auto &f : staged) f = {};
+        gpuDirect = 0;
+        liveSwitch = false;
+        (void)present(0, false);
+        setProperty("dcn321-modeset-resets", ++dcn321ModeResets, 32);
+        dcn321GuardSet("idle");
+        dcn321PublishModeset(static_cast<uint32_t>(rn_navi33::modeset::Reason::Ok));
+    }
+    IOLockUnlock(modeLock);
+    return rc;
+}
+
+
 void RedNaviProbe::dcnReplay() {
     uint32_t maxGroup = 0;
     if (!bootArg("rednavi_dcn_replay", &maxGroup, sizeof(maxGroup)) || maxGroup == 0) return;
@@ -2786,6 +3775,7 @@ void RedNaviProbe::uclkApply(bool lock) {
 
 // Live mode change for RedNaviFB (platform function "rednavi-set-mode", argument: index into the EDID mode list).
 IOReturn RedNaviProbe::setModeLive(uint32_t index) {
+    if (rn_dcn_is_321(asic) && dcn321ModesetReady) return dcn321SetModeLive(index);
     if (!pipeReady || !modeLock) return kIOReturnNotReady;
     if (index >= edidInfo.mode_count) return kIOReturnBadArgument;
     if (hdmiPipe && static_cast<int>(index) == selIndex) return kIOReturnSuccess;
@@ -2838,7 +3828,38 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
 // attributes: also the image address, size, format and pitch (after a new image or a mode change); otherwise only the position and the enable bits.
 void RedNaviProbe::cursorProgram(bool attributes) {
     uint32_t b2 = 0;
-    if (!cursorMap || !pipeReady || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    if (!cursorMap || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    if (!pipeReady && !(inheritPipe && rn_dcn_is_321(asic) && fbReady)) return;
+    if (rn_dcn_is_321(asic)) {
+        const uint32_t ctlOff = (b2 + rn_navi33::cursor::kCursorControl[0]) * 4u;
+        const uint32_t cnvcOff = (b2 + rn_navi33::cursor::kCnvcControl[0]) * 4u;
+        if (attributes) {
+            rn_navi33::cursor::Geometry geom = rn_navi33::cursor::selectGeometry(
+                cursorW ? cursorW : 64u, cursorH ? cursorH : 64u);
+            if (!geom.valid) geom = rn_navi33::cursor::selectGeometry(64u, 64u);
+            if ((cursorPitch == 64u || cursorPitch == 128u || cursorPitch == 256u) && cursorPitch > geom.pitchPixels)
+                geom = rn_navi33::cursor::selectGeometry(cursorPitch, cursorPitch);
+            const uint64_t mc = kRNVramMcBase + kRNCursorVramOff;
+            wr((b2 + rn_navi33::cursor::kCursorControl[0] + rn_navi33::cursor::kOffAddrHigh) * 4u, static_cast<uint32_t>(mc >> 32));
+            wr((b2 + rn_navi33::cursor::kCursorControl[0] + rn_navi33::cursor::kOffAddrLow) * 4u, static_cast<uint32_t>(mc));
+            wr((b2 + rn_navi33::cursor::kCursorControl[0] + rn_navi33::cursor::kOffSize) * 4u, rn_navi33::cursor::packSize(geom));
+            wr(ctlOff, rn_navi33::cursor::packControl(rd(ctlOff), geom));
+            wr((b2 + rn_navi33::cursor::kCursorSettings[0]) * 4u, 0x00000300u);
+            uint32_t cn = rd(cnvcOff) & ~(0x00000070u | 0x00000002u | 0x00000008u);
+            wr(cnvcOff, cn | (2u << 4));
+            cursorAttrsDone = true;
+        }
+        const rn_navi33::cursor::Position pos = rn_navi33::cursor::computePosition(
+            curX, curY, cursorW, cursorH, selMode.hactive, selMode.vactive, selMode.pclk_khz, curVisible, cursorHave);
+        if (pos.visible) {
+            wr((b2 + rn_navi33::cursor::kCursorControl[0] + rn_navi33::cursor::kOffPosition) * 4u, (pos.posX << 16) | pos.posY);
+            wr((b2 + rn_navi33::cursor::kCursorControl[0] + rn_navi33::cursor::kOffHotSpot) * 4u, (pos.hotX << 16) | pos.hotY);
+            wr((b2 + rn_navi33::cursor::kCursorControl[0] + rn_navi33::cursor::kOffDstOffset) * 4u, pos.dstXOffset);
+        }
+        wr(ctlOff, (rd(ctlOff) & ~1u) | (pos.visible ? 1u : 0u));
+        wr(cnvcOff, (rd(cnvcOff) & ~1u) | (pos.visible ? 1u : 0u));
+        return;
+    }
     const uint32_t ctlOff = (b2 + 0x678) * 4, cnvcOff = (b2 + 0xcf1) * 4;
     if (attributes) {
         const uint64_t mc = kRNVramMcBase + kRNCursorVramOff;
@@ -2882,16 +3903,26 @@ void RedNaviProbe::cursorPublish() {
 }
 
 // A new cursor image: argb holds w x h pixels with a pitch of 64 (RedNaviFB converts into that layout), copied into the cursor surface, then the plane is told about it.
-IOReturn RedNaviProbe::cursorImage(const uint32_t *argb, uint32_t w, uint32_t h) {
+IOReturn RedNaviProbe::cursorImage(const uint32_t *argb, uint32_t w, uint32_t h, uint32_t pitch) {
     if (!cursorMap || !modeLock) return kIOReturnNotReady;
-    if (!argb || w == 0 || h == 0 || w > 64 || h > 64) return kIOReturnBadArgument;
+    uint32_t usePitch = 64u;
+    if (rn_dcn_is_321(asic)) {
+        const rn_navi33::cursor::Geometry geom = rn_navi33::cursor::selectGeometry(w, h);
+        if (!argb || !geom.valid) return kIOReturnBadArgument;
+        usePitch = (pitch == 64u || pitch == 128u || pitch == 256u) ? pitch : geom.pitchPixels;
+        if (usePitch < w || usePitch < h || static_cast<uint64_t>(usePitch) * usePitch * 4ull > cursorMap->getLength())
+            return kIOReturnBadArgument;
+    } else {
+        if (!argb || w == 0 || h == 0 || w > 64 || h > 64) return kIOReturnBadArgument;
+    }
     IOLockLock(modeLock);
     volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(cursorMap->getVirtualAddress());
     const bool wasOn = curVisible && cursorHave;
     if (wasOn) { curVisible = false; cursorProgram(false); curVisible = true; }               // hide while the image changes
-    for (uint32_t i = 0; i < 64 * 64; i++) dst[i] = argb[i];
+    const uint32_t totalPx = usePitch * usePitch;
+    for (uint32_t i = 0; i < totalPx; i++) dst[i] = argb[i];
     __asm__ volatile("sfence" ::: "memory");
-    cursorW = w; cursorH = h; cursorHave = true;
+    cursorW = w; cursorH = h; cursorPitch = usePitch; cursorHave = true;
     curImages++;
     cursorProgram(true);
     if (curImages <= 4 || (curImages & 63) == 0) cursorPublish();
@@ -3035,7 +4066,7 @@ IOReturn RedNaviProbe::presentStaged(uint32_t id) {
 }
 
 IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
-    if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF);
+    if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF, p3 ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p3)) : 64u);
     if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     if (name && name->isEqualTo("rednavi-gpu-present")) return presentStaged(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
@@ -5039,7 +6070,9 @@ uint64_t RedNaviProbe::scanoutStride() const {
     return ((static_cast<uint64_t>(selPitch) * 4 * selMode.vactive) + 0xFFFFFull) & ~0xFFFFFull;
 }
 uint32_t RedNaviProbe::scanoutSurfaces() const {
+    if (inheritPipe && !dcn321FlipEnabled) return 1;
     const uint64_t n = 0x02200000ull / scanoutStride();
+    if (inheritPipe) return n >= 2 ? 3 : static_cast<uint32_t>(1 + n);
     return n > 3 ? 3 : static_cast<uint32_t>(n);
 }
 
@@ -5048,6 +6081,7 @@ uint32_t RedNaviProbe::scanoutSurfaces() const {
 // (hubp1_is_flip_pending). The pitch, size and format of the surface are those of the mode, which is why only surfaces of the current mode exist.
 int RedNaviProbe::present(uint32_t surface, bool wait) {
     uint32_t b2 = 0;
+    if (inheritPipe && !dcn321FlipEnabled) return fbReady && surface == 0 ? 0 : -EINVAL;
     if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
     const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
     const uint32_t flipCtl = (b2 + 0x61b) * 4, addr = (b2 + 0x60a) * 4, addrHi = (b2 + 0x60b) * 4, earliest = (b2 + 0x624) * 4, earliestHi = (b2 + 0x625) * 4;
@@ -5056,6 +6090,10 @@ int RedNaviProbe::present(uint32_t surface, bool wait) {
     wr(addr, static_cast<uint32_t>(mc));
     if (surface != frontSurface) prevFront = frontSurface;
     frontSurface = surface;
+    if (inheritPipe && dcn321FlipEnabled) {
+        const uint32_t fc = ++inheritFlipCount;
+        if (fc == 1u || !(fc & 63u)) setProperty("inherit-flip-count", fc, 32);
+    }
     if (!wait) return 0;
     for (int i = 0; i < 5000; i++) {                                         // up to 50 ms: three frames at 60 Hz
         if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) && rd(earliestHi) == static_cast<uint32_t>(mc >> 32)) return 0;
@@ -6271,11 +7309,12 @@ bool RedNaviProbe::start(IOService *provider) {
     trace("start: vcn");
     vcnInit();
     trace("start: publish fb");
-    publishFramebuffer();
+    if (board && !board->replay && board->inherit_gop && rn_dcn_is_321(asic)) inheritGopPipe();
+    else publishFramebuffer();
     trace("start: hpd");
     hpdStart();
     powerStart();
-    if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(hdmiPipe || !rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
+    if (fbReady && !inheritPipe && modeLock) { IOLockLock(modeLock); uclkApply(hdmiPipe || !rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
     trace("start: register service");
     registerService();
     trace("start: done");
