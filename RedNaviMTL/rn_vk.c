@@ -108,7 +108,7 @@ struct rn_vk {
 #undef X
 };
 
-struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
+struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int slow; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // slow: the CPU reads it over the bus (reads_slowly)   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
 struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; rn_vk_buffer *over; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; uint32_t listed; };   // listed: see image_first_in_list; memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 // Every submit goes through here. The CPU writes CPU-visible VRAM (setBytes arena, small buffers) through the BAR, which is write-combined: those stores can still sit in the
 // core's write-combining buffers when the card starts, and the card then reads older bytes (Geekbench's Feature Matching failed its validation about every second run). sfence drains them.
@@ -500,6 +500,16 @@ fail:
 #define RN_VK_VRAM_BUDGET (24u << 20)
 static _Atomic size_t g_vram_bytes;
 int rn_vk_buffer_is_vram(const rn_vk_buffer *b) { return b && b->vram; }
+int rn_vk_buffer_slow_read(const rn_vk_buffer *b, uint64_t bytes) { return b && b->slow && bytes >= 1024; }
+// Whether a mapping from rn_vk_buffer_create_vram really is VRAM: when its visible part is full the bridge serves host memory without saying so, and the CPU should then keep
+// copying. Eight reads in eight cache lines take microseconds over the bus and nanoseconds from host memory (the pages were just cleared). An interrupt in the middle can only
+// make host memory look slow, which costs a copy on the card.
+static int reads_slowly(const void *map) {
+    const volatile uint64_t *p = map;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < 8; i++) (void)p[i * 8];
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 > 1000;
+}
 rn_vk_buffer *rn_vk_buffer_create_vram(rn_vk *vk, size_t bytes) {
     if (getenv("RN_VK_NO_VRAM_BUFFERS")) return NULL;
     bytes = (bytes + 4095) & ~(size_t)4095;
@@ -534,6 +544,7 @@ rn_vk_buffer *rn_vk_buffer_create_vram(rn_vk *vk, size_t bytes) {
     // VRAM comes back with what its last user left there; a new Metal buffer reads as zeros (host buffers do: fresh pages, or the cache clears them). Geekbench's Feature
     // Matching counted keypoints in a buffer that was not cleared and failed its validation about every second run.
     memset(b->map, 0, bytes);
+    b->slow = reads_slowly(b->map);
     return b;
 fail:
     rn_vk_buffer_destroy(vk, b);
@@ -555,7 +566,7 @@ rn_vk_buffer *rn_vk_buffer_create_in(rn_vk *vk, rn_vk_buffer *parent, size_t off
         vk->DestroyBuffer(vk->dev, b->buf, NULL); free(b); return NULL;
     }
     b->map = parent->map ? (uint8_t *)parent->map + offset : NULL;     // a range of device-local memory has no CPU mapping
-    b->dev = parent->dev;
+    b->dev = parent->dev; b->slow = parent->slow;
     return b;
 }
 // A buffer in VRAM the CPU cannot map (a Metal Private buffer, or the memory of a Private heap): a memory type that is DEVICE_LOCAL and not HOST_VISIBLE, which the bridge
@@ -2066,11 +2077,11 @@ int rn_vk_batch_host_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_
 int rn_vk_image_buffer_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, int to_image) {
     return im ? rn_vk_batch_image_buffer(vk, im, buf, off, bpr, 0, 0, im->w, im->h, to_image) : 1;
 }
-// Buffer to buffer, or a fill (src NULL). Host-visible buffers with nothing recorded are left to the caller (nonzero): the CPU does them without a submit.
+// Buffer to buffer, or a fill (src NULL). Host-visible buffers with nothing recorded are left to the caller (nonzero): the CPU does them without a submit, unless it would read VRAM.
 static int batch_buf_op(rn_vk *vk, const buf_op *op) {
     if (!cbatch_on() || !op->size) return 1;
     batch_lock();
-    const int host = op->dst->map && (op->fill || op->src->map);
+    const int host = op->dst->map && (op->fill || (op->src->map && !rn_vk_buffer_slow_read(op->src, op->size)));
     VkCommandBuffer cb = host && !vk->brec ? VK_NULL_HANDLE : batch_cb(vk);
     if (cb) record_buf_op(vk, cb, op);
     batch_unlock();

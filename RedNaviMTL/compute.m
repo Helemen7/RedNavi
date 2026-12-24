@@ -972,7 +972,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
 static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSUInteger off, size_t span, BOOL inBatch, rn_vk_buffer **stage) {
     *stage = NULL;
     uint8_t *c = rn_vk_buffer_contents(bf->b);
-    if (c) return c + off;
+    if (c && !rn_vk_buffer_slow_read(bf->b, span)) return c + off;
     if (!(*stage = rn_vk_buffer_create(vk, span))) return NULL;
     if (bf->managedDev_) [RedNaviMTLBuffer rn_flushDirty:bf];
     if (inBatch) rn_vk_batch_sync(vk);                  // nothing recorded after this: the copy below is submitted and waited for by itself, with the lock held
@@ -2018,10 +2018,10 @@ static NSString *rn_run_blit(RNBlit *b) {
             return nil;
         }
         if (bvk) rn_vk_batch_sync(bvk);
-        // A buffer in VRAM the CPU cannot map (Private): the rows go through a host buffer, copied from it on the card before (to a texture) or into it after (from a texture).
+        // A buffer in VRAM the CPU cannot map (Private), or reads too slowly (a Shared one): the rows go through a host buffer, copied from it on the card before (to a texture) or into it after (from a texture).
         const size_t span = (b->sz.height - 1) * bpr + b->sz.width * t->texel;
         rn_vk_buffer *stage = NULL;
-        uint8_t *buf = (uint8_t *)rn_vk_buffer_contents(bf->b);
+        uint8_t *buf = b->kind == 0 && rn_vk_buffer_slow_read(bf->b, span) ? NULL : (uint8_t *)rn_vk_buffer_contents(bf->b);
         if (buf) buf += off;
         else {
             rn_vk *svk = rn_vk_shared();
