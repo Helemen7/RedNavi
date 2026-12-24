@@ -18,9 +18,12 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   RedNavi/kern_probe.cpp
   RedNavi/navi33_dcn321.h
   RedNavi/navi33_fb.h
+  RedNavi/navi33_smu_governor.h
+  RedNavi/navi33_smu_od.h
   RedNavi/rn_uapi.h
   RedNavi/smu13.cpp
   RedNavi/smu13.h
+  RedNavi/smu13_policy.h
   RedNaviMTL/compute.m
   RedNaviMTL/plugin.m
   RedNaviMTL/rn_air.c
@@ -51,6 +54,9 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   tests/host/navi33_dcn321_test.cpp
   tests/host/navi33_fb_test.cpp
   tests/host/navi33_profile_test.cpp
+  tests/host/navi33_smu_governor_test.cpp
+  tests/host/navi33_smu_od_test.cpp
+  tests/host/smu13_policy_test.cpp
   tools/ci_icon_test.m
   tools/decode_discovery.py
   tools/gen_gc_regs.py
