@@ -2998,13 +2998,22 @@ static int shadow_sets(rn_vk *vk, rn_vk_render *p) {
 }
 
 int rn_vk_drawsync = -1, rn_vk_blendsync = -1;      // the barriers between the draws of a pass, see rn_vk_render_pass_ds; -1: not read from the environment yet (a test sets them between frames)
-// Without RADV's 2x2 shading of plain colours (rn_vk_open) the draws keep their order by themselves. WindowServer keeps both barriers until it has been tested there without them.
+// Without RADV's 2x2 shading of plain colours (rn_vk_open) blended draws keep their order by themselves. WindowServer keeps the barrier until it has been tested there without it.
 static int draws_need_sync(void) { const char *r = getenv("RADV_DEBUG"); return !strcmp(getprogname(), "WindowServer") || !r || !strstr(r, "novrsflatshading"); }
 // The set of one draw's stage. A pipeline keeps its sets: allocating 20000 of them per frame was a third of the commit thread's time in WebGL Aquarium. The n-th draw of a batch takes the
 // n-th set, which mostly holds the same resources as in the frame before, so that only what differs is written. batch_flush frees them all by counting the batch up.
 static struct own_sets *own_set(rn_vk *vk, rn_vk_render *p, int s) {
     if (p->ownBatch != vk->batchNo) { p->ownBatch = vk->batchNo; p->own[0].used = p->own[1].used = 0; }
     if (p->ownLost != vk->setsLost) { p->ownLost = vk->setsLost; for (int k = 0; k < 2; k++) p->own[k].cap = p->own[k].used = 0; }
+// The draw reads exactly the vertices the draw before has read: same pipeline, same vertex buffers at the same offsets, same indices. RN_VK_DRAWSYNC=2 leaves the barrier out between such draws.
+static int same_vertices(const rn_vk_draw *a, const rn_vk_draw *b) {
+    if (a->pipe != b->pipe || !a->pipe->nvl || a->first_vertex != b->first_vertex || a->vertex_count != b->vertex_count || a->base_vertex != b->base_vertex) return 0;
+    if (a->index_buffer != b->index_buffer || a->index_offset != b->index_offset || a->index32 != b->index32) return 0;
+    if (a->vbufs == b->vbufs) return 1;
+    if (!a->vbufs || !b->vbufs) return 0;
+    for (unsigned i = 0; i < a->pipe->nvl; i++) { const rn_vk_vbuf *x = &a->vbufs[a->pipe->vlbind[i]], *y = &b->vbufs[a->pipe->vlbind[i]]; if (x->buffer != y->buffer || x->offset != y->offset) return 0; }
+    return 1;
+}
     struct own_sets *o = &p->own[s];
     if (o->used < o->cap) { o->used++; return o; }
     const unsigned more = o->cap < 16 ? 16 : o->cap > 2048 ? 2048 : o->cap, cap = o->cap + more, n = p->n[s];
@@ -3301,11 +3310,12 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         {   // An execution-only barrier between the draws of one pass. Without it the nine slice draws of a window shadow shape
             // (one shared vertex buffer, one pipeline) can run with the previous draw's vertex data: the top edge came out as a
             // stretched copy of the corner (RX 7800 XT, RADV; reproduced offline with tools/rn_replay.c, RN_ONEPASS). Any barrier
-            // fixes it, this is the cheapest tested one. EXPERIMENTAL: the root cause inside the driver is not known, the scope (every
-            // draw of every pass) and the cost are not measured. RN_VK_DRAWSYNC=0 turns it off.
-            // It costs a third of the frame with thousands of draws in a pass, and it is not needed without 2x2 shading (draws_need_sync). RN_VK_DRAWSYNC=1 brings it back.
-            int ds = rn_vk_drawsync; if (ds < 0) ds = rn_vk_drawsync = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : draws_need_sync();
-            if (d && ds) vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
+            // fixes it, this is the cheapest tested one. EXPERIMENTAL: the root cause inside the driver is not known. It costs
+            // two thirds of the frame rate in WebGL Aquarium (10000 fish, RX 7700 XT: 41 fps, 124 without it). RN_VK_DRAWSYNC=0 turns it off, 2 leaves it out
+            // between draws that read the same vertices (same_vertices; 121 fps): not tested yet with the capture that showed the defect.
+            // Kept on everywhere: those slices are textured, so turning 2x2 shading of plain colours off (draws_need_sync) says nothing about them.
+            int ds = rn_vk_drawsync; if (ds < 0) ds = rn_vk_drawsync = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : 1;
+            if (d && ds && !(ds == 2 && same_vertices(&draws[d - 1], dr))) vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
         }
         {   // A colour barrier before a blended draw that follows other draws of the pass. Vulkan's rasterization order should already order
             // overlapping blends; on Navi 33 with the Darwin RADV bridge they came out with rectangular corruption without it, and the barrier
