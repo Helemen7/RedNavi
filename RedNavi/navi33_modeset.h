@@ -59,19 +59,11 @@ constexpr uint64_t kDentistVcoKhz = 4300000ull;
 namespace reg {
 // Segment 1 (DCCG)
 constexpr uint32_t kDentistDispclkCntl = 0x0064u;
-constexpr uint32_t kDtbClkPCntl = 0x0068u;
 constexpr uint32_t kOtgPixelRateDiv = 0x006fu;
 constexpr uint32_t kOtg0PixelRateCntl = 0x0080u;
 constexpr uint32_t kDpDto0Phase = 0x0081u;
 constexpr uint32_t kDpDto0Modulo = 0x0082u;
 constexpr uint32_t kSymClkEnable[5] = {0x00a0u, 0x00a1u, 0x00a2u, 0x00a3u, 0x00a4u};
-
-// Segment 2: DCCG HPO/HDMI clocks
-constexpr uint32_t kDtbClkDto0Phase = 0x0018u;
-constexpr uint32_t kDtbClkDto0Modulo = 0x001fu;
-constexpr uint32_t kHdmiCharClk0Cntl = 0x004au;
-constexpr uint32_t kPhySymClkCntlBase = 0x0052u;     // + phyId (0..4)
-constexpr uint32_t kHdmiStreamClkCntl = 0x0059u;
 
 // Segment 2: DMCUB
 constexpr uint32_t kDmubRegion4OffLo = 0x0196u;
@@ -180,26 +172,6 @@ constexpr uint32_t kDp0MsaTiming = 0x214cu; // four consecutive registers
 constexpr uint32_t kDp0DscCntl = 0x2152u;
 constexpr uint32_t kAux0Control = 0x1f50u;
 constexpr uint32_t kAuxStride = 0x1cu;
-
-// Segment 3: HPO HDMI FRL stream & link encoder (dcn_3_2_1_offset.h, unverified on hardware).
-constexpr uint32_t kHdmiStreamEncClockControl = 0x08d3u;
-constexpr uint32_t kHdmiStreamEncInputMuxControl = 0x08d5u;
-constexpr uint32_t kHdmiStreamEncFifoCtrl0 = 0x08d6u;
-constexpr uint32_t kHdmiStreamEncFifoCtrl2 = 0x08d8u;
-constexpr uint32_t kHdmiTbEncControl = 0x08dfu;
-constexpr uint32_t kHdmiTbEncPixelFormat = 0x08e0u;
-constexpr uint32_t kHdmiTbEncPacketControl = 0x08e1u;
-constexpr uint32_t kHdmiTbEncVbiPacketCtrl1 = 0x08e3u;
-constexpr uint32_t kHdmiTbEncGcControl = 0x08e5u;
-constexpr uint32_t kHdmiTbEncDbControl = 0x08f1u;
-constexpr uint32_t kHdmiTbEncHActiveBlank = 0x0900u;
-constexpr uint32_t kHdmiTbEncHcActiveBlank = 0x0901u;
-constexpr uint32_t kHdmiTbEncMode = 0x0908u;
-constexpr uint32_t kHdmiLinkEncControl = 0x095bu;
-constexpr uint32_t kHdmiLinkEncClkCtrl = 0x095cu;
-constexpr uint32_t kHdmiFrlEncConfig = 0x0965u;
-constexpr uint32_t kHdmiFrlEncConfig2 = 0x0966u;
-constexpr uint32_t kHdmiFrlEncMemCtrl = 0x0968u;
 } // namespace reg
 
 // Bit fields the sequences use.
@@ -225,7 +197,6 @@ constexpr uint32_t kOtgDisablePointVblank = 3u << 8;
 constexpr uint32_t kOtgCurrentMasterEnState = 1u << 16;
 constexpr uint32_t kOtgOutMuxMask = 3u << 20;
 constexpr uint32_t kOtgOutMuxDio = 0u << 20;
-constexpr uint32_t kOtgOutMuxHpoFrl = 1u << 20;
 constexpr uint32_t kOtgBusy = 1u << 16;                 // OTG_CLOCK_CONTROL
 constexpr uint32_t kVtgEnable = 1u << 31;
 // OPTC_INPUT_GLOBAL_CONTROL
@@ -319,37 +290,6 @@ constexpr uint32_t kDpMsaMisc0Bpc10 = 0x2u << (24u + 5u);
 constexpr uint32_t kHpdSense = 1u << 1;
 constexpr uint32_t kHpdSenseDelayed = 1u << 4;
 constexpr uint32_t kHpdControlEn = 1u << 28;
-// DCCG HPO HDMI FRL clocks
-constexpr uint32_t kDtbClkDto0Enable = 1u << 3;
-constexpr uint32_t kDtbClkDto0EnableStatus = 1u << 6;
-constexpr uint32_t kDtoSourceDtbclk = 2u << 12;
-constexpr uint32_t kDtbClkP0SrcDtbclk0 = 2u << 0;
-constexpr uint32_t kDtbClkP0En = 1u << 3;
-constexpr uint32_t kHdmiCharClkEn = 1u << 0;
-constexpr uint32_t kHdmiCharClkSrcMask = 7u << 4;
-constexpr uint32_t kPhySymClkForceEn = 1u << 0;
-constexpr uint32_t kPhySymClkForceSrcMask = 3u << 4;
-constexpr uint32_t kPhySymClkForceSrcFrl = 1u << 4;
-constexpr uint32_t kHdmiStreamClkSrcMask = 7u << 0;
-constexpr uint32_t kHdmiStreamClkEn = 1u << 3;
-constexpr uint32_t kHdmiStreamClkDtoBypass = 1u << 4;
-// HPO HDMI FRL link & stream encoder (dcn_3_2_1_sh_mask.h)
-constexpr uint32_t kHpoLinkEncEnable = 1u << 0;
-constexpr uint32_t kHpoLinkEncSoftReset = 1u << 4;
-constexpr uint32_t kHpoLinkEncClkEn = 1u << 0;
-constexpr uint32_t kHpoFrlLaneCount4 = 1u << 0;
-constexpr uint32_t kHpoFrlTrainingEnable = 1u << 1;
-constexpr uint32_t kHpoFrlMemPwrDis = 1u << 0;
-constexpr uint32_t kHpoFrlMemPwrStateMask = 3u << 4;
-constexpr uint32_t kHpoStreamClkEn = 1u << 0;
-constexpr uint32_t kHpoFifoEnable = 1u << 0;
-constexpr uint32_t kHpoFifoReset = 1u << 4;
-constexpr uint32_t kHpoFifoResetDone = 1u << 20;
-constexpr uint32_t kHpoFifoDbDisable = 1u << 12;
-constexpr uint32_t kHpoTbEncEn = 1u << 0;
-constexpr uint32_t kHpoTbEncReset = 1u << 4;
-constexpr uint32_t kHpoTbEncResetDone = 1u << 8;
-constexpr uint32_t kHpoTbDbDisable = 1u << 12;
 } // namespace bit
 
 enum class LinkType : uint8_t {
@@ -369,8 +309,6 @@ struct DpLink {
     uint32_t dtoModulo {0};
     uint32_t bootPixelClockKhz {0};
     uint16_t width {0}, height {0};
-    uint8_t maxLanes {0};          // DPCD MAX_LANE_COUNT (0 if sink caps not read)
-    uint8_t maxRate {0};           // DPCD MAX_LINK_RATE (0 if sink caps not read)
 };
 
 struct ActiveLink {
@@ -390,10 +328,6 @@ struct ActiveLink {
     bool hdmiScdcPresent {false};               // HF-VSDB SCDC_Present
     bool hdmiLte340Scramble {false};            // HF-VSDB LTE_340Mcsc_scramble
     bool hdmiScdcAllowed {true};                // allow HDMI 2.0 >340 MHz SCDC scrambling
-    bool hdmiFrlAllowed {false};                // opt-in HDMI 2.1 FRL via rednavi_navi33_hdmi_frl=1
-    bool dpTrainAllowed {false};                // opt-in DP 1.4 SST link training via rednavi_navi33_dp_train=1
-    uint8_t hdmiMaxFrlRate {0};                 // HF-VSDB Max_FRL_Rate (0=none, 1=3x3G .. 6=4x12G)
-    uint8_t hdmiForceFrlRate {0};               // optional forced FRL rate (1..6) for testing
     DpLink dp {};
 };
 
@@ -502,36 +436,6 @@ inline bool tmdsModeFitsLink(const ActiveLink &link, uint32_t pixelClockKhz) {
     return pixelClockKhz && pixelClockKhz <= link.maxTmdsKhz && pixelClockKhz <= cap;
 }
 
-// Conservative uncompressed 8-bpc RGB FRL pixel clock ceiling in kHz for HF-VSDB
-// Max_FRL_Rate 1..6 (3x3G=9G .. 4x12G=48G with 16b/18b + ~2.2% framing overhead).
-inline uint32_t frlMaxUncompressedPclkKhz(uint8_t frlRate) {
-    switch (frlRate) {
-    case 1u: return 315000u;  // 3 lanes x 3 Gbps (9 Gbps)
-    case 2u: return 630000u;  // 3 lanes x 6 Gbps (18 Gbps)
-    case 3u: return 840000u;  // 4 lanes x 6 Gbps (24 Gbps)
-    case 4u: return 1120000u; // 4 lanes x 8 Gbps (32 Gbps)
-    case 5u: return 1400000u; // 4 lanes x 10 Gbps (40 Gbps)
-    case 6u: return 1680000u; // 4 lanes x 12 Gbps (48 Gbps)
-    default: return 0u;
-    }
-}
-
-// Prefer TMDS when it fits, unless the FRL rate is forced for testing.
-inline uint8_t selectFrlRateForMode(const ActiveLink &link, const rn_mode &m) {
-    if (link.type != LinkType::Hdmi || !link.hdmiFrlAllowed || !link.hdmiScdcPresent || link.hdmiMaxFrlRate == 0u)
-        return 0u;
-    const uint8_t maxRate = link.hdmiMaxFrlRate > 6u ? 6u : link.hdmiMaxFrlRate;
-    if (link.hdmiForceFrlRate >= 1u && link.hdmiForceFrlRate <= 6u) {
-        const uint8_t forced = link.hdmiForceFrlRate <= maxRate ? link.hdmiForceFrlRate : maxRate;
-        return m.pclk_khz <= frlMaxUncompressedPclkKhz(forced) ? forced : 0u;
-    }
-    if (tmdsModeFitsLink(link, m.pclk_khz)) return 0u;
-    for (uint8_t rate = 1u; rate <= maxRate; rate++) {
-        if (m.pclk_khz <= frlMaxUncompressedPclkKhz(rate)) return rate;
-    }
-    return 0u;
-}
-
 inline uint32_t pitchPixels(uint32_t width) {
     return (width + 63u) & ~63u;
 }
@@ -594,16 +498,12 @@ inline bool modeSupportedOnLink(const ActiveLink &link, const rn_mode &m, uint64
     if (dispclk && static_cast<uint64_t>(m.pclk_khz) * 10175ull > static_cast<uint64_t>(dispclk) * 10000ull) return false;
     if (dpSstRoute(link)) {
         if (!dpDtoPhase(link.dp, m.pclk_khz)) return false;
-        if (!link.dpTrainAllowed && (m.hactive != link.dp.width || m.vactive != link.dp.height)) return false;
+        if (m.hactive != link.dp.width || m.vactive != link.dp.height) return false;
         // Bits per second in kHz units. Leave 3% of the 8b/10b payload for transport overhead.
-        // When DP link training is opted in and sink max capabilities were read, check against
-        // the sink's maximum supported (rate, lanes) rather than only the boot link parameters.
-        const uint8_t effRate = (link.dpTrainAllowed && link.dp.maxRate > link.dp.rate) ? link.dp.maxRate : link.dp.rate;
-        const uint8_t effLanes = (link.dpTrainAllowed && link.dp.maxLanes > link.dp.lanes) ? link.dp.maxLanes : link.dp.lanes;
-        const uint64_t payload = static_cast<uint64_t>(effRate) * 27000u * effLanes * 8u;
+        const uint64_t payload = static_cast<uint64_t>(link.dp.rate) * 27000u * link.dp.lanes * 8u;
         return static_cast<uint64_t>(m.pclk_khz) * link.dp.bitsPerPixel * 100u <= payload * 97u;
     }
-    return tmdsModeFitsLink(link, m.pclk_khz) || selectFrlRateForMode(link, m) != 0u;
+    return tmdsModeFitsLink(link, m.pclk_khz);
 }
 
 // Whether a measured timing is the timing of m: same totals and active size, pixel clock within half a percent
@@ -894,54 +794,18 @@ inline uint32_t i2cTransaction(bool read, bool stop, uint32_t count) {
     return (read ? 1u : 0u) | (1u << 8) | (1u << 12) | (stop ? (1u << 13) : 0u) | ((count & 0x3ffu) << 16);
 }
 
-// HDMI 2.0 / 2.1 SCDC register addresses (7-bit I2C slave 0x54: write 0xA8, read 0xA9).
+// HDMI 2.0 SCDC register addresses (7-bit I2C slave 0x54: write 0xA8, read 0xA9).
 namespace scdc {
 constexpr uint8_t kI2cAddr7 = 0x54u;
 constexpr uint8_t kSinkVersion = 0x01u;
 constexpr uint8_t kSourceVersion = 0x02u;
-constexpr uint8_t kUpdate0 = 0x10u;
 constexpr uint8_t kTmdsConfig = 0x20u;
-constexpr uint8_t kScramblerStatus = 0x21u;
-constexpr uint8_t kConfig0 = 0x30u;
-constexpr uint8_t kConfig1 = 0x31u;
-constexpr uint8_t kSourceTestReq = 0x35u;
-constexpr uint8_t kStatusFlags0 = 0x40u;
-constexpr uint8_t kLtpReq = 0x41u;
 
-constexpr uint8_t kUpdate0FrlStart = 1u << 4;
-constexpr uint8_t kUpdate0FltUpdate = 1u << 5;
 constexpr uint8_t kTmdsScramblingEn = 1u << 0;
 constexpr uint8_t kTmdsClockRatio40 = 1u << 1;
-constexpr uint8_t kStatusClockDetected = 1u << 0;
-constexpr uint8_t kStatusCh0Locked = 1u << 1;
-constexpr uint8_t kStatusCh1Locked = 1u << 2;
-constexpr uint8_t kStatusCh2Locked = 1u << 3;
-constexpr uint8_t kStatusFltReady = 1u << 6;
-constexpr uint8_t kTestReqFltNoTimeout = 1u << 5;
-
-// A new FLT_UPDATE during LTS:P invalidates the preceding training pass.
-template <typename Read, typename Write, typename Delay>
-bool waitForFrlStart(unsigned polls, Read read, Write write, Delay delay) {
-    for (unsigned p = 0; p < polls; p++) {
-        delay();
-        uint8_t update = 0;
-        if (!read(kUpdate0, &update)) continue;
-        if (update & kUpdate0FltUpdate) return false;
-        if (update & kUpdate0FrlStart) return write(kUpdate0, kUpdate0FrlStart);
-    }
-    return false;
-}
 
 template <typename Read, typename Write>
-bool configureTmds(uint8_t config, bool leavingFrl, Read read, Write write) {
-    uint8_t frl = 0;
-    if ((leavingFrl || (read(kConfig1, &frl) && (frl & 0x0fu))) && !write(kConfig1, 0u))
-        return false;
-    uint8_t update = 0;
-    if (read(kUpdate0, &update)) {
-        const uint8_t stale = update & (kUpdate0FltUpdate | kUpdate0FrlStart);
-        if (stale) write(kUpdate0, stale);
-    }
+bool configureTmds(uint8_t config, Read read, Write write) {
     uint8_t sinkVersion = 0;
     if (read(kSinkVersion, &sinkVersion) && sinkVersion == 1u) write(kSourceVersion, 1u);
     return write(kTmdsConfig, config);
@@ -971,143 +835,6 @@ inline uint32_t computeHdmiControlReg(uint32_t currentHdmiControl, bool scramble
     if (scramble) v |= bit::kHdmiDataScrambleEn;
     if (highClockRatio) v |= bit::kHdmiClockChannelRate;
     return v;
-}
-
-// HDMI 2.1 FRL link parameters, DMUB transmitter command, and SCDC link training
-// state machine (follows Linux link_hdmi_frl.c & dcn30_hpo_frl_link_encoder.c;
-// opt-in via rednavi_navi33_hdmi_frl=1, unverified on hardware).
-constexpr uint8_t kDigModeHdmiFrl = 4u;
-
-inline uint8_t frlLanesForRate(uint8_t frlRate) {
-    if (frlRate == 1u || frlRate == 2u) return 3u;
-    if (frlRate >= 3u && frlRate <= 6u) return 4u;
-    return 0u;
-}
-
-inline uint32_t frlSymclkKhzForRate(uint8_t frlRate) {
-    switch (frlRate) {
-    case 1u: return 166667u;
-    case 2u:
-    case 3u: return 333333u;
-    case 4u: return 444444u;
-    case 5u: return 555555u;
-    case 6u: return 666667u;
-    default: return 0u;
-    }
-}
-
-inline uint32_t frlRateGbpsPerLane(uint8_t frlRate) {
-    switch (frlRate) {
-    case 1u: return 3u;
-    case 2u:
-    case 3u: return 6u;
-    case 4u: return 8u;
-    case 5u: return 10u;
-    case 6u: return 12u;
-    default: return 0u;
-    }
-}
-
-inline void buildFrlTransmitterCmd(uint8_t cmd[64], const ActiveLink &link, uint8_t action, uint8_t frlRate) {
-    memset(cmd, 0, 64);
-    cmd[0] = 128u;                    // DMUB_CMD__VBIOS
-    cmd[1] = 1u;                      // DMUB_CMD__VBIOS_DIG1_TRANSMITTER_CONTROL
-    cmd[3] = 60u;                     // payload bytes
-    const bool enable = action == kTransmitterEnable;
-    const uint32_t symclk10k = enable ? (frlSymclkKhzForRate(frlRate) / 10u) : 0u;
-    cmd[4 + 0] = link.phyId;
-    cmd[4 + 1] = action;
-    cmd[4 + 2] = kDigModeHdmiFrl;
-    cmd[4 + 3] = enable ? frlLanesForRate(frlRate) : 0u;
-    memcpy(cmd + 4 + 4, &symclk10k, 4);
-    cmd[4 + 8] = static_cast<uint8_t>(link.hpdSel + 1u);
-    cmd[4 + 9] = link.feMask;
-    cmd[4 + 10] = enable ? 0u : link.connectorObjId;
-    cmd[4 + 11] = 0u;                 // ENGINE_ID_HPO_0 - ENGINE_ID_HPO_0
-}
-
-enum class FrlLtAction : uint8_t {
-    Pass = 0,
-    SetPatterns = 1,
-    LowerRate = 2,
-    NextFfe = 3,
-    Wait = 4,
-};
-
-struct FrlLtDecision {
-    FrlLtAction action {FrlLtAction::Wait};
-    uint8_t req[4] {};        // raw SCDC LTP requests (0..15)
-    uint8_t hwPattern[4] {};  // DCN HDMI_FRL_ENC_CONFIG lane patterns (0..7)
-};
-
-inline FrlLtDecision frlEvalLtpRequest(uint8_t ltpByte0, uint8_t ltpByte1, uint8_t lanes, bool fltNoTimeout = false) {
-    FrlLtDecision d {};
-    d.req[0] = static_cast<uint8_t>(ltpByte0 & 0x0fu);
-    d.req[1] = static_cast<uint8_t>((ltpByte0 >> 4) & 0x0fu);
-    d.req[2] = static_cast<uint8_t>(ltpByte1 & 0x0fu);
-    d.req[3] = lanes >= 4u ? static_cast<uint8_t>((ltpByte1 >> 4) & 0x0fu) : 0u;
-    const uint8_t active = lanes >= 4u ? 4u : 3u;
-    if (!fltNoTimeout) {
-        for (uint8_t i = 0; i < active; i++) {
-            if (d.req[i] == 0x03u) { d.action = FrlLtAction::Wait; return d; }
-        }
-    }
-    bool allZero = true;
-    for (uint8_t i = 0; i < active; i++) {
-        if (d.req[i] != 0u) allZero = false;
-        if (d.req[i] == 0x0fu) { d.action = FrlLtAction::LowerRate; return d; }
-    }
-    if (allZero) { d.action = FrlLtAction::Pass; return d; }
-    for (uint8_t i = 0; i < active; i++) {
-        if (d.req[i] == 0x0eu) { d.action = FrlLtAction::NextFfe; return d; }
-    }
-    d.action = FrlLtAction::SetPatterns;
-    for (uint8_t i = 0; i < active; i++) {
-        d.hwPattern[i] = (d.req[i] >= 1u && d.req[i] <= 8u) ? static_cast<uint8_t>(d.req[i] - 1u) : 0u;
-    }
-    return d;
-}
-
-inline uint32_t packFrlEncConfig(uint8_t lanes, bool trainingEnable, const uint8_t hwPattern[4]) {
-    uint32_t v = (lanes >= 4u ? bit::kHpoFrlLaneCount4 : 0u) |
-                 (trainingEnable ? bit::kHpoFrlTrainingEnable : 0u);
-    v |= (static_cast<uint32_t>(hwPattern[0] & 0x0fu) << 16);
-    v |= (static_cast<uint32_t>(hwPattern[1] & 0x0fu) << 20);
-    v |= (static_cast<uint32_t>(hwPattern[2] & 0x0fu) << 24);
-    v |= (static_cast<uint32_t>(hwPattern[3] & 0x0fu) << 28);
-    return v;
-}
-
-struct FrlBorrowParams {
-    uint16_t hActive {0};
-    uint16_t hBlank {0};
-    uint16_t hcActiveTarget {0};
-    uint16_t hcBlankTarget {0};
-    uint8_t borrowMode {0};   // 0=NONE, 1=FROM_ACTIVE, 2=FROM_BLANK
-};
-
-// Integer-only uncompressed 8-bpc RGB tribyte / borrow parameters for HPO HDMI
-// tribyte encoder (HDMI_TB_ENC_H_ACTIVE_BLANK / HC_ACTIVE_BLANK / MODE).
-inline FrlBorrowParams computeFrlBorrowParams(const rn_mode &m, uint8_t frlRate) {
-    FrlBorrowParams p {};
-    p.hActive = m.hactive;
-    p.hBlank = m.htotal > m.hactive ? static_cast<uint16_t>(m.htotal - m.hactive) : 0u;
-    const uint32_t lanes = frlLanesForRate(frlRate);
-    const uint32_t gbps = frlRateGbpsPerLane(frlRate);
-    if (!lanes || !gbps || !m.pclk_khz || !m.htotal) return p;
-    // Net FRL character rate across all lanes (16b/18b + ~2.2% framing overhead):
-    // chars_per_sec ~= lanes * gbps * 1e9 / 18 * 0.978 -> in kHz: lanes * gbps * 54333.
-    const uint64_t netCharKhz = static_cast<uint64_t>(lanes) * gbps * 54333ull;
-    const uint64_t cFrlLine = (netCharKhz * m.htotal) / m.pclk_khz;
-    const uint64_t cFrlActive = (cFrlLine * p.hActive) / m.htotal;
-    // 8-bpc RGB active line needs 1.5 FRL characters per pixel (3 bytes / 2 bytes per FRL char).
-    const uint64_t activeNeedChars = (static_cast<uint64_t>(p.hActive) * 3ull + 1ull) / 2ull;
-    if (activeNeedChars <= cFrlActive) {
-        p.borrowMode = 0u;
-    } else {
-        p.borrowMode = 2u; // borrow from horizontal blanking
-    }
-    return p;
 }
 
 // Hot-Plug Detect (HPD) status decoding and software debounce state machine.

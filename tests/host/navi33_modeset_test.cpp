@@ -338,7 +338,7 @@ static void testModeSupport() {
     check(tmdsLimitKhz(LinkType::Dvi, 300, true) == 165000u, "DVI stays single link even with scdc flag");
 }
 
-static void testHdmiScdcAndFrl() {
+static void testHdmiScdc() {
     using namespace rn_navi33::modeset;
     auto link = hdmiLink();
     link.hdmiScdcPresent = true;
@@ -351,7 +351,7 @@ static void testHdmiScdcAndFrl() {
 
     // HDMI 2.0 (>340 MHz) TMDS SCDC scrambling & 1/40 clock ratio.
     check(modeSupportedOnLink(link, m4k60, 0, 0), "HDMI 2.0 with SCDC admits 4K60 594 MHz");
-    check(!modeSupportedOnLink(link, m4k120, 0, 0), "4K120 1188 MHz rejected without FRL");
+    check(!modeSupportedOnLink(link, m4k120, 0, 0), "4K120 1188 MHz exceeds TMDS limit");
     check(hdmiNeedsHighTmdsClockRatio(link, 594000u), "594 MHz needs 1/40 clock ratio");
     check(hdmiNeedsScrambling(link, 594000u), "594 MHz needs scrambling");
     check(!hdmiNeedsScrambling(link, 228700u), "228.7 MHz unscrambled when LTE_340Mcsc_scramble=0");
@@ -373,97 +373,31 @@ static void testHdmiScdcAndFrl() {
           "HDMI_CONTROL <=340 MHz leaves GOP value unchanged when scramble bits are already clear");
     check(computeHdmiControlReg(0x00010011u, true, false) == 0x00010013u,
           "HDMI_CONTROL LTE_340Mcsc sets scramble without 1/40 clock ratio");
-
-    // HDMI 2.1 FRL opt-in selection, command building, LTP evaluation, and borrow params.
-    link.hdmiFrlAllowed = true;
-    link.hdmiMaxFrlRate = 5u; // 4x10G (40 Gbps -> up to 1400 MHz uncompressed 8-bpc)
-    check(modeSupportedOnLink(link, m4k120, 0, 0), "4K120 admitted with FRL 4x10G");
-    check(selectFrlRateForMode(link, m4k60) == 0u, "4K60 stays on TMDS when TMDS fits");
-    check(selectFrlRateForMode(link, m4k120) == 5u, "4K120 picks FRL rate 5 (4x10G)");
-    link.hdmiForceFrlRate = 3u;
-    check(selectFrlRateForMode(link, m4k60) == 3u, "forced FRL rate 3 applies to 4K60");
-    check(!modeSupportedOnLink(link, m4k120, 0, 0), "FRL-only 4K120 is hidden when the forced rate is too low");
-    link.hdmiForceFrlRate = 0u;
-
-    uint8_t cmd[64];
-    buildFrlTransmitterCmd(cmd, link, kTransmitterEnable, 5u);
-    check(word(cmd, 0) == 0x3c000180u, "FRL TRANSMITTER ENABLE header");
-    check(cmd[4 + 2] == kDigModeHdmiFrl && cmd[4 + 3] == 4u, "FRL digmode=4, 4 lanes");
-    check(word(cmd, 2) == 55555u, "FRL 10G symclk_10khz is 55555");
-    check(cmd[4 + 11] == 0u, "FRL HPO_instance is 0");
-
-    // LTP request evaluation & register packing.
-    const auto pass = frlEvalLtpRequest(0x00u, 0x00u, 4u);
-    check(pass.action == FrlLtAction::Pass, "LTP all zero -> Pass");
-    const auto pass3 = frlEvalLtpRequest(0x00u, 0xf0u, 3u);
-    check(pass3.action == FrlLtAction::Pass, "3-lane FRL ignores lane 3");
-    const auto lower = frlEvalLtpRequest(0x55u, 0xf5u, 4u);
-    check(lower.action == FrlLtAction::LowerRate, "LTP 0xF requests lower rate");
-    const auto ffe = frlEvalLtpRequest(0x5eu, 0x55u, 4u);
-    check(ffe.action == FrlLtAction::NextFfe, "LTP 0xE requests next FFE");
-    const auto wait = frlEvalLtpRequest(0x35u, 0x55u, 4u, false);
-    check(wait.action == FrlLtAction::Wait, "LTP 0x3 waits when timeout enabled");
-    const auto pats = frlEvalLtpRequest(0x65u, 0x87u, 4u);
-    check(pats.action == FrlLtAction::SetPatterns &&
-          pats.hwPattern[0] == 4u && pats.hwPattern[1] == 5u &&
-          pats.hwPattern[2] == 6u && pats.hwPattern[3] == 7u,
-          "LTP 5,6,7,8 maps to HW patterns 4,5,6,7");
-    check(packFrlEncConfig(4u, true, pats.hwPattern) == 0x76540003u, "HDMI_FRL_ENC_CONFIG packing");
-
-    const auto bp = computeFrlBorrowParams(m4k120, 5u);
-    check(bp.hActive == 3840u && bp.hBlank == 560u, "FRL borrow active/blank geometry");
 }
 
 static void testScdcTransactions() {
     using namespace rn_navi33::modeset::scdc;
 
-    const auto checkStart = [](const uint8_t *samples, unsigned polls, bool ack, bool expected,
-                               unsigned expectedReads, unsigned expectedWrites) {
-        unsigned reads = 0, writes = 0, delays = 0;
-        const auto read = [&](uint8_t reg, uint8_t *value) {
-            check(reg == kUpdate0, "FRL start polls UPDATE_0");
-            *value = samples[reads++];
-            return *value != 0xffu;
-        };
-        const auto write = [&](uint8_t reg, uint8_t value) {
-            check(reg == kUpdate0 && value == kUpdate0FrlStart, "acknowledge only FRL_START");
-            writes++;
-            return ack;
-        };
-        check(waitForFrlStart(polls, read, write, [&] { delays++; }) == expected, "FRL start result");
-        check(delays == reads && reads == expectedReads && writes == expectedWrites, "bounded FRL start polling");
-    };
-    const uint8_t start[] = {0xff, 0, kUpdate0FrlStart};
-    checkStart(start, 3, true, true, 3, 1);
-    checkStart(start, 3, false, false, 3, 1);
-    const uint8_t timeout[] = {0, 0xff, 0};
-    checkStart(timeout, 3, true, false, 3, 0);
-    const uint8_t retrain[] = {kUpdate0FltUpdate, kUpdate0FrlStart};
-    checkStart(retrain, 2, true, false, 1, 0);
-    const uint8_t both[] = {kUpdate0FltUpdate | kUpdate0FrlStart};
-    checkStart(both, 1, true, false, 1, 0);
-
     const auto readUnavailable = [](uint8_t, uint8_t *) { return false; };
+    const auto readV1 = [](uint8_t reg, uint8_t *value) {
+        if (reg == kSinkVersion) { *value = 1u; return true; }
+        return false;
+    };
+    const uint8_t highClock = kTmdsScramblingEn | kTmdsClockRatio40;
     unsigned writes = 0;
-    const auto writeTmds = [&](uint8_t reg, uint8_t value) {
-        check(reg == (writes == 0 ? kConfig1 : kTmdsConfig), "clear FRL before configuring TMDS");
-        check(value == (writes == 0 ? 0u : kTmdsScramblingEn | kTmdsClockRatio40), "SCDC write payload");
+    const auto writeV1 = [&](uint8_t reg, uint8_t value) {
+        if (writes == 0) check(reg == kSourceVersion && value == 1u, "write source version 1 for v1 sink");
+        else check(reg == kTmdsConfig && value == highClock, "write TMDS config payload");
         writes++;
         return true;
     };
-    const uint8_t highClock = kTmdsScramblingEn | kTmdsClockRatio40;
-    check(configureTmds(highClock, true, readUnavailable, writeTmds) && writes == 2,
-          "a known FRL link is cleared even if SCDC reads fail");
-    const auto nackFrl = [](uint8_t reg, uint8_t value) {
-        check(reg == kConfig1 && value == 0, "a failed FRL clear stops TMDS configuration");
-        return false;
-    };
-    check(!configureTmds(highClock, true, readUnavailable, nackFrl), "FRL clear failure propagates");
+    check(configureTmds(highClock, readV1, writeV1) && writes == 2,
+          "SCDC TMDS configuration sets source version and TMDS config");
     const auto nackTmds = [&](uint8_t reg, uint8_t value) {
         check(reg == kTmdsConfig && value == highClock, "high-clock TMDS config must reach the sink");
         return false;
     };
-    check(!configureTmds(highClock, false, readUnavailable, nackTmds), "TMDS config failure propagates");
+    check(!configureTmds(highClock, readUnavailable, nackTmds), "TMDS config failure propagates");
 }
 
 static void testHpdStateMachine() {
@@ -551,7 +485,7 @@ int main() {
     testDpSst();
     testResolveInbox();
     testModeSupport();
-    testHdmiScdcAndFrl();
+    testHdmiScdc();
     testScdcTransactions();
     testHpdStateMachine();
     testDdc();

@@ -102,11 +102,71 @@ static void testLinkRate() {
     CHECK(rn_min_dp_link_rate(&m, 4) < 0);
 }
 
+static void fixChecksum(uint8_t *block) {
+    uint8_t sum = 0;
+    for (int i = 0; i < 127; i++) sum = static_cast<uint8_t>(sum + block[i]);
+    block[127] = static_cast<uint8_t>(0u - sum);
+}
+
+static void testEst3AndOrder() {
+    uint8_t edid[256];
+    memcpy(edid, kEdid, 256);
+    // Replace slot 1 (serial descriptor at 72) with Est III (0xF7):
+    //   byte 6 bit 3 (0x08) = 848x480@60 (not 1280x768@60)
+    //   byte 8 bit 7 (0x80) = 1360x768@60 (not 1440x900@75)
+    //   byte 10 bit 1 (0x02) = 1920x1200@60
+    uint8_t *est3 = edid + 72;
+    memset(est3, 0, 18);
+    est3[3] = 0xF7;
+    est3[5] = 0x0A;
+    est3[6] = 0x08;
+    est3[8] = 0x80;
+    est3[10] = 0x02;
+    // Replace slot 2 (range limits at 90) with CVT 3-byte code (0xF8) for 1920x1080@60 (0x08).
+    // 1080 lines -> v = 1080/2 - 1 = 539 = 0x21B -> byte0=0x1B, byte1=(0x20 | 0x04) = 0x24 (16:9).
+    uint8_t *cvt = edid + 90;
+    memset(cvt, 0, 18);
+    cvt[3] = 0xF8;
+    cvt[5] = 0x01;
+    cvt[6] = 0x1B;
+    cvt[7] = 0x24;
+    cvt[8] = 0x08;
+    // Add an explicit CTA DTD for 1360x768@60 with pclk=85500 kHz, htotal=1792 (distinct from CVT RB).
+    uint8_t *ctaDtd = edid + 128 + 0x26 + 36;
+    const uint16_t pclk10k = 8550, ha = 1360, hbl = 432, va = 768, vbl = 27;
+    const uint16_t hfp = 64, hs = 112, vfp = 3, vs = 6;
+    ctaDtd[0] = pclk10k & 0xff; ctaDtd[1] = pclk10k >> 8;
+    ctaDtd[2] = ha & 0xff; ctaDtd[3] = hbl & 0xff;
+    ctaDtd[4] = static_cast<uint8_t>(((ha >> 4) & 0xf0) | ((hbl >> 8) & 0x0f));
+    ctaDtd[5] = va & 0xff; ctaDtd[6] = vbl & 0xff;
+    ctaDtd[7] = static_cast<uint8_t>(((va >> 4) & 0xf0) | ((vbl >> 8) & 0x0f));
+    ctaDtd[8] = hfp & 0xff; ctaDtd[9] = hs & 0xff;
+    ctaDtd[10] = static_cast<uint8_t>(((vfp & 0x0f) << 4) | (vs & 0x0f));
+    ctaDtd[11] = static_cast<uint8_t>(((hfp >> 2) & 0xc0) | ((hs >> 4) & 0x30) | ((vfp >> 2) & 0x0c) | ((vs >> 4) & 0x03));
+    ctaDtd[17] = 0x1E;
+    fixChecksum(edid);
+    fixChecksum(edid + 128);
+
+    rn_edid_info info;
+    CHECK(rn_edid_parse(edid, sizeof(edid), &info) == 0);
+    CHECK(find(info, 848, 480, 60) != nullptr);
+    CHECK(find(info, 1280, 768, 60) == nullptr);
+    CHECK(find(info, 1440, 900, 75) == nullptr);
+    CHECK(find(info, 1920, 1200, 60) != nullptr);
+    // CTA DTD timing must win over deferred 0xF7 CVT timing for 1360x768@60.
+    const rn_mode *m1360 = find(info, 1360, 768, 60);
+    CHECK(m1360 && m1360->pclk_khz == 85500 && m1360->htotal == 1792);
+    // Base DTD for 1920x1080@60 still wins over deferred 0xF8 CVT timing.
+    const rn_mode *m1080 = find(info, 1920, 1080, 60);
+    CHECK(m1080 && m1080->pclk_khz == 148500);
+}
+
 int main() {
     testParse();
     testBad();
     testCvt();
     testLinkRate();
+    testEst3AndOrder();
     printf(failures ? "%d FAILED\n" : "all edid tests passed\n", failures);
     return failures ? 1 : 0;
 }

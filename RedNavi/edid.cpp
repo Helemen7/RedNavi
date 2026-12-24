@@ -74,17 +74,37 @@ const Vic kDmt[] = {
     {0, 135000, 1280, 16, 144, 248, 1024, 1, 3, 38, 1, 1},   // 10: 1280x1024@75
 };
 
-// Established Timings III (descriptor tag 0xF7) common progressive DMT modes.
+// Established Timings III (descriptor tag 0xF7), exact Linux est3_modes[] byte/bit map.
 struct Est3Entry { uint8_t byteIdx, bitMask; uint16_t w, h, refresh; };
 const Est3Entry kEst3[] = {
-    {6, 0x08, 1280, 768, 60},  {6, 0x04, 1280, 768, 75},
-    {7, 0x40, 1280, 960, 60},  {7, 0x20, 1280, 960, 85},
-    {7, 0x10, 1280, 1024, 60}, {7, 0x08, 1280, 1024, 85},
-    {7, 0x02, 1360, 768, 60},  {7, 0x01, 1440, 900, 60},
-    {8, 0x80, 1440, 900, 75},  {8, 0x40, 1440, 900, 85},
-    {8, 0x04, 1680, 1050, 60}, {8, 0x02, 1680, 1050, 75},
-    {9, 0x10, 1600, 1200, 60}, {9, 0x02, 1920, 1200, 60},
-    {10, 0x80, 1920, 1200, 75},
+    // byte 6
+    {6, 0x80, 640, 350, 85},   {6, 0x40, 640, 400, 85},
+    {6, 0x20, 720, 400, 85},   {6, 0x10, 640, 480, 85},
+    {6, 0x08, 848, 480, 60},   {6, 0x04, 800, 600, 85},
+    {6, 0x02, 1024, 768, 85},  {6, 0x01, 1152, 864, 75},
+    // byte 7
+    {7, 0x80, 1280, 768, 60},  {7, 0x40, 1280, 768, 60},
+    {7, 0x20, 1280, 768, 75},  {7, 0x10, 1280, 768, 85},
+    {7, 0x08, 1280, 960, 60},  {7, 0x04, 1280, 960, 85},
+    {7, 0x02, 1280, 1024, 60}, {7, 0x01, 1280, 1024, 85},
+    // byte 8
+    {8, 0x80, 1360, 768, 60},  {8, 0x40, 1440, 900, 60},
+    {8, 0x20, 1440, 900, 60},  {8, 0x10, 1440, 900, 75},
+    {8, 0x08, 1440, 900, 85},  {8, 0x04, 1400, 1050, 60},
+    {8, 0x02, 1400, 1050, 60}, {8, 0x01, 1400, 1050, 75},
+    // byte 9
+    {9, 0x80, 1400, 1050, 85}, {9, 0x40, 1680, 1050, 60},
+    {9, 0x20, 1680, 1050, 60}, {9, 0x10, 1680, 1050, 75},
+    {9, 0x08, 1680, 1050, 85}, {9, 0x04, 1600, 1200, 60},
+    {9, 0x02, 1600, 1200, 65}, {9, 0x01, 1600, 1200, 70},
+    // byte 10
+    {10, 0x80, 1600, 1200, 75}, {10, 0x40, 1600, 1200, 85},
+    {10, 0x20, 1792, 1344, 60}, {10, 0x10, 1792, 1344, 75},
+    {10, 0x08, 1856, 1392, 60}, {10, 0x04, 1856, 1392, 75},
+    {10, 0x02, 1920, 1200, 60}, {10, 0x01, 1920, 1200, 60},
+    // byte 11
+    {11, 0x80, 1920, 1200, 75}, {11, 0x40, 1920, 1200, 85},
+    {11, 0x20, 1920, 1440, 60}, {11, 0x10, 1920, 1440, 75},
 };
 
 uint16_t refreshOf(const rn_mode &m) {
@@ -351,7 +371,9 @@ int rn_edid_parse(const uint8_t *edid, size_t len, struct rn_edid_info *info) {
     info->width_mm = static_cast<uint16_t>(edid[21] * 10);          // cm in the base block
     info->height_mm = static_cast<uint16_t>(edid[22] * 10);
 
-    // Detailed timings and descriptors: 4 slots from byte 54.
+    // Detailed timings and monitor name: 4 slots from byte 54.
+    // 0xF7/0xF8 descriptors are deferred until after extension blocks so generic
+    // CVT timings never displace a monitor's explicit CTA/DisplayID timing.
     bool first = true;
     for (int i = 0; i < 4; i++) {
         const uint8_t *d = edid + 54 + 18 * i;
@@ -369,14 +391,6 @@ int rn_edid_parse(const uint8_t *edid, size_t len, struct rn_edid_info *info) {
                 info->name[n++] = static_cast<char>(d[k]);
             }
             info->name[n] = 0;
-        } else if (d[3] == 0xF8) {                                  // CVT 3-byte timing codes
-            parseCvt3Byte(d, info);
-        } else if (d[3] == 0xF7) {                                  // Established Timings III
-            for (const Est3Entry &e : kEst3) {
-                if (!(d[e.byteIdx] & e.bitMask)) continue;
-                rn_mode cm;
-                if (rn_cvt_rb(e.w, e.h, e.refresh, &cm) == 0) addMode(info, cm);
-            }
         }
     }
 
@@ -387,6 +401,21 @@ int rn_edid_parse(const uint8_t *edid, size_t len, struct rn_edid_info *info) {
         if (!checksumOk(block)) continue;
         if (block[0] == 0x02) parseCta(block, info);
         else if (block[0] == 0x70) parseDisplayId(block, info);
+    }
+
+    // Deferred 0xF8 (CVT 3-byte codes) and 0xF7 (Established Timings III) descriptors.
+    for (int i = 0; i < 4; i++) {
+        const uint8_t *d = edid + 54 + 18 * i;
+        if (d[0] || d[1]) continue;
+        if (d[3] == 0xF8) {
+            parseCvt3Byte(d, info);
+        } else if (d[3] == 0xF7) {
+            for (const Est3Entry &e : kEst3) {
+                if (!(d[e.byteIdx] & e.bitMask)) continue;
+                rn_mode cm;
+                if (rn_cvt_rb(e.w, e.h, e.refresh, &cm) == 0) addMode(info, cm);
+            }
+        }
     }
 
     // Established timings I & II (bytes 35..36).

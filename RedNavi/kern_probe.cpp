@@ -2952,13 +2952,11 @@ bool RedNaviProbe::dcn321ScdcWrite(uint32_t b2, uint32_t line, uint8_t reg, uint
     return dcn321I2cTransfer(b2, line, rn_navi33::modeset::scdc::kI2cAddr7, pkt, 2u, nullptr, 0u);
 }
 
-// Opt-in HDMI 2.1 FRL teardown, SCDC link training (LTS:1 -> LTS:P), and HPO stream enable.
-
 bool RedNaviProbe::dcn321ScdcWriteTmds(uint32_t b2, uint32_t line, uint8_t config) {
     using namespace rn_navi33::modeset;
     if (line >= 5u || !dcn321Link.hdmiScdcPresent) return false;
     return scdc::configureTmds(
-        config, false,
+        config,
         [&](uint8_t regAddr, uint8_t *value) {
             return dcn321I2cTransfer(b2, line, scdc::kI2cAddr7, &regAddr, 1, value, 1);
         },
@@ -3053,7 +3051,6 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
     dcn321Link.hdmiScdcAllowed = (scdcArg != 0u);
     dcn321Link.hdmiScdcPresent = (edidInfo.scdc_present != 0u);
     dcn321Link.hdmiLte340Scramble = (edidInfo.lte_340mcsc_scramble != 0u);
-    dcn321Link.hdmiMaxFrlRate = edidInfo.max_frl_rate;
     dcn321Link.maxTmdsKhz = tmdsLimitKhz(dcn321Link.type, edidInfo.max_tmds_mhz,
                                          dcn321Link.hdmiScdcPresent && dcn321Link.hdmiScdcAllowed);
 
@@ -3379,6 +3376,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
     }
     const bool resChange = (m.hactive != selMode.hactive || m.vactive != selMode.vactive);
     dcn321PhaseValid = false;
+    liveSwitch = true;                                      // no page flips while the pipe is down
     dcn321GuardSet("armed-switch");
     trace("dcn321: setmode start");
     IOLog("RedNavi: DCN 3.2.1 mode change %ux%u@%u -> %ux%u@%u (writeSize=%d)\n",
@@ -3402,6 +3400,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
             prevFront = 0; showPending = 0; frontId = 0; stagedExpiries = 0;
             for (auto &f : staged) f = {};
             gpuDirect = 0;
+            liveSwitch = false;
             (void)present(0, false);
             setProperty("dcn321-modeset-resets", ++dcn321ModeResets, 32);
             dcn321GuardSet("idle");
@@ -3436,6 +3435,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         prevFront = 0; showPending = 0; frontId = 0; stagedExpiries = 0;
         for (auto &f : staged) f = {};
         gpuDirect = 0;
+        liveSwitch = false;
         (void)present(0, false);
         setProperty("dcn321-modeset-resets", ++dcn321ModeResets, 32);
         dcn321GuardSet("idle");
