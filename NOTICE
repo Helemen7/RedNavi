@@ -16,10 +16,8 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   RedNavi/gfx11.h
   RedNavi/hdmi_mode.h
   RedNavi/kern_probe.cpp
-  RedNavi/navi33_cursor.h
   RedNavi/navi33_dcn321.h
   RedNavi/navi33_fb.h
-  RedNavi/navi33_modeset.h
   RedNavi/rn_uapi.h
   RedNavi/smu13.cpp
   RedNavi/smu13.h
@@ -52,7 +50,6 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   tests/host/hdmi_mode_test.cpp
   tests/host/navi33_dcn321_test.cpp
   tests/host/navi33_fb_test.cpp
-  tests/host/navi33_modeset_test.cpp
   tests/host/navi33_profile_test.cpp
   tools/ci_icon_test.m
   tools/decode_discovery.py

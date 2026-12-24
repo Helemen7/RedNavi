@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 
 // The mode change of the Navi 33 (DCN 3.2.1), the pure part: which output is lit, where the mailbox of the

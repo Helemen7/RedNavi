@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // The rules of the live mode change of the Navi 33 (RedNavi/navi33_modeset.h): the
 // registers a mode needs are computed from the ones the GOP left, the mailbox of the
 // running DMCUB is found in the register window, the DDC line and the TMDS limit are
