@@ -14,7 +14,8 @@ namespace rn_dp {
 
 // One way to send a mode: DPCD rate code, bits per colour (RGB), one pixel per clock as the firmware does it or
 // two as Linux does it (half the DTO clock, needed above the 716 MHz reference of the DTO).
-struct Try { uint8_t rate, bpc; bool onePixel; };
+// dsc: compressed to 16 bits per pixel (rn_dsc.h), bpc is then what goes into the compressor.
+struct Try { uint8_t rate, bpc; bool onePixel; bool dsc {false}; };
 
 // Whether DPCD 202h (two lanes a byte) has every bit of mask set for each lane of the link: 1 clock recovery, 2 equalisation, 4 symbol lock.
 inline bool lanesHave(const uint8_t *status, unsigned lanes, unsigned mask) {
@@ -27,7 +28,7 @@ inline uint8_t maxRateOf(uint8_t dpcdRate, bool tps4) {
     return dpcdRate >= 0x1e && tps4 ? 0x1e : dpcdRate >= 0x14 ? 0x14 : dpcdRate >= 0x0a ? 0x0a : 0x06;
 }
 
-// At most 95% of the 8b/10b payload.
+// At most 95% of the 8b/10b payload, without DSC.
 inline bool fits(const rn_mode &m, unsigned rate, unsigned bpc, unsigned lanes = 4) {
     return static_cast<uint64_t>(m.pclk_khz) * bpc * 3 * 100 <= static_cast<uint64_t>(rate) * 216000ull * lanes * 95;
 }
@@ -49,6 +50,14 @@ inline unsigned tries(const rn_mode &m, unsigned maxRate, Try out[3], unsigned l
     for (unsigned r : rates) if (r <= maxRate && n < 3 && fits(m, r, 8, lanes)) out[n++] = {static_cast<uint8_t>(r), 8, false};
     if (!n && fits(m, maxRate, 6, lanes)) { out[0] = out[1] = {static_cast<uint8_t>(maxRate), 6, false}; n = 2; }      // the same twice: training can fail once
     return n;
+}
+
+// Where the link carries fewer than 8 bits per colour, DSC goes first and the way known to work stays behind it. 16 bits per pixel, with 3% for FEC.
+inline unsigned compressedFirst(Try out[3], unsigned n, uint8_t bpc) {
+    if (!n || n > 2 || out[0].bpc >= 8 || out[0].rate != 0x1e) return n;
+    for (unsigned i = n; i; i--) out[i] = out[i - 1];
+    out[0] = {0x1e, bpc, false, true};
+    return n + 1;
 }
 
 // DCFCLK the SMU may go down to between two requests of the plane (dml32_CalculateDCFCLKDeepSleep: one unscaled 4 byte plane, 64 byte bus, 15% margin).
