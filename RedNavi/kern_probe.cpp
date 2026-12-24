@@ -3946,7 +3946,8 @@ class IOAccelRedNaviClient : public IOUserClient {
     void freeAll() {
         // A program that goes away while it draws leaves jobs on the shared queues. They must finish before their pages, the fence page and the VMID are released. The VCN does not
         // survive losing the pages of a running job and has no reset here: every later decode hung until the next boot (2026-12-23, after 11 kills). The graphics queue hung
-        // on an RX 7700 XT when four drawing browser windows closed at once, and its reset failed (2026-12-24); this wait is the likely fix, not yet confirmed there.
+        // with a VM fault on an RX 7800 XT when 8 programs were killed while they drew and computed, and its reset failed; with this wait 1600 kills passed (2026-12-24,
+        // tools/rn_kill_test.sh). An RX 7700 XT hung the same way when four drawing browser windows closed at once: not yet tested there with the wait.
         // A job takes a few ms, but other programs' jobs can be ahead of it in the ring.
         uint32_t ms = 0;
         while (!idle() && ms < 2000) { IOSleep(1); ms++; }
