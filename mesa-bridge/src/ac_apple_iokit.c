@@ -121,7 +121,12 @@ static int call(struct ac_drm_device *dev, uint32_t selector, const void *in, si
    kern_return_t kr = IOConnectCallStructMethod(dev->conn, selector, in, in_size, out, out ? &n : NULL);
    if (kr != KERN_SUCCESS && getenv("RN_BRIDGE_DEBUG"))
       fprintf(stderr, "rn-bridge: selector %u returned 0x%x (errno %d)\n", selector, kr, errno_of(kr));
-   return errno_of(kr);
+   /* Callers that stand in for a DRM ioctl are read as libdrm's are: Mesa's vk_drm_syncobj tells a timeout from a failure by errno == ETIME, not
+    * by the return value. Without errno a fence poll on unfinished work (vkGetFenceStatus) came back as VK_ERROR_UNKNOWN. */
+   const int r = errno_of(kr);
+   if (r)
+      errno = -r;
+   return r;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------------------------------------- virtual addresses */
@@ -742,13 +747,17 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    const int want_vram = (req->preferred_heap & AMDGPU_GEM_DOMAIN_VRAM) && !getenv("RN_BRIDGE_NO_VRAM") &&
                          !(cpu_may_map && (req->preferred_heap & AMDGPU_GEM_DOMAIN_GTT) && !t_prefer_vram && !getenv("RN_BRIDGE_VRAM_FIRST"));
    const int allow_gtt = (req->preferred_heap & AMDGPU_GEM_DOMAIN_GTT) || !(req->preferred_heap & AMDGPU_GEM_DOMAIN_VRAM) || !want_vram;
+   /* RN_BRIDGE_VRAM_PRIORITY=1 (llama.cpp): this program is exempt from the kext's per-program VRAM cap (RN_BO_PRIORITY). */
+   static int prio = -1;
+   if (prio < 0)
+      prio = getenv("RN_BRIDGE_VRAM_PRIORITY") != NULL;
    struct rn_uc_bo_info out;
    int r = -ENOMEM;
    if (want_vram) {
       /* Linux may place a VRAM buffer anywhere and moves it to the visible part when the CPU maps it; this kext cannot move buffers, so only a buffer that says NO_CPU_ACCESS goes
        * to the device-local pool (the CPU never maps it); every other VRAM buffer gets the CPU-visible part of the aperture. */
       const uint32_t kind = (req->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && !(req->flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) ? RN_BO_VRAM : RN_BO_VRAM_VISIBLE;
-      struct rn_uc_bo_create in = {req->alloc_size, kind, 0};
+      struct rn_uc_bo_create in = {req->alloc_size, kind | (prio && kind == RN_BO_VRAM ? RN_BO_PRIORITY : 0), 0};
       r = call(dev, RN_UC_BO_CREATE, &in, sizeof(in), &out, sizeof(out));
    }
    if (r && allow_gtt) {

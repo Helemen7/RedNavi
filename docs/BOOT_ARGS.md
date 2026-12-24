@@ -105,6 +105,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 | `rednavi_gfxclk` | Fixes the graphics clock, 500 to 2800 MHz. | automatic |
 | `rednavi_uclk` | Fixes the memory clock, 96 to 1300 MHz. Too low for the display mode gives black flashes. | follows the display mode |
 | `rednavi_uclk_lock` | 1: memory clock always at the top. 0: never raised. | 2, follows the display mode |
+| `rednavi_app_vram_mb` | Most video memory, in MB, that one program may hold; what is over goes to host memory. For a machine that runs a large language model next to the desktop: the model starts with `RN_BRIDGE_VRAM_PRIORITY=1`, which exempts it, as WindowServer is. Slows down games and browsers. | 0, no cap |
 | `rednavi_hwcursor` | 0: cursor drawn by software. | hardware cursor |
 | `rednavi_hang_ms` | Time before a GPU job counts as hung, 100 to 9000 ms. | 8000 |
 | `rednavi_power_watch` | 0: no `smu-power` readings (watts, clocks, temperatures) once a second. | on |

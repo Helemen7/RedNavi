@@ -81,6 +81,11 @@ struct rn_uc_info {
 // RN_BO_SCANOUT: not an allocation but the surface the display scans out (XRGB8888, linear, fb_pitch bytes per row, fb_height rows; docs/COMPAT.md). Any number of connections may
 // hold one; the size asked for is ignored and the buffer is as large as the surface. The GPU writes it like any VRAM buffer and the CPU maps it write-combined. Freeing it frees nothing.
 #define RN_BO_SCANOUT 3u
+// Or'ed into rn_uc_bo_create.flags with RN_BO_VRAM: the program needs its buffers in VRAM (llama.cpp's weights and K/V cache; RN_BRIDGE_VRAM_PRIORITY=1 in the bridge) and is
+// exempt from the per-program cap on device-local VRAM (boot-arg rednavi_app_vram_mb; WindowServer is exempt too). A program over the cap is refused VRAM and the bridge puts
+// the buffer in host memory, as it always did for a VRAM|GTT request when VRAM is full (RADV asks for device-local memory as VRAM|GTT). The kext cannot move a buffer later,
+// as Linux and Windows do when VRAM runs out, so without the cap the desktop's apps keep a gigabyte the model needs.
+#define RN_BO_PRIORITY 0x100u
 // With RN_BO_SCANOUT, rn_uc_bo_create.pad is the surface number: 0 is the desktop's surface, the one the display scans out after a mode change and that WindowServer draws into;
 // 1 and 2 are further surfaces of the same size, for a program that presents on its own (rn_uc_info.fb_surfaces says how many exist in the current mode, 1 to 3). RN_UC_PRESENT
 // makes the display scan out one of them; when the connection that did so closes, the display goes back to surface 0.
