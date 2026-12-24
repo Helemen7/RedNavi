@@ -519,7 +519,6 @@ private:
     IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
     rn_dp::Try dpTry {0x14, 10, false};        // how dpEnter sends the stream
     uint32_t dpPrefetchBase {0};   // HUBPREQ0_PREFETCH_SETTINGS as the firmware left it
-    bool dpUnlocked {false};       // property dp-unlock=1 set from user space: the modes of rednavi_dp_modes may be switched to
     bool dispclkFloor(const rn_mode &m);
     uint32_t dpClockAsk {0};       // property dp-clock-ask: which display clock messages dispclkFloor sends the SMU
     uint32_t dpMaxRate {0x14};     // the fastest rate code the monitor and the transmitter both do (dpCaps); HBR2 unless the monitor says HBR3 with TPS4
@@ -527,7 +526,7 @@ private:
     uint32_t dispMinMhz {0};       // the display clock the SMU was last asked to support
     bool dpClocked();
     // Display Stream Compression (rn_dsc.h). modeLock guards these.
-    uint32_t dpDsc {0};            // property dp-dsc: 0 off, 8 or 10 compressed with that many bits per colour where 8 bits do not fit the link; +100h see dscReady
+    uint32_t dpDsc {10};           // property dp-dsc: 0 off, 8 or 10 compressed with that many bits per colour where 8 bits do not fit the link; +100h see dscReady
     bool dscLive {false};          // the DSC engine is in the pipe
     bool dscSink {false};          // the monitor was told to expect a compressed stream (DPCD 160h)
     bool fecSink {false};          // ... and forward error correction (DPCD 120h)
@@ -2126,6 +2125,7 @@ void RedNaviProbe::dpCaps(uint32_t eng) {
     uint32_t limit = 0;
     if (bootArg("rednavi_dp_max_rate", &limit, sizeof(limit)) && limit >= 0x14 && limit < dpMaxRate) dpMaxRate = 0x14;
     setProperty("dp-max-rate", static_cast<uint64_t>(dpMaxRate), 32);
+    setProperty("dp-dsc", static_cast<uint64_t>(dpDsc), 32);
     uint32_t fast = 0;                                                       // opt-in: macOS may pick a fast mode by itself at login
     dpFast = bootArg("rednavi_dp_modes", &fast, sizeof(fast)) && fast == 1;
     // Which modes the link could carry, whether they are offered or not: "WxH@R pclk rate/bits per colour" (0/0: not without compression).
@@ -2176,8 +2176,8 @@ bool RedNaviProbe::dpProgram(const rn_mode &m) {
     return ok;
 }
 
-// dp-unlock from user space (IORegistryEntrySetCFProperties): whether the modes above the HDMI limit may be switched to. Changing the
-// display mode needs no privilege either. dp-clock-ask can stop the SMU until the next restart, so it is for root only.
+// From user space (IORegistryEntrySetCFProperties, tools/rn_probe_set.c), for tests. dp-dsc needs no privilege, as changing the display mode
+// needs none. dp-clock-ask can stop the SMU until the next restart, so it is for root only.
 IOReturn RedNaviProbe::setProperties(OSObject *properties) {
     OSDictionary *d = OSDynamicCast(OSDictionary, properties);
     if (OSNumber *ask = d && d->getCount() == 1 ? OSDynamicCast(OSNumber, d->getObject("dp-clock-ask")) : nullptr) {
@@ -2195,11 +2195,7 @@ IOReturn RedNaviProbe::setProperties(OSObject *properties) {
         setProperty("dp-dsc", static_cast<uint64_t>(v), 32);
         return kIOReturnSuccess;
     }
-    OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("dp-unlock")) : nullptr;
-    if (!n || d->getCount() != 1) return kIOReturnUnsupported;
-    dpUnlocked = n->unsigned32BitValue() == 1;
-    setProperty("dp-unlock", dpUnlocked ? 1ull : 0ull, 32);
-    return kIOReturnSuccess;
+    return kIOReturnUnsupported;
 }
 
 // The registers of the DisplayPort pipe in use as base:offset=value (DIG and DP registers under their DIG4/DP4 names). The
@@ -3461,7 +3457,6 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     if (dpActive) {                                          // the link is trained again at the rate the mode needs
         rn_dp::Try ways[3];
         if (!hdmiModeset || !dpTries(m, ways)) return kIOReturnUnsupportedMode;
-        if (!dpUnlocked && !rn_hdmi::modeSupported(m)) { IOLog("RedNavi: %ux%u@%u is locked (dp-unlock)\n", m.hactive, m.vactive, m.refresh_hz); return kIOReturnNotPermitted; }
     } else if (hdmiPipe ? !hdmiModeset || !linkCarries(m) : rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
     IOLockLock(modeLock);
     IOReturn rc = kIOReturnSuccess;

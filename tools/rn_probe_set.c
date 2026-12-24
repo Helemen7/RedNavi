@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Mateusz Bierowiec and RedNavi contributors
 //
 // Sets one number property of the RedNaviProbe node (RedNaviProbe::setProperties), for example
-//   rn_probe_set dp-unlock 1        the modes of rednavi_dp_modes=1 may be switched to
+//   rn_probe_set dp-dsc 0           no compression from the next mode change on
 // Without arguments: the state of the last DisplayPort mode change.
 //   clang -O2 -Wall tools/rn_probe_set.c -framework IOKit -framework CoreFoundation -o rn_probe_set
 #include <CoreFoundation/CoreFoundation.h>
@@ -25,7 +25,7 @@ int main(int argc, char **argv) {
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
     if (!s) { fprintf(stderr, "no RedNaviProbe\n"); return 1; }
     if (argc == 1) {
-        static const char *const names[] = {"fb-width", "fb-height", "fb-refresh", "dp-unlock", "dp-max-rate", "disp-clock", "dp-relink", "dp-tries", "dp-live"};
+        static const char *const names[] = {"fb-width", "fb-height", "fb-refresh", "dp-dsc", "dp-max-rate", "disp-clock", "dp-relink", "dp-tries", "dp-live"};
         for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) show(s, names[i]);
         return 0;
     }

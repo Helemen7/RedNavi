@@ -175,7 +175,7 @@ Run on a Gigabyte RX 7700 XT with an iiyama PL3486WQ (DisplayPort 1.4, HBR3, 344
 | 3440x1440@120 (676.81 MHz) | HBR2 | 8 | picture at the first try |
 | 3440x1440@240 (1283.05 MHz) | HBR3 | 6 | picture at the first try, clean by eye |
 
-**Which modes are offered.** Modes above 340 MHz are in the list only with `rednavi_dp_modes=1`, and may be switched to only after `rn_probe_set dp-unlock 1` (`tools/rn_probe_set.c`). The reason is that macOS remembers a mode and applies it at login, before anybody can revert it. This is stricter than the limit described above under "size, DisplayID and the rate of an inherited link"; it is one condition in `dpTries` and one in `setModeLive`.
+**Which modes are offered.** Modes above 340 MHz are in the list only with `rednavi_dp_modes=1`. They are then ordinary modes of System Settings: macOS remembers the last one and applies it at every start, before the login, where nobody can revert it. Until 2026-12-24 a switch to them also needed the property `dp-unlock`, because of the GPU hang seen once after a switch right after the login. That lock is gone after five restarts without a hang (`docs/logs/navi32/rx7700xt-gigabyte/macOS/displayport-modes/README.md`). In those a script switched 8 seconds after the Dock appeared; macOS switching by itself before the login has not run on that card yet. If the screen stays black at the start, remove the boot-arg from the EFI with the USB stick.
 
 **Display clock.** Only the divider in `DENTIST_DISPCLK_CNTL` changes (1323 MHz for 1283 MHz). Asking the SMU over the display's mailbox (`rn_smu13_dal_send`: DCFCLK, DPPCLK and DISPCLK minimums right after `NumOfDisplays`) was answered with OK, and after that the SMU did not answer anything until the next restart. The cause is not known. The messages are off; the property `dp-clock-ask` turns them on for tests. The SoC voltage was 1.14 to 1.15 V in all modes, with the memory clock at its top.
 
@@ -189,6 +189,6 @@ Run on a Gigabyte RX 7700 XT with an iiyama PL3486WQ (DisplayPort 1.4, HBR3, 344
 - FEC is set up in the monitor and in the transmitter before the training, and turned on after it.
 - The stream encoder is switched to DSC, and the parameter packet is written, before the FIFOs are reset and the video starts. The other order started in two of four tries.
 - The driver writes DPCD 160h = 0 when it goes back to another mode, and before a shutdown or restart. A monitor that keeps the setting over a hard reset shows no firmware picture; unplugging it for ten seconds should clear that (not needed so far).
-- Off by default. `rn_probe_set dp-dsc 10` (or 8, 0 for off) applies from the next mode change on. When the monitor does not confirm the stream, the 6 bit way follows.
+- On by default, with 10 bits per colour, for the modes that have numbers and only where 8 bits do not fit the link, so only with `rednavi_dp_modes=1`. `rn_probe_set dp-dsc 0` (off, or 8) applies from the next mode change on. When the monitor does not confirm the stream, the 6 bit way follows.
 
 State: `dsc-ready` (what the check found), `dsc-starts` (1: the video started at once, over 100: it did not), `dp-dsc-regs`.
