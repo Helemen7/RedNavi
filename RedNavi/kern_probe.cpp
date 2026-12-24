@@ -2969,7 +2969,7 @@ bool RedNaviProbe::flipLatched(uint32_t surface) {
     uint32_t b2 = 0;
     if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return true;
     const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
-    return !(rd((b2 + 0x61b) * 4) & (1u << 8)) && rd((b2 + 0x624) * 4) == static_cast<uint32_t>(mc) && rd((b2 + 0x625) * 4) == static_cast<uint32_t>(mc >> 32);
+    return !(rd((b2 + 0x61b) * 4) & (1u << 8)) && rd((b2 + 0x624) * 4) == static_cast<uint32_t>(mc) && (rd((b2 + 0x625) * 4) & 0xffffu) == static_cast<uint32_t>((mc >> 32) & 0xffffu);
 }
 
 // WindowServer shows IOSurface `id` (the accelerator's display transaction): flip to its committed frame. Nothing committed: the frame on the display is already it.
@@ -4069,9 +4069,19 @@ class IOAccelRedNaviClient : public IOUserClient {
             }
             return kIOReturnBadArgument;                                     // a firmware this chip does not have: -EINVAL
         }
-        case AMDGPU_INFO_READ_MMR_REG: {                                     // what RADV reads for the gpu info: GB_ADDR_CONFIG, offset 0x263e as the DRM interface numbers it (Linux answered 0x444 on this card)
+        case AMDGPU_INFO_READ_MMR_REG: {                                     // what RADV reads for the gpu info: GB_ADDR_CONFIG (GC base 0 + 0x13de = 0x263e)
             if (r->read_mmr_reg.dword_offset != 0x263e || r->read_mmr_reg.count != 1) return kIOReturnUnsupported;
-            const uint32_t v = 0x00000444;
+            uint32_t v = 0;
+            const uint32_t gc0 = gpuOwner->gpu.reg_offset[RN_GC_HWIP][0][0];
+            if (gpuOwner->gpuLive && gc0) v = gpuOwner->rd((gc0 + 0x13deu) * 4u);
+            if (!v || v == 0xffffffffu) {                                    // fallback only for verified boards; never guess tiling geometry for unknown ones
+                const struct rn_ip_version gc = gpuOwner->asic->gc;
+                const uint32_t vramMb = gpuOwner->board ? gpuOwner->board->vram_mb : 0;
+                if (gc.major == 11 && gc.minor == 0 && gc.rev == 3 && vramMb == 16384) v = 0x00000444u;        // Navi 32 RX 7800 XT
+                else if (gc.major == 11 && gc.minor == 0 && gc.rev == 2 && vramMb == 8192) v = 0x00000343u;    // Navi 33 RX 7600
+                else return kIOReturnNotReady;
+            }
+            gpuOwner->setProperty("gb-addr-config", v, 32);
             putOut(out, outSize, &v, sizeof(v));
             return kIOReturnSuccess;
         }
@@ -5058,7 +5068,7 @@ int RedNaviProbe::present(uint32_t surface, bool wait) {
     frontSurface = surface;
     if (!wait) return 0;
     for (int i = 0; i < 5000; i++) {                                         // up to 50 ms: three frames at 60 Hz
-        if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) && rd(earliestHi) == static_cast<uint32_t>(mc >> 32)) return 0;
+        if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) && (rd(earliestHi) & 0xffffu) == static_cast<uint32_t>((mc >> 32) & 0xffffu)) return 0;
         IODelay(10);
     }
     return 1;
@@ -5068,7 +5078,7 @@ int RedNaviProbe::present(uint32_t surface, bool wait) {
 int RedNaviProbe::scannedSurface() {
     uint32_t b2 = 0;
     if (!fbReady || liveSwitch || !ipBase(kRNHwIdDmu, &b2, 2)) return -1;
-    const uint64_t inUse = (static_cast<uint64_t>(rd((b2 + 0x625) * 4)) << 32) | rd((b2 + 0x624) * 4);
+    const uint64_t inUse = (static_cast<uint64_t>(rd((b2 + 0x625) * 4) & 0xffffu) << 32) | rd((b2 + 0x624) * 4);
     for (uint32_t i = 0; i < scanoutSurfaces(); i++) if (inUse == kRNVramMcBase + scanoutOff(i)) return static_cast<int>(i);
     return -1;
 }
@@ -5316,13 +5326,18 @@ void RedNaviProbe::sdmaTest() {
     {   // Opt-in (rednavi_mmhub=1): mmhub_v3_0_gart_enable after the gfxhub, as gmc_v11_0_gart_enable does; before/after of its main registers go to "mmhub-gart".
         uint32_t mm = 0;
         if (bootArg("rednavi_mmhub", &mm, sizeof(mm)) && mm == 1) {
-            uint32_t before[8], after[8], all[16];
-            rn_mmhub_state(&gpu, before);
-            rn_mmhub_enable(&gpu, &gmc);
-            rn_mmhub_state(&gpu, after);
-            for (int i = 0; i < 8; i++) { all[i] = before[i]; all[8 + i] = after[i]; }
-            static const char *mn[16] = {"b_ctx0", "b_tlb", "b_l2", "b_ptb", "b_start", "b_end", "b_fault", "b_faddr", "a_ctx0", "a_tlb", "a_l2", "a_ptb", "a_start", "a_end", "a_fault", "a_faddr"};
-            rnPublish(this, "mmhub-gart", mn, all, 16);
+            if (asic == &kRNAsicNavi33) {
+                IOLog("RedNavi: skipping rednavi_mmhub=1 on MMHUB 3.0.2 (mmhub_regs.h uses 3.0.0 offsets)\n");
+                setProperty("mmhub-skip", "MMHUB 3.0.2 offsets not wired");
+            } else {
+                uint32_t before[8], after[8], all[16];
+                rn_mmhub_state(&gpu, before);
+                rn_mmhub_enable(&gpu, &gmc);
+                rn_mmhub_state(&gpu, after);
+                for (int i = 0; i < 8; i++) { all[i] = before[i]; all[8 + i] = after[i]; }
+                static const char *mn[16] = {"b_ctx0", "b_tlb", "b_l2", "b_ptb", "b_start", "b_end", "b_fault", "b_faddr", "a_ctx0", "a_tlb", "a_l2", "a_ptb", "a_start", "a_end", "a_fault", "a_faddr"};
+                rnPublish(this, "mmhub-gart", mn, all, 16);
+            }
         }
     }
     gmcLive = gmc;
@@ -6352,15 +6367,15 @@ void RedNaviProbe::runLadder33(uint32_t rung) {
 }
 
 void RedNaviProbe::stop(IOService *provider) {
+    if (powerTimer) { powerTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(powerTimer); powerTimer->release(); powerTimer = nullptr; }
+    if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
+    if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
+    if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
     if (smuLock) { IOLockFree(smuLock); smuLock = nullptr; }
     rn_compute_lock_free();
     if (disc) { disc->release(); disc = nullptr; }
     if (vbiosCopy) { vbiosCopy->release(); vbiosCopy = nullptr; }
-    if (powerTimer) { powerTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(powerTimer); powerTimer->release(); powerTimer = nullptr; }
-    if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
-    if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
-    if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
     for (uint32_t i = 0; bos && i < boCount; i++) {
         if (bos[i].dma) { bos[i].dma->complete(); bos[i].dma->clearMemoryDescriptor(); bos[i].dma->release(); }
         if (bos[i].md) bos[i].md->release();
