@@ -2150,10 +2150,9 @@ void rn_vk_batch_bytes_begin(rn_vk *vk, int pass) {
     if (vk->bopen > 0 && !vk->brec) for (int k = 0; k < 2; k++) { struct rn_arena *ar = &vk->arena[k]; for (unsigned i = 0; i < ar->n; i++) ar->a[i].used = ar->a[i].sent = 0; ar->cur = 0; ar->pos = 0; }
     batch_unlock();
 }
-int rn_vk_batch_bytes(rn_vk *vk, const void *data, size_t len, rn_vk_buffer **buf, uint64_t *off) {
+int rn_vk_batch_bytes(rn_vk *vk, const void *data, size_t len, rn_vk_buffer **buf, uint64_t *off) {   // the caller has a batch open (rn_vk_batch_begin) and with it the batch lock
     if (!vk || !cbatch_on() || !len) return 1;
     int rc = 1;
-    batch_lock();
     if (vk->bopen <= 0) goto out;
     struct rn_arena *ar = &vk->arena[vk->arenaPass];
     const size_t align = vk->storageAlign > 64 ? vk->storageAlign : 64;       // a cache line: the whole range is copied into VRAM over the bus (arena_send)
@@ -2175,7 +2174,6 @@ int rn_vk_batch_bytes(rn_vk *vk, const void *data, size_t len, rn_vk_buffer **bu
     ar->pos = (ar->pos + len + align - 1) / align * align;
     rc = 0;
 out:
-    batch_unlock();
     return rc;
 }
 static void image_readback_now(rn_vk *vk, rn_vk_image *r) {
@@ -2900,17 +2898,20 @@ done:
 
 // Does a draw sample one of the pass's own render targets (QuartzCore reads the destination as a texture when the device has no framebuffer fetch, and relies on Metal's texture
 // barrier between draws)? Such a draw needs the earlier draws' writes made visible first, and the next draw must not overtake its reads.
-static int samples_target(const rn_vk_draw *dr, const rn_vk_target *targets, unsigned nt) {
-    for (int s = 0; s < 2; s++) {
-        const rn_vk_arg *args = s ? dr->fargs : dr->vargs;
-        if (!args) continue;
-        for (unsigned i = 0; i < dr->pipe->n[s]; i++) {
-            if (dr->pipe->kinds[s][i] != RN_VK_SAMPLED_IMAGE || !args[i].image) continue;
-            const rn_vk_image *r = args[i].image->base ? args[i].image->base : args[i].image;
-            for (unsigned t = 0; t < nt; t++) if ((targets[t].image->base ? targets[t].image->base : targets[t].image) == r) return 1;
-        }
+static int stage_samples_target(const rn_vk_draw *dr, int s, const rn_vk_target *targets, unsigned nt) {
+    const rn_vk_arg *args = s ? dr->fargs : dr->vargs;
+    if (!args) return 0;
+    for (unsigned i = 0; i < dr->pipe->n[s]; i++) {
+        if (dr->pipe->kinds[s][i] != RN_VK_SAMPLED_IMAGE || !args[i].image) continue;
+        const rn_vk_image *r = args[i].image->base ? args[i].image->base : args[i].image;
+        for (unsigned t = 0; t < nt; t++) if ((targets[t].image->base ? targets[t].image->base : targets[t].image) == r) return 1;
     }
     return 0;
+}
+static inline int same_args(const rn_vk_arg *a, const rn_vk_arg *b, unsigned n) {
+    if (a == b) return 1;
+    for (unsigned i = 0; i < n; i++) if (a[i].offset != b[i].offset || a[i].buffer != b[i].buffer || a[i].image != b[i].image || a[i].sampler != b[i].sampler) return 0;
+    return 1;
 }
 
 // YES when a draw samples the image (or a view of it).
@@ -3124,8 +3125,8 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     size_t nbt = 1;                              // the bindings of all draws (one more, so that no table is empty)
     unsigned npd = 0; size_t nbp = 1;            // the draws whose sets come from the pool of the batch, and their bindings: those of pipelines without sets of their own
     for (unsigned d = 0; d < nd; d++) { const unsigned nb = draws[d].pipe->n[0] + draws[d].pipe->n[1]; nbt += nb; if (!shadow_sets(vk, draws[d].pipe)) { npd++; nbp += nb; } }
-    rn_vk_image **in = calloc(16 + nbt, sizeof(*in));
-    rn_vk_image **out = calloc(16 + nbt, sizeof(*out));
+    rn_vk_image **in = malloc((16 + nbt) * sizeof(*in));
+    rn_vk_image **out = malloc((16 + nbt) * sizeof(*out));
     VkWriteDescriptorSet *w = calloc(nbp, sizeof(*w));
     VkDescriptorBufferInfo *bi = calloc(nbp, sizeof(*bi));
     VkDescriptorImageInfo *ii = calloc(nbp, sizeof(*ii));
@@ -3186,7 +3187,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         for (int s = 0; s < 2; s++) {
             const rn_vk_arg *args = s ? draws[d].fargs : draws[d].vargs;
             if (p->n[s] && !args) { rc = 6; goto done; }
-            if (d && draws[d - 1].pipe == p && !p->n_in && (!p->n[s] || !memcmp(args, s ? draws[d - 1].fargs : draws[d - 1].vargs, p->n[s] * sizeof(*args)))) {   // the stage reads what it read in the draw before: the same set
+            if (d && draws[d - 1].pipe == p && !p->n_in && (!p->n[s] || same_args(args, s ? draws[d - 1].fargs : draws[d - 1].vargs, p->n[s]))) {   // the stage reads what it read in the draw before: the same set
                 sets[3 * d + s] = sets[3 * (d - 1) + s];
                 continue;
             }
@@ -3280,12 +3281,14 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         static int said; if (rn_log && said++ < 8) rn_log("rn_vk: pass with a render area of %ux%u in %ux%u targets: cleared over the area only", AW, AH, W, H);
     }
     const int snapOn = rn_vk_snap_on && nt && !targets[0].image->base && (targets[0].image->fmt == VK_FORMAT_B8G8R8A8_UNORM || (rn_vk_snap_small && targets[0].image->fmt == VK_FORMAT_R8G8B8A8_UNORM)) && ((unsigned long)W * H >= 200000 && (unsigned long)W * H <= 1500000 || rn_vk_snap_small);   // rn_vk_snap_small: the small passes of the window shadow, every draw
-    int prevFeedback = 0;
+    int prevFeedback = 0, stageFeedback[2] = {0, 0};
     VkBuffer ibBuf = VK_NULL_HANDLE; uint64_t ibAt = 0; int ib32 = 0;      // the index buffer bound last
     VkViewport setVp; VkRect2D setSc; float setBc[4];      // the viewport, scissor and blend colour of the draw before
     for (unsigned d = 0; d < nd; d++) {
         const rn_vk_draw *dr = &draws[d];
-        const int feedback = samples_target(dr, targets, nt);
+        const rn_vk_draw *same = d && draws[d - 1].pipe == dr->pipe ? &draws[d - 1] : NULL;
+        for (int s = 0; s < 2; s++) if (!same || (s ? same->fargs != dr->fargs : same->vargs != dr->vargs)) stageFeedback[s] = stage_samples_target(dr, s, targets, nt);
+        const int feedback = stageFeedback[0] || stageFeedback[1];
         if (d && (feedback || prevFeedback)) {          // the render pass is restarted (LOAD) around a draw that reads the target, with the writes made visible
             vk->CmdEndRenderPass(cb);
             VkMemoryBarrier fb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -3354,7 +3357,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
                 }
             }
         }
-        for (unsigned i = 0; i < dr->pipe->nvl; i++) {
+        for (unsigned i = 0; i < dr->pipe->nvl && !(same && same->vbufs == dr->vbufs); i++) {
             const rn_vk_vbuf *vbf = dr->vbufs ? &dr->vbufs[dr->pipe->vlbind[i]] : NULL;
             if (!vbf || !vbf->buffer || vbf->offset >= vbf->buffer->size) { vk->CmdEndRenderPass(cb); rc = 6; goto done; }
             VkBuffer vbuf = vbf->buffer->buf;

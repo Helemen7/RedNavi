@@ -1343,8 +1343,9 @@ static rn_vk_image *rn_null_image(unsigned dim) {
 typedef struct { const void *bytes; size_t length; } RNBytes;
 // pav, pbytes, images: a draw with the pipeline of the draw before takes from that one's arguments (pav) the constants that are still the same (pbytes: its table of them), and with images
 // set the textures and samplers. pav NULL: nothing is taken over.
-static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kind, const unsigned *mi, RedNaviMTLBuffer *const *bufs, const uint64_t *offs, const RNBytes *const *bytesAt,
-                              RedNaviMTLTexture *const *texs, RedNaviMTLSamplerState *const *samps, rn_vk_arg *av, NSMutableArray *temps, rn_vk *arena,
+// NO: a resource is missing or does not fit, why says which.
+static BOOL rn_bind_args(NSString *__strong *why, id<MTLDevice> dev, unsigned n, const unsigned *kind, const unsigned *mi, __unsafe_unretained RedNaviMTLBuffer *const *bufs, const uint64_t *offs, const RNBytes *const *bytesAt,
+                              __unsafe_unretained RedNaviMTLTexture *const *texs, __unsafe_unretained RedNaviMTLSamplerState *const *samps, rn_vk_arg *av, NSMutableArray *temps, rn_vk *arena,
                               const rn_vk_arg *pav, const RNBytes *const *pbytes, BOOL images) {
     for (unsigned i = 0; i < n; i++) {
         const unsigned m = mi[i];
@@ -1352,6 +1353,7 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
             if ((kind[i] & 0xff) != RN_VK_BUFFER) { if (images) { av[i] = pav[i]; continue; } }
             else if (m < RN_MTL_SLOTS && bytesAt[m] && bytesAt[m] == pbytes[m] && !((kind[i] >> 8) & RN_AIR_DIM_ADDRESS_TABLE)) { av[i] = pav[i]; continue; }
         }
+        av[i] = (rn_vk_arg){0};
         switch (kind[i] & 0xff) {
         case RN_VK_BUFFER:
             if ((kind[i] >> 8) & RN_AIR_DIM_ADDRESS_TABLE) {
@@ -1361,7 +1363,7 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
                 for (unsigned j = 0; j < RN_MTL_SLOTS && j < 32; j++) if (bufs[j] && vkd) tbl[j] = tbl[32 + j] = rn_vk_buffer_address(vkd, bufs[j]->b) + offs[j];
                 if (arena && !rn_vk_batch_bytes(arena, tbl, sizeof(tbl), &av[i].buffer, &av[i].offset)) break;   // 0: the table is in the arena. The test was inverted: a table copied into the arena went on into a 512-byte buffer of its own with the arena's offset (llama.cpp, 2026-12-08)
                 RedNaviMTLBuffer *t = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:sizeof(tbl) options:0];
-                if (!t) return @"no memory for the buffer address table";
+                if (!t) { *why = @"no memory for the buffer address table"; return NO; }
                 memcpy(rn_vk_buffer_contents(t->b), tbl, sizeof(tbl));
                 [temps addObject:t];
                 av[i].buffer = t->b;
@@ -1371,7 +1373,7 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
             if (m < RN_MTL_SLOTS && bytesAt[m]) {
                 if (arena && !rn_vk_batch_bytes(arena, bytesAt[m]->bytes, bytesAt[m]->length, &av[i].buffer, &av[i].offset)) break;
                 RedNaviMTLBuffer *t = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:bytesAt[m]->length options:0];
-                if (!t) return @"no memory for constant data";
+                if (!t) { *why = @"no memory for constant data"; return NO; }
                 memcpy(rn_vk_buffer_contents(t->b), bytesAt[m]->bytes, bytesAt[m]->length);
                 [temps addObject:t];
                 av[i].buffer = t->b;
@@ -1383,7 +1385,7 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
                 static RedNaviMTLBuffer *zeros;
                 static dispatch_once_t once;
                 dispatch_once(&once, ^{ zeros = [[RedNaviMTLBuffer alloc] initWithDevice:dev length:65536 options:0]; if (zeros) memset(rn_vk_buffer_contents(zeros->b), 0, 65536); });
-                if (!zeros) return [NSString stringWithFormat:@"no buffer bound at index %u", m];
+                if (!zeros) { *why = [NSString stringWithFormat:@"no buffer bound at index %u", m]; return NO; }
                 av[i].buffer = zeros->b;
                 av[i].offset = 0;
                 break;
@@ -1391,7 +1393,7 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
         case RN_AIR_COLOR_INPUT: break;                      // framebuffer fetch: the render target, set by the pass (runRenderPass)
         case RN_AIR_NULL_TEXTURE: {
             // a placeholder the translator adds for a texture that is absent in this variant: a texture of zeros of the dimension the shader declares (2D 1 x 1, or 3D 1 x 1 x 2), made once
-            if (!(av[i].image = rn_null_image(kind[i] >> 8))) return @"no memory for a placeholder texture";
+            if (!(av[i].image = rn_null_image(kind[i] >> 8))) { *why = @"no memory for a placeholder texture"; return NO; }
             break;
         }
         case RN_VK_SAMPLED_IMAGE:
@@ -1399,12 +1401,12 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
             // A texture2d_ms argument takes a multisample texture and any other texture argument a plain one: Vulkan's image type must match the shader's, and a mismatch is not
             // checked by the card (undefined results). The draw is refused instead.
             if (m < RN_MTL_SLOTS && texs[m] && texs[m]->img && (((kind[i] >> 8) & RN_AIR_DIM_MS) != 0) != (rn_vk_image_samples(texs[m]->img) > 1))
-                return [NSString stringWithFormat:@"texture at index %u has %u samples, the shader declares a %s texture", m, rn_vk_image_samples(texs[m]->img), ((kind[i] >> 8) & RN_AIR_DIM_MS) ? "multisample" : "single-sample"];
+                { *why = [NSString stringWithFormat:@"texture at index %u has %u samples, the shader declares a %s texture", m, rn_vk_image_samples(texs[m]->img), ((kind[i] >> 8) & RN_AIR_DIM_MS) ? "multisample" : "single-sample"]; return NO; }
             if (m < RN_MTL_SLOTS && texs[m]) { rn_vk_image *dv = rn_display_vram_peek((__bridge void *)texs[m]); av[i].image = dv ? dv : texs[m]->img; if (rn_diag && getenv("RN_EXP_NULL_F0") && m == 0 && (kind[i] & 0xff) == RN_VK_SAMPLED_IMAGE && texs[m]->w == 256) { static rn_vk_image *z; if (!z) z = rn_vk_image_create(rn_vk_shared(), RN_VK_BGRA8, 256, 256); av[i].image = z; } break; }
             // Nothing bound: AppleMetalOpenGLRenderer leaves a texture unit of its fixed-function shaders unbound when no GL texture is there (2026-11-21); Metal does not check it.
             // A sampled image gets a texture of zeros of the shader's dimension.
             if ((kind[i] & 0xff) == RN_VK_SAMPLED_IMAGE && (av[i].image = rn_null_image(kind[i] >> 8))) break;
-            return [NSString stringWithFormat:@"no texture bound at index %u", m];
+            { *why = [NSString stringWithFormat:@"no texture bound at index %u", m]; return NO; }
         case RN_VK_SAMPLER:
             if (m < RN_MTL_SLOTS && samps[m]) { av[i].sampler = samps[m]->s; break; }
             {   // nothing bound (an unbound GL texture unit, as for textures above): a nearest, clamp-to-edge sampler, made once
@@ -1413,11 +1415,11 @@ static NSString *rn_bind_args(id<MTLDevice> dev, unsigned n, const unsigned *kin
                 dispatch_once(&once, ^{ rn_vk *vk = rn_vk_shared(); rn_vk_sampler_desc sd = {0, 0, 0, {1, 1, 1}, 0, 0, 0.0f, 1000.0f}; def = vk ? rn_vk_sampler_create(vk, &sd) : NULL; });
                 if (def) { av[i].sampler = def; break; }
             }
-            return [NSString stringWithFormat:@"no sampler state bound at index %u", m];
+            { *why = [NSString stringWithFormat:@"no sampler state bound at index %u", m]; return NO; }
         default: break;
         }
     }
-    return nil;
+    return YES;
 }
 
 // forward: defined with the argument encoder (rn_mtl3_argbuf.inc)
@@ -3591,7 +3593,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         RNDraw *pd = k && rp->draws[k - 1]->pso == p ? rp->draws[k - 1] : NULL;      // the draw before, when it has the same pipeline: what did not change since is taken from it
         const BOOL sameBufs = pd && pd->bufs[0] == d->bufs[0] && pd->offs[0] == d->offs[0] && pd->bytesAt[0] == d->bytesAt[0];
         rn_vk_vbuf *vb = sameBufs ? (rn_vk_vbuf *)dr[k - 1].vbufs : vbs + k * nvb;
-        if (!sameBufs) memset(vb, 0, nvb * sizeof(*vb));
+        if (!sameBufs) for (unsigned i = 0; i < p->nvlayout; i++) vb[p->vlayout[i].binding] = (rn_vk_vbuf){0};      // the pipeline reads no other
         if (logPass || (rn_diag && getenv("RN_LOG_DRAWS"))) {
             char tb[400] = ""; int o = 0;
             for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) if (d->texs[st][i] && o < 380) o += snprintf(tb + o, sizeof(tb) - o, " %c%d=%lux%lu/%lu%s", st ? 'f' : 'v', i, (unsigned long)d->texs[st][i]->w, (unsigned long)d->texs[st][i]->h, (unsigned long)d->texs[st][i]->pf, d->texs[st][i] == rp->tex[0] || d->texs[st][i]->parent == rp->tex[0] || (rp->tex[0]->parent && d->texs[st][i] == rp->tex[0]->parent) ? "(=target)" : "");
@@ -3632,8 +3634,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             const rn_vk_arg *before = pd ? (s ? dr[k - 1].fargs : dr[k - 1].vargs) : NULL;
             if (images && pd->bufs[s] == d->bufs[s] && pd->offs[s] == d->offs[s] && pd->bytesAt[s] == d->bytesAt[s]) { sa[s] = before; continue; }
             rn_vk_arg *a = nextArg; nextArg += p->n[s]; sa[s] = a;
-            memset(a, 0, p->n[s] * sizeof(*a));
-            bad = rn_bind_args(dev, p->n[s], p->kind[s], p->mi[s], d->bufs[s], d->offs[s], d->bytesAt[s], d->texs[s], d->samps[s], a, temps, vk, before, pd ? pd->bytesAt[s] : NULL, images);
+            rn_bind_args(&bad, dev, p->n[s], p->kind[s], p->mi[s], d->bufs[s], d->offs[s], d->bytesAt[s], d->texs[s], d->samps[s], a, temps, vk, before, pd ? pd->bytesAt[s] : NULL, images);
         }
         const rn_vk_arg *va = sa[0]; rn_vk_arg *fa = (rn_vk_arg *)sa[1];
         for (unsigned i = 0; !bad && i < p->n[1]; i++)                    // [[color(n)]] inputs read the pass's render target n
@@ -3877,6 +3878,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         pv = dw;
     }
 }
+static atomic_bool g_any_userptr;      // a buffer over caller memory was made in this process (newBufferWithBytesNoCopy)
 - (void)commitBody {
     if ((rn_diag && getenv("RN_LOG_BUFFERS"))) rn_log("commit: command buffer %p, %lu records, thread %p", self, (unsigned long)records.count, (void *)pthread_self());
     if (ran) return;
@@ -3944,7 +3946,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
             }
         }
     NSMutableSet *noCopyUsed = [NSMutableSet set];
-    {   // the buffers made over caller memory that this command buffer touches
+    if (atomic_load(&g_any_userptr)) {   // the buffers made over caller memory that this command buffer touches
         void (^nb)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) { if (bf && bf->userPtr) [noCopyUsed addObject:bf]; };
         for (id rec in records) {
             if ([rec isKindOfClass:[RNRenderPass class]]) rn_pass_buffers(rec, YES, nb);
@@ -4026,7 +4028,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         rn_use_argument_buffer_textures(d);                  // the textures the argument buffers bound here point to (rn_mtl3_argbuf.inc)
         RNBytes ya[RN_MTL_SLOTS]; const RNBytes *yp[RN_MTL_SLOTS];
         for (int i = 0; i < RN_MTL_SLOTS; i++) { yp[i] = NULL; if (d->bytesAt[i]) { ya[i] = (RNBytes){CFDataGetBytePtr((__bridge CFDataRef)d->bytesAt[i]), d->bytesAt[i].length}; yp[i] = &ya[i]; } }   // not -bytes: ARC retains and autoreleases the object around it
-        NSString *bad = rn_bind_args(dev, p->nbind, p->kind, p->metalIndex, d->bufs, d->offs, yp, d->texs, d->samps, av, temps, vk, NULL, NULL, NO);
+        NSString *bad = nil; rn_bind_args(&bad, dev, p->nbind, p->kind, p->metalIndex, d->bufs, d->offs, yp, d->texs, d->samps, av, temps, vk, NULL, NULL, NO);
         if (bad) { [self fail:bad]; break; }
         const uint32_t groups[3] = {(uint32_t)d->groups.width, (uint32_t)d->groups.height, (uint32_t)d->groups.depth};
         const uint32_t local[3] = {(uint32_t)d->tpt.width, (uint32_t)d->tpt.height, (uint32_t)d->tpt.depth};
@@ -5878,7 +5880,7 @@ void rn_compute_install(Class k, Class sup) {
         RedNaviMTLBuffer *b = [[RedNaviMTLBuffer alloc] initWithDevice:(id<MTLDevice>)self length:length options:options];
         rn_force_host_ = NO;
         if (!b) return 0;
-        b->userPtr = bytes; b->userDealloc = [dealloc copy];
+        atomic_store(&g_any_userptr, YES); b->userPtr = bytes; b->userDealloc = [dealloc copy];
         memcpy(rn_vk_buffer_contents(b->b), bytes, length);
         @synchronized([RedNaviMTLBuffer class]) { [[RedNaviMTLBuffer noCopyBuffers] addObject:b]; }
         rn_log("buffer over caller memory: %lu bytes at %p", (unsigned long)length, bytes);
