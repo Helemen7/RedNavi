@@ -18,6 +18,26 @@
 // The surface: `pitch`, `width` and `height` in pixels; `rows` is what is mapped, nothing is written past it.
 struct rn_progress_view { volatile uint32_t *fb; uint32_t pitch, width, height, rows; };
 
+// Whose surface it is. A GPU frame is counted in `frames`. But without the accelerator, or before it starts (rednavi_accel2_delay), WindowServer draws the desktop with the CPU into
+// this same surface, and nothing tells the driver. So eight pixels along the edges get a value that looks black and that nobody else draws: once one of them has changed, macOS has
+// drawn here and the surface is no longer the splash screen's.
+#define kRNProgressMarks 8u
+#define kRNProgressMark  0x00010203u
+struct rn_progress_owner { const volatile int32_t *frames; uint32_t at[kRNProgressMarks]; };      // `at`: pixels from the start of the surface, so a mode change does not move them
+
+static inline void rn_progress_claim(const struct rn_progress_view *v, struct rn_progress_owner *o, const volatile int32_t *frames) {
+    const uint32_t right = v->width - 1u, bottom = (v->rows < v->height ? v->rows : v->height) - 1u;
+    const uint32_t x[kRNProgressMarks] = {0u, right / 2u, right, 0u, right, 0u, right / 2u, right}, y[kRNProgressMarks] = {0u, 0u, 0u, bottom / 2u, bottom / 2u, bottom, bottom, bottom};
+    o->frames = frames;
+    for (uint32_t i = 0; i < kRNProgressMarks; i++) { o->at[i] = y[i] * v->pitch + x[i]; v->fb[o->at[i]] = kRNProgressMark; }
+}
+
+static inline bool rn_progress_ours(const struct rn_progress_view *v, const struct rn_progress_owner *o) {
+    if (!o->frames || *o->frames) return false;
+    for (uint32_t i = 0; i < kRNProgressMarks; i++) if ((v->fb[o->at[i]] & 0x00FFFFFFu) != kRNProgressMark) return false;
+    return true;
+}
+
 // 5x7 glyphs, one byte a row, bit 4 is the left dot. Lower case is drawn as upper case, anything unknown as a box.
 static inline const uint8_t *rn_glyph(char c) {
     static const uint8_t letters[26][7] = {
@@ -32,7 +52,9 @@ static inline const uint8_t *rn_glyph(char c) {
         {31, 16, 30, 1, 1, 17, 14},   {6, 8, 16, 30, 17, 17, 14}, {31, 1, 2, 4, 8, 8, 8},     {14, 17, 17, 14, 17, 17, 14}, {14, 17, 17, 15, 1, 2, 12}};
     static const uint8_t space[7] = {0, 0, 0, 0, 0, 0, 0}, dot[7] = {0, 0, 0, 0, 0, 12, 12}, colon[7] = {0, 12, 12, 0, 12, 12, 0}, dash[7] = {0, 0, 0, 31, 0, 0, 0},
                          under[7] = {0, 0, 0, 0, 0, 0, 31}, slash[7] = {0, 1, 2, 4, 8, 16, 0}, open[7] = {2, 4, 8, 8, 8, 4, 2}, close[7] = {8, 4, 2, 2, 2, 4, 8},
-                         comma[7] = {0, 0, 0, 0, 12, 4, 8}, equal[7] = {0, 0, 31, 0, 31, 0, 0}, quote[7] = {4, 4, 8, 0, 0, 0, 0}, box[7] = {31, 17, 17, 17, 17, 17, 31};
+                         comma[7] = {0, 0, 0, 0, 12, 4, 8}, equal[7] = {0, 0, 31, 0, 31, 0, 0}, quote[7] = {4, 4, 8, 0, 0, 0, 0}, box[7] = {31, 17, 17, 17, 17, 17, 31},
+                         bar[7] = {4, 4, 4, 4, 4, 4, 4}, hash[7] = {10, 10, 31, 10, 31, 10, 10}, back[7] = {0, 16, 8, 4, 2, 1, 0},
+                         left[7] = {14, 8, 8, 8, 8, 8, 14}, right[7] = {14, 2, 2, 2, 2, 2, 14}, arrow[7] = {8, 4, 2, 1, 2, 4, 8};
     if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     if (c >= 'A' && c <= 'Z') return letters[c - 'A'];
     if (c >= '0' && c <= '9') return digits[c - '0'];
@@ -48,6 +70,12 @@ static inline const uint8_t *rn_glyph(char c) {
         case ',': return comma;
         case '=': return equal;
         case '\'': return quote;
+        case '|': return bar;
+        case '#': return hash;
+        case '\\': return back;
+        case '[': return left;
+        case ']': return right;
+        case '>': return arrow;
         default: return box;
     }
 }

@@ -105,6 +105,7 @@
 #include "asic.h"
 #include "rn_boot_args.h"
 #include "rn_progress.h"
+#include "rn_splash_art.h"
 #include "rn_scanout_layout.h"
 #include "rn_dp_stream.h"
 #include "rn_dsc.h"
@@ -584,7 +585,7 @@ private:
     struct ProgressLine { uint32_t ms; char text[kRNProgressCols - 7]; };
     ProgressLine progressLog[kRNProgressSteps] {};
     char progressAccel[48] {};           // the accelerator's last step
-    uint32_t progressCount {0}, progressBeats {0};
+    uint32_t progressCount {0}, progressBeats {0}, progressTicks {0};
     IOLock *progressLock {nullptr};
     IOMemoryDescriptor *progressMd {nullptr};
     IOMemoryMap *progressMap {nullptr};
@@ -592,6 +593,9 @@ private:
     bool progressStop {false};
     bool keepConsole {false};            // rednavi_progress=2: the plane stays on the firmware's surface, where the kernel writes its verbose log and a panic
     volatile SInt32 progressFlips {0}, progressClients {0}, progressCalls {0};
+    rn_progress_owner progressOwner {};
+    rn_progress_view progressSurface() const;
+    bool progressOurs(const rn_progress_view &v);
     void progressAdd(const char *what);
     void progressStart();
     void progressDraw(bool all);
@@ -3300,11 +3304,26 @@ void RedNaviProbe::progressAdd(const char *what) {
     IOLockUnlock(progressLock);
 }
 
+rn_progress_view RedNaviProbe::progressSurface() const {
+    return {reinterpret_cast<volatile uint32_t *>(progressMap->getVirtualAddress()), selPitch, selMode.hactive, selMode.vactive,
+            static_cast<uint32_t>(progressMap->getLength() / (static_cast<uint64_t>(selPitch) * 4))};
+}
+
+// False from the first frame of macOS on, whether the GPU or the CPU has drawn it.
+bool RedNaviProbe::progressOurs(const rn_progress_view &v) {
+    if (progressFlips) return false;
+    if (rn_progress_ours(&v, &progressOwner)) return true;
+    OSIncrementAtomic(&progressFlips);
+    IOLog("RedNavi: splash: macOS draws with the CPU, the steps end after %u ms\n", rnUptimeMs());
+    setProperty("progress-cpu-frame-ms", rnUptimeMs(), 32);
+    return false;
+}
+
 // Called with progressLock held: the counters, and with `all` the steps. Nothing once macOS shows frames: the surface is the desktop's then.
 void RedNaviProbe::progressDraw(bool all) {
-    if (!progressMap || !selPitch || progressFlips) return;
-    rn_progress_view v = {reinterpret_cast<volatile uint32_t *>(progressMap->getVirtualAddress()), selPitch, selMode.hactive, selMode.vactive,
-                          static_cast<uint32_t>(progressMap->getLength() / (static_cast<uint64_t>(selPitch) * 4))};
+    if (!progressMap || !selPitch) return;
+    const rn_progress_view v = progressSurface();
+    if (!progressOurs(v)) return;
     char line[kRNProgressCols + 1];
     if (all) {
         const uint32_t fit = rn_progress_steps(&v), count = progressCount < fit ? progressCount : fit;
@@ -3321,9 +3340,11 @@ void RedNaviProbe::progressDraw(bool all) {
     (void)v.fb[0];                                     // a read back, so that the text is on the card before the step it names runs
 }
 
+// Every 50 ms for the title and the bar (rn_splash_art.h), every tenth time also the heartbeat with the counters.
 void RedNaviProbe::progressBeat() {
+    const bool beat = progressTicks % (500u / kRNSplashTickMs) == 0;
     char accel[sizeof(progressAccel)] = "";
-    if (IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+    if (IORegistryEntry *opt = beat ? IORegistryEntry::fromPath("/options", gIODTPlane) : nullptr) {
         OSObject *o = opt->copyProperty("rednavi-trace-accel");
         if (OSString *str = OSDynamicCast(OSString, o)) strlcpy(accel, str->getCStringNoCopy(), sizeof(accel));
         else if (OSData *d = OSDynamicCast(OSData, o)) {
@@ -3335,13 +3356,24 @@ void RedNaviProbe::progressBeat() {
         opt->release();
     }
     IOLockLock(progressLock);
-    progressBeats++;
-    strlcpy(progressAccel, accel, sizeof(progressAccel));
-    progressDraw(false);
+    if (beat) {
+        progressBeats++;
+        strlcpy(progressAccel, accel, sizeof(progressAccel));
+        progressDraw(false);
+    }
+    if (progressMap && selPitch) {
+        const rn_progress_view v = progressSurface();
+        if (progressOurs(v)) {
+            rn_splash_title(&v, progressTicks, &progressOwner);
+            rn_splash_bar(&v, progressTicks, &progressOwner);
+            __asm__ volatile("sfence" ::: "memory");
+        }
+    }
+    progressTicks++;
     IOLockUnlock(progressLock);
     if (progressStop || progressFlips || progressBeats > 1200) return;           // the desktop is up, or ten minutes have passed: the text is left alone
     uint64_t deadline;
-    clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
+    clock_interval_to_deadline(kRNSplashTickMs, NSEC_PER_MSEC, &deadline);
     thread_call_enter_delayed(progressCall, deadline);
 }
 
@@ -3357,6 +3389,8 @@ void RedNaviProbe::progressStart() {
     if (!progressCall) { if (map) map->release(); return; }
     IOLockLock(progressLock);
     progressMap = map;
+    { const rn_progress_view v = progressSurface(); rn_progress_claim(&v, &progressOwner, &progressFlips); }
+    __asm__ volatile("sfence" ::: "memory");
     progressDraw(true);
     IOLockUnlock(progressLock);
     thread_call_enter(progressCall);
