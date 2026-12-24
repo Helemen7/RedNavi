@@ -25,10 +25,26 @@
 #define PPSMC_MSG_NotifyPowerSource 0x35
 #define PPSMC_MSG_SetSoftMinByFreq 0x19      // smu_v13_0_0_ppsmc.h; argument (PPCLK_e << 16) | MHz
 #define PPSMC_MSG_SetSoftMaxByFreq 0x1A
+#define PPSMC_MSG_SetHardMinByFreq 0x1B
 #define PPSMC_MSG_AllowGfxOff 0x28
 #define PPSMC_MSG_DisallowGfxOff 0x29
 #define PPSMC_MSG_GetRunningSmuFeaturesLow 0xC
 #define PPSMC_MSG_GetRunningSmuFeaturesHigh 0xD
+
+// The display's own mailbox to the SMU (dcn32_clk_mgr_smu_msg.c: message 0x1628A, argument 0x16273, response 0x16274, here relative to the MP1
+// base 0x16000) and its message numbers (dalsmc.h). The display clocks are asked for here: the mailbox above answers PPSMC_Result_Failed for them.
+#define mmMP1_SMN_C2PMSG_51 0x0273
+#define mmMP1_SMN_C2PMSG_51_BASE_IDX 0
+#define mmMP1_SMN_C2PMSG_52 0x0274
+#define mmMP1_SMN_C2PMSG_52_BASE_IDX 0
+#define mmMP1_SMN_C2PMSG_74 0x028a
+#define mmMP1_SMN_C2PMSG_74_BASE_IDX 0
+#define DALSMC_MSG_GetSmuVersion 0x2
+#define DALSMC_MSG_SetHardMinByFreq 0x9         // argument (PPCLK_e << 16) | MHz
+#define DALSMC_MSG_GetDpmFreqByIndex 0xB        // index 0xff: the number of levels, bit 31 when only the lowest and the highest are listed
+#define DALSMC_MSG_SetMinDeepSleepDcfclk 0xD
+#define DALSMC_MSG_NumOfDisplays 0xE
+#define DALSMC_MSG_ReturnHardMinStatus 0x15     // which clocks have reached their minimum: DISPCLK 1, DPPCLK 2, DPREFCLK 4, DCFCLK 8
 
 #define PPSMC_Result_OK 0x1
 #define PPSMC_Result_Failed 0xFF
@@ -73,6 +89,10 @@ extern "C" {
 // -EREMOTEIO (SMU failed the message), -EOPNOTSUPP (unknown command), -EBUSY / -EAGAIN (rejected).
 // *resp gets the raw response register value when it is not NULL.
 int rn_smu13_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out, u32 *resp, unsigned long timeout_us);
+
+// The same through the display's mailbox (DALSMC_MSG_*). It sleeps while it waits. As in Linux a response register that is still 0 from before does
+// not stop the message: nobody may have used this mailbox since the reset.
+int rn_smu13_dal_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out, u32 *resp);
 
 // Asks the SMU for its metrics table and reads it from the driver table address (table_vram_offset in VRAM, the one given with SetDriverDramAddr). Not safe against another
 // sender of messages at the same time.

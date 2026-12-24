@@ -41,6 +41,9 @@ int rn_mode_register(const char *name, uint32_t baseValue, const struct rn_mode_
 // (330.769 MHz for 325.07 MHz, code 0x34). Returns the value to write; *changed is 1 if it differs from `current`.
 uint32_t rn_dispclk_register(uint32_t current, const struct rn_mode *mode, int *changed);
 
+// The display clock a value of DENTIST_DISPCLK_CNTL stands for, in kHz.
+uint32_t rn_dispclk_khz(uint32_t value);
+
 #ifdef __cplusplus
 }
 #endif

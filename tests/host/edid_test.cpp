@@ -102,8 +102,97 @@ static void testLinkRate() {
     CHECK(rn_min_dp_link_rate(&m, 4) < 0);
 }
 
+static void seal(uint8_t *block) {                                        // the checksum of a block
+    uint8_t sum = 0;
+    for (int i = 0; i < 127; i++) sum = static_cast<uint8_t>(sum + block[i]);
+    block[127] = static_cast<uint8_t>(-sum);
+}
+
+static void put16(uint8_t *d, unsigned v) { d[0] = static_cast<uint8_t>(v); d[1] = static_cast<uint8_t>(v >> 8); }
+
+// A DisplayID detailed timing, every field stored less one. The clock is in the unit of the data block.
+static void putDisplayIdTiming(uint8_t *d, uint32_t clock, unsigned ha, unsigned hb, unsigned hfp, unsigned hs, unsigned va, unsigned vb, unsigned vfp, unsigned vs) {
+    clock--;
+    d[0] = static_cast<uint8_t>(clock); d[1] = static_cast<uint8_t>(clock >> 8); d[2] = static_cast<uint8_t>(clock >> 16); d[3] = 0;
+    put16(d + 4, ha - 1); put16(d + 6, hb - 1); put16(d + 8, (hfp - 1) | 0x8000); put16(d + 10, hs - 1);
+    put16(d + 12, va - 1); put16(d + 14, vb - 1); put16(d + 16, vfp - 1); put16(d + 18, vs - 1);
+}
+
+// A third block with DisplayID data, as monitors with modes too fast for an 18-byte descriptor have it.
+static void testDisplayId() {
+    uint8_t e[384] = {};
+    memcpy(e, kEdid, 256);
+    e[126] = 2;
+    seal(e);
+    uint8_t *x = e + 256;
+    x[0] = 0x70; x[1] = 0x20; x[2] = 121;
+    uint8_t *b = x + 5;
+    b[0] = 0x7E; b[1] = 0; b[2] = 2;                                      // a block of another kind first
+    b += 5;
+    b[0] = 0x22; b[1] = 0; b[2] = 40;                                     // type VII, kHz
+    putDisplayIdTiming(b + 3, 543500, 3440, 160, 48, 32, 1440, 69, 3, 10);
+    putDisplayIdTiming(b + 23, 1086500, 3440, 160, 48, 32, 1440, 133, 3, 10);
+    b += 43;
+    b[0] = 0x03; b[1] = 0; b[2] = 20;                                     // type I, 10 kHz
+    putDisplayIdTiming(b + 3, 49775, 2560, 160, 48, 32, 1440, 85, 3, 5);
+    seal(x);
+    rn_edid_info info;
+    CHECK(rn_edid_parse(e, sizeof(e), &info) == 0);
+    const rn_mode *m = find(info, 3440, 1440, 100);
+    CHECK(m && m->pclk_khz == 543500 && m->htotal == 3600 && m->vtotal == 1509);
+    CHECK(m && m->hfp == 48 && m->hsync == 32 && m->hbp == 80 && m->vfp == 3 && m->vsync == 10 && m->vbp == 56);
+    CHECK(m && m->hsync_pos == 1 && m->vsync_pos == 0 && !m->preferred);
+    CHECK(find(info, 3440, 1440, 192));
+    CHECK(find(info, 2560, 1440, 120) && find(info, 2560, 1440, 120)->pclk_khz == 497750);
+    CHECK(info.modes[0].preferred && info.modes[0].hactive == 1920);
+    CHECK(rn_edid_parse(e, 256, &info) == 0 && !find(info, 3440, 1440, 100));   // the third block not read
+    b[2] = 200;                                                           // a data block that runs past the section
+    seal(x);
+    CHECK(rn_edid_parse(e, sizeof(e), &info) == 0 && find(info, 3440, 1440, 100) && !find(info, 2560, 1440, 120));
+    x[2] = 250;
+    seal(x);
+    CHECK(rn_edid_parse(e, sizeof(e), &info) == 0 && !find(info, 3440, 1440, 100));
+}
+
+static void testSize() {
+    rn_edid_info info;
+    uint8_t e[256];
+    CHECK(rn_edid_parse(kEdid, 256, &info) == 0 && info.width_mm == 527 && info.height_mm == 296);
+    memcpy(e, kEdid, 256);
+    e[54 + 12] = 16; e[54 + 13] = 9; e[54 + 14] = 0;                      // an aspect ratio in the timing
+    seal(e);
+    CHECK(rn_edid_parse(e, 256, &info) == 0 && info.width_mm == 530 && info.height_mm == 290);
+    e[22] = 0;
+    seal(e);
+    CHECK(rn_edid_parse(e, 256, &info) == 0 && !info.width_mm && !info.height_mm);
+    unsigned w = 1, h = 1;
+    rn_picture_mm(1920, 1080, 344, 193, &w, &h);
+    CHECK(w == 343 && h == 193);
+    rn_picture_mm(640, 480, 344, 193, &w, &h);                            // 257 x 193 in Intel's driver
+    CHECK(w == 257 && h == 193);
+    rn_picture_mm(1920, 1080, 797, 334, &w, &h);
+    CHECK(w == 594 && h == 334);
+    rn_picture_mm(1920, 1080, 0, 0, &w, &h);
+    CHECK(!w && !h);
+}
+
+static void testLinkCarries() {
+    rn_mode m = {};
+    m.pclk_khz = 497800;                                                  // 2560x1440@120
+    CHECK(rn_dp_link_carries(&m, 0x14, 4) && !rn_dp_link_carries(&m, 0x14, 2) && !rn_dp_link_carries(&m, 0x0A, 4));
+    m.pclk_khz = 698000;
+    CHECK(rn_dp_link_carries(&m, 0x14, 4));
+    m.pclk_khz = 799000;                                                  // 3440x1440@144
+    CHECK(!rn_dp_link_carries(&m, 0x14, 4) && rn_dp_link_carries(&m, 0x1E, 4));
+    m.pclk_khz = 1320000;                                                 // @240: compression only
+    CHECK(!rn_dp_link_carries(&m, 0x1E, 4));
+}
+
 int main() {
     testParse();
+    testDisplayId();
+    testSize();
+    testLinkCarries();
     testBad();
     testCvt();
     testLinkRate();

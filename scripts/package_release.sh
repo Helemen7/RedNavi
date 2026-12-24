@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (c) 2026 Helemen7
 
-# Assembles the folder a release is made of (docs/INSTALL.md is written for it): the three kexts, the Metal plug-in with its libraries, install.sh, the docs and the licences.
+# Assembles the folder a release is made of (docs/INSTALL.md is written for it): the three kexts, the Metal plug-in with its libraries, install.sh, collect.sh and its tests, the docs and the licences.
 #
 # usage: scripts/package_release.sh PLUGIN OUTDIR
 #   PLUGIN  a complete RedNaviMTLDriver.bundle, with RADV, the translator and their libraries in Contents/Resources/vk (scripts/package_metal_test.sh makes one)
@@ -37,6 +37,10 @@ for k in RedNavi RedNaviFB RedNaviAccel2; do cp -R "$B/$k.kext" "$OUT/"; done
 cp -R "$PLUGIN" "$OUT/RedNaviMTLDriver.bundle"
 cp "$ROOT/scripts/release_install.sh" "$OUT/install.sh"
 cp "$ROOT/scripts/rn_install.sh" "$OUT/"
+cp "$ROOT/scripts/release_collect.sh" "$OUT/collect.sh"
+clang -O1 -arch x86_64 -mmacosx-version-min=12 -framework IOKit -framework CoreFoundation "$ROOT/tools/rn_test.c" -o "$OUT/rn_test"
+[ ! -f "$B/mtl_probe" ] || cp "$B/mtl_probe" "$OUT/"
+for f in "$OUT/rn_test" "$OUT/mtl_probe"; do [ ! -f "$f" ] || codesign -f -s - "$f" 2>/dev/null; done
 cp "$ROOT/docs/INSTALL.md" "$ROOT/docs/BOOT_ARGS.md" "$OUT/"
 cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$OUT/licenses/"
 cp -R "$ROOT/LICENSES/." "$OUT/licenses/"

@@ -75,7 +75,7 @@ $(OUT)/asic.o: RedNavi/asic.cpp RedNavi/asic.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(OUT)/asic_navi32.o: RedNavi/asic_navi32.cpp RedNavi/asic.h RedNavi/dcn_replay.h RedNavi/linux_info_navi32.h
+$(OUT)/asic_navi32.o: RedNavi/asic_navi32.cpp RedNavi/asic.h RedNavi/dcn_replay.h RedNavi/dcn_replay_navi32_747e_7700xt.h RedNavi/linux_info_navi32.h RedNavi/linux_info_rx7700xt.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -112,7 +112,7 @@ $(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/
 	@echo "built $(KEXT)"
 
 # The framebuffer is its own kext: IOGraphicsFamily is not in the boot kernel collection OpenCore injects into.
-$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/rn_boot_args.h
+$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/rn_boot_args.h RedNavi/edid.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -208,12 +208,18 @@ test:
 	./build/navi33_fb_test
 	clang++ -std=c++17 -Wall tests/host/hdmi_mode_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/hdmi_mode_test
 	./build/hdmi_mode_test
+	clang++ -std=c++17 -Wall -Wextra tests/host/dp_stream_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/dp_stream_test
+	./build/dp_stream_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
 	./build/navi33_dcn321_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/boot_args_test.cpp -o build/boot_args_test
 	./build/boot_args_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/scanout_layout_test.cpp -o build/scanout_layout_test
+	./build/scanout_layout_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/progress_test.cpp -o build/progress_test
+	./build/progress_test
 	python3 -I tests/host/boot_args_doc_test.py
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py

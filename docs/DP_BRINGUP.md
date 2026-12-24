@@ -121,6 +121,15 @@ Lessons:
 
 `RedNavi/edid.cpp` parses the EDID the probe reads over AUX: detailed timings (the first is the preferred mode), CTA-861 video data blocks (a table of common progressive VICs), the established timings that have a fixed DMT definition (640x480, 800x600 and 1024x768 at 60 Hz) and the standard timings, which are generated with CVT reduced blanking. Interlaced modes are skipped. The probe publishes the result as `modes` and `monitor-name` on the `RedNaviProbe` node. For the Samsung F24G3xTF it lists 17 modes, from 640x480@60 to 1920x1080@144 (325.07 MHz). `rn_min_dp_link_rate` gives the lowest link rate that carries a mode on 4 lanes at 24 bpp (RBR is enough up to 216 MHz, HBR up to 360 MHz, HBR2 up to 720 MHz).
 
+**2026-12-23, size, DisplayID and the rate of an inherited link (host tests only, not yet run on hardware):**
+
+- macOS takes the physical size of a display from `imageWidth` and `imageHeight` of `IODisplayModeInformation`, not from the EDID. `RedNaviFB` left them at 0, and macOS then assumes 72 dots per inch: a 34 inch 3440x1440 monitor showed up as 52 inches, and the 24 inch F24G3xTF as 677x381 mm. The probe now publishes `monitor-width-mm` and `monitor-height-mm` and `RedNaviFB` fills the two fields, with the shape of the mode kept (640x480 on a 16:9 panel is narrower), as Intel's driver does.
+- The EDID over AUX was read up to its first extension. All the blocks (up to four) are read now, with the E-DDC segment pointer for the third and fourth, and DisplayID detailed timings (types I and VII) are parsed. High refresh rate monitors list their fast modes there.
+- When the driver inherits a DisplayPort pipe from the firmware, the modes were limited by HDMI's 340 MHz, so 2560x1440@120 was in `modes` and not in `fb-modes`. The limit is now what the trained link carries, from the rate and the lanes in the monitor's DPCD 0x100 and 0x101 (`dp-link`). HBR2 on four lanes carries 3440x1440 up to about 120 Hz, HBR3 up to 144 Hz or a little more; 240 Hz needs stream compression (DSC), which the driver does not have.
+- Before, `VID_M` was computed for HBR2 whatever the firmware had trained, so a mode change on an inherited HBR3 link would have been wrong.
+- A cable moved from DisplayPort to HDMI while a mode above 340 MHz is on gets the fastest mode of the same size that HDMI carries.
+- Pixel clocks above 325 MHz have not been run on hardware by us.
+
 Host tests (`make test`) run the parser on the monitor's real EDID with the serial number removed and check CVT-RB against the VESA values (1080p60: 138.5 MHz, 720p60: 64.0 MHz, 1024x768: 56.0 MHz).
 
 Not done yet: programming any mode other than the replayed 1080p60. That needs the list of registers that depend on the mode (OTG timing, the DP stream and MSA registers, the pixel-rate divider and DP DTO, the plane viewport and pitch, MPC and DSCL sizes), which will be derived from Linux register captures at other modes, see `tools/linux_dcn_pipe_dump.py`.
@@ -148,3 +157,38 @@ Open: web "refresh rate" tests in a browser report 30 fps. The kext has no verti
 Verified on the Samsung F24G3xTF by changing the mode 19 times in a row from System Settings (1080p at 50, 60, 120 and 144 Hz, 720p at 50 and 60 Hz, 1024x768, 1680x1050 at 60 and 120 Hz and others): no crash, no black screen. The mode macOS remembers is applied again at the next boot, after the probe has lit the preferred mode. Earlier a sequence of changes had hung the machine; that was before the DIG front end was switched off in the quiesce step and before the stream check and automatic revert, and the exact cause was not captured.
 
 Limits: the DML-derived registers (watermarks, prefetch and so on) come from the 1080p60 baseline, so a mode with unusual blanking could underflow; the web refresh-rate test reports 30 because WindowServer renders on the CPU. The firmware boot framebuffer (the nameless second display, an `IONDRVFramebuffer` on the same PCI device) is registered after the RedNaviFB kext starts. Terminating it from the kext (`terminate(kIOServiceRequired)`, tried with a retrying timer) **panics the machine**: `IOFramebuffer::terminate` notifies `AppleUpstreamUserClient::fbNotificationOccurred`, which dereferences a null pointer (macOS 15.8.2). It is therefore left alone by default; boot-arg `rednavi_kill_boot_fb=1` re-enables the attempt for experiments. The extra display is harmless as long as the RedNavi display is the main one (`CGConfigureDisplayOrigin`, see the notes above).
+
+## Mode changes on a DisplayPort link taken over from the firmware (RX 7700 XT, 2026-12-23)
+
+Run on a Gigabyte RX 7700 XT with an iiyama PL3486WQ (DisplayPort 1.4, HBR3, 3440x1440 up to 240 Hz) on DP-1. The records are in `docs/logs/navi32/rx7700xt-gigabyte/macOS/displayport-modes/`. Not run on an RX 7800 XT.
+
+**The black screen.** A mode change that restarted only the stream left all four lanes trained and the monitor without a picture, also after the change back: DPCD 205h stayed 0. Two things changed together, and a change gives a picture since; which of them did it was not separated:
+
+- The link is trained again at every mode change (`dpRelink`): transmitter off, 50 ms, on, training.
+- `DP_MSA_MISC` is 0. The replay table of this board has 0x40 there from the Linux capture, "the colour format is in a VSC packet", and the driver sends no such packet.
+
+**How a mode is sent.** `rn_dp_stream.h` lists up to three ways for a mode, best first: the firmware's own format (HBR2, 10 bits per colour, one pixel per clock) up to 340 MHz, then 8 bits on HBR2, 8 bits on HBR3 (when the monitor has HBR3 and TPS4), then 6 bits with dithering. After each try the driver asks the monitor (DPCD 205h bit 0) for up to 1.5 s, and takes the next way when it sees no stream. When none works, `setModeLive` restores the old mode as before. The tries are in `dp-tries`.
+
+| Mode | Link | Bits per colour | Result |
+|---|---|---|---|
+| 1920x1080@60, 3440x1440@60 | HBR2 | 10 | picture at the first try |
+| 3440x1440@120 (676.81 MHz) | HBR2 | 8 | picture at the first try |
+| 3440x1440@240 (1283.05 MHz) | HBR3 | 6 | picture at the first try, clean by eye |
+
+**Which modes are offered.** Modes above 340 MHz are in the list only with `rednavi_dp_modes=1`. They are then ordinary modes of System Settings: macOS remembers the last one and applies it at every start, before the login, where nobody can revert it. Until 2026-12-24 a switch to them also needed the property `dp-unlock`, because of the GPU hang seen once after a switch right after the login. That lock is gone after five restarts without a hang (`docs/logs/navi32/rx7700xt-gigabyte/macOS/displayport-modes/README.md`). In those a script switched 8 seconds after the Dock appeared; macOS switching by itself before the login has not run on that card yet. If the screen stays black at the start, remove the boot-arg from the EFI with the USB stick.
+
+**Display clock.** Only the divider in `DENTIST_DISPCLK_CNTL` changes (1323 MHz for 1283 MHz). Asking the SMU over the display's mailbox (`rn_smu13_dal_send`: DCFCLK, DPPCLK and DISPCLK minimums right after `NumOfDisplays`) was answered with OK, and after that the SMU did not answer anything until the next restart. The cause is not known. The messages are off; the property `dp-clock-ask` turns them on for tests. The SoC voltage was 1.14 to 1.15 V in all modes, with the memory clock at its top.
+
+**Open:** display sleep and hot plug in the fast modes, HDMI and the other connectors with this change, any other monitor.
+
+### Display Stream Compression for 3440x1440@240 (RX 7700 XT, 2026-12-23)
+
+3440x1440@240 fits four lanes of HBR3 with 6 bits per colour only. With DSC (16 bits per pixel, 4 by 12 slices of 860x120) and FEC it goes out with 10. `rn_dsc_tables.h` has the numbers of this one resolution at 8 and 10 bits; `tools/gen_dsc_tables.py` calculates them with the code of the Linux driver, because the rate control needs floating point. Another resolution is a line in that script.
+
+- One pipe and DSC engine 0. The engine's power gate and clock are checked before its registers are touched (`dscReady`): an access to a stopped block can hang the bus.
+- FEC is set up in the monitor and in the transmitter before the training, and turned on after it.
+- The stream encoder is switched to DSC, and the parameter packet is written, before the FIFOs are reset and the video starts. The other order started in two of four tries.
+- The driver writes DPCD 160h = 0 when it goes back to another mode, and before a shutdown or restart. A monitor that keeps the setting over a hard reset shows no firmware picture; unplugging it for ten seconds should clear that (not needed so far).
+- On by default, with 10 bits per colour, for the modes that have numbers and only where 8 bits do not fit the link, so only with `rednavi_dp_modes=1`. `rn_probe_set dp-dsc 0` (off, or 8) applies from the next mode change on. When the monitor does not confirm the stream, the 6 bit way follows.
+
+State: `dsc-ready` (what the check found), `dsc-starts` (1: the video started at once, over 100: it did not), `dp-dsc-regs`.

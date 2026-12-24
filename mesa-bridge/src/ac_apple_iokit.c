@@ -549,7 +549,7 @@ const char *ac_drm_get_marketing_name(ac_drm_device *device)
 {
    switch (device->dev_info.device_id) {
    case 0x7480: return "AMD Radeon RX 7600";
-   case 0x747e: return "AMD Radeon RX 7800 XT";
+   case 0x747e: return device->dev_info.pci_rev == 0xff ? "AMD Radeon RX 7700 XT" : "AMD Radeon RX 7800 XT";   /* one device ID, two boards */
    default: return "AMD Radeon Graphics";
    }
 }

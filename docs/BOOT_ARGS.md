@@ -5,7 +5,7 @@ A normal installation on the RX 7800 XT needs **no `rednavi_*` boot-arg** ([INST
 ## How they work
 
 - What you give wins over the built-in default. `NAME=0` turns a stage off.
-- The defaults apply only on a board verified for writing (today only the RX 7800 XT) and in a build with all four firmware headers. Otherwise a boot-arg that is not given is unset, so the RX 7700 XT, the RX 7600 and the CI builds stay read-only.
+- The defaults apply only on a board verified for writing (the RX 7800 XT, and the RX 7700 XT, where the start hung with them on 2026-12-23 and runs with `rednavi_accel2_delay=30`) and in a build with all four firmware headers. Otherwise a boot-arg that is not given is unset, so the RX 7600 and the CI builds stay read-only.
 - `ioreg -rn RedNaviProbe -l | grep rednavi-defaults` shows whether they apply, and why not.
 - The kernel keeps only the first **1024 characters** of the boot-args and drops the rest without a word. Check with `sysctl -n kern.bootargs`.
 - The table is `RedNavi/rn_boot_args.h`. `make test` fails when this page and the code disagree.
@@ -118,6 +118,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 | Boot-arg | Effect |
 |---|---|
 | `rednavi_ladder33` | RX 7600 only: 1 to 4, how far the bring-up goes. It takes **no defaults**: each stage's boot-arg must be given ([NAVI33_LADDER.md](NAVI33_LADDER.md)). |
+| `rednavi_ladder32` | RX 7700 XT, in builds before its full start was enabled: 1 to 5, the same for that card ([NAVI32_7700XT_LADDER.md](NAVI32_7700XT_LADDER.md)). |
 | `rednavi_psp_tmr_off_mb` | Places the TMR at this VRAM offset instead of the board's own. |
 
 ## The older DisplayPort path
@@ -130,8 +131,11 @@ Used only with `rednavi_hdmi=0`: it trains the link itself instead of taking ove
 | `rednavi_edid` | Reads the monitor's EDID over AUX. |
 | `rednavi_dp_train` | Trains the link. |
 | `rednavi_dp_rate` | Link rate code: 0x06 RBR, 0x14 HBR2. |
+| `rednavi_dp_max_rate` | 0x14: a DisplayPort link taken over from the firmware is never trained faster than HBR2. Default: HBR3 when the monitor has it. |
+| `rednavi_dp_modes` | 1: on a DisplayPort link taken over from the firmware, offer every mode the link carries, compressed (DSC) or down to 6 bits per colour where 8 bits do not fit. They are then ordinary modes of System Settings, and macOS applies the last one again at every start. If the screen stays black after that, remove the boot-arg from the EFI with the USB stick. Default: only modes up to 340 MHz pixel clock. |
 | `rednavi_dcn_replay` | 1 to 14, how many register groups of the Linux capture are replayed. The framebuffer needs 14. |
 | `rednavi_mode` | Start mode, for example `1920x1080@60`. |
+| `rednavi_progress` | 1: shows the steps of the start inside the splash screen, between the title and LOADING, and running counters in the lower right corner, until macOS shows its first frame. For a boot that stops there: a photo names the step, and a counter that stands still means the machine hangs. 2: leaves the firmware's picture on the screen instead of the splash until the first GPU frame, so that with `-v debug=0x100 keepsyms=1` the text of a panic can be photographed (diagnosis only: without GPU composition the desktop does not show). |
 | `rednavi_testpattern` | 1: colour bars instead of the splash screen. |
 
 ## Diagnostics and experiments

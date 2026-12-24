@@ -23,6 +23,7 @@ const char *rn_vk_dir(void);
 const char *rn_vk_image_last_error(void);          // why the last rn_vk_image_create failed on this thread
 void rn_vk_close(rn_vk *vk);
 const char *rn_vk_device_name(const rn_vk *vk);
+uint32_t rn_vk_compute_units(const rn_vk *vk);     // the active ones, as RADV reports them; 0 if it does not
 
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);

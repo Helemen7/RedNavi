@@ -132,6 +132,40 @@ void parseCta(const uint8_t *block, rn_edid_info *info) {
     }
 }
 
+// DisplayID extension (1.x and 2.x): data blocks of detailed timings, type I (0x03, clock in 10 kHz) and type VII (0x22,
+// in kHz). Every field is stored less one.
+void parseDisplayId(const uint8_t *block, rn_edid_info *info) {
+    if (block[0] != 0x70) return;
+    const unsigned end = 5u + block[2];                    // the section: 4 bytes of header after the tag, then its data
+    if (end > 127) return;
+    for (unsigned off = 5; off + 3 <= end;) {
+        const uint8_t tag = block[off], rev = block[off + 1], len = block[off + 2];
+        if (off + 3 + len > end || (!tag && !len)) break;  // zeros: padding
+        const unsigned size = tag == 0x03 ? 20u : tag == 0x22 ? 20u + ((rev >> 4) & 7u) : 0u;
+        for (unsigned i = 0; size && i + size <= len; i += size) {
+            const uint8_t *d = block + off + 3 + i;
+            const auto field = [&](unsigned at) { return static_cast<uint16_t>((d[at] | ((d[at + 1] & 0x7F) << 8)) + 1); };
+            const auto full = [&](unsigned at) { return (d[at] | (d[at + 1] << 8)) + 1u; };
+            if (d[3] & 0x10) continue;                     // interlaced
+            const unsigned ha = full(4), hb = full(6), va = full(12), vb = full(14);
+            if (ha + hb > 0xFFFF || va + vb > 0xFFFF) continue;
+            rn_mode m;
+            memset(&m, 0, sizeof(m));
+            m.pclk_khz = ((d[0] | (d[1] << 8) | (static_cast<uint32_t>(d[2]) << 16)) + 1) * (tag == 0x03 ? 10u : 1u);
+            m.hactive = static_cast<uint16_t>(ha); m.htotal = static_cast<uint16_t>(ha + hb);
+            m.vactive = static_cast<uint16_t>(va); m.vtotal = static_cast<uint16_t>(va + vb);
+            m.hfp = field(8); m.hsync = field(10); m.vfp = field(16); m.vsync = field(18);
+            m.hsync_pos = d[9] >> 7; m.vsync_pos = d[17] >> 7;
+            if (hb < static_cast<unsigned>(m.hfp) + m.hsync || vb < static_cast<unsigned>(m.vfp) + m.vsync) continue;
+            m.hbp = static_cast<uint16_t>(hb - m.hfp - m.hsync);
+            m.vbp = static_cast<uint16_t>(vb - m.vfp - m.vsync);
+            m.refresh_hz = refreshOf(m);
+            addMode(info, m);
+        }
+        off += 3 + len;
+    }
+}
+
 }
 
 extern "C" {
@@ -177,8 +211,17 @@ int rn_edid_parse(const uint8_t *edid, size_t len, struct rn_edid_info *info) {
 
     info->manufacturer = static_cast<uint16_t>((edid[8] << 8) | edid[9]);
     info->product = static_cast<uint16_t>(edid[10] | (edid[11] << 8));
-    info->width_mm = static_cast<uint16_t>(edid[21] * 10);          // cm in the base block
-    info->height_mm = static_cast<uint16_t>(edid[22] * 10);
+    if (edid[21] && edid[22]) {                                     // whole cm; with one of them 0 the other is an aspect ratio
+        info->width_mm = static_cast<uint16_t>(edid[21] * 10);
+        info->height_mm = static_cast<uint16_t>(edid[22] * 10);
+        // The first detailed timing has it in mm. Some monitors have nonsense there: taken only when it agrees with the cm.
+        const uint8_t *t = edid + 54;
+        const int w = t[12] | ((t[14] & 0xF0) << 4), h = t[13] | ((t[14] & 0x0F) << 8);
+        if ((t[0] || t[1]) && w > info->width_mm - 10 && w < info->width_mm + 10 && h > info->height_mm - 10 && h < info->height_mm + 10) {
+            info->width_mm = static_cast<uint16_t>(w);
+            info->height_mm = static_cast<uint16_t>(h);
+        }
+    }
 
     // Detailed timings and descriptors: 4 slots from byte 54.
     bool first = true;
@@ -205,7 +248,9 @@ int rn_edid_parse(const uint8_t *edid, size_t len, struct rn_edid_info *info) {
     unsigned ext = edid[126];
     for (unsigned b = 1; b <= ext && (b + 1) * 128 <= len; b++) {
         const uint8_t *block = edid + b * 128;
-        if (checksumOk(block)) parseCta(block, info);
+        if (!checksumOk(block)) continue;
+        parseCta(block, info);
+        parseDisplayId(block, info);
     }
 
     // Established timings (only the ones with a definition in kDmt).
@@ -244,6 +289,10 @@ int rn_min_dp_link_rate(const struct rn_mode *m, unsigned lanes) {
     for (const auto &r : rates)
         if (need * 10 <= r.bytes_per_lane * lanes * 8) return r.code;      // keep 20% headroom (blanking, overhead)
     return -1;
+}
+
+int rn_dp_link_carries(const struct rn_mode *m, unsigned rate, unsigned lanes) {
+    return rn_mode_bytes_per_second(m) * 100 <= static_cast<uint64_t>(rate) * 27000000ull * lanes * 97;      // the code is in units of 0.27 Gbps, 27 MB/s of payload
 }
 
 }
