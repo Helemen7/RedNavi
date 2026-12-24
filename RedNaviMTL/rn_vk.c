@@ -2420,7 +2420,7 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
                                                .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
         sub.pDepthStencilAttachment = &dref;
     }
-    // The second self dependency allows the colour barrier before a blended draw (see the draw loop). Every pass declares both, whatever its
+    // The second self dependency allows the colour barrier between draws (see the draw loop). Every pass declares both, whatever its
     // pipeline blends, because render passes with different dependencies are not compatible and one pass mixes the draws of several pipelines.
     VkSubpassDependency selfdep[2] = {
         {.srcSubpass = 0, .dstSubpass = 0, .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -2921,13 +2921,14 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             static int ds = -1; if (ds < 0) ds = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : 1;
             if (d && ds) vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
         }
-        {   // A colour barrier before a blended draw that follows other draws of the pass. Vulkan's rasterization order should already order
-            // overlapping blends; on Navi 33 with the Darwin RADV bridge they came out with rectangular corruption without it, and the barrier
-            // removed it (found by darrenintr, offscreen CoreAnimation test, 23 of 1200 frames bad before, 0 after). Here on every
-            // card, because the 7800 XT shows rectangular grey bars in the tab strip of Brave too: UNVERIFIED that it is the same defect.
-            // The root cause in the driver is not known. RN_VK_BLENDSYNC=0 turns it off.
-            static int bs = -1; if (bs < 0) bs = getenv("RN_VK_BLENDSYNC") ? atoi(getenv("RN_VK_BLENDSYNC")) : 1;
-            if (d && bs && dr->pipe->blended && !(feedback || prevFeedback)) {
+        {   // A colour barrier before every draw that follows another one of the pass. Vulkan's rasterization order should already order
+            // overlapping draws; without it blocks of 8 or 16 pixels keep what was there before an opaque draw, or blend in the wrong order.
+            // Found on Navi 33 with blended draws (darrenintr, offscreen CoreAnimation test, 23 of 1200 frames bad before, 0 after) and on the
+            // RX 7800 XT with opaque ones too (the login page of Discord: dark and swapped squares while only blended draws had the barrier).
+            // On the 7800 XT flushing the colour cache after every draw removes the squares, waiting for the shaders alone does not. The root
+            // cause below this code is not known. RN_VK_BLENDSYNC=1 limits it to blended draws, 0 turns it off.
+            static int bs = -1; if (bs < 0) bs = getenv("RN_VK_BLENDSYNC") ? atoi(getenv("RN_VK_BLENDSYNC")) : 2;
+            if (d && nt && (bs >= 2 || (bs == 1 && dr->pipe->blended)) && !(feedback || prevFeedback)) {
                 VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                       .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
                 vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL);
