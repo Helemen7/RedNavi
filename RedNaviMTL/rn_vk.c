@@ -76,6 +76,8 @@ struct rn_vk {
     VkQueue queue;
     int bindless;                               // the device has descriptor indexing: a global set 2 of sampled images and samplers that argument buffers index (rn_vk_bindless_*)
     VkDescriptorSetLayout bdsl, edsl;           // that set's layout, and an empty one for set 1
+    uint64_t batchNo, setsLost;                // batches run, and those that failed (own_set)
+    struct rn_vk_render *ownList; uint64_t ownTrim;   // the pipelines with sets of their own, and the batch they were looked at last (own_trim)
     VkDescriptorPool bpool;
     VkDescriptorSet bset;
     uint32_t bnext[2], *bfree[2], bfreeN[2], bfreeCap[2];   // slot allocators: images (0) and samplers (1); slot 0 is the null handle
@@ -84,6 +86,7 @@ struct rn_vk {
     VkDescriptorPool rpool; uint32_t rpoolSets, rpoolCnt[5];   // the render pass's descriptor pool, kept and reset (a pool owns a buffer object: creating one per pass cost kernel calls each time)
     VkCommandBuffer rcb; VkFence rfence;                      // and its command buffer and fence
     VkPipelineCache pcache; unsigned pcnew; uint64_t pcsaved; // the pipeline cache, kept on disk between runs (RADV compiles a shader the first time an effect shows up: hundreds of ms)
+    int hostsets;                              // VK_EXT_mutable_descriptor_type is enabled: descriptor sets in host memory (shadow_sets)
     int eds;                                   // VK_EXT_extended_dynamic_state is enabled: the depth and stencil state of a draw is set with commands
     int brec, brc;                             // render passes are being recorded into rcb (one submit for all of a command buffer's passes); the failure a nested flush had
     struct rn_vk_buffer **retiredBuf; unsigned nretired, capretired;   // buffers released while a batch was recording: destroyed (or cached for reuse) once its submit has finished (Darren's retire list, simplified: every submit here is waited for)
@@ -93,7 +96,7 @@ struct rn_vk {
     unsigned bdisp;                            // dispatches recorded since the last submit
     VkQueryPool spq; int spOn, spN; double spStart, spEnd, spBusy;   // GPU time of each batch submit (a timestamp at its start and end): the span of a Metal command buffer's work (rn_vk_gpu_span)
     VkQueryPool qp; unsigned nq; float tsPeriod; struct { unsigned kernel; uint64_t mem[3]; } qrec[256];   // profile (/Users/Shared/rednavi-prof): a timestamp pair per batched dispatch
-    struct { rn_vk_buffer *b; size_t size, used, sent; uint8_t *ram; } arena[64]; unsigned narena, acur; size_t apos;   // constant data (setBytes) of batched dispatches (rn_vk_batch_bytes)
+    struct rn_arena { struct { rn_vk_buffer *b; size_t size, used, sent; uint8_t *ram; } a[64]; unsigned n, cur; size_t pos; } arena[2]; int arenaPass;   // constant data (setBytes) of batched dispatches [0] and render passes [1] (rn_vk_batch_bytes)
     int bopen;                                 // rn_vk_batch_begin calls not yet ended (the thread that holds the batch lock has a batch open): dispatches are recorded into it
     struct { rn_vk_buffer *b; unsigned seq, draw; uint32_t w, h; } snap[32]; struct { rn_vk_image *im; rn_vk_buffer *b; } aft[64]; unsigned naft;   // the small images read back right after their upload (capture only)
     unsigned nsnap;   // pass-capture snapshots waiting for the batch to run (rn_vk_snap_on)
@@ -108,8 +111,8 @@ struct rn_vk {
 #undef X
 };
 
-struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int slow; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // slow: the CPU reads it over the bus (reads_slowly)   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
-struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; rn_vk_buffer *over; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; uint32_t listed; };   // listed: see image_first_in_list; memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
+struct rn_vk_buffer { uint64_t id; VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int slow; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // slow: the CPU reads it over the bus (reads_slowly)   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
+struct rn_vk_image { uint64_t id; int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; rn_vk_buffer *over; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; uint32_t listed; };   // listed: see image_first_in_list; memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 // Every submit goes through here. The CPU writes CPU-visible VRAM (setBytes arena, small buffers) through the BAR, which is write-combined: those stores can still sit in the
 // core's write-combining buffers when the card starts, and the card then reads older bytes (Geekbench's Feature Matching failed its validation about every second run). sfence drains them.
 static inline VkResult rn_qsubmit(rn_vk *vk, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) { __builtin_ia32_sfence(); return vk->QueueSubmit(q, n, si, f); }
@@ -136,7 +139,10 @@ static VkBufferImageCopy level_copy(const rn_vk_image *r, uint32_t l) {
     return (VkBufferImageCopy){.bufferOffset = level_offset(r, l), .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, RN_IMG_LAYERS(r)},
                                .imageExtent = {lvl_dim(r->w, l), lvl_dim(r->h, l), r->array ? 1u : lvl_dim(r->d, l)}};
 }
-struct rn_vk_sampler { VkSampler s; uint32_t slot; };
+struct rn_vk_sampler { uint64_t id; VkSampler s; uint32_t slot; };
+// id: a number of the object that is never used again (set_key), given when a descriptor set first names it. A Vulkan handle or an address can come back for another object.
+static uint64_t g_obj_id;      // under g_bmu
+static inline uint64_t obj_id(uint64_t *id) { if (!*id) *id = ++g_obj_id; return *id; }
 static void bindless_release(rn_vk *vk, int kind, uint32_t slot);
 struct rn_vk_compute {
     VkShaderModule sm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkDescriptorPool dp; VkDescriptorSet ds;
@@ -223,7 +229,17 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
     // Experiment (2026-11-11): the first rows of the scanout held words that look like compression metadata (0xffffffff with two-bit fields cleared, 256-byte runs of zero), and the
     // desktop shows black squares of tile size. RADV's DCC and fast clears are turned off unless /Users/Shared/rednavi-dcc exists. Unverified whether they are the cause.
+    // novrsflatshading: RADV shades draws without interpolated inputs (a plain colour) in blocks of 2x2 pixels. On this card such a draw and its neighbours in the pass can then land in the
+    // wrong order at single pixels (125 of 570 frames of a test that mixes opaque and blended plain colour draws, 0 of 5340 without it). It is what the barriers between draws were hiding.
+    // Added to a value that is there already: a program started by one that uses the plug-in inherits what was set here. RN_VK_VRSFLAT=1 leaves RADV's shading on.
     if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
+    {
+        const char *rd = getenv("RADV_DEBUG");
+        if (!getenv("RN_VK_VRSFLAT") && (!rd || !strstr(rd, "novrsflatshading"))) {
+            char nv[512]; snprintf(nv, sizeof(nv), "%s%snovrsflatshading", rd ? rd : "", rd && *rd ? "," : "");
+            setenv("RADV_DEBUG", nv, 1);
+        }
+    }
     rn_vk *vk = calloc(1, sizeof(*vk));
     if (!vk) return NULL;
     // The bridge puts mappable buffers that RADV would like in VRAM (command buffers, shaders, descriptors, upload rings) in host memory unless RN_BRIDGE_VRAM_FIRST is set: every
@@ -234,6 +250,9 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
         if (vf && vf[0] == '0') unsetenv("RN_BRIDGE_VRAM_FIRST");
         else if (!vf && strcmp(getprogname(), "WindowServer") != 0) setenv("RN_BRIDGE_VRAM_FIRST", "1", 0);
     }
+    // RADV writes the command buffers in place, and its code reads a few words back while it does ("and 0" instead of "store 0" in radv_CmdDrawIndexed): from the card's memory each of
+    // those reads takes about 1 us, so 10000 indexed draws took 33 ms instead of 17. nosam keeps command buffers in host memory, everything else stays where RN_BRIDGE_VRAM_FIRST puts it.
+    if (strcmp(getprogname(), "WindowServer") != 0) setenv("RADV_PERFTEST", "nosam", 0);
     vk->lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!vk->lib) { if (err) snprintf(err, errlen, "dlopen: %s", dlerror()); free(vk); return NULL; }
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk->lib, "vk_icdGetInstanceProcAddr");
@@ -314,6 +333,16 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
         dci.enabledExtensionCount = 5; dci.ppEnabledExtensionNames = sscExt; dci.pNext = &edsf;
         r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
         vk->bda = vk->bindless = vk->ssc = r == VK_SUCCESS;
+        edsf.pNext = NULL; bdaf.pNext = NULL; dif.pNext = NULL;
+    }
+    // Descriptor sets in host memory (VK_EXT_mutable_descriptor_type, of which only the host-only pools are used), see shadow_sets. Without it, or with RN_VK_NO_HOSTSETS, as before.
+    static const char *const mdtExt[] = {"VK_EXT_external_memory_host", "VK_EXT_extended_dynamic_state", "VK_KHR_buffer_device_address", "VK_EXT_descriptor_indexing", "VK_EXT_mutable_descriptor_type"};
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mdtf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT, .mutableDescriptorType = VK_TRUE};
+    if (r != VK_SUCCESS && !getenv("RN_VK_NO_BDA") && !getenv("RN_VK_NO_BINDLESS") && !getenv("RN_VK_NO_HOSTSETS")) {
+        dif.pNext = &mdtf; bdaf.pNext = &dif; edsf.pNext = &bdaf;
+        dci.enabledExtensionCount = 5; dci.ppEnabledExtensionNames = mdtExt; dci.pNext = &edsf;
+        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        vk->bda = vk->bindless = vk->hostsets = r == VK_SUCCESS;
         edsf.pNext = NULL; bdaf.pNext = NULL; dif.pNext = NULL;
     }
     if (r != VK_SUCCESS && !getenv("RN_VK_NO_BDA") && !getenv("RN_VK_NO_BINDLESS")) {
@@ -1378,7 +1407,7 @@ rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, c
     if (!v) return NULL;
     *v = *root;
     v->storeProxy = NULL;
-    v->base = root; v->fmt = vf; v->view = v->view0 = VK_NULL_HANDLE; v->initialized = v->dirty = 0;
+    v->id = 0; v->base = root; v->fmt = vf; v->view = v->view0 = VK_NULL_HANDLE; v->initialized = v->dirty = 0;
     v->blevel = first; v->levels = count; v->w = lvl_dim(root->w, first); v->h = lvl_dim(root->h, first); if (!root->array) v->d = lvl_dim(root->d, first);
     v->storage = root->storage && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
     v->color = root->color && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
@@ -1411,7 +1440,7 @@ int rn_vk_image_set_swizzle(rn_vk *vk, rn_vk_image *im, const unsigned swizzle[4
     VkImageView nv;
     if (vk->CreateImageView(vk->dev, &vci, NULL, &nv) != VK_SUCCESS) return 0;
     if (im->view0 != im->view) vk->DestroyImageView(vk->dev, im->view, NULL);
-    im->view = nv; im->swizzled = 1;
+    im->view = nv; im->swizzled = 1; im->id = 0;
     return 1;
 }
 // An image over host memory the caller owns (an IOSurface's pixels): linear, in the pages the kext wires for the GPU (RN_UC_BO_USERPTR through VK_EXT_external_memory_host), so the GPU
@@ -1718,12 +1747,14 @@ int rn_vk_snap_on, rn_vk_snap_small; unsigned rn_vk_snap_seq; void (*rn_vk_snap_
 // The constants of a batch are collected in RAM and go to the arena's VRAM in one copy per arena, right before the submit that reads them (batch lock held). Written one by one, each binding was
 // a partly filled write-combined line over PCIe: a quarter of the commit thread's time with 5000 draws per frame (WebGL in Brave, 2026-12-23).
 static void arena_send(rn_vk *vk) {
-    for (unsigned i = 0; i < vk->narena; i++) {
-        if (!vk->arena[i].ram || vk->arena[i].used <= vk->arena[i].sent) continue;
-        memcpy((uint8_t *)rn_vk_buffer_contents(vk->arena[i].b) + vk->arena[i].sent, vk->arena[i].ram + vk->arena[i].sent, vk->arena[i].used - vk->arena[i].sent);
-        vk->arena[i].sent = vk->arena[i].used;
+    for (int k = 0; k < 2; k++) for (unsigned i = 0; i < vk->arena[k].n; i++) {
+        __typeof__(&vk->arena[k].a[i]) a = &vk->arena[k].a[i];
+        if (!a->ram || a->used <= a->sent) continue;
+        memcpy((uint8_t *)rn_vk_buffer_contents(a->b) + a->sent, a->ram + a->sent, a->used - a->sent);
+        a->sent = a->used;
     }
 }
+static void own_trim(rn_vk *vk);
 static int batch_flush(rn_vk *vk) {
     if (!vk->brec) return 0;
     {   // RN_FLUSH_BT: the callers of each submit, as offsets in this image (atos -o RedNaviMTLDriver -l 0 <offsets>)
@@ -1807,6 +1838,8 @@ static int batch_flush(rn_vk *vk) {
         else { vk->DestroyDescriptorPool(vk->dev, vk->rpool, NULL); vk->rpool = VK_NULL_HANDLE; vk->rpoolSets = 0; }   // the card may still read them
     }
     vk->rpoolUsedSets = 0; memset(vk->rpoolUsed, 0, sizeof(vk->rpoolUsed));
+    vk->batchNo++; if (rc) vk->setsLost++;               // the sets of the pipelines are free for the next batch; after a failure the card may still read them: never used again (own_set)
+    if (!rc && vk->batchNo - vk->ownTrim >= 512) own_trim(vk);
     vk->bdisp = 0;
     if (rc) vk->brc = rc;
     return rc;
@@ -2111,37 +2144,39 @@ int rn_vk_batch_image_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint
 // the buffer cache and made most dispatches allocate memory in the kernel (Geekbench's Particle Physics went from 9000 to 234 frames per second, 2026-11-26).
 // rn_vk_batch_bytes_begin comes before the bindings of a dispatch: with nothing recorded, no work still reads the data and the space starts over. rn_vk_batch_bytes: 0 and the
 // buffer and offset of the copy, nonzero when the caller has to make its own buffer (no batch, or no room).
-void rn_vk_batch_bytes_begin(rn_vk *vk) {
+// The dispatches' space is in VRAM: every wave reads it at its start, and a read over PCIe costs microseconds. The render passes' space (pass 1) is in host memory: a pass with thousands of
+// draws has megabytes of it, copying them to the card was a third of the commit thread's time (WebGL Aquarium), and the card reads them ahead while it draws. RN_ARENA_PASS_VRAM=1: as for dispatches.
+void rn_vk_batch_bytes_begin(rn_vk *vk, int pass) {
     if (!vk) return;
     batch_lock();
-    if (vk->bopen > 0 && !vk->brec) { for (unsigned i = 0; i < vk->narena; i++) vk->arena[i].used = vk->arena[i].sent = 0; vk->acur = 0; vk->apos = 0; }
+    vk->arenaPass = pass != 0;
+    if (vk->bopen > 0 && !vk->brec) for (int k = 0; k < 2; k++) { struct rn_arena *ar = &vk->arena[k]; for (unsigned i = 0; i < ar->n; i++) ar->a[i].used = ar->a[i].sent = 0; ar->cur = 0; ar->pos = 0; }
     batch_unlock();
 }
-int rn_vk_batch_bytes(rn_vk *vk, const void *data, size_t len, rn_vk_buffer **buf, uint64_t *off) {
+int rn_vk_batch_bytes(rn_vk *vk, const void *data, size_t len, rn_vk_buffer **buf, uint64_t *off) {   // the caller has a batch open (rn_vk_batch_begin) and with it the batch lock
     if (!vk || !cbatch_on() || !len) return 1;
     int rc = 1;
-    batch_lock();
     if (vk->bopen <= 0) goto out;
-    const size_t align = vk->storageAlign > 256 ? vk->storageAlign : 256;
-    while (vk->acur < vk->narena && vk->apos + len > vk->arena[vk->acur].size) { vk->acur++; vk->apos = 0; }
-    if (vk->acur >= vk->narena) {
-        if (vk->narena >= 64) goto out;
+    struct rn_arena *ar = &vk->arena[vk->arenaPass];
+    const size_t align = vk->storageAlign > 64 ? vk->storageAlign : 64;       // a cache line: the whole range is copied into VRAM over the bus (arena_send)
+    while (ar->cur < ar->n && ar->pos + len > ar->a[ar->cur].size) { ar->cur++; ar->pos = 0; }
+    if (ar->cur >= ar->n) {
+        if (ar->n >= 64) goto out;
         const size_t size = len > (1u << 20) ? len : (1u << 20);
-        // In CPU-visible VRAM outside WindowServer: every dispatch reads its constants from here, and a read over PCIe costs microseconds at the start of each wave.
-        rn_vk_buffer *b = strcmp(getprogname(), "WindowServer") && !getenv("RN_ARENA_HOST") ? rn_vk_buffer_create_vram(vk, size) : NULL;
+        static int passVram = -1; if (passVram < 0) passVram = getenv("RN_ARENA_PASS_VRAM") != NULL;
+        rn_vk_buffer *b = strcmp(getprogname(), "WindowServer") && !getenv("RN_ARENA_HOST") && (!vk->arenaPass || passVram) ? rn_vk_buffer_create_vram(vk, size) : NULL;
         if (!b) b = rn_vk_buffer_create(vk, size);
         if (!b) goto out;
-        vk->arena[vk->narena].b = b; vk->arena[vk->narena].size = size; vk->arena[vk->narena].ram = b->vram ? malloc(size) : NULL; vk->arena[vk->narena].used = vk->arena[vk->narena].sent = 0;
-        vk->acur = vk->narena++; vk->apos = 0;
+        ar->a[ar->n].b = b; ar->a[ar->n].size = size; ar->a[ar->n].ram = b->vram ? malloc(size) : NULL; ar->a[ar->n].used = ar->a[ar->n].sent = 0;
+        ar->cur = ar->n++; ar->pos = 0;
     }
     __atomic_fetch_add(&rn_vk_bytesstat[0], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&rn_vk_bytesstat[1], len, __ATOMIC_RELAXED);
-    memcpy((vk->arena[vk->acur].ram ? vk->arena[vk->acur].ram : (uint8_t *)rn_vk_buffer_contents(vk->arena[vk->acur].b)) + vk->apos, data, len);
-    vk->arena[vk->acur].used = vk->apos + len;
-    *buf = vk->arena[vk->acur].b; *off = vk->apos;
-    vk->apos = (vk->apos + len + align - 1) / align * align;
+    memcpy((ar->a[ar->cur].ram ? ar->a[ar->cur].ram : (uint8_t *)rn_vk_buffer_contents(ar->a[ar->cur].b)) + ar->pos, data, len);
+    ar->a[ar->cur].used = ar->pos + len;
+    *buf = ar->a[ar->cur].b; *off = ar->pos;
+    ar->pos = (ar->pos + len + align - 1) / align * align;
     rc = 0;
 out:
-    batch_unlock();
     return rc;
 }
 static void image_readback_now(rn_vk *vk, rn_vk_image *r) {
@@ -2444,6 +2479,12 @@ struct rn_vk_render {
     VkPipeline pipe;
     unsigned n[2], kinds[2][RN_VK_MAX_BINDINGS], binds[2][RN_VK_MAX_BINDINGS];
     VkSampler statics[2][RN_VK_MAX_BINDINGS];
+    VkDescriptorPool hpool; VkDescriptorSetLayout hdsl[2]; VkDescriptorSet hset[2]; int hstate;   // the stages' sets in host memory (shadow_sets); hstate: 0 not made yet, 1 made, -1 not possible
+    uint64_t hpass; const rn_vk_arg *hargs[2];           // the pass and the arguments cur was made from last
+    struct set_key { uint64_t id, handle, off; } cur[2][RN_VK_MAX_BINDINGS], hkey[2][RN_VK_MAX_BINDINGS];   // what the current draw binds, and what hset holds
+    struct own_sets { VkDescriptorPool *pools; unsigned npools; VkDescriptorSet *set; struct set_key *key; unsigned cap, used; } own[2];   // the draws' sets, kept from batch to batch (own_set)
+    uint64_t ownBatch, ownLost;
+    unsigned ownPeak[2]; struct rn_vk_render *ownNext, **ownPrev;    // the most sets a batch took since the last own_trim; the list of vk->ownList
     unsigned nt;
     int blended;                               // some colour target blends
     int depth, stencil;                        // the pass has a depth attachment (index nt), with a stencil aspect
@@ -2690,6 +2731,10 @@ void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r) {
         for (unsigned i = 0; i < r->n[s]; i++) if (r->statics[s][i]) vk->DestroySampler(vk->dev, r->statics[s][i], NULL);
         if (r->dsl[s]) vk->DestroyDescriptorSetLayout(vk->dev, r->dsl[s], NULL);
     }
+    if (r->hpool) vk->DestroyDescriptorPool(vk->dev, r->hpool, NULL);
+    if (r->ownPrev) { batch_lock(); *r->ownPrev = r->ownNext; if (r->ownNext) r->ownNext->ownPrev = r->ownPrev; batch_unlock(); }
+    for (int s = 0; s < 2; s++) { for (unsigned i = 0; i < r->own[s].npools; i++) vk->DestroyDescriptorPool(vk->dev, r->own[s].pools[i], NULL); free(r->own[s].pools); free(r->own[s].set); free(r->own[s].key); }
+    for (int s = 0; s < 2; s++) if (r->hdsl[s]) vk->DestroyDescriptorSetLayout(vk->dev, r->hdsl[s], NULL);
     if (r->dsl_empty) vk->DestroyDescriptorSetLayout(vk->dev, r->dsl_empty, NULL);
     if (r->dsl_in) vk->DestroyDescriptorSetLayout(vk->dev, r->dsl_in, NULL);
     if (r->vs) vk->DestroyShaderModule(vk->dev, r->vs, NULL);
@@ -2858,17 +2903,20 @@ done:
 
 // Does a draw sample one of the pass's own render targets (QuartzCore reads the destination as a texture when the device has no framebuffer fetch, and relies on Metal's texture
 // barrier between draws)? Such a draw needs the earlier draws' writes made visible first, and the next draw must not overtake its reads.
-static int samples_target(const rn_vk_draw *dr, const rn_vk_target *targets, unsigned nt) {
-    for (int s = 0; s < 2; s++) {
-        const rn_vk_arg *args = s ? dr->fargs : dr->vargs;
-        if (!args) continue;
-        for (unsigned i = 0; i < dr->pipe->n[s]; i++) {
-            if (dr->pipe->kinds[s][i] != RN_VK_SAMPLED_IMAGE || !args[i].image) continue;
-            const rn_vk_image *r = args[i].image->base ? args[i].image->base : args[i].image;
-            for (unsigned t = 0; t < nt; t++) if ((targets[t].image->base ? targets[t].image->base : targets[t].image) == r) return 1;
-        }
+static int stage_samples_target(const rn_vk_draw *dr, int s, const rn_vk_target *targets, unsigned nt) {
+    const rn_vk_arg *args = s ? dr->fargs : dr->vargs;
+    if (!args) return 0;
+    for (unsigned i = 0; i < dr->pipe->n[s]; i++) {
+        if (dr->pipe->kinds[s][i] != RN_VK_SAMPLED_IMAGE || !args[i].image) continue;
+        const rn_vk_image *r = args[i].image->base ? args[i].image->base : args[i].image;
+        for (unsigned t = 0; t < nt; t++) if ((targets[t].image->base ? targets[t].image->base : targets[t].image) == r) return 1;
     }
     return 0;
+}
+static inline int same_args(const rn_vk_arg *a, const rn_vk_arg *b, unsigned n) {
+    if (a == b) return 1;
+    for (unsigned i = 0; i < n; i++) if (a[i].offset != b[i].offset || a[i].buffer != b[i].buffer || a[i].image != b[i].image || a[i].sampler != b[i].sampler) return 0;
+    return 1;
 }
 
 // YES when a draw samples the image (or a view of it).
@@ -2922,6 +2970,148 @@ static void snap_record(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *img, unsigne
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
     vk->snap[vk->nsnap].b = b; vk->snap[vk->nsnap].seq = rn_vk_snap_seq; vk->snap[vk->nsnap].draw = draw; vk->snap[vk->nsnap].w = img->w; vk->snap[vk->nsnap].h = img->h; vk->nsnap++;
 }
+// RADV builds a buffer's descriptor in the set itself and reads it back while it does (ac_set_buf_desc_word3), and a set of an ordinary pool is memory of the card, mapped write-combined:
+// about 0.2 us per buffer, a quarter of the commit thread's time with thousands of draws in a pass. So each stage of a pipeline has one set in host memory. A draw writes only the
+// bindings that differ from what it holds, and they are copied into the draw's own (own_fill). Under g_bmu, as every pass.
+static int shadow_sets(rn_vk *vk, rn_vk_render *p) {
+    if (p->hstate) return p->hstate > 0;
+    p->hstate = -1;
+    if (!vk->hostsets || p->n_in) return 0;                      // framebuffer fetch: its set 3 is written with the others
+    uint32_t cnt[4] = {0, 0, 0, 0};
+    for (int s = 0; s < 2; s++) {
+        VkDescriptorSetLayoutBinding b[RN_VK_MAX_BINDINGS]; unsigned nb = 0;
+        for (unsigned i = 0; i < p->n[s]; i++) {
+            const VkDescriptorType t = desc_type(p->kinds[s][i]); const unsigned bind = p->binds[s][i] & 0xFFFF;
+            cnt[t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? 0 : t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ? 1 : t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 2 : 3]++;
+            unsigned k = 0; while (k < nb && b[k].binding != bind) k++;
+            const uint32_t elems = (p->binds[s][i] >> 16) + 1;
+            if (k == nb) b[nb++] = (VkDescriptorSetLayoutBinding){.binding = bind, .descriptorType = t, .descriptorCount = elems, .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS};
+            else if (b[k].descriptorCount < elems) b[k].descriptorCount = elems;
+        }
+        VkDescriptorSetLayoutCreateInfo dsl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT, .bindingCount = nb, .pBindings = nb ? b : NULL};
+        if (vk->CreateDescriptorSetLayout(vk->dev, &dsl, NULL, &p->hdsl[s]) != VK_SUCCESS) return 0;
+    }
+    static const VkDescriptorType ty[4] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER};
+    VkDescriptorPoolSize ps[4]; uint32_t np = 0;
+    for (int k = 0; k < 4; k++) if (cnt[k]) ps[np++] = (VkDescriptorPoolSize){ty[k], cnt[k]};
+    VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags = VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT, .maxSets = 2, .poolSizeCount = np, .pPoolSizes = np ? ps : NULL};
+    if (vk->CreateDescriptorPool(vk->dev, &dpi, NULL, &p->hpool) != VK_SUCCESS) { p->hpool = VK_NULL_HANDLE; return 0; }
+    VkDescriptorSetAllocateInfo dsa = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = p->hpool, .descriptorSetCount = 2, .pSetLayouts = p->hdsl};
+    if (vk->AllocateDescriptorSets(vk->dev, &dsa, p->hset) != VK_SUCCESS) return 0;
+    p->hstate = 1;
+    return 1;
+}
+
+int rn_vk_drawsync = -1, rn_vk_blendsync = -1;      // the barriers between the draws of a pass, see rn_vk_render_pass_ds; -1: not read from the environment yet (a test sets them between frames)
+// Without RADV's 2x2 shading of plain colours (rn_vk_open) blended draws keep their order by themselves. WindowServer keeps the barrier until it has been tested there without it.
+static int draws_need_sync(void) { const char *r = getenv("RADV_DEBUG"); return !strcmp(getprogname(), "WindowServer") || !r || !strstr(r, "novrsflatshading"); }
+// The draw reads exactly the vertices the draw before has read: same pipeline, same vertex buffers at the same offsets, same indices. RN_VK_DRAWSYNC=2 leaves the barrier out between such draws.
+static int same_vertices(const rn_vk_draw *a, const rn_vk_draw *b) {
+    if (a->pipe != b->pipe || !a->pipe->nvl || a->first_vertex != b->first_vertex || a->vertex_count != b->vertex_count || a->base_vertex != b->base_vertex) return 0;
+    if (a->index_buffer != b->index_buffer || a->index_offset != b->index_offset || a->index32 != b->index32) return 0;
+    if (a->vbufs == b->vbufs) return 1;
+    if (!a->vbufs || !b->vbufs) return 0;
+    for (unsigned i = 0; i < a->pipe->nvl; i++) { const rn_vk_vbuf *x = &a->vbufs[a->pipe->vlbind[i]], *y = &b->vbufs[a->pipe->vlbind[i]]; if (x->buffer != y->buffer || x->offset != y->offset) return 0; }
+    return 1;
+}
+// The set of one draw's stage. A pipeline keeps its sets: allocating 20000 of them per frame was a third of the commit thread's time in WebGL Aquarium. The n-th draw of a batch takes the
+// n-th set, which mostly holds the same resources as in the frame before, so that only what differs is written. batch_flush frees them all by counting the batch up.
+static struct own_sets *own_set(rn_vk *vk, rn_vk_render *p, int s) {
+    if (p->ownBatch != vk->batchNo) { p->ownBatch = vk->batchNo; for (int k = 0; k < 2; k++) { if (p->own[k].used > p->ownPeak[k]) p->ownPeak[k] = p->own[k].used; p->own[k].used = 0; } }
+    if (p->ownLost != vk->setsLost) { p->ownLost = vk->setsLost; for (int k = 0; k < 2; k++) p->own[k].cap = p->own[k].used = 0; }
+    struct own_sets *o = &p->own[s];
+    if (o->used < o->cap) { o->used++; return o; }
+    const unsigned more = o->cap < 16 ? 16 : o->cap > 2048 ? 2048 : o->cap, cap = o->cap + more, n = p->n[s];
+    VkDescriptorSet *ns = realloc(o->set, cap * sizeof(*ns)); if (!ns) return NULL; o->set = ns;
+    struct set_key *nk = realloc(o->key, (size_t)cap * (n ? n : 1) * sizeof(*nk)); if (!nk) return NULL; o->key = nk;
+    VkDescriptorPool *np = realloc(o->pools, (o->npools + 1) * sizeof(*np)); if (!np) return NULL; o->pools = np;
+    memset(nk + (size_t)o->cap * n, 0, (size_t)more * n * sizeof(*nk));
+    VkDescriptorPoolSize ps[RN_VK_MAX_BINDINGS]; unsigned at_[RN_VK_MAX_BINDINGS]; uint32_t nps = 0;      // as the layout: a binding has as many elements as its highest index says
+    for (unsigned i = 0; i < n; i++) {
+        const unsigned bind = p->binds[s][i] & 0xFFFF; const uint32_t want = ((p->binds[s][i] >> 16) + 1) * more;
+        unsigned k = 0; while (k < nps && at_[k] != bind) k++;
+        if (k == nps) { at_[nps] = bind; ps[nps++] = (VkDescriptorPoolSize){desc_type(p->kinds[s][i]), want}; }
+        else if (ps[k].descriptorCount < want) ps[k].descriptorCount = want;
+    }
+    VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = more, .poolSizeCount = nps, .pPoolSizes = nps ? ps : NULL};
+    if (vk->CreateDescriptorPool(vk->dev, &dpi, NULL, &np[o->npools]) != VK_SUCCESS) return NULL;
+    VkDescriptorSetLayout ls[256]; for (unsigned i = 0; i < 256; i++) ls[i] = p->dsl[s];
+    for (unsigned at = 0; at < more; at += 256) {
+        VkDescriptorSetAllocateInfo dsa = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = np[o->npools], .descriptorSetCount = more - at < 256 ? more - at : 256, .pSetLayouts = ls};
+        if (vk->AllocateDescriptorSets(vk->dev, &dsa, ns + o->cap + at) != VK_SUCCESS) { vk->DestroyDescriptorPool(vk->dev, np[o->npools], NULL); return NULL; }
+    }
+    if (!p->ownPrev) { p->ownNext = vk->ownList; p->ownPrev = &vk->ownList; if (p->ownNext) p->ownNext->ownPrev = &p->ownNext; vk->ownList = p; }
+    o->npools++; o->cap = cap; o->used++;
+    return o;
+}
+// Every 512 batches, when the card is done with the last one: a stage that needed less than a quarter of its sets since the last look gives them all back and makes what it needs anew. The
+// sets lie in VRAM the CPU can reach, and one frame with 10000 draws would keep them for as long as its pipeline lives.
+static void own_trim(rn_vk *vk) {
+    for (rn_vk_render *p = vk->ownList; p; p = p->ownNext) for (int k = 0; k < 2; k++) {
+        struct own_sets *o = &p->own[k];
+        const unsigned peak = o->used > p->ownPeak[k] ? o->used : p->ownPeak[k];
+        p->ownPeak[k] = o->used = 0;
+        if (o->cap <= 64 || peak >= o->cap / 4) continue;
+        for (unsigned i = 0; i < o->npools; i++) vk->DestroyDescriptorPool(vk->dev, o->pools[i], NULL);
+        free(o->pools); free(o->set); free(o->key);
+        *o = (struct own_sets){0};
+    }
+    vk->ownTrim = vk->batchNo;
+}
+// Fills a set of own_set with the arguments of a draw. in and out: as in fill_writes, an image the draw before had in the same place is not listed again. 0, or the pass's error.
+static int own_fill(rn_vk *vk, rn_vk_render *p, int s, const rn_vk_arg *args, VkDescriptorSet *set, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout) {
+    const unsigned n = p->n[s]; const rn_vk_arg *before = p->hargs[s]; struct set_key *cur = p->cur[s];
+    p->hargs[s] = NULL;                          // cur is whole again only when every binding below has been looked at
+    for (unsigned i = 0; i < n; i++) {
+        const rn_vk_arg *a = &args[i];
+        if (before && !memcmp(&before[i], a, sizeof(*a))) continue;
+        switch (p->kinds[s][i]) {
+        case RN_VK_BUFFER:
+            if (!a->buffer) return 6;
+            cur[i] = (struct set_key){obj_id(&a->buffer->id), (uint64_t)(uintptr_t)a->buffer->buf, a->offset};     // a bad offset is found by fill_writes: no set can hold it yet
+            break;
+        case RN_VK_SAMPLED_IMAGE:
+            if (!a->image) return 6;
+            cur[i] = (struct set_key){obj_id(&a->image->id), (uint64_t)(uintptr_t)a->image->view, 0};
+            in[(*nin)++] = a->image;
+            break;
+        case RN_VK_STORAGE_IMAGE:
+            if (!a->image) return 6;
+            cur[i] = (struct set_key){++g_obj_id, 0, 0};     // written every time: the view can be another image's (store_target)
+            in[(*nin)++] = a->image; out[(*nout)++] = a->image;
+            break;
+        case RN_VK_SAMPLER:
+            if (!a->sampler) return 6;
+            cur[i] = (struct set_key){obj_id(&a->sampler->id), (uint64_t)(uintptr_t)a->sampler->s, 0};
+            break;
+        default: cur[i] = (struct set_key){1, (uint64_t)(uintptr_t)p->statics[s][i], 0}; break;
+        }
+    }
+    p->hargs[s] = args;
+    struct own_sets *o = own_set(vk, p, s);
+    if (!o) return 2;
+    *set = o->set[o->used - 1];
+    struct set_key *key = o->key + (size_t)(o->used - 1) * n;
+    if (!memcmp(key, cur, n * sizeof(*key))) return 0;
+    VkWriteDescriptorSet w[RN_VK_MAX_BINDINGS]; VkDescriptorBufferInfo bi[RN_VK_MAX_BINDINGS]; VkDescriptorImageInfo ii[RN_VK_MAX_BINDINGS]; VkCopyDescriptorSet cp[RN_VK_MAX_BINDINGS];
+    unsigned nw = 0, nc = 0; uint8_t chg[RN_VK_MAX_BINDINGS];
+    for (unsigned i = 0; i < n; i++) {
+        if (!memcmp(&key[i], &cur[i], sizeof(*key))) continue;
+        if (memcmp(&p->hkey[s][i], &cur[i], sizeof(*key))) {
+            rn_vk_image *l1[1], *l2[1]; unsigned n1 = 0, n2 = 0;                 // listed above already
+            const int fr = fill_writes(vk, 1, &p->kinds[s][i], &p->binds[s][i], &p->statics[s][i], &args[i], p->hset[s], VK_NULL_HANDLE, &bi[nw], &ii[nw], &w[nw], l1, &n1, l2, &n2, NULL);
+            if (fr) { memset(p->hkey[s], 0, sizeof(p->hkey[s])); return fr; }    // the writes noted so far were not made
+            nw++; p->hkey[s][i] = cur[i];
+        }
+        cp[nc] = (VkCopyDescriptorSet){.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = p->hset[s], .srcBinding = p->binds[s][i] & 0xFFFF, .srcArrayElement = p->binds[s][i] >> 16,
+                                       .dstSet = *set, .dstBinding = p->binds[s][i] & 0xFFFF, .dstArrayElement = p->binds[s][i] >> 16, .descriptorCount = 1};
+        chg[nc++] = (uint8_t)i;
+    }
+    vk->UpdateDescriptorSets(vk->dev, nw, w, nc, cp);
+    for (unsigned i = 0; i < nc; i++) key[chg[i]] = cur[chg[i]];
+    return 0;
+}
+
 int rn_vk_render_pass(rn_vk *vk, const rn_vk_target *targets, unsigned nt, const rn_vk_draw *draws, unsigned nd) { return rn_vk_render_pass_ds(vk, targets, nt, NULL, draws, nd); }
 int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *dt, const rn_vk_draw *draws, unsigned nd) {
     if (!nt || nt > 8) return 6;
@@ -2962,12 +3152,13 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     pthread_mutex_lock(&g_bmu);                  // recursive: held for the whole batch by its thread
     VkDescriptorSet *sets = calloc(3 * (size_t)nd, sizeof(*sets));      // per draw: vertex, fragment, input attachments
     size_t nbt = 1;                              // the bindings of all draws (one more, so that no table is empty)
-    for (unsigned d = 0; d < nd; d++) nbt += draws[d].pipe->n[0] + draws[d].pipe->n[1];
-    rn_vk_image **in = calloc(16 + nbt, sizeof(*in));
-    rn_vk_image **out = calloc(16 + nbt, sizeof(*out));
-    VkWriteDescriptorSet *w = calloc(nbt, sizeof(*w));
-    VkDescriptorBufferInfo *bi = calloc(nbt, sizeof(*bi));
-    VkDescriptorImageInfo *ii = calloc(nbt, sizeof(*ii));
+    unsigned npd = 0; size_t nbp = 1;            // the draws whose sets come from the pool of the batch, and their bindings: those of pipelines without sets of their own
+    for (unsigned d = 0; d < nd; d++) { const unsigned nb = draws[d].pipe->n[0] + draws[d].pipe->n[1]; nbt += nb; if (!shadow_sets(vk, draws[d].pipe)) { npd++; nbp += nb; } }
+    rn_vk_image **in = malloc((16 + nbt) * sizeof(*in));
+    rn_vk_image **out = malloc((16 + nbt) * sizeof(*out));
+    VkWriteDescriptorSet *w = calloc(nbp, sizeof(*w));
+    VkDescriptorBufferInfo *bi = calloc(nbp, sizeof(*bi));
+    VkDescriptorImageInfo *ii = calloc(nbp, sizeof(*ii));
     if (!sets || !in || !out || !w || !bi || !ii) goto done;
     unsigned nin = 0, nout = 0, nw = 0;
     for (unsigned i = 0; i < nt; i++) { in[nin++] = targets[i].image; if (!targets[i].discard) out[nout++] = targets[i].image; }
@@ -2976,8 +3167,8 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     for (unsigned i = 0; i < nt; i++) if ((scr[i] = scratch_for_cleared_target(vk, &targets[i], draws, nd, scr, nt))) in[nin++] = scr[i];   // a scratch never has a resolve: at most 16 entries so far
     // descriptor pool for every set of every draw (a set is written when the commands are recorded, so draws must not share one)
     uint32_t cnt[5] = {0, 0, 0, 0, 0};
-    for (unsigned d = 0; d < nd; d++)
-        for (int s = 0; s < 2; s++)
+    for (unsigned d = 0; d < nd && npd; d++)
+        for (int s = 0; s < 2 && !shadow_sets(vk, draws[d].pipe); s++)
             for (unsigned i = 0; i < draws[d].pipe->n[s]; i++) {
                 const unsigned k = draws[d].pipe->kinds[s][i];
                 cnt[k == RN_VK_BUFFER ? 0 : k == RN_VK_SAMPLED_IMAGE ? 1 : k == RN_VK_STORAGE_IMAGE ? 2 : k == RN_VK_INPUT_ATTACHMENT ? 4 : 3]++;
@@ -2986,20 +3177,20 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     static const VkDescriptorType ty[5] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT};
     uint32_t nps = 0;
     for (int k = 0; k < 5; k++) if (cnt[k]) ps[nps++] = (VkDescriptorPoolSize){ty[k], cnt[k]};
-    {   // One pool for all passes (they are committed one at a time): reset when it is big enough, rebuilt larger when not. Each count gets headroom so that the rebuilds stop quickly.
+    if (npd) {   // One pool for all passes (they are committed one at a time): reset when it is big enough, rebuilt larger when not. Each count gets headroom so that the rebuilds stop quickly.
         if (vk->brec) {                          // the recorded passes keep their sets: the pass goes on only if the pool still has room for it, else the batch is submitted first
-            int room = vk->rpool && vk->rpoolUsedSets + 3 * nd <= vk->rpoolSets;
+            int room = vk->rpool && vk->rpoolUsedSets + 3 * npd <= vk->rpoolSets;
             for (int k = 0; k < 5 && room; k++) if (vk->rpoolUsed[k] + cnt[k] > vk->rpoolCnt[k]) room = 0;
             if (!room) { const int fr = batch_flush(vk); if (fr) { rc = fr; goto done; } }
         }
-        int fits = vk->rpool && 3 * nd <= vk->rpoolSets;
+        int fits = vk->rpool && 3 * npd <= vk->rpoolSets;
         for (int k = 0; k < 5 && fits; k++) if (cnt[k] > vk->rpoolCnt[k]) fits = 0;
         if (fits) {
             if (!vk->brec) vk->ResetDescriptorPool(vk->dev, vk->rpool, 0);
         } else {
             if (vk->rpool) vk->DestroyDescriptorPool(vk->dev, vk->rpool, NULL);
             vk->rpool = VK_NULL_HANDLE;
-            uint32_t bigSets = 3 * nd * 2 > 192 ? 3 * nd * 2 : 192;
+            uint32_t bigSets = 3 * npd * 2 > 192 ? 3 * npd * 2 : 192;
             VkDescriptorPoolSize bigps[5];
             uint32_t bigCnt[5], nb = 0;
             for (int k = 0; k < 5; k++) { bigCnt[k] = cnt[k] * 2 > 256 ? cnt[k] * 2 : 256; bigps[nb++] = (VkDescriptorPoolSize){ty[k], bigCnt[k]}; }
@@ -3009,11 +3200,15 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             for (int k = 0; k < 5; k++) vk->rpoolCnt[k] = bigCnt[k];
         }
         pool = vk->rpool;
-        vk->rpoolUsedSets += 3 * nd;
+        vk->rpoolUsedSets += 3 * npd;
         for (int k = 0; k < 5; k++) vk->rpoolUsed[k] += cnt[k];
     }
+    static uint64_t passSerial;                  // the arguments of a draw are compared within one pass only: what they point to can be freed and made anew after it
+    passSerial++;
     for (unsigned d = 0; d < nd; d++) {
-        const rn_vk_render *p = draws[d].pipe;
+        rn_vk_render *p = draws[d].pipe;
+        const int shadow = shadow_sets(vk, p);
+        if (shadow && p->hpass != passSerial) { p->hpass = passSerial; p->hargs[0] = p->hargs[1] = NULL; }
         if (p->n_in) {
             VkDescriptorSetAllocateInfo dsa = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &p->dsl_in};
             if (vk->AllocateDescriptorSets(vk->dev, &dsa, &sets[3 * d + 2]) != VK_SUCCESS) goto done;
@@ -3021,10 +3216,11 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         for (int s = 0; s < 2; s++) {
             const rn_vk_arg *args = s ? draws[d].fargs : draws[d].vargs;
             if (p->n[s] && !args) { rc = 6; goto done; }
-            if (d && draws[d - 1].pipe == p && !p->n_in && (!p->n[s] || !memcmp(args, s ? draws[d - 1].fargs : draws[d - 1].vargs, p->n[s] * sizeof(*args)))) {   // the stage reads what it read in the draw before: the same set
+            if (d && draws[d - 1].pipe == p && !p->n_in && (!p->n[s] || same_args(args, s ? draws[d - 1].fargs : draws[d - 1].vargs, p->n[s]))) {   // the stage reads what it read in the draw before: the same set
                 sets[3 * d + s] = sets[3 * (d - 1) + s];
                 continue;
             }
+            if (shadow) { const int fr = own_fill(vk, p, s, args, &sets[3 * d + s], in, &nin, out, &nout); if (fr) { rc = fr; goto done; } continue; }
             VkDescriptorSetAllocateInfo dsa = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &p->dsl[s]};
             if (vk->AllocateDescriptorSets(vk->dev, &dsa, &sets[3 * d + s]) != VK_SUCCESS) goto done;
             if (!p->n[s]) continue;
@@ -3114,11 +3310,14 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         static int said; if (rn_log && said++ < 8) rn_log("rn_vk: pass with a render area of %ux%u in %ux%u targets: cleared over the area only", AW, AH, W, H);
     }
     const int snapOn = rn_vk_snap_on && nt && !targets[0].image->base && (targets[0].image->fmt == VK_FORMAT_B8G8R8A8_UNORM || (rn_vk_snap_small && targets[0].image->fmt == VK_FORMAT_R8G8B8A8_UNORM)) && ((unsigned long)W * H >= 200000 && (unsigned long)W * H <= 1500000 || rn_vk_snap_small);   // rn_vk_snap_small: the small passes of the window shadow, every draw
-    int prevFeedback = 0;
+    int prevFeedback = 0, stageFeedback[2] = {0, 0};
+    VkBuffer ibBuf = VK_NULL_HANDLE; uint64_t ibAt = 0; int ib32 = 0;      // the index buffer bound last
     VkViewport setVp; VkRect2D setSc; float setBc[4];      // the viewport, scissor and blend colour of the draw before
     for (unsigned d = 0; d < nd; d++) {
         const rn_vk_draw *dr = &draws[d];
-        const int feedback = samples_target(dr, targets, nt);
+        const rn_vk_draw *same = d && draws[d - 1].pipe == dr->pipe ? &draws[d - 1] : NULL;
+        for (int s = 0; s < 2; s++) if (!same || (s ? same->fargs != dr->fargs : same->vargs != dr->vargs)) stageFeedback[s] = stage_samples_target(dr, s, targets, nt);
+        const int feedback = stageFeedback[0] || stageFeedback[1];
         if (d && (feedback || prevFeedback)) {          // the render pass is restarted (LOAD) around a draw that reads the target, with the writes made visible
             vk->CmdEndRenderPass(cb);
             VkMemoryBarrier fb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -3131,17 +3330,19 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         {   // An execution-only barrier between the draws of one pass. Without it the nine slice draws of a window shadow shape
             // (one shared vertex buffer, one pipeline) can run with the previous draw's vertex data: the top edge came out as a
             // stretched copy of the corner (RX 7800 XT, RADV; reproduced offline with tools/rn_replay.c, RN_ONEPASS). Any barrier
-            // fixes it, this is the cheapest tested one. EXPERIMENTAL: the root cause inside the driver is not known, the scope (every
-            // draw of every pass) and the cost are not measured. RN_VK_DRAWSYNC=0 turns it off.
-            static int ds = -1; if (ds < 0) ds = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : 1;
-            if (d && ds) vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
+            // fixes it, this is the cheapest tested one. EXPERIMENTAL: the root cause inside the driver is not known. It costs
+            // two thirds of the frame rate in WebGL Aquarium (10000 fish, RX 7700 XT: 41 fps, 124 without it). RN_VK_DRAWSYNC=0 turns it off, 2 leaves it out
+            // between draws that read the same vertices (same_vertices; 121 fps): not tested yet with the capture that showed the defect.
+            // Kept on everywhere: those slices are textured, so turning 2x2 shading of plain colours off (draws_need_sync) says nothing about them.
+            int ds = rn_vk_drawsync; if (ds < 0) ds = rn_vk_drawsync = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : 1;
+            if (d && ds && !(ds == 2 && same_vertices(&draws[d - 1], dr))) vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
         }
         {   // A colour barrier before a blended draw that follows other draws of the pass. Vulkan's rasterization order should already order
             // overlapping blends; on Navi 33 with the Darwin RADV bridge they came out with rectangular corruption without it, and the barrier
             // removed it (found by darrenintr, offscreen CoreAnimation test, 23 of 1200 frames bad before, 0 after). Here on every
             // card, because the 7800 XT shows rectangular grey bars in the tab strip of Brave too: UNVERIFIED that it is the same defect.
             // The root cause in the driver is not known. RN_VK_BLENDSYNC=0 turns it off.
-            static int bs = -1; if (bs < 0) bs = getenv("RN_VK_BLENDSYNC") ? atoi(getenv("RN_VK_BLENDSYNC")) : 1;
+            int bs = rn_vk_blendsync; if (bs < 0) bs = rn_vk_blendsync = getenv("RN_VK_BLENDSYNC") ? atoi(getenv("RN_VK_BLENDSYNC")) : draws_need_sync();
             if (d && bs && dr->pipe->blended && !(feedback || prevFeedback)) {
                 VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                       .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
@@ -3186,7 +3387,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
                 }
             }
         }
-        for (unsigned i = 0; i < dr->pipe->nvl; i++) {
+        for (unsigned i = 0; i < dr->pipe->nvl && !(same && same->vbufs == dr->vbufs); i++) {
             const rn_vk_vbuf *vbf = dr->vbufs ? &dr->vbufs[dr->pipe->vlbind[i]] : NULL;
             if (!vbf || !vbf->buffer || vbf->offset >= vbf->buffer->size) { vk->CmdEndRenderPass(cb); rc = 6; goto done; }
             VkBuffer vbuf = vbf->buffer->buf;
@@ -3197,8 +3398,15 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
         }
         if (dr->index_buffer) {
             if (dr->index_offset >= dr->index_buffer->size) { vk->CmdEndRenderPass(cb); rc = 4; goto done; }
-            vk->CmdBindIndexBuffer(cb, dr->index_buffer->buf, dr->index_offset, dr->index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-            vk->CmdDrawIndexed(cb, dr->vertex_count, dr->instance_count, 0, dr->base_vertex, dr->first_instance);
+            // Bound once for draws that read one buffer at different offsets: the offset becomes the first index
+            const uint64_t isz = dr->index32 ? 4 : 2, ibase = dr->index_offset % isz, first = dr->index_offset / isz;
+            const int whole = first + dr->vertex_count <= UINT32_MAX;
+            const uint64_t bindAt = whole ? ibase : dr->index_offset;
+            if (ibBuf != dr->index_buffer->buf || ibAt != bindAt || ib32 != dr->index32) {
+                vk->CmdBindIndexBuffer(cb, dr->index_buffer->buf, bindAt, dr->index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+                ibBuf = dr->index_buffer->buf; ibAt = bindAt; ib32 = dr->index32;
+            }
+            vk->CmdDrawIndexed(cb, dr->vertex_count, dr->instance_count, whole ? (uint32_t)first : 0, dr->base_vertex, dr->first_instance);
         } else
             vk->CmdDraw(cb, dr->vertex_count, dr->instance_count, dr->first_vertex, dr->first_instance);
         if (snapOn && d + 1 < nd && (d < 6 || d % 16 == 0 || rn_vk_snap_small)) {   // pass capture: the target after this draw (the pass restarts with LOAD, as around a feedback draw)
@@ -3236,6 +3444,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     if (rn_switch(&g_sw_passsubmit, "/Users/Shared/rednavi-passsubmit")) rc = batch_flush(vk);
 done:
     if (fb) vk->DestroyFramebuffer(vk->dev, fb, NULL);
+    if (rc && !vk->brec) vk->batchNo++;          // no batch is open whose end would free the sets this pass has taken (own_set)
     free(sets); free(in); free(out); free(w); free(bi); free(ii);
     pthread_mutex_unlock(&g_bmu);
     return rc;
