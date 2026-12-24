@@ -140,3 +140,12 @@ RADV now reports a queue family with GRAPHICS (flags 0xf) next to the compute-on
 ### Swapchain, 2026-11-02
 
 `VK_KHR_swapchain` works on the headless surface, which is the display (docs/M6_PLAN.md, step 1b): `__APPLE__` branches in `wsi_common_headless.c`, `radv_wsi.[ch]`, a `stride_align` for CPU images in the common WSI code. `mesa-bridge/test/vk_swapchain.c` is the test.
+
+## Fence polling and semaphores without work, 2026-12-24
+
+Two changes to the Mesa patch, both checked on the RX 7800 XT with `mesa-bridge/test/vk_sync.c`:
+
+- `vkGetFenceStatus` and `vkWaitForFences` on unfinished work returned `VK_ERROR_UNKNOWN` (-13) instead of `VK_NOT_READY` and `VK_TIMEOUT`. Mesa's `vk_drm_syncobj` recognises a timeout by `errno == ETIME`; the bridge only returned the code. It now sets `errno` as libdrm does.
+- A submit without command buffers that waits for a semaphore went through sync files, which macOS does not have. RADV now waits for the semaphores on the host in that case (`radv_amdgpu_cs_submit_zero`).
+
+Known limit, not fixed: while one thread of a program waits in the kext, the calls of its other threads on the same connection are held back; the bridge's wait slices are up to 1 s. RADV submits from a second thread once a program enables timeline semaphores, so there a submit can be late: `vk_sync timeline` passes, but its last step took 3.6 s instead of milliseconds. Seen in a `sample` of the test (the submit thread sat in `IOConnectCallStructMethod` behind the waiting one); that macOS serialises the calls of a user client is my reading of it.

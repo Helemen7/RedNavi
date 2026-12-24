@@ -121,7 +121,12 @@ static int call(struct ac_drm_device *dev, uint32_t selector, const void *in, si
    kern_return_t kr = IOConnectCallStructMethod(dev->conn, selector, in, in_size, out, out ? &n : NULL);
    if (kr != KERN_SUCCESS && getenv("RN_BRIDGE_DEBUG"))
       fprintf(stderr, "rn-bridge: selector %u returned 0x%x (errno %d)\n", selector, kr, errno_of(kr));
-   return errno_of(kr);
+   /* Callers that stand in for a DRM ioctl are read as libdrm's are: Mesa's vk_drm_syncobj tells a timeout from a failure by errno == ETIME, not
+    * by the return value. Without errno a fence poll on unfinished work (vkGetFenceStatus) came back as VK_ERROR_UNKNOWN. */
+   const int r = errno_of(kr);
+   if (r)
+      errno = -r;
+   return r;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------------------------------------- virtual addresses */
