@@ -23,7 +23,7 @@ Do not mix the files of the two folders. Other cards do not work.
 ## Differences on the other cards
 
 - **RX 7700 XT:** the accelerator starts 30 seconds after the kext, because the start hung on the tester's card without the wait. Until you restart WindowServer once, the desktop is drawn by the CPU ([INSTALL.md](INSTALL.md)). The tester ran DisplayPort up to 3440x1440 at 240 Hz. HDMI, moving the cable and video decoding have not been reported there.
-- **RX 7600:** it needs the boot-args of its guide, and has no video decoding.
+- **RX 7600:** no video decoding.
 
 ## What does not work
 

@@ -4,7 +4,7 @@
 
 > This version was built from a tree that darrenintr runs on their own RX 7600. The exact files of this folder have **not been booted by me**. RedNavi writes to the GPU from the kernel and can hang the machine. Do not start without the USB stick of step 1.
 
-Not included for this card: hardware video decoding, and settings that turn themselves on. You have to add the boot-args of step 4.
+No `rednavi_...` boot-arg is needed: the driver turns on what this card needs. Hardware video decoding is not included for this card.
 
 You need the release folder. It contains `RedNavi.kext`, `RedNaviFB.kext`, `RedNaviAccel2.kext`, `RedNaviMTLDriver.bundle` and `install.sh`.
 
@@ -37,17 +37,11 @@ sudo sh install.sh
 
 If it asks you to approve the kexts: System Settings > Privacy & Security > **Allow**, then run the same command again. Go on only when it ends without an error.
 
-## 4. Add RedNavi.kext and the boot-args to OpenCore
+## 4. Add RedNavi.kext to OpenCore
 
 1. Copy `RedNavi.kext` to `EFI/OC/Kexts`.
 2. Add it to `Kernel > Add` in `config.plist`, after Lilu and WhateverGreen: `BundlePath` = `RedNavi.kext`, `ExecutablePath` = `Contents/MacOS/RedNavi`, `PlistPath` = `Contents/Info.plist`, `Arch` = `x86_64`, `Enabled` = `true`.
-3. Add these to `boot-args`, on one line:
-
-```
-NOT CONFIRMED YET
-```
-
-4. **Restart.** Wait about a minute after the login screen before you judge the result.
+3. **Restart.** Wait about a minute after the login screen before you judge the result.
 
 ## 5. Check
 
@@ -61,15 +55,16 @@ It must show the RX 7600 with Metal support and your monitor.
 
 | What you see | What to do |
 |---|---|
-| Black screen, or the boot does not end | Wait two minutes, then power off. Boot the USB stick, disable `RedNavi.kext` in the internal `config.plist` and remove the `rednavi_...` boot-args, restart from the internal disk. |
-| No Metal support | Send the report below. |
+| Black screen, or the boot does not end | Wait two minutes, then power off. Boot the USB stick, disable `RedNavi.kext` in the internal `config.plist` or add `rednavi_safe=1` to its `boot-args`, then restart from the internal disk. |
+| No Metal support | Run `ioreg -rn RedNaviProbe -l \| grep rednavi-defaults`. It must say `Yes`. Send the report below. |
+| Black screen or flicker after changing the resolution | Add `rednavi_dcn321_modeset=0` to `boot-args`: the driver then stays at the resolution the BIOS started. |
 
-`rednavi_safe=1` does **not** exist in this version: turn `RedNavi.kext` off instead.
+`rednavi_safe=1` keeps the driver from writing to the card and leaves the display to macOS, without acceleration. A `rednavi_...` boot-arg you add yourself wins over the built-in value. The built-in values are in `RedNavi/rn_boot_args.h` of the source archive.
 
 Report problems on [Discord](https://discord.gg/7G3bVnKgQM) with the zip that `sh collect.sh` (in the release folder) leaves in your home folder; after a boot that went wrong use `sh collect.sh --no-test`. It contains no VBIOS image, EDID or serial numbers.
 
 ## Removing
 
-1. Disable `RedNavi.kext` in `config.plist` and remove the `rednavi_...` boot-args.
+1. Disable `RedNavi.kext` in `config.plist` and remove any `rednavi_...` boot-arg.
 2. Run `sudo sh install.sh --remove`.
 3. Restart.

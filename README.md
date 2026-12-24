@@ -25,7 +25,7 @@ Radeon RX 7800 XT, RX 7700 XT and RX 7600: native display, Vulkan through RADV, 
 |---|---|---|
 | **RX 7800 XT** | The development card. Starts without boot-args; GPU-drawn desktop, Metal, video decoding | [INSTALL.md](docs/INSTALL.md) |
 | **RX 7700 XT** | Runs on one tester's card, up to 3440x1440 at 240 Hz. The accelerator starts 30 seconds late, because the start hung there without the wait | [INSTALL.md](docs/INSTALL.md) |
-| **RX 7600** | Runs on two testers' cards, with its own files and boot-args. No video decoding | [INSTALL_RX7600.md](docs/INSTALL_RX7600.md) |
+| **RX 7600** | Runs on two testers' cards, with its own files. No video decoding | [INSTALL_RX7600.md](docs/INSTALL_RX7600.md) |
 
 No other card works: on those the driver only reads.
 
@@ -100,7 +100,7 @@ make DEBUG=1
 
 ## Installing
 
-**RX 7800 XT and RX 7700 XT: follow [docs/INSTALL.md](docs/INSTALL.md). RX 7600: follow [docs/INSTALL_RX7600.md](docs/INSTALL_RX7600.md).** On the first two no `rednavi_*` boot-arg is needed; every one of them, with its default, is in [docs/BOOT_ARGS.md](docs/BOOT_ARGS.md). `rednavi_safe=1` turns the driver off for recovery.
+**RX 7800 XT and RX 7700 XT: follow [docs/INSTALL.md](docs/INSTALL.md). RX 7600: follow [docs/INSTALL_RX7600.md](docs/INSTALL_RX7600.md).** No `rednavi_*` boot-arg is needed; for the first two, every one of them, with its default, is in [docs/BOOT_ARGS.md](docs/BOOT_ARGS.md). `rednavi_safe=1` turns the driver off for recovery.
 
 A build with the firmware headers writes to the RX 7800 XT and the RX 7700 XT **without being asked**. On any other card, and in a build without firmware (the CI artifacts), the probe only reads:
 
