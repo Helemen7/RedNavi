@@ -51,8 +51,11 @@ static IOFramebuffer *gFb;    // the framebuffer createDisplayPipe was given, re
 static bool gDefaults;       // kRNDefaultsKey of the PCI device, read in probe()
 static bool bootArg(const char *name, void *value, int size) { return rn_boot_arg(gDefaults, name, value, size); }
 static IOLock *gUpLock;
-static bool gStarted, gUpDone, gRegistered, gBusyHeld;   // start() finished / the bring-up was scheduled / service registered / provider busy held
+static thread_call_t gUpCall;   // rnBringUp, allocated in probe()
+// Written with gUpLock held: start() finished / the family made a display pipe / the bring-up was scheduled / service registered / provider busy held
+static bool gStarted, gPipeMade, gUpDone, gRegistered, gBusyHeld;
 static void rnMaybeBringUp();
+static void rnBringUp(thread_call_param_t, thread_call_param_t);
 static IOService *gSelf;     // the accelerator, retained, for the delayed registerService()       // the PCI device, set in probe(); it outlives every object of this kext
 
 // Alignment with the reference driver, switchable without reinstalling: boot-arg rednavi_accel2_exp=<bit mask>. Bit 0: the first megabyte of every GPU address space is reserved (the
@@ -231,6 +234,10 @@ long RedNaviDisplayMachine::displayModeDidChange() {
     return 1;
 }
 
+// The display machine has its pipe. The family's found_framebuffer calls createDisplayPipe first, stores what it returned in the machine's table after that and counts the framebuffer last,
+// so gFb, or a pipe returned by createDisplayPipe, does not mean the machine can be asked about it: isFramebufferActive(0) reads through a null pointer until then. A pipe the family
+// failed to make is counted as well, hence both checks.
+static bool rnPipeReady() { return gMachine && gMachine->getFramebufferCount() > 0 && gMachine->getDisplayPipe(0); }
 
 // The family's display pipe client, as far as it is called from here: only the function the family exports as IOAccelDisplayPipeUserClient2::init(OSDictionary*, task*) (docs/M6_ACCEL_ABI.md). No
 // vtable and no metaclass are emitted for this declaration; an instance comes from the family's metaclass by name.
@@ -779,6 +786,8 @@ IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
     if (!gLogLock) gLogLock = IOLockAlloc();
     if (!gXferLock) gXferLock = IOLockAlloc();
     if (!gUpLock) gUpLock = IOLockAlloc();
+    if (!gUpCall) gUpCall = thread_call_allocate(rnBringUp, nullptr);
+    if (!gUpLock || !gUpCall) { IOLog("RedNaviAccel2: no lock or thread call for the display bring-up, not starting\n"); return nullptr; }
     if (!gLog) gLog = OSArray::withCapacity(256);
     gProv = provider;
     rnNote("probe on %s, stage %u", provider ? provider->getName() : "?", gStage);
@@ -815,10 +824,11 @@ static void rnPublishCaps(IOService *a) {
     }
 }
 
-// The display bring-up, in a thread: not in start() or createDisplayPipe, which hold the family's locks while they run.
+// The display bring-up, in a thread: not in start() or createDisplayPipe, which hold the family's locks while they run. Each step leaves a mark in NVRAM before it runs, so after a hang
+// rednavi-trace-accel names the step that did not return ("bring-up: done" when all of them did).
 static void rnBringUp(thread_call_param_t, thread_call_param_t) {
+        rnTrace("bring-up: enter");
         rnNote("display bring-up");
-        attachGraphicsControl();
         // The family made the display pipe when the framebuffer appeared (createDisplayPipe in the log) but the pipe is inactive ("isFramebufferActive" false) while the framebuffer
         // has not told the display machine it is powered on, and WindowServer's request for the pipe (client type 4) is refused until it is. RedNaviFB stays at power state 0
         // (no MaxPowerState in its IOPowerManagement: it never registers a power driver), so the notification is made here (rednavi_accel2_pipe=0 skips it).
@@ -827,30 +837,37 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
         // No framebuffer, no display pipe: every call below that reads the pipe (isFramebufferActive, getDisplayPipe(0)->...) dereferences null on a card that drives no display. The first
         // Navi 33 run panicked here, IOAccelDisplayPipe::isActive with this = 0 (2026-11-20, CR2 0x298).
         if (!gFb) rnNote("no framebuffer: display bring-up skipped (headless card)");
-        if (pipe && gMachine && gFb) {
+        // This thread is started from createDisplayPipe, before the family has stored the pipe: wait until it has. It used to be a fixed 1 ms, after which the pipe was read whether it was
+        // there or not, and found_framebuffer was called a second time (without the family's lock) if the framebuffer was not counted yet. Normally the wait is one round.
+        bool ready = false;
+        if (pipe && gFb) {
+            uint32_t waited = 0;
+            while (!(ready = rnPipeReady()) && waited < 30000) { IOSleep(1); waited++; }
+            rnNote("display pipe %s after %u waits of 1 ms", ready ? "in place" : "NOT in place: bring-up of the pipe skipped", waited);
+            if (!ready) rnTrace("bring-up: no display pipe after 30 s");
+        }
+        if (ready) rnTrace("bring-up: graphics control");
+        attachGraphicsControl();
+        if (ready) {
             RedNaviAccel2 *self = static_cast<RedNaviAccel2 *>(gSelf);
             rnNote("display machine before: framebuffers %u, active(0) %d, deferred(0) %d", gMachine->getFramebufferCount(), gMachine->isFramebufferActive(0), gMachine->isDeferred(0));
-            // The display machine starts with no framebuffer (count 0) and registers a head through found_framebuffer (it makes the pipe and fills its table); isFramebufferActive stays 0 until then.
             self->dumpWords("machine before", gMachine, 376);
             if (IOAccelDisplayPipe *p0 = gMachine->getDisplayPipe(0)) self->dumpWords("pipe before", p0, 792);
-            if (gMachine->getFramebufferCount() == 0 && gFb) {
-                gMachine->found_framebuffer(gFb);
-                rnNote("found_framebuffer(%p) told to the display machine: framebuffers %u, active(0) %d", (void *)gFb, gMachine->getFramebufferCount(), gMachine->isFramebufferActive(0));
-            }
-            // Experiment 1: the family's own order after a head appears is display_mode_will_change, display_mode_did_change, then enableAccelerator (also after registerService).
+            // The family's own order after a head appears: display_mode_will_change, display_mode_did_change, which enables the accelerator with the family's lock held
+            // (RedNaviDisplayMachine::displayModeDidChange), then the power-on. Each of the three takes that lock itself.
             rnFlags("before mode change", self, gMachine);
+            rnTrace("bring-up: display_mode_will_change");
             gMachine->display_mode_will_change(0);
             rnFlags("after display_mode_will_change", self, gMachine);
+            rnTrace("bring-up: display_mode_did_change");
             gMachine->display_mode_did_change(0);
             rnFlags("after display_mode_did_change", self, gMachine);
-            static_cast<IOGraphicsAccelerator2 *>(gSelf)->enableAccelerator();
-            rnFlags("after enableAccelerator", self, gMachine);
+            // It also tells the pipe (its framebuffer_did_power_on, which calls didPowerOn), so the pipe is not told a second time from here.
+            rnTrace("bring-up: framebuffer_did_power_on");
             gMachine->framebuffer_did_power_on(0);
             rnFlags("after framebuffer_did_power_on", self, gMachine);
             rnNote("framebuffer_did_power_on(0) told to the display machine %p", (void *)gMachine);
             rnNote("display machine after: active(0) %d, deferred(0) %d", gMachine->isFramebufferActive(0), gMachine->isDeferred(0));
-            // The pipe has its own hooks for the same event (IOAccelDisplayPipe virtual slots 304 framebuffer_did_power_on and 292 didPowerOn, docs/M6_ACCEL_ABI.md); the call goes through
-            // the vtable because the class is not declared here.
             // Experiment (boot-arg rednavi_accel2_wsaa=1): the machine's own WindowServer-active transitions, in the order a framebuffer goes accelerated, the activity read after each.
             uint32_t wsaa = 0;
             bootArg("rednavi_accel2_wsaa", &wsaa, sizeof(wsaa));
@@ -864,15 +881,8 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
             }
             IOAccelDisplayPipe *p = gMachine->getDisplayPipe(0);
             rnNote("display pipe %p: machine active(0) %d", (void *)p, gMachine->isFramebufferActive(0));
-            if (p) {
-                void **vt = *reinterpret_cast<void ***>(p);
-                reinterpret_cast<void (*)(void *)>(vt[304])(p);
-                rnNote("after pipe framebuffer_did_power_on: machine active(0) %d", gMachine->isFramebufferActive(0));
-                reinterpret_cast<void (*)(void *)>(vt[292])(p);
-                rnNote("after pipe didPowerOn: machine active(0) %d", gMachine->isFramebufferActive(0));
-                self->dumpWords("machine after", gMachine, 376);
-                self->dumpWords("pipe after", p, 792);
-            }
+            self->dumpWords("machine after", gMachine, 376);
+            self->dumpWords("pipe after", p, 792);
         }
         if (accelExp() & 32) rnPublishCaps(gSelf);
         // Register only after RedNaviGraphicsControl and the active display pipe are both ready so WindowServer/CoreDisplay never race half-armed state.
@@ -883,6 +893,7 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
         if (gUpLock) IOLockUnlock(gUpLock);
         if (doReg) { rnTrace("accel2: registerService (after bring-up)"); gSelf->registerService(); rnNote("registerService called (after bring-up)"); }
         if (dropBusy && gProv) gProv->adjustBusy(-1);
+        if (ready || !pipe || !gFb) rnTrace("bring-up: done");
 }
 
 static bool rnHeadless() {
@@ -895,20 +906,18 @@ static bool rnHeadless() {
 static void rnMaybeBringUp() {
     if (!gUpLock) return;
     IOLockLock(gUpLock);
-    bool go = gStarted && !gUpDone && (gFb || rnHeadless());
+    bool go = gStarted && !gUpDone && (gPipeMade || rnHeadless());
     if (go) gUpDone = true;
     IOLockUnlock(gUpLock);
     if (!go) return;
     uint32_t delay = 0;
     bootArg("rednavi_accel2_delay", &delay, sizeof(delay));
-    thread_call_t call = thread_call_allocate(rnBringUp, nullptr);
-    if (!call) { rnNote("no thread call for the bring-up"); return; }
-    // 1 ms when no delay is asked: only to leave createDisplayPipe, which is still returning to the family when it calls this.
-    uint64_t deadline;
-    if (delay) clock_interval_to_deadline(delay, NSEC_PER_SEC, &deadline);
-    else clock_interval_to_deadline(1, NSEC_PER_MSEC, &deadline);
-    thread_call_enter_delayed(call, deadline);
-    rnNote("bring-up in %u ms", delay ? delay * 1000 : 1);
+    rnNote("bring-up in %u s", delay);
+    if (delay) {
+        uint64_t deadline;
+        clock_interval_to_deadline(delay, NSEC_PER_SEC, &deadline);
+        thread_call_enter_delayed(gUpCall, deadline);
+    } else thread_call_enter(gUpCall);
 }
 
 // The family's start() builds everything but does not register the service (the node stayed !registered and Metal saw no device), which the Intel subclass presumably does
@@ -930,10 +939,14 @@ bool RedNaviAccel2::start(IOService *provider) {
         rnNote("waited for the probe: %s", probeSvc ? "registered" : "not found within 600 s");
         if (probeSvc) probeSvc->release();
     }
+    // Set before the family starts: the framebuffer family can ask for the display pipe before the service is registered, and the pipe's framebuffer resource is made with this pointer.
+    gSelf = this;
+    retain();
     rnTrace("accel2 start: family start");
     bool ok = IOGraphicsAccelerator2::start(provider);
     rnTrace("accel2 start: family start returned");
     rnNote("family start -> %s", ok ? "true" : "false");
+    if (!ok) { gSelf = nullptr; release(); }
     if (!ok || gStage < 3) return ok;
     // What the Intel accelerator publishes and the family leaves to the subclass (docs/M6_ACCELERATOR_STUDY.md, section 3): WindowServer looks for the display pipe of each
     // framebuffer through these ("Unable to find display pipe for IOFB service" otherwise, and the display has no Metal composite destination). Boot-arg rednavi_accel2_pipe=0 leaves them out.
@@ -944,14 +957,13 @@ bool RedNaviAccel2::start(IOService *provider) {
     // (createDisplayPipe), so the accelerator is registered the moment the card and its display are ready and WindowServer, which decides once whether Metal can composite, finds it.
     // A card with no display here (no rednavi_fb=1) has no framebuffer to wait for. Boot-arg rednavi_accel2_delay=<seconds> still adds a fixed wait (debugging: a panic after the
     // registration then comes when SSH is up).
-    gSelf = this;
-    retain();
     // Registered now, not after the display bring-up: the Metal plug-in and WindowServer need the accelerator to exist from the first seconds of the boot. Nothing it serves needs the
     // display machine until a framebuffer appears, and the compute connection waits for the probe.
     uint32_t delayArg = 0;
     bootArg("rednavi_accel2_delay", &delayArg, sizeof(delayArg));
-    // Boot-arg rednavi_accel2_regwait=1: wait for the probe before registering; rednavi_accel2_earlyreg=1: register immediately in start() (the old racy behavior).
-    // Default with a display (rednavi_fb=1): hold the provider busy and let rnBringUp() register once AMDRedNaviFB, RedNaviGraphicsControl and the display pipe are all active.
+    // Boot-arg rednavi_accel2_regwait=1: wait for the probe before registering; rednavi_accel2_earlyreg=1 (the default of the cards with
+    // the release defaults, RedNavi/rn_boot_args.h): register at once in start(). 0 with a display (rednavi_fb=1): hold the provider busy until rnBringUp() has run and register as soon
+    // as AMDRedNaviFB is there.
     uint32_t regWait = 0, earlyReg = 0;
     bootArg("rednavi_accel2_regwait", &regWait, sizeof(regWait));
     bootArg("rednavi_accel2_earlyreg", &earlyReg, sizeof(earlyReg));
@@ -1022,11 +1034,12 @@ bool RedNaviAccel2::start(IOService *provider) {
             thread_call_enter_delayed(wd, dl);
         }
     }
-    gStarted = true;
-    rnTrace("accel2 start: registered");
     rnNote("started");
+    rnTrace("accel2 start: done");      // before the bring-up can start, whose own marks must stay the last ones
+    IOLockLock(gUpLock);
+    gStarted = true;
+    IOLockUnlock(gUpLock);
     rnMaybeBringUp();
-    rnTrace("accel2 start: done");
     return ok;
 }
 
@@ -1077,7 +1090,7 @@ IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt3
         bootArg("rednavi_accel2_pipe_hand", &hand, sizeof(hand));
         r = kIOReturnUnsupported;
         if (!hand) r = IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, properties, handler);
-        else if (!gFb || !gMachine || !gMachine->isFramebufferActive(0)) {
+        else if (!gFb || !rnPipeReady() || !gMachine->isFramebufferActive(0)) {
             rnNote("display pipe client refused: pipe not active yet (fb %p, machine %p)", (void *)gFb, (void *)gMachine);
             r = kIOReturnNotReady;
         } else {
@@ -1153,10 +1166,18 @@ void *RedNaviAccel2::newDisplayPipe() {
 }
 void *RedNaviAccel2::createDisplayPipe(IOFramebuffer *fb, unsigned int index) {
     rnNote("createDisplayPipe(%p %s, %u)", (void *)fb, fb ? fb->getName() : "-", index);
+    // Before the family's part, which makes the framebuffer resource from it. It says nothing about the pipe: gPipeMade does, and rnPipeReady() when the machine can be asked.
+    IOLockLock(gUpLock);
     if (fb && !gFb) { fb->retain(); gFb = fb; }
+    IOLockUnlock(gUpLock);
     void *r = IOGraphicsAccelerator2::createDisplayPipe(fb, index);
     rnNote("createDisplayPipe -> %p", r);
-    if (r) rnMaybeBringUp();
+    if (r) {
+        IOLockLock(gUpLock);
+        gPipeMade = true;
+        IOLockUnlock(gUpLock);
+        rnMaybeBringUp();
+    }
     // Measurement: where, in the pipe object (792 bytes for IOAccelDisplayPipe, 896 for the legacy one), the family keeps the framebuffer, the display machine and the accelerator.
     if (r) {
         const uint64_t *w = static_cast<const uint64_t *>(r);
@@ -1187,6 +1208,7 @@ void *RedNaviAccel2::getStampMemory(unsigned int *size) {
 
 void *RedNaviAccel2::newEventMachine() {
     if (gStage < 2) { rnNote("newEventMachine called (stage %u: refused)", gStage); return nullptr; }
+    rnTrace("accel2 start: family start, event machine");
     RedNaviEventMachine *m = OSTypeAlloc(RedNaviEventMachine);
     rnNote("newEventMachine: RedNaviEventMachine size %u -> %p", (unsigned)sizeof(RedNaviEventMachine), (void *)m);
     return m;
@@ -1210,9 +1232,10 @@ void *RedNaviAccel2::makeTask(const char *hook, unsigned int n) {
 void *RedNaviAccel2::createUserGPUTask() { return makeTask("createUserGPUTask", 1); }
 // The unsigned int is the number of allocators the task copies (IOAccelTask::init loops over it; slot i of the allocator table is read by IOAccelTask::allocate with the index in
 // the memory map). The kernel task had 0 and panicked in allocate (null allocator, 2026-11-07) as soon as the framebuffer resource was prepared: it gets all four.
-void *RedNaviAccel2::createKernelGPUTask() { return makeTask("createKernelGPUTask", 4); }
+void *RedNaviAccel2::createKernelGPUTask() { rnTrace("accel2 start: family start, kernel task"); return makeTask("createKernelGPUTask", 4); }
 void *RedNaviAccel2::newDisplayMachine() {
     if (gStage < 2) { rnNote("newDisplayMachine called (stage %u: refused)", gStage); return nullptr; }
+    rnTrace("accel2 start: family start, display machine");
     RedNaviDisplayMachine *m = OSTypeAlloc(RedNaviDisplayMachine);
     gMachine = m;
     rnNote("newDisplayMachine: RedNaviDisplayMachine size %u -> %p", (unsigned)sizeof(RedNaviDisplayMachine), (void *)m);

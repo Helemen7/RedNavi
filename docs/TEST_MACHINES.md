@@ -40,7 +40,7 @@ nvram rednavi-trace-prev rednavi-trace-accel-prev rednavi-trace-dmcub-prev redna
 | Variable | What it holds |
 | --- | --- |
 | `rednavi-trace` | the last stage of `RedNaviProbe::start()` (`start: hdmi`, `start: dmcub`, ...) and of the live mode changes |
-| `rednavi-trace-accel` | the last stage of `RedNaviAccel2::start()` |
+| `rednavi-trace-accel` | the last stage of `RedNaviAccel2::start()` (`accel2 start: ...`, with the parts of the family's start that call us) and, after it, the step of the display bring-up that was about to run (`bring-up: ...`). `bring-up: done` is a complete one. `accel2 start: done` means the bring-up never began: the family did not make a display pipe, or did not return from making it. `bring-up: enter` means it was waiting for the pipe |
 | `rednavi-trace-dmcub` | the result of each load of the driver's DMCUB, both attempts in one value: `attempt 1: running after 557 ms`, or `attempt 1: failed, no DMCUB after N ms; attempt 2: ...` (`failed, firmware's DMCUB kept` when nothing was touched yet) |
 | `rednavi-trace-modeset` | the last HDMI mode set: written at its start as `<caller> <mode>: started` (so a hang inside it names the caller and the mode, and `rednavi-trace` the step) and at its end with who asked (`ws` for WindowServer, `hpd` for the hot plug poll), the mode, `ok 0` or `failed step N` (the `failAt` number in `hdmiProgram`), whether the DMCUB was up and how many commands it did not consume in time. `disabled: no DMCUB` if the mode sets were switched off at boot |
 
