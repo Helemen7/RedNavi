@@ -140,11 +140,6 @@ extern const struct rn_asic kRNAsicNavi33;
 #define kRNRegBar          5          // MMIO registers (512 KB on Navi 3x)
 #define kRNVramBar         0          // VRAM aperture (size depends on Resizable BAR)
 
-// SOC15 MMIO window: byte offsets inside the register BAR (dword 0x0, 0x1, 0x6 in amdgpu).
-#define kRNMmIndex         0x00
-#define kRNMmData          0x04
-#define kRNMmIndexHi       0x18
-
 // Register byte offsets (dword index * 4) from amdgpu_discovery.c, "consistent across all the SOCs".
 #define kRNRccConfigMemsize   (0xde3 * 4)    // VRAM size in MB (mmRCC_CONFIG_MEMSIZE)
 #define kRNMp0C2pmsg33        (0x16061 * 4)  // bit 31 set once IFWI init is done (mmMP0_SMN_C2PMSG_33)
@@ -467,19 +462,11 @@ private:
     uint32_t rd(uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off); }
     void wr(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off) = v; }
 
-    // Read one dword of VRAM through the index/data pair (works regardless of BAR0 size).
-    uint32_t vramRead(uint64_t pos) {
-        wr(kRNMmIndex, static_cast<uint32_t>(pos) | 0x80000000u);
-        wr(kRNMmIndexHi, static_cast<uint32_t>(pos >> 31));
-        uint32_t v = rd(kRNMmData);
-        return v;
-    }
-
-    void vramWrite(uint64_t pos, uint32_t v) {
-        wr(kRNMmIndex, static_cast<uint32_t>(pos) | 0x80000000u);
-        wr(kRNMmIndexHi, static_cast<uint32_t>(pos >> 31));
-        wr(kRNMmData, v);
-    }
+    // One dword of VRAM through the index/data pair (works regardless of BAR0 size). The pair is shared with the page tables of the programs' address spaces, which other threads
+    // write through rn_vram_wr32 while a mode change fills the DMCUB's mailbox here, so both take the lock of `gpu`: without it the two mixed up index and data, and a page table
+    // entry, a mailbox word or any other VRAM got a value meant for another address.
+    uint32_t vramRead(uint64_t pos) { return rn_vram_rd32(&gpu, pos); }
+    void vramWrite(uint64_t pos, uint32_t v) { rn_vram_wr32(&gpu, pos, v); }
 
     void dumpPci();
     void enableAtomicOps();
