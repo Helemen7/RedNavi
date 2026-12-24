@@ -141,6 +141,16 @@ RADV now reports a queue family with GRAPHICS (flags 0xf) next to the compute-on
 
 `VK_KHR_swapchain` works on the headless surface, which is the display (docs/M6_PLAN.md, step 1b): `__APPLE__` branches in `wsi_common_headless.c`, `radv_wsi.[ch]`, a `stride_align` for CPU images in the common WSI code. `mesa-bridge/test/vk_swapchain.c` is the test.
 
+## Faster `dlopen` with `LC_DYLD_CHAINED_FIXUPS` (2026-12-24)
+
+Linking `libvulkan_radeon.dylib` with `-Wl,-undefined,dynamic_lookup` leaves ~6,600 unimplemented weak Vulkan dispatch entrypoints as flat-namespace dynamic binds (`LC_DYLD_INFO_ONLY`, ~304 KB / 26,210 binds), making every process's cold `dlopen(libvulkan_radeon.dylib)` take ~500 ms.
+
+The Darwin patch (`mesa-bridge/patches/0001-radv-darwin-iokit.patch`) drops `-Wl,-undefined,dynamic_lookup` and hooks `src/vulkan/util/vk_darwin_null_weak_entrypoints.py` directly into Meson for `vulkan_wsi`, `vulkan_runtime`, and `vulkan_radeon`: each subsystem compiles its implementation into a static archive first, runs `vk_darwin_null_weak_entrypoints.py` against those archives to replace unimplemented weak dispatch entries with `NULL`, and then compiles the filtered `*_entrypoints_darwin.c` table. A plain `ninja -C build` handles the whole build in one pass (and automatically re-runs the filter if entrypoints are regenerated).
+
+This reduces undefined symbols in `libvulkan_radeon.dylib` from 6,863 to 260 and lets `ld` emit `LC_DYLD_CHAINED_FIXUPS` (4,840 bytes), cutting cold `dlopen` from **500.9 ms to ~2.5–3.4 ms** and cold `MTLCreateSystemDefaultDevice()` from ~540 ms to ~42 ms.
+
+Note: on Apple clang 21.0.0 x86_64, build with `-O3 -march=x86-64-v3` rather than `-march=znver2` (which triggers a `post-RA-scheduler` Mach-O TLV miscompilation on AMD targets).
+
 ## Fence polling and semaphores without work, 2026-12-24
 
 Two changes to the Mesa patch, both checked on the RX 7800 XT with `mesa-bridge/test/vk_sync.c`:
