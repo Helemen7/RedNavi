@@ -240,3 +240,13 @@ Measured on the desktop (RX 7800 XT) with Brave minimizing, Notes dragging and s
 - **Diagnostics** (all file switches in `/Users/Shared/`): `rednavi-log` (log in `/private/var/tmp/rednavi-metal-0.log`: "commit time", "frames:", "passes:", "pass kind:", "zero copy images:", "slow commit" for commits over 12 ms), `rednavi-prof` (GPU timestamps per pass kind), `rednavi-probe-pass`.
 - **Tried and dropped:** copying big WindowServer surfaces on the card (`rednavi-wsgpucopy`, off by default) was slower than letting the GPU read host memory.
 - **Open:** minimize and show desktop still wait about 16 ms on the card per frame (about 42 passes; the GPU rereads window surfaces over PCIe). A lock screen with every app open froze once (0 frames in 5 s, about 13000 passes) and did not repeat. Video wallpaper after a WindowServer restart and on lock with many windows: being fixed.
+
+## Translation cache after a translator update (2026-12-15)
+
+The plug-in keeps each translated function on disk (`RedNaviMTL/rn_air.c`), keyed by the translator library's build UUID and everything the function's SPIR-V depends on. A new `librn_air2spirv.dylib` therefore misses every entry, and the translation runs synchronously while the pipeline is built, seconds per function: after the reboot WindowServer glitches until the cache is full again.
+
+Each cache now also keeps what produced each entry: `in-<key>.rcp` (stage, entry, function constants, threadgroup lengths, bitcode hash, without the translator's identity) and the bitcode once per content, `bc-<hash>.bc`. Entries found in the cache get their recipe too, so a cache written before recipes existed collects them at its next use. `rn_air_warm` (`make build/Release/rn_air_warm`, installed next to the translator in the bundle's `vk` folder) translates every recipe of one cache again with the library installed now and, with `-p`, removes the SPIR-V the run did not write or hit. `scripts/rn_install_plugin.sh` runs it after it replaces the translator, for every cache under `/private/var/folders` and `/private/var/tmp`, as the user that owns it (the plug-in reads only its own user's files), before WindowServer restarts.
+
+The translator's identity is now read from the image the process has loaded, not from the file: a process that translated between an install and the next restart stored the old translator's SPIR-V under the new key.
+
+Unverified on hardware so far: that the glitches after a translator update are gone, and the time `rn_air_warm` needs for WindowServer's cache.
