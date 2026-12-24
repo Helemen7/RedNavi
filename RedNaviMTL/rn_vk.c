@@ -77,6 +77,7 @@ struct rn_vk {
     int bindless;                               // the device has descriptor indexing: a global set 2 of sampled images and samplers that argument buffers index (rn_vk_bindless_*)
     VkDescriptorSetLayout bdsl, edsl;           // that set's layout, and an empty one for set 1
     uint64_t batchNo, setsLost;                // batches run, and those that failed (own_set)
+    struct rn_vk_render *ownList; uint64_t ownTrim;   // the pipelines with sets of their own, and the batch they were looked at last (own_trim)
     VkDescriptorPool bpool;
     VkDescriptorSet bset;
     uint32_t bnext[2], *bfree[2], bfreeN[2], bfreeCap[2];   // slot allocators: images (0) and samplers (1); slot 0 is the null handle
@@ -1753,6 +1754,7 @@ static void arena_send(rn_vk *vk) {
         a->sent = a->used;
     }
 }
+static void own_trim(rn_vk *vk);
 static int batch_flush(rn_vk *vk) {
     if (!vk->brec) return 0;
     {   // RN_FLUSH_BT: the callers of each submit, as offsets in this image (atos -o RedNaviMTLDriver -l 0 <offsets>)
@@ -1837,6 +1839,7 @@ static int batch_flush(rn_vk *vk) {
     }
     vk->rpoolUsedSets = 0; memset(vk->rpoolUsed, 0, sizeof(vk->rpoolUsed));
     vk->batchNo++; if (rc) vk->setsLost++;               // the sets of the pipelines are free for the next batch; after a failure the card may still read them: never used again (own_set)
+    if (!rc && vk->batchNo - vk->ownTrim >= 512) own_trim(vk);
     vk->bdisp = 0;
     if (rc) vk->brc = rc;
     return rc;
@@ -2481,6 +2484,7 @@ struct rn_vk_render {
     struct set_key { uint64_t id, handle, off; } cur[2][RN_VK_MAX_BINDINGS], hkey[2][RN_VK_MAX_BINDINGS];   // what the current draw binds, and what hset holds
     struct own_sets { VkDescriptorPool *pools; unsigned npools; VkDescriptorSet *set; struct set_key *key; unsigned cap, used; } own[2];   // the draws' sets, kept from batch to batch (own_set)
     uint64_t ownBatch, ownLost;
+    unsigned ownPeak[2]; struct rn_vk_render *ownNext, **ownPrev;    // the most sets a batch took since the last own_trim; the list of vk->ownList
     unsigned nt;
     int blended;                               // some colour target blends
     int depth, stencil;                        // the pass has a depth attachment (index nt), with a stencil aspect
@@ -2728,6 +2732,7 @@ void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r) {
         if (r->dsl[s]) vk->DestroyDescriptorSetLayout(vk->dev, r->dsl[s], NULL);
     }
     if (r->hpool) vk->DestroyDescriptorPool(vk->dev, r->hpool, NULL);
+    if (r->ownPrev) { batch_lock(); *r->ownPrev = r->ownNext; if (r->ownNext) r->ownNext->ownPrev = r->ownPrev; batch_unlock(); }
     for (int s = 0; s < 2; s++) { for (unsigned i = 0; i < r->own[s].npools; i++) vk->DestroyDescriptorPool(vk->dev, r->own[s].pools[i], NULL); free(r->own[s].pools); free(r->own[s].set); free(r->own[s].key); }
     for (int s = 0; s < 2; s++) if (r->hdsl[s]) vk->DestroyDescriptorSetLayout(vk->dev, r->hdsl[s], NULL);
     if (r->dsl_empty) vk->DestroyDescriptorSetLayout(vk->dev, r->dsl_empty, NULL);
@@ -3000,11 +3005,6 @@ static int shadow_sets(rn_vk *vk, rn_vk_render *p) {
 int rn_vk_drawsync = -1, rn_vk_blendsync = -1;      // the barriers between the draws of a pass, see rn_vk_render_pass_ds; -1: not read from the environment yet (a test sets them between frames)
 // Without RADV's 2x2 shading of plain colours (rn_vk_open) blended draws keep their order by themselves. WindowServer keeps the barrier until it has been tested there without it.
 static int draws_need_sync(void) { const char *r = getenv("RADV_DEBUG"); return !strcmp(getprogname(), "WindowServer") || !r || !strstr(r, "novrsflatshading"); }
-// The set of one draw's stage. A pipeline keeps its sets: allocating 20000 of them per frame was a third of the commit thread's time in WebGL Aquarium. The n-th draw of a batch takes the
-// n-th set, which mostly holds the same resources as in the frame before, so that only what differs is written. batch_flush frees them all by counting the batch up.
-static struct own_sets *own_set(rn_vk *vk, rn_vk_render *p, int s) {
-    if (p->ownBatch != vk->batchNo) { p->ownBatch = vk->batchNo; p->own[0].used = p->own[1].used = 0; }
-    if (p->ownLost != vk->setsLost) { p->ownLost = vk->setsLost; for (int k = 0; k < 2; k++) p->own[k].cap = p->own[k].used = 0; }
 // The draw reads exactly the vertices the draw before has read: same pipeline, same vertex buffers at the same offsets, same indices. RN_VK_DRAWSYNC=2 leaves the barrier out between such draws.
 static int same_vertices(const rn_vk_draw *a, const rn_vk_draw *b) {
     if (a->pipe != b->pipe || !a->pipe->nvl || a->first_vertex != b->first_vertex || a->vertex_count != b->vertex_count || a->base_vertex != b->base_vertex) return 0;
@@ -3014,6 +3014,11 @@ static int same_vertices(const rn_vk_draw *a, const rn_vk_draw *b) {
     for (unsigned i = 0; i < a->pipe->nvl; i++) { const rn_vk_vbuf *x = &a->vbufs[a->pipe->vlbind[i]], *y = &b->vbufs[a->pipe->vlbind[i]]; if (x->buffer != y->buffer || x->offset != y->offset) return 0; }
     return 1;
 }
+// The set of one draw's stage. A pipeline keeps its sets: allocating 20000 of them per frame was a third of the commit thread's time in WebGL Aquarium. The n-th draw of a batch takes the
+// n-th set, which mostly holds the same resources as in the frame before, so that only what differs is written. batch_flush frees them all by counting the batch up.
+static struct own_sets *own_set(rn_vk *vk, rn_vk_render *p, int s) {
+    if (p->ownBatch != vk->batchNo) { p->ownBatch = vk->batchNo; for (int k = 0; k < 2; k++) { if (p->own[k].used > p->ownPeak[k]) p->ownPeak[k] = p->own[k].used; p->own[k].used = 0; } }
+    if (p->ownLost != vk->setsLost) { p->ownLost = vk->setsLost; for (int k = 0; k < 2; k++) p->own[k].cap = p->own[k].used = 0; }
     struct own_sets *o = &p->own[s];
     if (o->used < o->cap) { o->used++; return o; }
     const unsigned more = o->cap < 16 ? 16 : o->cap > 2048 ? 2048 : o->cap, cap = o->cap + more, n = p->n[s];
@@ -3035,8 +3040,23 @@ static int same_vertices(const rn_vk_draw *a, const rn_vk_draw *b) {
         VkDescriptorSetAllocateInfo dsa = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = np[o->npools], .descriptorSetCount = more - at < 256 ? more - at : 256, .pSetLayouts = ls};
         if (vk->AllocateDescriptorSets(vk->dev, &dsa, ns + o->cap + at) != VK_SUCCESS) { vk->DestroyDescriptorPool(vk->dev, np[o->npools], NULL); return NULL; }
     }
+    if (!p->ownPrev) { p->ownNext = vk->ownList; p->ownPrev = &vk->ownList; if (p->ownNext) p->ownNext->ownPrev = &p->ownNext; vk->ownList = p; }
     o->npools++; o->cap = cap; o->used++;
     return o;
+}
+// Every 512 batches, when the card is done with the last one: a stage that needed less than a quarter of its sets since the last look gives them all back and makes what it needs anew. The
+// sets lie in VRAM the CPU can reach, and one frame with 10000 draws would keep them for as long as its pipeline lives.
+static void own_trim(rn_vk *vk) {
+    for (rn_vk_render *p = vk->ownList; p; p = p->ownNext) for (int k = 0; k < 2; k++) {
+        struct own_sets *o = &p->own[k];
+        const unsigned peak = o->used > p->ownPeak[k] ? o->used : p->ownPeak[k];
+        p->ownPeak[k] = o->used = 0;
+        if (o->cap <= 64 || peak >= o->cap / 4) continue;
+        for (unsigned i = 0; i < o->npools; i++) vk->DestroyDescriptorPool(vk->dev, o->pools[i], NULL);
+        free(o->pools); free(o->set); free(o->key);
+        *o = (struct own_sets){0};
+    }
+    vk->ownTrim = vk->batchNo;
 }
 // Fills a set of own_set with the arguments of a draw. in and out: as in fill_writes, an image the draw before had in the same place is not listed again. 0, or the pass's error.
 static int own_fill(rn_vk *vk, rn_vk_render *p, int s, const rn_vk_arg *args, VkDescriptorSet *set, rn_vk_image **in, unsigned *nin, rn_vk_image **out, unsigned *nout) {
@@ -3424,6 +3444,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
     if (rn_switch(&g_sw_passsubmit, "/Users/Shared/rednavi-passsubmit")) rc = batch_flush(vk);
 done:
     if (fb) vk->DestroyFramebuffer(vk->dev, fb, NULL);
+    if (rc && !vk->brec) vk->batchNo++;          // no batch is open whose end would free the sets this pass has taken (own_set)
     free(sets); free(in); free(out); free(w); free(bi); free(ii);
     pthread_mutex_unlock(&g_bmu);
     return rc;
