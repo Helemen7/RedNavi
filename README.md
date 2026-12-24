@@ -78,7 +78,15 @@ For AMD that means: **amdgpu in a kext, RADV (ACO) in userspace, Metal -> SPIR-V
 
 ASUS ROG STRIX Z490-G GAMING, i7-10700K, **Intel UHD 630 as the primary display**, Sapphire RX 7800 XT as the development target (PCIe 4.0 x16). See [docs/TEST_MACHINES.md](docs/TEST_MACHINES.md).
 
-The RX 7800 XT is the only board the kext writes to. The RX 7700 XT (same die and device ID, told apart by VRAM size) and the RX 7600 (Navi 33) are in the ASIC table from Linux captures, and the probe stays read-only on them. The RX 7600 has run once on macOS (2026-11-16, on a machine that reports a Mac Pro SMBIOS, thanks to GGBBZZS): the kext loaded, the probe named the card Navi 33 and the IP discovery table it read agrees with the Linux capture in all 39 blocks (`docs/logs/navi33/rx7600-macos/`). That is a read-only result: no display, no firmware and no register writes on that card yet. The RX 7700 XT has not run on macOS (unverified). Reports from other 7000-series owners are welcome.
+RedNavi has run with Metal on three cards. The results on the RX 7600 and the RX 7700 XT are reports of their owners, and the code for them is still on feature branches: a build of `main` stays read-only on both.
+
+| Card | What runs | Where |
+|---|---|---|
+| **RX 7800 XT** (Navi 32) | Display, Vulkan and Metal, see [Status](#status) | `main` |
+| **RX 7700 XT** (Navi 32) | The desktop is drawn by the GPU through our Metal plug-in on Mateusz Bierowiec's card, on macOS 26, at 3440x1440 up to 240 Hz over DisplayPort (#51, #53, #56). A start with the default boot-args hung on that card on 2026-12-23; it runs with `rednavi_accel2_delay=30` | `feat/navi32-7700xt` |
+| **RX 7600** (Navi 33) | The desktop is drawn by the GPU through our Metal plug-in on two testers' cards. darrenintr runs it at 1920x1080 and 100 Hz over HDMI (#45), and insideee runs it on macOS 26 with Firefox on OpenGL (#58, #59). Bring-up record: [docs/NAVI33_LADDER.md](docs/NAVI33_LADDER.md) | `feat/gop-inherit` and the testers' branches |
+
+The RX 7700 XT has the same die and device ID as the RX 7800 XT; the probe tells them apart by VRAM size. Reports from other 7000-series owners are welcome.
 
 ## Building
 

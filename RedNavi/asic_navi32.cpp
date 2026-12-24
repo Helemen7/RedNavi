@@ -9,7 +9,7 @@
 #include "linux_info_navi32.h"
 
 // Verified on the RX 7800 XT (docs/TEST_MACHINES.md). The RX 7700 XT is the same die and reports the same PCI device ID; it has 12 GB, which tells the two
-// apart (rn_asic_lookup). Nobody has run the kext on it: its row is data read from a Linux capture (docs/logs/navi32/rx7700xt-gigabyte), write_ok is 0, and the probe stays read-only.
+// apart (rn_asic_lookup). Its row is data read from a Linux capture (docs/logs/navi32/rx7700xt-gigabyte), write_ok is 0, and the probe stays read-only here; the bring-up that runs on it is on feat/navi32-7700xt.
 static const struct rn_asic_board kNavi32Boards[] = {
     // VBIOS path: DisplayPort on UNIPHY2 (transmitter E, phy id 4), HPD pin 5, AUX 4, 4 lanes. The second DisplayPort path is
     // UNIPHY (transmitter A, phy id 0), HPD pin 4, AUX 3, DIG 0, as in the Linux hot-plug trace of this card.
