@@ -123,6 +123,7 @@ struct FanController {
     bool enabled = false;
     bool manualActive = false;
     bool failed = false;
+    bool restoreFailed = false;
     bool savedRegs = false;
     FanConfig cfg {};
     u32 duty100 = 0;
@@ -155,10 +156,34 @@ struct FanController {
     }
 
     template <class Send>
-    void restoreAuto(rn_device *adev, Send send) {
+    bool restoreAuto(rn_device *adev, Send send) {
         lastTargetPwm = kFanAuto;
-        appliedPwm = kFanAuto;
-        if (!manualActive) return;
+        if (!manualActive) {
+            appliedPwm = kFanAuto;
+            return true;
+        }
+        const int rc = send(PPSMC_MSG_EnableSmuFeaturesLow, kDpmFeatureFanControlBit, nullptr);
+        if (rc) {
+            error = rc;
+            failed = true;
+            restoreFailed = true;
+            // PMFW fan control did not come back on: force 100% static duty,
+            // keep manualActive and savedRegs set so later retries/teardown can restore.
+            if (adev && adev->rmmio && adev->reg_offset[RN_THM_HWIP][0][0] != 0) {
+                const u32 thm = adev->reg_offset[RN_THM_HWIP][0][0];
+                if ((static_cast<u64>(thm) + regCG_FDO_CTRL2 + 1) * 4 <= adev->rmmio_size) {
+                    const u32 cur0 = RREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL0);
+                    WREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL0,
+                                 REG_SET_FIELD(cur0, CG_FDO_CTRL0, FDO_STATIC_DUTY, duty100));
+                    u32 cur2 = RREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL2);
+                    cur2 = REG_SET_FIELD(cur2, CG_FDO_CTRL2, TMIN, 0u);
+                    cur2 = REG_SET_FIELD(cur2, CG_FDO_CTRL2, FDO_PWM_MODE, RN_FDO_PWM_MODE_STATIC);
+                    WREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL2, cur2);
+                }
+            }
+            appliedPwm = 100u;
+            return false;
+        }
         if (adev && adev->rmmio && savedRegs && adev->reg_offset[RN_THM_HWIP][0][0] != 0) {
             const u32 thm = adev->reg_offset[RN_THM_HWIP][0][0];
             if ((static_cast<u64>(thm) + regCG_FDO_CTRL2 + 1) * 4 <= adev->rmmio_size) {
@@ -166,9 +191,11 @@ struct FanController {
                 WREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL2, origCtrl2);
             }
         }
-        (void)send(PPSMC_MSG_EnableSmuFeaturesLow, kDpmFeatureFanControlBit, nullptr);
+        appliedPwm = kFanAuto;
         manualActive = false;
         savedRegs = false;
+        restoreFailed = false;
+        return true;
     }
 
     template <class Send>
@@ -182,13 +209,17 @@ struct FanController {
             if (hotspotC >= 95u) target = 100u;
             else if (hotspotC >= 85u && target < 85u) target = 85u;
         }
-        if (!enabled || failed) {
+        if (!enabled) {
+            lastTargetPwm = target;
+            return true;
+        }
+        if (failed) {
+            if (manualActive && restoreFailed) return restoreAuto(adev, send);
             lastTargetPwm = target;
             return true;
         }
         if (staleOrInvalid || target == kFanAuto) {
-            restoreAuto(adev, send);
-            return true;
+            return restoreAuto(adev, send);
         }
         if (!adev || !adev->rmmio || adev->reg_offset[RN_THM_HWIP][0][0] == 0 ||
             (static_cast<u64>(adev->reg_offset[RN_THM_HWIP][0][0]) + regCG_FDO_CTRL2 + 1) * 4 > adev->rmmio_size) {

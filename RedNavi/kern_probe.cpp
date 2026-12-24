@@ -5968,10 +5968,11 @@ void RedNaviProbe::powerStop() {
     stopDcn321GovLoop();
     if (fanCtrl.enabled && smuLock) {
         IOLockLock(smuLock);
-        fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+        const bool restored = fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
             return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000u);
         });
         IOLockUnlock(smuLock);
+        if (!restored) setProperty("smu-fan-status", "fallback: static-100pct (pmfw-restore-failed)");
     }
     if (powerTimer) {
         powerTimer->cancelTimeout();
@@ -6055,15 +6056,17 @@ void RedNaviProbe::powerStep() {
         __atomic_store_n(&dcn321LastHotspotC, 0u, __ATOMIC_RELAXED);
         if (fanCtrl.enabled && smuLock) {
             IOLockLock(smuLock);
-            fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+            const bool restored = fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
                 return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000u);
             });
             IOLockUnlock(smuLock);
             const char *const fn[] = {"thm_base", "ctrl0", "ctrl1", "ctrl2", "duty100", "applied_pwm", "errno"};
             const uint32_t fv[] = {fanCtrl.lastThmBase, fanCtrl.lastCtrl0, fanCtrl.lastCtrl1, fanCtrl.lastCtrl2,
-                                   fanCtrl.duty100, fanCtrl.appliedPwm, static_cast<uint32_t>(rc)};
+                                   fanCtrl.duty100, fanCtrl.appliedPwm,
+                                   static_cast<uint32_t>(restored ? rc : fanCtrl.error)};
             rnPublish(this, "smu-fan-diag", fn, fv, sizeof(fv) / sizeof(fv[0]));
-            setProperty("smu-fan-status", "fallback: pmfw-auto");
+            setProperty("smu-fan-status",
+                        fanCtrl.restoreFailed ? "fallback: static-100pct (pmfw-restore-failed)" : "fallback: pmfw-auto");
         }
         IOLog("RedNavi: SMU metrics: %d, telemetry stops\n", rc);
         return;   // an SMU that does not answer is left alone after restoring PMFW auto fan control
@@ -6113,7 +6116,10 @@ void RedNaviProbe::powerStep() {
         const char *const fn[] = {"thm_base", "ctrl0", "ctrl1", "ctrl2", "duty100", "applied_pwm", "errno"};
         const uint32_t fv[] = {fanCtrl.lastThmBase, fanCtrl.lastCtrl0, fanCtrl.lastCtrl1, fanCtrl.lastCtrl2, fanCtrl.duty100, fanCtrl.appliedPwm, static_cast<uint32_t>(fanCtrl.error)};
         rnPublish(this, "smu-fan-diag", fn, fv, sizeof(fv) / sizeof(fv[0]));
-        setProperty("smu-fan-status", (fanCtrl.failed || staleOrInvalid) ? "fallback: pmfw-auto" : (fanCtrl.manualActive ? "active: thm-manual" : "pmfw-auto"));
+        setProperty("smu-fan-status",
+                    fanCtrl.restoreFailed ? "fallback: static-100pct (pmfw-restore-failed)"
+                    : (fanCtrl.failed || staleOrInvalid) ? "fallback: pmfw-auto"
+                    : (fanCtrl.manualActive ? "active: thm-manual" : "pmfw-auto"));
     }
     if (OSDictionary *out = OSDictionary::withCapacity(20)) {
         rnPublishOne(out, "socket_power_w", m.socketPower);

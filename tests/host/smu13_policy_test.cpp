@@ -130,6 +130,27 @@ int main() {
     assert(!fc.apply(&dev, running, 80, false, fanSend));
     assert(fc.failed && !fc.manualActive && gThmCtrl0 == 0xABCD0010u && gThmCtrl2 == 0x00023850u);
 
+    // EnableSmuFeaturesLow failure inside restoreAuto drives 100% static duty,
+    // keeps manualActive set, and recovers cleanly once the SMU answers again.
+    fc.configure(1);
+    gThmCtrl0 = 0xABCD0010u;
+    gThmCtrl1 = 200u;
+    gThmCtrl2 = 0x00023850u;
+    failFanMsg = 0;
+    assert(fc.apply(&dev, running, 65, false, fanSend));
+    assert(fc.manualActive && fc.appliedPwm == 45);
+    assert((gThmCtrl0 & CG_FDO_CTRL0__FDO_STATIC_DUTY_MASK) == 90u);
+    failFanMsg = 1;
+    assert(!fc.apply(&dev, running, 65, true, fanSend));
+    assert(fc.manualActive && fc.failed && fc.restoreFailed && fc.appliedPwm == 100 && fc.error == -EREMOTEIO);
+    assert((gThmCtrl0 & CG_FDO_CTRL0__FDO_STATIC_DUTY_MASK) == 200u);
+    assert((gThmCtrl2 & CG_FDO_CTRL2__TMIN_MASK) == 0u);
+    assert(REG_GET_FIELD(gThmCtrl2, CG_FDO_CTRL2, FDO_PWM_MODE) == RN_FDO_PWM_MODE_STATIC);
+    failFanMsg = 0;
+    assert(fc.apply(&dev, running, 65, true, fanSend));
+    assert(!fc.manualActive && !fc.restoreFailed && fc.appliedPwm == kFanAuto);
+    assert(gThmCtrl0 == 0xABCD0010u && gThmCtrl2 == 0x00023850u);
+
     puts("smu13_policy_test: ok");
     return 0;
 }
