@@ -95,7 +95,7 @@ struct rn_vk {
     unsigned bdisp;                            // dispatches recorded since the last submit
     VkQueryPool spq; int spOn, spN; double spStart, spEnd, spBusy;   // GPU time of each batch submit (a timestamp at its start and end): the span of a Metal command buffer's work (rn_vk_gpu_span)
     VkQueryPool qp; unsigned nq; float tsPeriod; struct { unsigned kernel; uint64_t mem[3]; } qrec[256];   // profile (/Users/Shared/rednavi-prof): a timestamp pair per batched dispatch
-    struct { rn_vk_buffer *b; size_t size, used, sent; uint8_t *ram; } arena[64]; unsigned narena, acur; size_t apos;   // constant data (setBytes) of batched dispatches (rn_vk_batch_bytes)
+    struct rn_arena { struct { rn_vk_buffer *b; size_t size, used, sent; uint8_t *ram; } a[64]; unsigned n, cur; size_t pos; } arena[2]; int arenaPass;   // constant data (setBytes) of batched dispatches [0] and render passes [1] (rn_vk_batch_bytes)
     int bopen;                                 // rn_vk_batch_begin calls not yet ended (the thread that holds the batch lock has a batch open): dispatches are recorded into it
     struct { rn_vk_buffer *b; unsigned seq, draw; uint32_t w, h; } snap[32]; struct { rn_vk_image *im; rn_vk_buffer *b; } aft[64]; unsigned naft;   // the small images read back right after their upload (capture only)
     unsigned nsnap;   // pass-capture snapshots waiting for the batch to run (rn_vk_snap_on)
@@ -1746,10 +1746,11 @@ int rn_vk_snap_on, rn_vk_snap_small; unsigned rn_vk_snap_seq; void (*rn_vk_snap_
 // The constants of a batch are collected in RAM and go to the arena's VRAM in one copy per arena, right before the submit that reads them (batch lock held). Written one by one, each binding was
 // a partly filled write-combined line over PCIe: a quarter of the commit thread's time with 5000 draws per frame (WebGL in Brave, 2026-12-23).
 static void arena_send(rn_vk *vk) {
-    for (unsigned i = 0; i < vk->narena; i++) {
-        if (!vk->arena[i].ram || vk->arena[i].used <= vk->arena[i].sent) continue;
-        memcpy((uint8_t *)rn_vk_buffer_contents(vk->arena[i].b) + vk->arena[i].sent, vk->arena[i].ram + vk->arena[i].sent, vk->arena[i].used - vk->arena[i].sent);
-        vk->arena[i].sent = vk->arena[i].used;
+    for (int k = 0; k < 2; k++) for (unsigned i = 0; i < vk->arena[k].n; i++) {
+        __typeof__(&vk->arena[k].a[i]) a = &vk->arena[k].a[i];
+        if (!a->ram || a->used <= a->sent) continue;
+        memcpy((uint8_t *)rn_vk_buffer_contents(a->b) + a->sent, a->ram + a->sent, a->used - a->sent);
+        a->sent = a->used;
     }
 }
 static int batch_flush(rn_vk *vk) {
@@ -2140,10 +2141,13 @@ int rn_vk_batch_image_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint
 // the buffer cache and made most dispatches allocate memory in the kernel (Geekbench's Particle Physics went from 9000 to 234 frames per second, 2026-11-26).
 // rn_vk_batch_bytes_begin comes before the bindings of a dispatch: with nothing recorded, no work still reads the data and the space starts over. rn_vk_batch_bytes: 0 and the
 // buffer and offset of the copy, nonzero when the caller has to make its own buffer (no batch, or no room).
-void rn_vk_batch_bytes_begin(rn_vk *vk) {
+// The dispatches' space is in VRAM: every wave reads it at its start, and a read over PCIe costs microseconds. The render passes' space (pass 1) is in host memory: a pass with thousands of
+// draws has megabytes of it, copying them to the card was a third of the commit thread's time (WebGL Aquarium), and the card reads them ahead while it draws. RN_ARENA_PASS_VRAM=1: as for dispatches.
+void rn_vk_batch_bytes_begin(rn_vk *vk, int pass) {
     if (!vk) return;
     batch_lock();
-    if (vk->bopen > 0 && !vk->brec) { for (unsigned i = 0; i < vk->narena; i++) vk->arena[i].used = vk->arena[i].sent = 0; vk->acur = 0; vk->apos = 0; }
+    vk->arenaPass = pass != 0;
+    if (vk->bopen > 0 && !vk->brec) for (int k = 0; k < 2; k++) { struct rn_arena *ar = &vk->arena[k]; for (unsigned i = 0; i < ar->n; i++) ar->a[i].used = ar->a[i].sent = 0; ar->cur = 0; ar->pos = 0; }
     batch_unlock();
 }
 int rn_vk_batch_bytes(rn_vk *vk, const void *data, size_t len, rn_vk_buffer **buf, uint64_t *off) {
@@ -2151,23 +2155,24 @@ int rn_vk_batch_bytes(rn_vk *vk, const void *data, size_t len, rn_vk_buffer **bu
     int rc = 1;
     batch_lock();
     if (vk->bopen <= 0) goto out;
+    struct rn_arena *ar = &vk->arena[vk->arenaPass];
     const size_t align = vk->storageAlign > 64 ? vk->storageAlign : 64;       // a cache line: the whole range is copied into VRAM over the bus (arena_send)
-    while (vk->acur < vk->narena && vk->apos + len > vk->arena[vk->acur].size) { vk->acur++; vk->apos = 0; }
-    if (vk->acur >= vk->narena) {
-        if (vk->narena >= 64) goto out;
+    while (ar->cur < ar->n && ar->pos + len > ar->a[ar->cur].size) { ar->cur++; ar->pos = 0; }
+    if (ar->cur >= ar->n) {
+        if (ar->n >= 64) goto out;
         const size_t size = len > (1u << 20) ? len : (1u << 20);
-        // In CPU-visible VRAM outside WindowServer: every dispatch reads its constants from here, and a read over PCIe costs microseconds at the start of each wave.
-        rn_vk_buffer *b = strcmp(getprogname(), "WindowServer") && !getenv("RN_ARENA_HOST") ? rn_vk_buffer_create_vram(vk, size) : NULL;
+        static int passVram = -1; if (passVram < 0) passVram = getenv("RN_ARENA_PASS_VRAM") != NULL;
+        rn_vk_buffer *b = strcmp(getprogname(), "WindowServer") && !getenv("RN_ARENA_HOST") && (!vk->arenaPass || passVram) ? rn_vk_buffer_create_vram(vk, size) : NULL;
         if (!b) b = rn_vk_buffer_create(vk, size);
         if (!b) goto out;
-        vk->arena[vk->narena].b = b; vk->arena[vk->narena].size = size; vk->arena[vk->narena].ram = b->vram ? malloc(size) : NULL; vk->arena[vk->narena].used = vk->arena[vk->narena].sent = 0;
-        vk->acur = vk->narena++; vk->apos = 0;
+        ar->a[ar->n].b = b; ar->a[ar->n].size = size; ar->a[ar->n].ram = b->vram ? malloc(size) : NULL; ar->a[ar->n].used = ar->a[ar->n].sent = 0;
+        ar->cur = ar->n++; ar->pos = 0;
     }
     __atomic_fetch_add(&rn_vk_bytesstat[0], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&rn_vk_bytesstat[1], len, __ATOMIC_RELAXED);
-    memcpy((vk->arena[vk->acur].ram ? vk->arena[vk->acur].ram : (uint8_t *)rn_vk_buffer_contents(vk->arena[vk->acur].b)) + vk->apos, data, len);
-    vk->arena[vk->acur].used = vk->apos + len;
-    *buf = vk->arena[vk->acur].b; *off = vk->apos;
-    vk->apos = (vk->apos + len + align - 1) / align * align;
+    memcpy((ar->a[ar->cur].ram ? ar->a[ar->cur].ram : (uint8_t *)rn_vk_buffer_contents(ar->a[ar->cur].b)) + ar->pos, data, len);
+    ar->a[ar->cur].used = ar->pos + len;
+    *buf = ar->a[ar->cur].b; *off = ar->pos;
+    ar->pos = (ar->pos + len + align - 1) / align * align;
     rc = 0;
 out:
     batch_unlock();

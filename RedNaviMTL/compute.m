@@ -3258,7 +3258,9 @@ static NSString *rn_srclib_used(NSArray *records) {
         if (!g_srcnames.count) return nil;
         for (id rec in records) {
             if ([rec isKindOfClass:[RNRenderPass class]]) {
-                RN_EACH_DRAW(d, ((RNRenderPass *)rec)) for (int k = 0; k < 2; k++) {
+                __unsafe_unretained RedNaviMTLRenderPipelineState *seen = nil;
+                RN_EACH_DRAW(d, ((RNRenderPass *)rec)) if (d->pso != seen) for (int k = 0; k < 2; k++) {
+                    seen = d->pso;
                     NSString *n = d->pso ? d->pso->names[k] : nil;
                     if (n && [g_srcnames containsObject:n]) { if (!used) used = [NSMutableOrderedSet new]; [used addObject:n]; }
                 }
@@ -3582,7 +3584,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     NSString *bad = (dr && args && vbs) ? nil : @"out of memory";
     // setBytes data goes into the batch's reused host buffers, as a dispatch's does: a buffer of its own per binding and draw cost an allocation and a mapping in the kernel each,
     // and WebGL Aquarium in Brave ran at 1 frame per second. Once per pass, before the first binding.
-    rn_vk_batch_bytes_begin(vk);
+    rn_vk_batch_bytes_begin(vk, 1);
     for (NSUInteger k = 0; k < nd && !bad; k++) {
         RNDraw *d = rp->draws[k];
         __unsafe_unretained RedNaviMTLRenderPipelineState *p = d->pso;
@@ -3952,7 +3954,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
     }
     { const uint64_t ph4i = mach_absolute_time(); [RedNaviMTLBuffer syncNoCopy:noCopyUsed in:YES]; rn_ph(4, ph4i); }
     static atomic_ullong srcSeq; unsigned long long srcId = 0;
-    NSString *srcUsed = rn_srclib_used(records);
+    NSString *srcUsed = atomic_load(&srcSeq) < 20 ? rn_srclib_used(records) : nil;      // only for the first 20 lines of the log: it looks at every draw
     if (srcUsed && atomic_load(&srcSeq) < 20) { srcId = atomic_fetch_add(&srcSeq, 1) + 1; rn_log("srclib: command buffer %llu submits: %s", srcId, srcUsed.UTF8String); }
     { static int tr = -1; if (tr < 0) tr = getenv("RN_CB_TRACE") != NULL; if (tr && records.count) rn_log("cb %p:%s", self, rn_records_desc(records).UTF8String); }
     if (vk) { rn_vk_batch_begin(vk); double a, b; rn_vk_gpu_span(vk, &a, &b); }   // spans of earlier submits are not this command buffer's
@@ -4020,7 +4022,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
         rn_vk_arg av[RN_VK_MAX_BINDINGS];
         memset(av, 0, sizeof(av));
         NSMutableArray *temps = [NSMutableArray new];       // buffers made from setBytes data, alive until the dispatch is done
-        rn_vk_batch_bytes_begin(vk);
+        rn_vk_batch_bytes_begin(vk, 0);
         rn_use_argument_buffer_textures(d);                  // the textures the argument buffers bound here point to (rn_mtl3_argbuf.inc)
         RNBytes ya[RN_MTL_SLOTS]; const RNBytes *yp[RN_MTL_SLOTS];
         for (int i = 0; i < RN_MTL_SLOTS; i++) { yp[i] = NULL; if (d->bytesAt[i]) { ya[i] = (RNBytes){CFDataGetBytePtr((__bridge CFDataRef)d->bytesAt[i]), d->bytesAt[i].length}; yp[i] = &ya[i]; } }   // not -bytes: ARC retains and autoreleases the object around it

@@ -195,7 +195,7 @@ int rn_vk_image_verify(rn_vk *vk, rn_vk_image *im, size_t *ndiff, size_t *first,
 void rn_vk_host_lock(void);             // experiment: serialise a host write to an image's host copy with the batches (marker /Users/Shared/rednavi-hostlock); unlock after rn_vk_image_host_wrote
 void rn_vk_host_unlock(void);
 void rn_vk_batch_sync(rn_vk *vk);       // submits what is recorded and waits for it (a host access to a buffer a recorded pass reads or writes calls this first)
-void rn_vk_batch_bytes_begin(rn_vk *vk);   // before the bindings of a batched dispatch
+void rn_vk_batch_bytes_begin(rn_vk *vk, int pass);   // before the bindings of a batched dispatch (0) or render pass (1)
 int rn_vk_batch_bytes(rn_vk *vk, const void *data, size_t len, rn_vk_buffer **buf, uint64_t *off);   // constant data in reused space; nonzero: make a buffer
 int rn_vk_image_buffer_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, int to_image);   // a texture over a buffer, synchronised on the card in the open batch; nonzero: take the host path
 int rn_vk_image_skip_upload(rn_vk *vk, rn_vk_image *img, rn_vk_buffer *buf, uint64_t off, size_t bpr);   // a new texture over a buffer: 0 when the card fills it before every use and nothing is uploaded now
