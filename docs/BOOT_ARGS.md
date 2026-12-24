@@ -119,6 +119,18 @@ Not needed. "If absent" is what happens without the boot-arg.
 |---|---|
 | `rednavi_ladder33` | RX 7600 only: 1 to 4, how far the bring-up goes. It takes **no defaults**: each stage's boot-arg must be given ([NAVI33_LADDER.md](NAVI33_LADDER.md)). |
 | `rednavi_psp_tmr_off_mb` | Places the TMR at this VRAM offset instead of the board's own. |
+| `rednavi_navi33_gov` | RX 7600 (GC 11.0.2) only: 1 enables the 20 ms dynamic GFXCLK soft-limit governor (with OD-derived thermal limits and `wakeBurst` boost); 2 uses thermal-only cap. Default 0 (off). |
+| `rednavi_navi33_gov_min` | Optional GFXCLK floor in MHz for `rednavi_navi33_gov`. |
+| `rednavi_navi33_gov_max` | Optional GFXCLK ceiling in MHz for `rednavi_navi33_gov`. |
+| `rednavi_fan_mode` | Optional THM 13.0.x fan control: 0 PMFW auto (default), 1 dynamic curve, 2 fixed PWM (safety floors 85% >= 85 C, 100% >= 95 C). Falls back to PMFW auto if registers read invalid. |
+| `rednavi_fan_min_pwm` | Minimum PWM percent (default 30) for `rednavi_fan_mode=1`. |
+| `rednavi_fan_zero_rpm` | 1 enables zero-RPM stop below `rednavi_fan_zero_temp` for `rednavi_fan_mode=1`. |
+| `rednavi_fan_zero_temp` | Zero-RPM stop temperature in C (default 50). |
+| `rednavi_fan_pwm` | Fixed PWM percent (clamped 20..100) for `rednavi_fan_mode=2`. |
+| `rednavi_navi33_volt_mv` | RX 7600 OverDrive voltage offset target in mV (strictly clamped `[-50, 0]`, read-only by default without verified `vf_mask`). |
+| `rednavi_navi33_volt_dyn` | 1 returns OverDrive voltage offset to 0 mV at idle. |
+| `rednavi_navi33_od_allow_unverified` | 1 permits OverDrive writes when `driver_if_version` differs from the reference table (still requires explicit `rednavi_navi33_od_vf_mask`). |
+| `rednavi_navi33_od_vf_mask` | Explicit `FeatureCtrlMask` bit for `OD_FEATURE_GFX_VF_CURVE` (0 keeps OverDrive read-only). |
 
 ## The older DisplayPort path
 

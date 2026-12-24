@@ -104,6 +104,9 @@
 #include "gc_regs.h"
 #include "asic.h"
 #include "rn_boot_args.h"
+#include "smu13_policy.h"
+#include "navi33_smu_governor.h"
+#include "navi33_smu_od.h"
 
 // The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
 // second die does not touch the headers of the first; start() refuses the write stages when the card's die is not the one the headers were made for.
@@ -444,6 +447,35 @@ private:
     void uclkApply(bool lock);
     void powerStart();
     void powerStep();
+    void powerStop();
+    void initPowerManagement();
+    void startDcn321GovLoop();
+    void stopDcn321GovLoop();
+    void tickDcn321Gov();
+    void publishDcn321OdSnapshot();
+    bool isNavi33() const { return asic && asic->gc.major == 11 && asic->gc.minor == 0 && asic->gc.rev == 2; }
+    static uint64_t rnNowNs() { uint64_t t = 0, ns = 0; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns; }
+    bool dcn321GovOptIn {false};
+    uint32_t dcn321GovMode {0};
+    uint32_t dcn321GovMinArg {0};
+    uint32_t dcn321GovMaxArg {0};
+    IOWorkLoop *dcn321GovLoop {nullptr};
+    IOTimerEventSource *dcn321GovTimer {nullptr};
+    rn_navi33::smu_governor::State dcn321Gov {};
+    uint64_t dcn321GovLastNs {0};
+    uint64_t dcn321GovLastBusyNs {0};
+    uint32_t dcn321GovLastSubmits {0};
+    volatile uint32_t dcn321GovSubmits {0};
+    volatile uint32_t dcn321LastHotspotC {0};
+    volatile uint32_t dcn321OdMaxOpTemp {0};
+    volatile uint32_t dcn321OdFanTargetTemp {0};
+    volatile bool dcn321GovStopping {false};
+    rn_smu13::FanController fanCtrl {};
+    rn_navi33::smu_od::VoltageOdController dcn321OdCtrl {};
+    bool dcn321OdReadTried {false};
+    bool managedFanOrGov {false};
+    rn_smu13::MetricsMonitor smuMonitor {};
+    uint32_t smuRefDriverIf() const { return isNavi33() ? 0x35u : 0u; }
     volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
     uint64_t utilBusyNs {0}, utilAtNs {0};
     void publishUtilization();
@@ -1240,7 +1272,6 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
         rnPublishOne(out, "m0_81", rd((mp0 + 0x91) * 4));
     }
     static const struct { const char *name; uint32_t msg; uint32_t arg; } msgs[] = {
-        {"smu_version", PPSMC_MSG_GetSmuVersion, 0},
         {"driver_if_version", PPSMC_MSG_GetDriverIfVersion, 0},
         {"test", PPSMC_MSG_TestMessage, 0x12345678},
     };
@@ -4372,7 +4403,7 @@ public:
                     if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw), tsVa);
                 }
                 if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
-                if (r == 0) { tsSeq[tsRing][tsSlot] = seq; lastSubmitNs = uptimeNs(); }
+                if (r == 0) { tsSeq[tsRing][tsSlot] = seq; lastSubmitNs = uptimeNs(); __atomic_fetch_add(&gpuOwner->dcn321GovSubmits, 1u, __ATOMIC_RELAXED); }
                 IOLockUnlock(gpuOwner->queueLock);
                 gpuOwner->vmUnpin(hw);
                 if (r == 0) {
@@ -5764,10 +5795,240 @@ void RedNaviProbe::hpdStart() {
     if (hpdTimer && wl->addEventSource(hpdTimer) == kIOReturnSuccess) { hpdStep(); IOLog("RedNavi: HPD watch running\n"); }
 }
 
+void RedNaviProbe::initPowerManagement() {
+    uint32_t govArg = 0;
+    bootArg("rednavi_navi33_gov", &govArg, sizeof(govArg));
+    dcn321GovMode = (govArg == 1u || govArg == 2u) ? govArg : 0u;
+    dcn321GovOptIn = isNavi33() && (dcn321GovMode != 0u);
+    bootArg("rednavi_navi33_gov_min", &dcn321GovMinArg, sizeof(dcn321GovMinArg));
+    bootArg("rednavi_navi33_gov_max", &dcn321GovMaxArg, sizeof(dcn321GovMaxArg));
+}
+
+void RedNaviProbe::publishDcn321OdSnapshot() {
+    OSDictionary *dict = OSDictionary::withCapacity(24);
+    if (!dict) return;
+    auto addU = [&](const char *k, uint64_t v) {
+        OSNumber *n = OSNumber::withNumber(v, 64);
+        if (n) { dict->setObject(k, n); n->release(); }
+    };
+    auto addI = [&](const char *k, int64_t v) {
+        OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(v), 64);
+        if (n) { dict->setObject(k, n); n->release(); }
+    };
+    addU("valid", dcn321OdCtrl.baseline.valid ? 1u : 0u);
+    addU("sane", dcn321OdCtrl.baseline.sane ? 1u : 0u);
+    addI("read_rc", dcn321OdCtrl.baseline.readRc);
+    addU("driver_if", dcn321OdCtrl.baseline.driverIfVersion);
+    addU("feature_mask", dcn321OdCtrl.baseline.table.FeatureCtrlMask);
+    addI("gfx_fmin", dcn321OdCtrl.baseline.table.GfxclkFmin);
+    addI("gfx_fmax", dcn321OdCtrl.baseline.table.GfxclkFmax);
+    addU("uclk_fmin", dcn321OdCtrl.baseline.table.UclkFmin);
+    addU("uclk_fmax", dcn321OdCtrl.baseline.table.UclkFmax);
+    addI("ppt", dcn321OdCtrl.baseline.table.Ppt);
+    addI("tdc", dcn321OdCtrl.baseline.table.Tdc);
+    addU("fan_min_pwm", dcn321OdCtrl.baseline.table.FanMinimumPwm);
+    addU("fan_target_temp", dcn321OdCtrl.baseline.table.FanTargetTemperature);
+    addU("fan_zero_rpm", dcn321OdCtrl.baseline.table.FanZeroRpmEnable);
+    addU("fan_zero_temp", dcn321OdCtrl.baseline.table.FanZeroRpmStopTemp);
+    addU("fan_mode", dcn321OdCtrl.baseline.table.FanMode);
+    addU("max_op_temp", dcn321OdCtrl.baseline.table.MaxOpTemp);
+    addI("volt_target_mv", dcn321OdCtrl.targetOffsetMv);
+    addI("volt_applied_mv", dcn321OdCtrl.appliedOffsetMv);
+    addI("volt_write_rc", dcn321OdCtrl.lastWriteRc);
+    addU("volt_writes", dcn321OdCtrl.writes);
+    addU("volt_dyn", dcn321OdCtrl.cfg.dynamic ? 1u : 0u);
+    addU("vf_mask_cfg", dcn321OdCtrl.cfg.vfMaskBit);
+    if (dcn321OdCtrl.baseline.valid) {
+        addI("volt_off_0", dcn321OdCtrl.baseline.table.VoltageOffsetPerZoneBoundary[0]);
+        addI("volt_off_5", dcn321OdCtrl.baseline.table.VoltageOffsetPerZoneBoundary[5]);
+    }
+    if (OSString *st = OSString::withCString(dcn321OdCtrl.status ? dcn321OdCtrl.status : "unknown")) {
+        dict->setObject("volt_status", st);
+        st->release();
+    }
+    setProperty("navi33-smu-od", dict);
+    dict->release();
+}
+
+void RedNaviProbe::startDcn321GovLoop() {
+    if (dcn321GovTimer || !dcn321GovOptIn || !isNavi33() || !smuLock) return;
+    uint32_t hwMin = 0, hwMax = 0;
+    IOLockLock(smuLock);
+    const int rcMin = rn_smu13_send(&gpu, PPSMC_MSG_GetMinDpmFreq, 0, &hwMin, nullptr, 100000u);
+    const int rcMax = rn_smu13_send(&gpu, PPSMC_MSG_GetMaxDpmFreq, 0, &hwMax, nullptr, 100000u);
+    IOLockUnlock(smuLock);
+    if (rcMin != 0 || rcMax != 0 || hwMin < 100u || hwMax <= hwMin) {
+        const char *const dn[] = {"mode", "hw_min", "hw_max", "rc_min", "rc_max", "started"};
+        const uint32_t dv[] = {dcn321GovMode, hwMin, hwMax, static_cast<uint32_t>(rcMin), static_cast<uint32_t>(rcMax), 0u};
+        rnPublish(this, "navi33-gov-init", dn, dv, sizeof(dv) / sizeof(dv[0]));
+        IOLog("RedNavi: GFXCLK governor disabled (range query rc=%d/%d, %u..%u)\n", rcMin, rcMax, hwMin, hwMax);
+        return;
+    }
+    {
+        const char *const dn[] = {"mode", "hw_min", "hw_max", "rc_min", "rc_max", "started"};
+        const uint32_t dv[] = {dcn321GovMode, hwMin, hwMax, static_cast<uint32_t>(rcMin), static_cast<uint32_t>(rcMax), 1u};
+        rnPublish(this, "navi33-gov-init", dn, dv, sizeof(dv) / sizeof(dv[0]));
+    }
+    rn_navi33::smu_governor::Config cfg {};
+    cfg.hwMinMhz = hwMin;
+    cfg.hwMaxMhz = hwMax;
+    cfg.floorMhz = dcn321GovMinArg;
+    cfg.ceilMhz = dcn321GovMaxArg;
+    cfg.thermalOnlyCap = (dcn321GovMode == 2u);
+    cfg.startEnabled = true;
+    rn_navi33::smu_governor::init(dcn321Gov, cfg);
+    dcn321GovLastNs = rnNowNs();
+    dcn321GovLastBusyNs = static_cast<uint64_t>(__atomic_load_n(&gpuBusyTotalNs, __ATOMIC_RELAXED));
+    dcn321GovLastSubmits = __atomic_load_n(&dcn321GovSubmits, __ATOMIC_RELAXED);
+    dcn321GovStopping = false;
+
+    dcn321GovLoop = IOWorkLoop::workLoop();
+    if (!dcn321GovLoop) return;
+    dcn321GovTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+        RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o);
+        if (self && !self->isInactive()) self->tickDcn321Gov();
+    });
+    if (dcn321GovTimer && dcn321GovLoop->addEventSource(dcn321GovTimer) == kIOReturnSuccess) {
+        dcn321GovTimer->setTimeoutMS(rn_navi33::smu_governor::kTickMs);
+        IOLog("RedNavi: Navi 33 20ms GFXCLK governor active mode=%u range=%u..%u MHz\n",
+              dcn321GovMode, dcn321Gov.floorMhz, dcn321Gov.ceilMhz);
+        return;
+    }
+    OSSafeReleaseNULL(dcn321GovTimer);
+    OSSafeReleaseNULL(dcn321GovLoop);
+}
+
+void RedNaviProbe::stopDcn321GovLoop() {
+    dcn321GovStopping = true;
+    if (dcn321GovTimer) {
+        dcn321GovTimer->disable();
+        dcn321GovTimer->cancelTimeout();
+        if (dcn321GovLoop) dcn321GovLoop->removeEventSource(dcn321GovTimer);
+        OSSafeReleaseNULL(dcn321GovTimer);
+    }
+    OSSafeReleaseNULL(dcn321GovLoop);
+}
+
+void RedNaviProbe::tickDcn321Gov() {
+    if (dcn321GovStopping || isInactive() || !dcn321Gov.initialized || !dcn321Gov.enabled || !smuLock) return;
+    const uint64_t now = rnNowNs();
+    const uint64_t busy = static_cast<uint64_t>(__atomic_load_n(&gpuBusyTotalNs, __ATOMIC_RELAXED));
+    const uint32_t submits = __atomic_load_n(&dcn321GovSubmits, __ATOMIC_RELAXED);
+    const uint64_t dtNs = (dcn321GovLastNs && now > dcn321GovLastNs)
+                              ? (now - dcn321GovLastNs)
+                              : (rn_navi33::smu_governor::kTickMs * 1000000ull);
+    const uint64_t busyDelta = (busy >= dcn321GovLastBusyNs) ? (busy - dcn321GovLastBusyNs) : 0ull;
+    const uint32_t subDelta = submits - dcn321GovLastSubmits;
+    dcn321GovLastNs = now;
+    dcn321GovLastBusyNs = busy;
+    dcn321GovLastSubmits = submits;
+
+    if (!dcn321Gov.thermal.fromPptable) {
+        const uint32_t odMax = __atomic_load_n(&dcn321OdMaxOpTemp, __ATOMIC_ACQUIRE);
+        const uint32_t odFan = __atomic_load_n(&dcn321OdFanTargetTemp, __ATOMIC_ACQUIRE);
+        if (odMax != 0u) {
+            const auto odTherm = rn_navi33::smu_governor::deriveThermalLimits(odMax, odFan);
+            if (odTherm.fromPptable) {
+                dcn321Gov.thermal = odTherm;
+                IOLog("RedNavi: GFXCLK governor thermal limits from OD table: hotBlock=%u stepDown=%u emergency=%u C\n",
+                      odTherm.hotBlockC, odTherm.stepDownC, odTherm.emergencyC);
+            }
+        }
+    }
+    rn_navi33::smu_governor::Sample gs {};
+    gs.dtNs = dtNs;
+    gs.busyNs = busyDelta > dtNs ? dtNs : busyDelta;
+    gs.submits = subDelta;
+    gs.hotspotTempC = __atomic_load_n(&dcn321LastHotspotC, __ATOMIC_RELAXED);
+    gs.wakeBurst = (subDelta >= rn_navi33::smu_governor::kInteractiveBurstSubmits);
+    const auto dec = rn_navi33::smu_governor::step(dcn321Gov, gs);
+    if (dec.shouldApply && IOLockTryLock(smuLock)) {
+        const int rcMin = rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMinByFreq, (0u << 16) | dec.targetMinMhz, nullptr, nullptr, 100000u);
+        const int rcMax = (rcMin == 0)
+            ? rn_smu13_send(&gpu, PPSMC_MSG_SetSoftMaxByFreq, (0u << 16) | dec.targetMaxMhz, nullptr, nullptr, 100000u)
+            : rcMin;
+        IOLockUnlock(smuLock);
+        const bool ok = (rcMax == 0 && (!dec.syncSoftMin || rcMin == 0));
+        rn_navi33::smu_governor::recordApplyResult(dcn321Gov, ok, dec.targetMaxMhz, dec.syncSoftMin, dec.targetMinMhz);
+        const char *const gn[] = {"enabled", "thermal_only", "tier", "target_min_mhz", "target_max_mhz",
+                                  "applied_min_mhz", "applied_max_mhz", "busy_pct", "submits",
+                                  "hotspot_c", "hot_block_c", "transitions", "volt_target_mv", "volt_applied_mv"};
+        const uint32_t gv[] = {
+            dcn321Gov.enabled ? 1u : 0u,
+            dcn321Gov.thermalOnlyCap ? 1u : 0u,
+            dcn321Gov.currentTier,
+            dec.targetMinMhz,
+            dec.targetMaxMhz,
+            dcn321Gov.appliedMinMhz,
+            dcn321Gov.appliedMaxMhz,
+            dec.busyPct,
+            subDelta,
+            gs.hotspotTempC,
+            dcn321Gov.thermal.hotBlockC,
+            dcn321Gov.transitions,
+            static_cast<uint32_t>(dcn321OdCtrl.targetOffsetMv),
+            static_cast<uint32_t>(dcn321OdCtrl.appliedOffsetMv),
+        };
+        rnPublish(this, "navi33-smu-gov", gn, gv, sizeof(gv) / sizeof(gv[0]));
+    }
+    if (!dcn321GovStopping && !isInactive() && dcn321GovTimer) {
+        dcn321GovTimer->setTimeoutMS(rn_navi33::smu_governor::kTickMs);
+    }
+}
+
+void RedNaviProbe::powerStop() {
+    stopDcn321GovLoop();
+    if (fanCtrl.enabled && smuLock) {
+        IOLockLock(smuLock);
+        fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+            return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000u);
+        });
+        IOLockUnlock(smuLock);
+    }
+    if (powerTimer) {
+        powerTimer->cancelTimeout();
+        if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(powerTimer);
+        OSSafeReleaseNULL(powerTimer);
+    }
+}
+
 void RedNaviProbe::powerStart() {
-    uint32_t arg = 1;
+    uint32_t arg = 1, fanArg = 0, fanMinPwm = 30, fanZeroRpm = 0, fanZeroTemp = 50, fanFixedPwm = 0;
+    int32_t voltMv = 0;
+    uint32_t voltDyn = 0u, odAllowUnverified = 0u, odVfMask = 0u;
     bootArg("rednavi_power_watch", &arg, sizeof(arg));
+    bootArg("rednavi_fan_mode", &fanArg, sizeof(fanArg));
+    bootArg("rednavi_fan_min_pwm", &fanMinPwm, sizeof(fanMinPwm));
+    bootArg("rednavi_fan_zero_rpm", &fanZeroRpm, sizeof(fanZeroRpm));
+    bootArg("rednavi_fan_zero_temp", &fanZeroTemp, sizeof(fanZeroTemp));
+    bootArg("rednavi_fan_pwm", &fanFixedPwm, sizeof(fanFixedPwm));
+    bootArg("rednavi_navi33_volt_mv", &voltMv, sizeof(voltMv));
+    bootArg("rednavi_navi33_volt_dyn", &voltDyn, sizeof(voltDyn));
+    bootArg("rednavi_navi33_od_allow_unverified", &odAllowUnverified, sizeof(odAllowUnverified));
+    bootArg("rednavi_navi33_od_vf_mask", &odVfMask, sizeof(odVfMask));
     if (!smuEnabled || arg == 0 || powerTimer) return;
+    managedFanOrGov = (fanArg != 0u || dcn321GovOptIn || (isNavi33() && voltMv != 0));
+    if (managedFanOrGov) {
+        ipBase(3u, &gpu.reg_offset[RN_THM_HWIP][0][0]);
+        rn_smu13::FanConfig fanCfg {};
+        fanCfg.mode = fanArg;
+        fanCfg.minPwm = static_cast<uint8_t>(fanMinPwm > 100u ? 30u : fanMinPwm);
+        fanCfg.zeroRpmEnabled = (fanZeroRpm != 0u);
+        fanCfg.zeroRpmStopTemp = static_cast<uint8_t>(fanZeroTemp);
+        fanCfg.fixedPwm = static_cast<uint8_t>(fanFixedPwm);
+        fanCtrl.configure(fanCfg);
+        if (isNavi33()) {
+            rn_navi33::smu_od::Config odCfg {};
+            odCfg.targetOffsetMv = voltMv;
+            odCfg.dynamic = (voltDyn != 0u);
+            odCfg.allowUnverified = (odAllowUnverified == 1u);
+            odCfg.vfMaskBit = odVfMask;
+            dcn321OdCtrl.configure(odCfg);
+            dcn321OdReadTried = false;
+        }
+        if (fanCtrl.enabled)
+            setProperty("smu-fan-status", fanArg == 2u ? "armed: thm-fixed-pwm" : "armed: thm-manual-curve");
+    }
     IOWorkLoop *wl = getWorkLoop();
     if (!wl) return;
     powerTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
@@ -5775,6 +6036,7 @@ void RedNaviProbe::powerStart() {
         if (self) self->powerStep();
     });
     if (powerTimer && wl->addEventSource(powerTimer) == kIOReturnSuccess) powerTimer->setTimeoutMS(1000);
+    if (dcn321GovOptIn) startDcn321GovLoop();
 }
 
 // "% GPU" of a process in Activity Monitor is the "Device Utilization %" of the accelerator's PerformanceStatistics times the process's share of the GPU time (seen with the
@@ -5813,7 +6075,47 @@ void RedNaviProbe::powerStep() {
     const int rc = rn_smu13_read_metrics(&gpu, 0x0C300000ull, &m);
     if (smuLock) IOLockUnlock(smuLock);
     if (rc) { IOLog("RedNavi: SMU metrics: %d, telemetry stops\n", rc); return; }   // an SMU that does not answer is left alone
-    if (OSDictionary *out = OSDictionary::withCapacity(16)) {
+    __atomic_store_n(&dcn321LastHotspotC, static_cast<uint32_t>(m.temperature[1]), __ATOMIC_RELAXED);
+    if (isNavi33() && dcn321GovOptIn && !dcn321OdReadTried && smuLock) {
+        dcn321OdReadTried = true;
+        rn_navi33::smu_od::Transport odTx {};
+        odTx.ctx = this;
+        odTx.send = [](void *ctx, uint32_t msg, uint32_t arg, uint32_t *out) -> int {
+            auto *self = static_cast<RedNaviProbe *>(ctx);
+            return rn_smu13_send(&self->gpu, msg, arg, out, nullptr, 100000u);
+        };
+        odTx.rd32 = [](void *ctx, uint64_t off) -> uint32_t {
+            auto *self = static_cast<RedNaviProbe *>(ctx);
+            return rn_vram_rd32(&self->gpu, off);
+        };
+        odTx.wr32 = [](void *ctx, uint64_t off, uint32_t val) {
+            auto *self = static_cast<RedNaviProbe *>(ctx);
+            rn_vram_wr32(&self->gpu, off, val);
+        };
+        uint32_t drvIf = smuRefDriverIf();
+        IOLockLock(smuLock);
+        const bool ok = dcn321OdCtrl.loadBaseline(odTx, RN_SMU_DRIVER_TABLE_OFF, drvIf);
+        IOLockUnlock(smuLock);
+        if (ok && dcn321OdCtrl.baseline.sane) {
+            __atomic_store_n(&dcn321OdFanTargetTemp, dcn321OdCtrl.baseline.table.FanTargetTemperature, __ATOMIC_RELAXED);
+            __atomic_store_n(&dcn321OdMaxOpTemp, dcn321OdCtrl.baseline.table.MaxOpTemp, __ATOMIC_RELEASE);
+        }
+        publishDcn321OdSnapshot();
+    }
+    if (fanCtrl.enabled && smuLock) {
+        uint32_t runningLow = 0u;
+        IOLockLock(smuLock);
+        (void)rn_smu13_send(&gpu, PPSMC_MSG_GetRunningSmuFeaturesLow, 0, &runningLow, nullptr, 100000u);
+        fanCtrl.apply(&gpu, runningLow, m.temperature[1], false, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+            return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000u);
+        });
+        IOLockUnlock(smuLock);
+        const char *const fn[] = {"thm_base", "ctrl0", "ctrl1", "ctrl2", "duty100", "applied_pwm", "errno"};
+        const uint32_t fv[] = {fanCtrl.lastThmBase, fanCtrl.lastCtrl0, fanCtrl.lastCtrl1, fanCtrl.lastCtrl2, fanCtrl.duty100, fanCtrl.appliedPwm, static_cast<uint32_t>(fanCtrl.error)};
+        rnPublish(this, "smu-fan-diag", fn, fv, sizeof(fv) / sizeof(fv[0]));
+        setProperty("smu-fan-status", fanCtrl.failed ? "fallback: pmfw-auto" : (fanCtrl.manualActive ? "active: thm-manual" : "pmfw-auto"));
+    }
+    if (OSDictionary *out = OSDictionary::withCapacity(20)) {
         rnPublishOne(out, "socket_power_w", m.socketPower);
         rnPublishOne(out, "board_power_w", m.boardPower);
         rnPublishOne(out, "gfxclk_mhz", m.gfxclkPostDs);
@@ -5825,7 +6127,11 @@ void RedNaviProbe::powerStep() {
         rnPublishOne(out, "temp_edge_c", m.temperature[0]);
         rnPublishOne(out, "temp_hotspot_c", m.temperature[1]);
         rnPublishOne(out, "temp_mem_c", m.temperature[4]);
+        if (m.voltage[0] >= 1 && m.voltage[0] <= 2500) rnPublishOne(out, "vdd_gfx_mv", m.voltage[0]);
+        if (m.voltage[1] >= 1 && m.voltage[1] <= 2500) rnPublishOne(out, "vdd_soc_mv", m.voltage[1]);
+        if (m.voltage[2] >= 1 && m.voltage[2] <= 2500) rnPublishOne(out, "vdd_mem_mv", m.voltage[2]);
         rnPublishOne(out, "fan_rpm", m.fanRpm);
+        rnPublishOne(out, "fan_pwm_pct", m.fanPwm);
         rnPublishOne(out, "energy_accumulator", m.energy);
         rnPublishOne(out, "counter", m.metricsCounter);
         setProperty("smu-power", out);
@@ -6274,6 +6580,7 @@ bool RedNaviProbe::start(IOService *provider) {
     publishFramebuffer();
     trace("start: hpd");
     hpdStart();
+    initPowerManagement();
     powerStart();
     if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(hdmiPipe || !rnUclkMayChange(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
     trace("start: register service");
@@ -6352,6 +6659,7 @@ void RedNaviProbe::runLadder33(uint32_t rung) {
 }
 
 void RedNaviProbe::stop(IOService *provider) {
+    powerStop();
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
     if (smuLock) { IOLockFree(smuLock); smuLock = nullptr; }
     rn_compute_lock_free();

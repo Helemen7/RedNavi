@@ -212,6 +212,13 @@ test:
 	./build/asic_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
 	./build/navi33_dcn321_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-include-next -DRN_HOST_TEST -Icompat/include -IRedNavi \
+		tests/host/smu13_policy_test.cpp RedNavi/smu13.cpp -o build/smu13_policy_test
+	./build/smu13_policy_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-include-next -IRedNavi tests/host/navi33_smu_governor_test.cpp -o build/navi33_smu_governor_test
+	./build/navi33_smu_governor_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-include-next -IRedNavi tests/host/navi33_smu_od_test.cpp -o build/navi33_smu_od_test
+	./build/navi33_smu_od_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/boot_args_test.cpp -o build/boot_args_test
 	./build/boot_args_test
 	python3 -I tests/host/boot_args_doc_test.py
