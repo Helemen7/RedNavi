@@ -11,7 +11,8 @@
 
 // Verified on the RX 7800 XT (docs/TEST_MACHINES.md). The RX 7700 XT is the same die and reports the same PCI device ID; it has 12 GB, which tells the two
 // apart (rn_asic_lookup). All rungs of its ladder have passed on macOS (docs/NAVI32_7700XT_LADDER.md), so its
-// write_ok is 1 and it starts like the RX 7800 XT. It runs on one tester's board with rednavi_accel2_delay=30 (2026-12-23); without it the start hung there.
+// write_ok is 1 and it starts like the RX 7800 XT. The start hung on one tester's board on 2026-12-23 and runs
+// there with rednavi_accel2_delay=30, so that is this board's default (accel2_delay_s).
 static const struct rn_asic_board kNavi32Boards[] = {
     // VBIOS path: DisplayPort on UNIPHY2 (transmitter E, phy id 4), HPD pin 5, AUX 4, 4 lanes. The second DisplayPort path is
     // UNIPHY (transmitter A, phy id 0), HPD pin 4, AUX 3, DIG 0, as in the Linux hot-plug trace of this card.
@@ -24,7 +25,7 @@ static const struct rn_asic_board kNavi32Boards[] = {
     // registers come from a second boot of the same setup. DisplayPort paths from the VBIOS object table (vbios_objects.txt): DP-1 is UNIPHY (transmitter A, phy id 0), HPD pin 4, DDC 0x93 (AUX 3), DIG 0
     // in the capture, the same as the second DisplayPort path of the RX 7800 XT; DP-2 is the second UNIPHY (transmitter B, phy id 1), HPD pin 3, DDC 0x92 (AUX 2), DIG 1. On macOS DP-1 was recognised as in this row (rung 5); DP-2 and HDMI are unverified.
     {0x747E, "AMD Radeon RX 7700 XT", 12288, kRNReplay_navi32_747e_7700xt, sizeof(kRNReplay_navi32_747e_7700xt) / sizeof(kRNReplay_navi32_747e_7700xt[0]), {3, 0, 4, 19, 4, 0}, 11776, 1, {2, 1, 3, 19, 4, 1},
-     kRNLinuxDevInfo_rx7700xt, sizeof(kRNLinuxDevInfo_rx7700xt), {{4, 4, 4}, {3, 3, 0}}},
+     kRNLinuxDevInfo_rx7700xt, sizeof(kRNLinuxDevInfo_rx7700xt), {{4, 4, 4}, {3, 3, 0}}, 30},
     {0, nullptr, 0, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0},
 };
 

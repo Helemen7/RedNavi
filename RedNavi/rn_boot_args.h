@@ -18,6 +18,8 @@ extern "C" int PE_parse_boot_argn(const char *name, void *value, int size);     
 #endif
 
 #define kRNDefaultsKey "rednavi-defaults"
+// The one default that depends on the board: rednavi_accel2_delay in seconds, from accel2_delay_s of the ASIC table. A number on the PCI device, set before kRNDefaultsKey.
+#define kRNAccel2DelayKey "rednavi-accel2-delay"
 
 struct rn_boot_default { const char *name; uint32_t value; };
 

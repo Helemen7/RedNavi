@@ -78,6 +78,7 @@ struct rn_asic_board {
     const uint8_t *dev_info;
     uint32_t dev_info_size;
     struct rn_hdmi_path hdmi[2];  // the HDMI connectors the link can move between
+    uint32_t accel2_delay_s;      // default of rednavi_accel2_delay on this board, in seconds; 0: the accelerator registers at once
 };
 
 struct rn_asic {
@@ -111,6 +112,8 @@ const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_
 // Whether the kext drives the display of a board: a row with write_ok and a display replay matches the PCI device ID and the memory size (as in rn_asic_lookup).
 // It decides which personality takes the card (RedNaviProbe::probe), before the IP discovery table is read, so the IP versions are not compared. A memory size of 0 (unread) is false.
 bool rn_board_drives_display(uint16_t pci_device, uint32_t vram_mb);
+// accel2_delay_s of the same board; 0 for a board the driver does not start on.
+uint32_t rn_board_accel2_delay(uint16_t pci_device, uint32_t vram_mb);
 
 // Select the GC register offsets (gc_regs.h, read through rn_gc) for a GC version: 11.0.3 has its own memory hub offsets; 11.0.0 to 11.0.2 use the gc_11_0_0 ones
 // (Linux has no gc_11_0_2 headers). Returns 0 for a version without a table. Until it is called rn_gc points at the 11.0.3 table.

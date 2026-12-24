@@ -19,7 +19,7 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 </div>
 
 > [!WARNING]
-> **Experimental, not a final release.** The RX 7700 XT runs: on one tester's card the driver takes over the display and the GPU draws the desktop through Metal, at 3440x1440 up to 240 Hz. Its start is unfinished: with the default boot-args it hung on that card on 2026-12-23, and it runs with `rednavi_accel2_delay=30`. A build with all the firmware headers does the full start by default on this card. Boot with `rednavi_safe=1` to keep the firmware's picture, and have a USB stick with an OpenCore EFI without the RedNavi kexts.
+> **Experimental, not a final release.** The RX 7700 XT runs: on one tester's card the driver takes over the display and the GPU draws the desktop through Metal, at 3440x1440 up to 240 Hz. Its start is unfinished: without a wait it hung on that card on 2026-12-23, so the accelerator starts 30 seconds later there by default (`rednavi_accel2_delay`). A build with all the firmware headers does the full start by default on this card. Boot with `rednavi_safe=1` to keep the firmware's picture, and have a USB stick with an OpenCore EFI without the RedNavi kexts.
 
 > **For developers only.** This is a research prototype, not a driver you can install and use. It needs OpenCore and SIP turned off, it writes to the GPU from the kernel, and it can hang or crash your machine. Keep a backup EFI on a USB stick. Vulkan (Mesa's RADV, through a bridge to the kext) runs on the card in test programs. Metal is at an early stage: on the development machine WindowServer composes the desktop on the GPU through our plug-in, and since 2026-11-21 without the visual glitches it had.
 

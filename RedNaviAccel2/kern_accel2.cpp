@@ -50,6 +50,13 @@ static class RedNaviDisplayMachine *gMachine;   // the display machine the famil
 static IOFramebuffer *gFb;    // the framebuffer createDisplayPipe was given, retained, for found_framebuffer
 static bool gDefaults;       // kRNDefaultsKey of the PCI device, read in probe()
 static bool bootArg(const char *name, void *value, int size) { return rn_boot_arg(gDefaults, name, value, size); }
+static uint32_t gBoardDelay; // kRNAccel2DelayKey of the PCI device, read in probe()
+// Seconds to wait before the display bring-up: rednavi_accel2_delay when given (0 turns the wait off), else the board's own.
+static uint32_t accel2Delay() {
+    uint32_t v = gBoardDelay;
+    bootArg("rednavi_accel2_delay", &v, sizeof(v));
+    return rn_boot_safe() ? 0 : v;
+}
 static IOLock *gUpLock;
 static bool gStarted, gUpDone, gRegistered, gBusyHeld;   // start() finished / the bring-up was scheduled / service registered / provider busy held
 static void rnMaybeBringUp();
@@ -754,6 +761,9 @@ IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
     // RedNaviProbe::probe leaves on the PCI device whether the defaults of rn_boot_args.h hold. Not there yet: only explicit boot-args count, and without them this looks again later.
     OSObject *defaults = provider->copyProperty(kRNDefaultsKey);
     gDefaults = defaults == kOSBooleanTrue;
+    OSObject *wait = provider->copyProperty(kRNAccel2DelayKey);
+    if (OSNumber *n = OSDynamicCast(OSNumber, wait)) gBoardDelay = gDefaults ? n->unsigned32BitValue() : 0;
+    if (wait) wait->release();
     const bool decided = defaults != nullptr;
     if (defaults) defaults->release();
     uint32_t arg = 0;
@@ -899,8 +909,7 @@ static void rnMaybeBringUp() {
     if (go) gUpDone = true;
     IOLockUnlock(gUpLock);
     if (!go) return;
-    uint32_t delay = 0;
-    bootArg("rednavi_accel2_delay", &delay, sizeof(delay));
+    const uint32_t delay = accel2Delay();
     thread_call_t call = thread_call_allocate(rnBringUp, nullptr);
     if (!call) { rnNote("no thread call for the bring-up"); return; }
     // 1 ms when no delay is asked: only to leave createDisplayPipe, which is still returning to the family when it calls this.
@@ -948,8 +957,7 @@ bool RedNaviAccel2::start(IOService *provider) {
     retain();
     // Registered now, not after the display bring-up: the Metal plug-in and WindowServer need the accelerator to exist from the first seconds of the boot. Nothing it serves needs the
     // display machine until a framebuffer appears, and the compute connection waits for the probe.
-    uint32_t delayArg = 0;
-    bootArg("rednavi_accel2_delay", &delayArg, sizeof(delayArg));
+    const uint32_t delayArg = accel2Delay();
     // Boot-arg rednavi_accel2_regwait=1: wait for the probe before registering; rednavi_accel2_earlyreg=1: register immediately in start() (the old racy behavior).
     // Default with a display (rednavi_fb=1): hold the provider busy and let rnBringUp() register once AMDRedNaviFB, RedNaviGraphicsControl and the display pipe are all active.
     uint32_t regWait = 0, earlyReg = 0;

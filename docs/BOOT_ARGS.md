@@ -5,7 +5,7 @@ A normal installation on the RX 7800 XT needs **no `rednavi_*` boot-arg** ([INST
 ## How they work
 
 - What you give wins over the built-in default. `NAME=0` turns a stage off.
-- The defaults apply only on a board verified for writing (the RX 7800 XT, and the RX 7700 XT, where the start hung with them on 2026-12-23 and runs with `rednavi_accel2_delay=30`) and in a build with all four firmware headers. Otherwise a boot-arg that is not given is unset, so the RX 7600 and the CI builds stay read-only.
+- The defaults apply only on a board verified for writing (the RX 7800 XT and the RX 7700 XT) and in a build with all four firmware headers. Otherwise a boot-arg that is not given is unset, so the RX 7600 and the CI builds stay read-only.
 - `ioreg -rn RedNaviProbe -l | grep rednavi-defaults` shows whether they apply, and why not.
 - The kernel keeps only the first **1024 characters** of the boot-args and drops the rest without a word. Check with `sysctl -n kern.bootargs`.
 - The table is `RedNavi/rn_boot_args.h`. `make test` fails when this page and the code disagree.
@@ -182,7 +182,7 @@ For work on the driver. They publish properties on the `RedNaviProbe` node or ch
 | `rednavi_accel2_pipe_retain` | 0: leaves out the extra reference of the hand-made client. WindowServer's exit then panicked the kernel. |
 | `rednavi_accel2_legacy_pipe` | Apple's legacy pipe class. Only with `rednavi_accel2_pipe_class=0`. |
 | `rednavi_accel2_headless` | 1: reports the family's own answer to "headless?". |
-| `rednavi_accel2_delay` | Seconds to wait before the display bring-up. |
+| `rednavi_accel2_delay` | Seconds to wait before the display bring-up. Not given: 30 on the RX 7700 XT, where the start hung without the wait on 2026-12-23, and 0 on the RX 7800 XT. With a wait WindowServer has already chosen to draw the desktop with the CPU: `sudo killall -9 WindowServer` (it ends the session) makes it use the GPU. The default for the RX 7700 XT has not been booted yet; the same value as a boot-arg has. |
 | `rednavi_accel2_wait` | 1: start only after the probe has finished. |
 | `rednavi_accel2_regwait` | 1: register only after the probe has finished. |
 | `rednavi_accel2_wsaa` | Walks through the WindowServer transitions and logs them. |

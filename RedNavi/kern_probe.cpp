@@ -688,6 +688,7 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
     const bool complete = false;
 #endif
     bootDefaults = verified && complete && !rn_boot_safe();
+    dev->setProperty(kRNAccel2DelayKey, bootDefaults ? rn_board_accel2_delay(dev->configRead16(kIOPCIConfigDeviceID), vramMB) : 0ull, 32);
     // RedNaviAccel2 matches the same device and reads this before the bring-up is over; it is false, not missing, when the defaults do not hold.
     dev->setProperty(kRNDefaultsKey, bootDefaults ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty(kRNDefaultsKey, bootDefaults ? kOSBooleanTrue : kOSBooleanFalse);
