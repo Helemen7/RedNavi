@@ -11,7 +11,9 @@
 
 // Hardware IDs of the IP discovery table (Linux include/soc15_hw_ip.h).
 #define RN_HWID_MP1   1
+#define RN_HWID_THM   3
 #define RN_HWID_GC    11
+#define RN_HWID_MMHUB 34
 #define RN_HWID_SDMA0 42
 #define RN_HWID_MP0   255
 #define RN_HWID_DMU   271
@@ -67,6 +69,15 @@ struct rn_asic_board {
     // 0: the board is known (it is named in the "asic" property and its Linux data is kept in the row) and the probe stays read-only on it.
     uint8_t write_ok;
     struct rn_dp_path dp_other;   // another DisplayPort connector the cable can move to from HDMI (lanes 0: none known)
+    // 1: the kext takes over the display pipe the GOP lit at boot (read-only: timing and surface are read from the live pipe, nothing is programmed)
+    // and publishes that surface as the framebuffer. Used for boards with no display replay of their own. 0 (the default): it does not.
+    uint8_t inherit_gop;
+};
+
+// How the probe sequences command-processor startup during the opt-in GC/GFX ring test.
+enum rn_cp_init_policy : uint8_t {
+    RN_CP_INIT_LEGACY = 0,       // legacy sequence (constants + CP resume before direct ring test; RX 7800 XT reference path)
+    RN_CP_INIT_HALTED_RS64 = 1,  // keep CPs halted until RS64 entry points, ring, and HQD verify (Navi 33)
 };
 
 struct rn_asic {
@@ -80,6 +91,10 @@ struct rn_asic {
     const char *reg_headers;                  // generated register headers and the Linux headers they come from
     const char *dev_info;                     // the DRM_AMDGPU_INFO answers of the Linux driver on this ASIC
     const char *display_ref;                  // the Linux register capture the display replay is generated from
+    uint8_t cp_init;                          // enum rn_cp_init_policy
+    uint8_t ladder_bringup;                   // 1: allows the opt-in staged bring-up ladder when write_ok == 0
+    uint32_t smu_ref_driver_if;               // public reference SMU driver_if_version (0 = unchecked legacy)
+    uint32_t gb_addr_config;                  // GB_ADDR_CONFIG value returned for AMDGPU_INFO_READ_MMR_REG (0x263e); 0 = legacy 0x444
 };
 
 // Each ASIC translation unit exports one profile; the registry is kept in asic.cpp.
@@ -97,8 +112,16 @@ bool rn_disc_ip_version(const uint8_t *table, uint32_t len, uint16_t hw_id, stru
 // *board, when not NULL, receives the matching board.
 const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_t pci_device, const struct rn_asic_board **board, uint32_t vram_mb = 0);
 
-// Whether the kext drives the display of a board: a row with write_ok and a display replay matches the PCI device ID and the memory size (as in rn_asic_lookup).
-// It decides which personality takes the card (RedNaviProbe::probe), before the IP discovery table is read, so the IP versions are not compared. A memory size of 0 (unread) is false.
+// How the kext drives the display of a board, found by the PCI device ID and the memory size (as in rn_asic_lookup): RN_DISPLAY_OWN for a row with write_ok and a display replay
+// (the kext programs the pipe), RN_DISPLAY_INHERIT for a row with inherit_gop (the kext takes over the pipe the GOP lit), RN_DISPLAY_NONE otherwise.
+// It decides which personality takes the card (RedNaviProbe::probe), before the IP discovery table is read, so the IP versions are not compared. A memory size of 0 (unread) is RN_DISPLAY_NONE.
+enum rn_display_path { RN_DISPLAY_NONE, RN_DISPLAY_OWN, RN_DISPLAY_INHERIT };
+enum rn_display_path rn_board_display(uint16_t pci_device, uint32_t vram_mb);
+const char *rn_display_mode_name(enum rn_display_path path);
+bool rn_mmhub_is_302(const uint8_t *table, uint32_t len);
+bool rn_asic_uses_halted_rs64(const struct rn_asic *asic);
+
+// Compatibility wrapper: true only when rn_board_display() returns RN_DISPLAY_OWN.
 bool rn_board_drives_display(uint16_t pci_device, uint32_t vram_mb);
 
 // Select the GC register offsets (gc_regs.h, read through rn_gc) for a GC version: 11.0.3 has its own memory hub offsets; 11.0.0 to 11.0.2 use the gc_11_0_0 ones
