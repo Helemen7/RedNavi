@@ -13,6 +13,11 @@
 #include "osssys_regs.h"
 #include "nbio_regs.h"
 #include "mmhub_regs.h"
+#include "navi33_gfx_cg.h"
+#include "navi33_vm_invalidate.h"
+#include "navi33_irq_owner.h"
+#include "navi33_sdma_queue.h"
+#include "rn_mes_workspace.h"
 
 // rednavi_mes_host=1: the MES working memory (rings, write-back words, fences, contexts, MQDs, EOP buffers) lives in one host buffer mapped through the GART, as
 // in Linux, where every one of these is a GTT buffer or a write-back slot. Its "offset" is chosen so that vaBase + offset is the GART address; the accessors
@@ -60,6 +65,9 @@ static IOLock *gFlushLock;              // invalidation engine 17 is one request
 static u32 gFlushFailures, gFlushLastAck;   // flushes whose acknowledge never came, and the last acknowledge register read
 static int flushVmids(struct rn_device *adev, u32 mask) {
     if (gFlushLock) IOLockLock(gFlushLock);
+    // Ensure engine 17 covers the full 48-bit range before any VMID 0 or user flush (rn_vm_enable_contexts may not have run yet).
+    WREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32, 0xffffffffu);
+    WREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32, 0x1fu);
     u32 req = 0;                                                             // gfxhub_v3_0_3_get_invalidate_req(flush type 0)
     req = REG_SET_FIELD(req, GCVM_INVALIDATE_ENG17_REQ, PER_VMID_INVALIDATE_REQ, mask);
     req = REG_SET_FIELD(req, GCVM_INVALIDATE_ENG17_REQ, FLUSH_TYPE, 0);
@@ -89,6 +97,48 @@ static int flushVmids(struct rn_device *adev, u32 mask) {
 }
 
 int rn_gart_flush(struct rn_device *adev) { return flushVmids(adev, 1); }
+
+// Semaphore-guarded engine-17 TLB invalidation on MMHUB0 (mirrors Linux
+// gmc_v11_0_flush_gpu_tlb). MMHUB 3.0.2 ignores ENG17_REQ when ENG17_SEM is
+// not held, so both VMID 0 (GART) and user VMIDs 1..15 use this path.
+static int mmhubFlushVmid(struct rn_device *adev, u32 vmid, u32 *outReq, u32 *outAck, u32 *outSem) {
+    if (!adev || vmid > 15u) return -3;
+    if (gFlushLock) IOLockLock(gFlushLock);
+    int rc = -2;
+    bool semHeld = false;
+    u32 lastSem = 0, lastAck = 0, req = 0;
+    for (int i = 0; i < 10000; ++i) {
+        lastSem = RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_SEM);
+        if (lastSem & 1u) { semHeld = true; break; }
+        udelay(1);
+    }
+    if (semHeld) {
+        WREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_ADDR_RANGE_LO32, 0xffffffffu);
+        WREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_ADDR_RANGE_HI32, 0x1fu);
+        req = rn_navi33::vm_invalidate::request(vmid);
+        WREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_REQ, req);
+        rc = -1;
+        for (int i = 0; i < 10000; ++i) {
+            lastAck = RREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_ACK);
+            if (lastAck & (1u << vmid)) { rc = 0; break; }
+            udelay(1);
+        }
+        WREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_SEM, 0u);
+        u32 priv = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_BANK_SELECT_RESERVED_CID2);
+        priv |= 1u << 25;
+        WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_BANK_SELECT_RESERVED_CID2, priv);
+        (void)RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_BANK_SELECT_RESERVED_CID2);
+    }
+    if (outReq) *outReq = req;
+    if (outAck) *outAck = lastAck;
+    if (outSem) *outSem = lastSem;
+    if (gFlushLock) IOLockUnlock(gFlushLock);
+    return rc;
+}
+
+int rn_mmhub_gart_flush(struct rn_device *adev) {
+    return mmhubFlushVmid(adev, 0u, nullptr, nullptr, nullptr);
+}
 
 int rn_gart_update_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page, u64 bus) {
     if (bus) {
@@ -178,6 +228,7 @@ void rn_vm_enable_contexts(struct rn_device *adev, u64 startVa, u64 endVa, u32 d
 
 // Points VMID `vmid` at a page table in VRAM (valid bit set, as VMID 0's base), or at nothing (tableVramOffset 0), then drops what the TLBs held for it.
 int rn_vm_bind(struct rn_device *adev, u32 vmid, u64 tableVramOffset) {
+    if (vmid < 1u || vmid > 15u) return -EINVAL;
     const u32 a = 2 * (vmid - 1);
     const u64 base = tableVramOffset ? (tableVramOffset | 1ull) : 0;
     rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
@@ -190,7 +241,10 @@ void rn_vm_write_pte(struct rn_device *adev, u64 tableVramOffset, u32 index, u64
     rn_vram_wr32(adev, tableVramOffset + (u64)index * 8 + 4, upper_32_bits(pte));
 }
 
-int rn_vm_flush(struct rn_device *adev, u32 vmid) { return flushVmids(adev, 1u << vmid); }
+int rn_vm_flush(struct rn_device *adev, u32 vmid) {
+    if (vmid < 1u || vmid > 15u) return -EINVAL;
+    return flushVmids(adev, 1u << vmid);
+}
 
 void rn_vm_flush_stats(u32 out[2]) { out[0] = gFlushFailures; out[1] = gFlushLastAck; }
 
@@ -375,6 +429,38 @@ void rn_mmhub_enable(struct rn_device *adev, const struct rn_gmc *gmc) {
     WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32, 0);
     WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32, 0);
     WREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32, 0);
+    WREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_ADDR_RANGE_LO32, 0xffffffffu);
+    WREG32_SOC15(RN_MMHUB, 0, regMMVM_INVALIDATE_ENG17_ADDR_RANGE_HI32, 0x1fu);
+}
+
+#define MMR(reg, off) (adev->reg_offset[RN_MMHUB_HWIP][0][reg##_BASE_IDX] + (reg) + (off))
+
+// Enable user VMIDs 1..N on MMHUB0 to mirror GFXHUB so SDMA/VCN/MMHUB clients
+// translate user virtual addresses instead of faulting (client 0x12).
+void rn_mmhub_enable_user_contexts(struct rn_device *adev, u64 startVa, u64 endVa, u32 depth, u32 firstVmid, u32 lastVmid) {
+    if (!adev || firstVmid < 1u || lastVmid > 15u || firstVmid > lastVmid) return;
+    for (u32 vmid = firstVmid; vmid <= lastVmid; vmid++) {
+        const u32 c = vmid - 1u, a = 2u * (vmid - 1u);
+        u32 tmp = rn_rreg32(adev, MMR(regMMVM_CONTEXT1_CNTL, c));
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, ENABLE_CONTEXT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PAGE_TABLE_DEPTH, depth);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RANGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, DUMMY_PAGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PDE0_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, VALID_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, READ_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, WRITE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PAGE_TABLE_BLOCK_SIZE, 0);
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_CNTL, c), tmp);
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32, a), (u32)(startVa >> 12));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32, a), (u32)(startVa >> 44));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32, a), (u32)(endVa >> 12));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32, a), (u32)(endVa >> 44));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), 0);
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), 0);
+    }
 }
 
 // The registers rn_mmhub_enable changes, for a before/after look: context 0 control, TLB control, L2 control, page table base, start and end.
@@ -387,6 +473,12 @@ void rn_mmhub_state(struct rn_device *adev, u32 out[8]) {
     out[5] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32);
     out[6] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_STATUS);
     out[7] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_ADDR_LO32);
+}
+
+void rn_mmhub_fault_state(struct rn_device *adev, u32 out[3]) {
+    out[0] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_STATUS);
+    out[1] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_ADDR_LO32);
+    out[2] = RREG32_SOC15(RN_MMHUB, 0, regMMVM_L2_PROTECTION_FAULT_ADDR_HI32);
 }
 
 void rn_sdma0_test(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, u64 targetOff, struct rn_sdma_result *res) {
@@ -1106,6 +1198,18 @@ static u32 emitMemSync(u32 *pk, u32 n) {
 #define RN_COMPUTE_RESOURCE_LIMITS 0x1bb5u
 #define RN_COMPUTE_PGM_RSRC3 0x1bc8u
 
+void rn_compute_state_addresses(struct rn_device *adev, u32 out[6]) {
+    const u32 gcBase = adev->reg_offset[RN_GC_HWIP][0][0];
+    #define SHREG(reg) (gcBase + (reg) - RN_PACKET3_SET_SH_REG_START)
+    out[0] = SHREG(RN_COMPUTE_PGM_LO);
+    out[1] = SHREG(RN_COMPUTE_PGM_RSRC1);
+    out[2] = SHREG(RN_COMPUTE_PGM_RSRC3);
+    out[3] = SHREG(RN_COMPUTE_START_X);
+    out[4] = SHREG(RN_COMPUTE_NUM_THREAD_X);
+    out[5] = SHREG(RN_COMPUTE_RESOURCE_LIMITS);
+    #undef SHREG
+}
+
 void rn_compute_dispatch_test(struct rn_device *adev, u64 vaBase, u64 ringOff, u64 shaderOff, u64 fenceOff, u64 targetOff, u64 targetVaOverride,
                               volatile u32 *hostTarget, u32 intSel, int (*waitDone)(void *, u32), void *waitCtx, struct rn_dispatch_result *res) {
     memset(res, 0, sizeof(*res));
@@ -1363,15 +1467,21 @@ u32 rn_build_dispatch_ib(struct rn_device *adev, u32 *ring, u64 shaderVa) {
     return n;
 }
 
+static IOLock *gSafeModeLock;
+static uint32_t gSafeModeDepth;
+
 int rn_compute_lock_init(void) {
     if (!gSubmitLock) gSubmitLock = IOLockAlloc();
     if (!gFlushLock) gFlushLock = IOLockAlloc();
-    return gSubmitLock && gFlushLock ? 0 : -ENOMEM;
+    if (!gSafeModeLock) gSafeModeLock = IOLockAlloc();
+    return gSubmitLock && gFlushLock && gSafeModeLock ? 0 : -ENOMEM;
 }
 
 void rn_compute_lock_free(void) {
     if (gSubmitLock) { IOLockFree(gSubmitLock); gSubmitLock = nullptr; }
     if (gFlushLock) { IOLockFree(gFlushLock); gFlushLock = nullptr; }
+    if (gSafeModeLock) { IOLockFree(gSafeModeLock); gSafeModeLock = nullptr; }
+    gSafeModeDepth = 0;
 }
 
 // RELEASE_MEM that writes the 64-bit GPU clock counter (DATA_SEL 3) at the bottom of the pipe: when everything queued before it has finished.
@@ -1410,7 +1520,7 @@ static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, 
         pk[n++] = RN_PACKET3(RN_PACKET3_NOP, pad - 2);
         for (u32 i = 1; i < pad; i++) pk[n++] = 0;
     }
-    if (n + gComputeWptr - gComputeWptr > mask) return -1;
+    if (n > mask) return -1;
     if (gMapped) {                                                           // the queue mapped through the KIQ: ring and wptr are its own
         const u32 w = gMappedWptr;
         const u32 mmask = gMappedRingBytes ? gMappedRingBytes / 4 - 1 : mask;
@@ -1451,19 +1561,39 @@ int rn_compute_submit_ib(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ri
     return rc;
 }
 
-void rn_gc_safe_mode(struct rn_device *adev, int enter) {
-    if (!enter) { WREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE, RLC_SAFE_MODE__CMD_MASK); return; }
-    WREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE, RLC_SAFE_MODE__CMD_MASK | (1u << RLC_SAFE_MODE__MESSAGE__SHIFT));
+static bool gcSafeModePollAck(struct rn_device *adev) {
     for (int i = 0; i < 100000; i++) {                                       // the RLC clears CMD when the GC is awake
-        if (!(RREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE) & RLC_SAFE_MODE__CMD_MASK)) break;
+        if (!(RREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE) & RLC_SAFE_MODE__CMD_MASK)) return true;
         udelay(1);
     }
+    return false;
+}
+
+void rn_gc_safe_mode(struct rn_device *adev, int enter) {
+    if (gSafeModeLock) IOLockLock(gSafeModeLock);
+    if (!enter) {
+        if (gSafeModeDepth > 0 && --gSafeModeDepth == 0)
+            WREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE, RLC_SAFE_MODE__CMD_MASK);
+        if (gSafeModeLock) IOLockUnlock(gSafeModeLock);
+        return;
+    }
+    if (gSafeModeDepth++ == 0) {
+        WREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE, RLC_SAFE_MODE__CMD_MASK | (1u << RLC_SAFE_MODE__MESSAGE__SHIFT));
+        (void)gcSafeModePollAck(adev);
+    }
+    if (gSafeModeLock) IOLockUnlock(gSafeModeLock);
 }
 
 // gfx_v11_0_update_gfx_clock_gating(true) with the clock gating flags soc21.c gives GC 11.0.3 (CGCG, CGLS, MGCG, repeater FGCG), ending in the GUI idle interrupts on
 // (gfx_v11_0_enable_gui_idle_interrupt), which the bring-up switched off. Call once the queues are mapped.
 void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]) {
+    memset(out, 0, 4 * sizeof(u32));
     rn_gc_safe_mode(adev, 1);
+    // Do not gate clocks unless the RLC acknowledged safe mode; gating without RLC hangs GC.
+    if (RREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE) & RLC_SAFE_MODE__CMD_MASK) {
+        rn_gc_safe_mode(adev, 0);
+        return;
+    }
     grbmSelect(adev, 0, 0, 0, 0);
     u32 d = RREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE);
     d &= ~(RLC_CGTT_MGCG_OVERRIDE__GFXIP_CGCG_OVERRIDE_MASK | RLC_CGTT_MGCG_OVERRIDE__GFXIP_CGLS_OVERRIDE_MASK);
@@ -1491,6 +1621,75 @@ void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]) {
     out[2] = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL);
     out[3] = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0);
     rn_gc_safe_mode(adev, 0);
+}
+
+// GC 11.0.2 (Navi 33) clock gating via navi33_gfx_cg.h: checks RLC safe-mode ack, enables both RLC GPM threads
+// before CGCG/CGLS, and uses the caller-selected flag mask (captured RX 7600 flags or soc21 flags).
+void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdmaInstances, struct rn_navi33_gfx_cg_result *res) {
+    using namespace rn_navi33::gfx_cg;
+    memset(res, 0, sizeof(*res));
+    res->flags = flags;
+    if (!validFlags(flags)) return;
+    if (sdmaInstances > 2u) sdmaInstances = 2u;
+    res->grbm_status_before = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + 0xda4);
+    rn_gc_safe_mode(adev, 1);
+    res->safe_mode_acked = (RREG32_SOC15(RN_GC, 0, regRLC_SAFE_MODE) & RLC_SAFE_MODE__CMD_MASK) == 0 ? 1u : 0u;
+    if (!res->safe_mode_acked) {
+        rn_gc_safe_mode(adev, 0);
+        return;
+    }
+    grbmSelect(adev, 0, 0, 0, 0);
+    Registers before;
+    before.mgcgOverride = RREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE);
+    before.cgcgCtrl = RREG32_SOC15(RN_GC, 0, regRLC_CGCG_CGLS_CTRL);
+    before.wptrPollCntl = RREG32_SOC15(RN_GC, 0, regCP_RB_WPTR_POLL_CNTL);
+    before.cpIntCntl = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL);
+    before.cpIntCntlRing0 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0);
+    before.cpIntCntlRing1 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING1);
+    if (sdmaInstances > 0u) before.sdma0CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA0_RLC_CGCG_CTRL);
+    if (sdmaInstances > 1u) before.sdma1CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA1_RLC_CGCG_CTRL);
+    before.gpmThreadEnable = RREG32_SOC15(RN_GC, 0, regRLC_GPM_THREAD_ENABLE);
+    const Registers want = enable(before, flags, sdmaInstances);
+    if (want.gpmThreadEnable != before.gpmThreadEnable) WREG32_SOC15(RN_GC, 0, regRLC_GPM_THREAD_ENABLE, want.gpmThreadEnable);
+    if (want.mgcgOverride != before.mgcgOverride) WREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE, want.mgcgOverride);
+    if (want.cgcgCtrl != before.cgcgCtrl) WREG32_SOC15(RN_GC, 0, regRLC_CGCG_CGLS_CTRL, want.cgcgCtrl);
+    if (want.wptrPollCntl != before.wptrPollCntl) WREG32_SOC15(RN_GC, 0, regCP_RB_WPTR_POLL_CNTL, want.wptrPollCntl);
+    if (want.cpIntCntl != before.cpIntCntl) WREG32_SOC15(RN_GC, 0, regCP_INT_CNTL, want.cpIntCntl);
+    if (sdmaInstances > 0u && want.sdma0CgcgCtrl != before.sdma0CgcgCtrl) WREG32_SOC15(RN_GC, 0, regSDMA0_RLC_CGCG_CTRL, want.sdma0CgcgCtrl);
+    if (sdmaInstances > 1u && want.sdma1CgcgCtrl != before.sdma1CgcgCtrl) WREG32_SOC15(RN_GC, 0, regSDMA1_RLC_CGCG_CTRL, want.sdma1CgcgCtrl);
+    if (want.cpIntCntlRing0 != before.cpIntCntlRing0) WREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0, want.cpIntCntlRing0);
+    if (want.cpIntCntlRing1 != before.cpIntCntlRing1) WREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING1, want.cpIntCntlRing1);
+    Registers after;
+    after.mgcgOverride = RREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE);
+    after.cgcgCtrl = RREG32_SOC15(RN_GC, 0, regRLC_CGCG_CGLS_CTRL);
+    after.wptrPollCntl = RREG32_SOC15(RN_GC, 0, regCP_RB_WPTR_POLL_CNTL);
+    after.cpIntCntl = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL);
+    after.cpIntCntlRing0 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0);
+    after.cpIntCntlRing1 = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING1);
+    if (sdmaInstances > 0u) after.sdma0CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA0_RLC_CGCG_CTRL);
+    if (sdmaInstances > 1u) after.sdma1CgcgCtrl = RREG32_SOC15(RN_GC, 0, regSDMA1_RLC_CGCG_CTRL);
+    after.gpmThreadEnable = RREG32_SOC15(RN_GC, 0, regRLC_GPM_THREAD_ENABLE);
+    rn_gc_safe_mode(adev, 0);
+    res->applied = 1u;
+    res->sdma_instances = sdmaInstances;
+    res->mgcg_before = before.mgcgOverride; res->mgcg_after = after.mgcgOverride;
+    res->cgcg_before = before.cgcgCtrl; res->cgcg_after = after.cgcgCtrl;
+    res->wptr_poll_before = before.wptrPollCntl; res->wptr_poll_after = after.wptrPollCntl;
+    res->cp_int_before = before.cpIntCntl; res->cp_int_after = after.cpIntCntl;
+    res->ring0_before = before.cpIntCntlRing0; res->ring0_after = after.cpIntCntlRing0;
+    res->ring1_before = before.cpIntCntlRing1; res->ring1_after = after.cpIntCntlRing1;
+    res->sdma0_before = before.sdma0CgcgCtrl; res->sdma0_after = after.sdma0CgcgCtrl;
+    res->sdma1_before = before.sdma1CgcgCtrl; res->sdma1_after = after.sdma1CgcgCtrl;
+    res->gpm_thread_before = before.gpmThreadEnable; res->gpm_thread_after = after.gpmThreadEnable;
+    res->verified = (after.mgcgOverride == want.mgcgOverride && after.cgcgCtrl == want.cgcgCtrl &&
+                     after.wptrPollCntl == want.wptrPollCntl && after.cpIntCntl == want.cpIntCntl &&
+                     after.cpIntCntlRing0 == want.cpIntCntlRing0 && after.cpIntCntlRing1 == want.cpIntCntlRing1 &&
+                     after.gpmThreadEnable == want.gpmThreadEnable &&
+                     (sdmaInstances == 0u || after.sdma0CgcgCtrl == want.sdma0CgcgCtrl) &&
+                     (sdmaInstances <= 1u || after.sdma1CgcgCtrl == want.sdma1CgcgCtrl)) ? 1u : 0u;
+    msleep(20);
+    res->grbm_status = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + 0xda4);
+    res->rlc_gpm_stat = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][1] + 0x4e6b);
 }
 
 void rn_compute_diag(struct rn_device *adev, u32 out[11]) {
@@ -1835,6 +2034,467 @@ static bool mesSendLate(struct rn_device *adev, void *frame, u32 statusDwordOff,
     }
     *apiStatus = rn_vram_rd32(adev, gMesCtx.apiStatusOff);
     return rn_vram_rd32(adev, gMesCtx.ringFenceOff) >= seq && *apiStatus != 0;
+}
+
+static bool mesInvalidateGfxhub(struct rn_device *adev, u32 vmid) {
+    if (!adev || vmid > 15u || !gMesCtx.valid) return false;
+    const u32 reqOffset = adev->reg_offset[RN_GC_HWIP][0][regGCVM_INVALIDATE_ENG17_REQ_BASE_IDX] + regGCVM_INVALIDATE_ENG17_REQ;
+    const u32 ackOffset = adev->reg_offset[RN_GC_HWIP][0][regGCVM_INVALIDATE_ENG17_ACK_BASE_IDX] + regGCVM_INVALIDATE_ENG17_ACK;
+    union MESAPI__MISC frame;
+    memset(&frame, 0, sizeof(frame));
+    rn_navi33::vm_invalidate::fillFrame(&frame, vmid, reqOffset, ackOffset);
+    u32 status = 0;
+    // Serialize scheduler ring access with gSubmitLock (matches queue reset and SDMA helpers).
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    rn_gc_safe_mode(adev, 1);
+    const bool sent = mesSendLate(adev, &frame, rn_navi33::vm_invalidate::kApiStatusDword, &status);
+    rn_gc_safe_mode(adev, 0);
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    const u32 ackAfter = RREG32_SOC15(RN_GC, 0, regGCVM_INVALIDATE_ENG17_ACK);
+    return sent && ((ackAfter & (1u << vmid)) != 0u);
+}
+
+// Navi 33 TLB invalidation for a user VMID: asks the running MES scheduler to
+// run ENG17 write-wait on GFXHUB (avoiding CPU ENG17 stalls on GC 11.0.2), then
+// optionally runs semaphore-guarded ENG17 invalidation on MMHUB0 when MMHUB is
+// enabled. Returns 2 if MES is not active yet, 1 on failure, 0 on success.
+int rn_navi33_vm_invalidate_fast_hubs(struct rn_device *adev, u32 vmid, int flushMmhub) {
+    if (!adev || vmid < 1u || vmid > 15u) return -EINVAL;
+    if (!gMesCtx.valid) return 2;
+    const bool gcOk = mesInvalidateGfxhub(adev, vmid);
+    const int mmRc = flushMmhub ? mmhubFlushVmid(adev, vmid, nullptr, nullptr, nullptr) : 0;
+    return (gcOk && mmRc == 0) ? 0 : 1;
+}
+
+int rn_navi33_vm_invalidate_fast(struct rn_device *adev, u32 vmid) {
+    return rn_navi33_vm_invalidate_fast_hubs(adev, vmid, 1);
+}
+
+// Navi 33 GART (VMID 0) TLB invalidation across GFXHUB (via MES once active,
+// else CPU fallback) and optionally MMHUB0 (semaphore-guarded ENG17).
+int rn_navi33_gart_flush_hubs(struct rn_device *adev, int flushMmhub) {
+    if (!adev) return -EINVAL;
+    const bool gcOk = gMesCtx.valid ? mesInvalidateGfxhub(adev, 0u) : (flushVmids(adev, 1u) == 0);
+    const int mmRc = flushMmhub ? mmhubFlushVmid(adev, 0u, nullptr, nullptr, nullptr) : 0;
+    return (gcOk && mmRc == 0) ? 0 : 1;
+}
+
+// Bind a user VMID's root page table on GFXHUB and optionally MMHUB0 (matching
+// Navi 33 checkpoint 0.0.92), then invalidate both enabled hubs.
+int rn_vm_bind_hubs(struct rn_device *adev, u32 vmid, u64 tableVramOffset, int bindMmhub, int useMesInv) {
+    if (!adev || vmid < 1u || vmid > 15u) return -EINVAL;
+    const u32 a = 2u * (vmid - 1u);
+    const u64 base = tableVramOffset ? (tableVramOffset | 1ull) : 0ull;
+    rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
+    rn_wreg32(adev, VMR(regGCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(base));
+    if (bindMmhub) {
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32, a), lower_32_bits(base));
+        rn_wreg32(adev, MMR(regMMVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32, a), upper_32_bits(base));
+    }
+    const bool gcOk = (useMesInv && gMesCtx.valid) ? mesInvalidateGfxhub(adev, vmid) : (flushVmids(adev, 1u << vmid) == 0);
+    const bool gcFinalOk = gcOk ? true : ((useMesInv && gMesCtx.valid) && flushVmids(adev, 1u << vmid) == 0);
+    const int mmRc = bindMmhub ? mmhubFlushVmid(adev, vmid, nullptr, nullptr, nullptr) : 0;
+    return (gcFinalOk && mmRc == 0) ? 0 : -1;
+}
+
+// Host-snooped OSSSYS IH ring enable and IV entry drain for DCN VBL/HPD/flip,
+// EOP, SDMA, and VCN interrupts. Callers gate ASIC eligibility.
+int rn_navi33_irq_owner_enable(struct rn_device *adev, u64 ringVa, u32 ringBytes, u64 wptrShadowVa, int rearm,
+                               struct rn_navi33_irq_result *out) {
+    if (!adev || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    if (ringBytes < rn_navi33::irq_owner::kEntryBytes || (ringBytes & (ringBytes - 1u))) {
+        out->error = RN_NAVI33_IRQ_BAD_RING;
+        return -EINVAL;
+    }
+    u32 tmp = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, RB_ENABLE, 0);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, ENABLE_INTR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_RPTR, 0);
+
+    WREG32_SOC15(RN_NBIO, 0, regBIF_BX0_INTERRUPT_CNTL2, 0);
+    tmp = RREG32_SOC15(RN_NBIO, 0, regBIF_BX0_INTERRUPT_CNTL);
+    tmp = REG_SET_FIELD(tmp, BIF_BX0_INTERRUPT_CNTL, IH_DUMMY_RD_OVERRIDE, 1);
+    tmp = REG_SET_FIELD(tmp, BIF_BX0_INTERRUPT_CNTL, IH_DUMMY_RD_EN, 0);
+    tmp = REG_SET_FIELD(tmp, BIF_BX0_INTERRUPT_CNTL, IH_REQ_NONSNOOP_EN, 0);
+    WREG32_SOC15(RN_NBIO, 0, regBIF_BX0_INTERRUPT_CNTL, tmp);
+
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_BASE, (u32)(ringVa >> 8));
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_BASE_HI, (u32)((ringVa >> 40) & 0xffu));
+    u32 order = 0;
+    while ((4u << order) < ringBytes) order++;
+    tmp = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, MC_SPACE, 4);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_CLEAR, 1);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_ENABLE, 1);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, RB_SIZE, order);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_WRITEBACK_ENABLE, 1);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, MC_SNOOP, 1);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, MC_RO, 0);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, MC_VMID, 0);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, RPTR_REARM, rearm ? 1 : 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR_ADDR_LO, lower_32_bits(wptrShadowVa));
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR_ADDR_HI, upper_32_bits(wptrShadowVa) & 0xFFFFu);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_RPTR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_DOORBELL_RPTR, 0);
+
+    tmp = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, RB_ENABLE, 1);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_CLEAR, 0);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_CLEAR, 1);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, WPTR_OVERFLOW_CLEAR, 0);
+    tmp = REG_SET_FIELD(tmp, IH_RB_CNTL, ENABLE_INTR, 1);
+    WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL, tmp);
+
+    tmp = RREG32_SOC15(RN_GC, 0, regCP_ME1_PIPE0_INT_CNTL);
+    tmp = REG_SET_FIELD(tmp, CP_ME1_PIPE0_INT_CNTL, TIME_STAMP_INT_ENABLE, 1);
+    tmp = REG_SET_FIELD(tmp, CP_ME1_PIPE0_INT_CNTL, GENERIC0_INT_ENABLE, 1);
+    WREG32_SOC15(RN_GC, 0, regCP_ME1_PIPE0_INT_CNTL, tmp);
+
+    out->ih_rb_cntl = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_CNTL);
+    out->ih_base_lo = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_BASE);
+    out->ih_base_hi = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_BASE_HI);
+    out->ih_wptr = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR);
+    out->ih_rptr = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_RPTR);
+    out->me_int_cntl = RREG32_SOC15(RN_GC, 0, regCP_ME1_PIPE0_INT_CNTL);
+    return 0;
+}
+
+u32 rn_navi33_irq_drain(struct rn_device *adev, const volatile u32 *ring, const volatile u32 *wptrShadow,
+                        u32 ringBytes, struct rn_navi33_irq_result *state) {
+    if (!adev || !ring || !wptrShadow || !state) return 0;
+    if (ringBytes < rn_navi33::irq_owner::kEntryBytes || (ringBytes & (ringBytes - 1u))) return 0;
+    u32 wptr = *wptrShadow;
+    if (wptr & IH_RB_WPTR__RB_OVERFLOW_MASK) {
+        state->overflow++;
+        wptr = RREG32_SOC15(RN_OSSSYS, 0, regIH_RB_WPTR);
+    }
+    wptr &= ~IH_RB_WPTR__RB_OVERFLOW_MASK;
+    const u32 mask = ringBytes - 1u;
+    u32 rptr = state->processed & mask;
+    u32 count = 0;
+    state->dcn_hpd_mask = 0u;
+    state->dcn_vupdate_pipe_mask = 0u;
+    state->dcn_vstartup_pipe_mask = 0u;
+    state->dcn_pflip_pipe_mask = 0u;
+    while (rptr != (wptr & mask)) {
+        const volatile u32 *entry = ring + (rptr >> 2);
+        const u32 dw0 = entry[0];
+        const u32 client = dw0 & 0xffu;
+        const u32 src = (dw0 >> 8) & 0xffu;
+        state->last_client = client;
+        state->last_src = src;
+        state->last_ring_id = (dw0 >> 16) & 0xffu;
+        state->last_data0 = entry[4];
+        if (state->entries == 0) {
+            for (u32 i = 0; i < 8; i++) state->first_words[i] = entry[i];
+        }
+        state->entries++;
+        switch (client) {
+        case rn_navi33::irq_owner::kDcnClientId: state->cli_dcn++; break;
+        case rn_navi33::irq_owner::kGfxBlockClientId: state->cli_gfx++; break;
+        case rn_navi33::irq_owner::kVcnClientId: state->cli_vcn++; break;
+        case 0x12u: state->cli_vmc++; break;
+        case rn_navi33::irq_owner::kGfxClientId: state->cli_cp++; break;
+        default: state->cli_other++; break;
+        }
+        const int dcnPipe = rn_navi33::irq_owner::dcnPipeForSource(client, src);
+        switch (rn_navi33::irq_owner::classify(client, src)) {
+        case rn_navi33::irq_owner::Source::EopInterrupt: state->eop_entries++; break;
+        case rn_navi33::irq_owner::Source::VcnTrap: state->vcn_trap_entries++; break;
+        case rn_navi33::irq_owner::Source::SdmaTrap: state->sdma_trap_entries++; break;
+        case rn_navi33::irq_owner::Source::DcnOtg0VUpdateNoLock:
+            state->dcn_vupdate_entries++;
+            state->dcn_pipe_vupdate_entries[0]++;
+            state->dcn_vupdate_pipe_mask |= 1u;
+            break;
+        case rn_navi33::irq_owner::Source::DcnOtg0VStartup:
+            state->dcn_vstartup_entries++;
+            state->dcn_pipe_vstartup_entries[0]++;
+            state->dcn_vstartup_pipe_mask |= 1u;
+            break;
+        case rn_navi33::irq_owner::Source::DcnOtgPipeVUpdateNoLock:
+            if (dcnPipe >= 0 && dcnPipe < 4) {
+                state->dcn_pipe_vupdate_entries[dcnPipe]++;
+                state->dcn_vupdate_pipe_mask |= (1u << dcnPipe);
+            }
+            break;
+        case rn_navi33::irq_owner::Source::DcnOtgPipeVStartup:
+            if (dcnPipe >= 0 && dcnPipe < 4) {
+                state->dcn_pipe_vstartup_entries[dcnPipe]++;
+                state->dcn_vstartup_pipe_mask |= (1u << dcnPipe);
+            }
+            break;
+        case rn_navi33::irq_owner::Source::DcnHubpFlip:
+            state->dcn_pflip_entries++;
+            if (dcnPipe >= 0 && dcnPipe < 4) {
+                state->dcn_pipe_pflip_entries[dcnPipe]++;
+                state->dcn_pflip_pipe_mask |= (1u << dcnPipe);
+            }
+            break;
+        case rn_navi33::irq_owner::Source::DcnHpd:
+            state->dcn_hpd_entries++;
+            state->dcn_hpd_mask |= (1u << (entry[4] & 7u));
+            break;
+        case rn_navi33::irq_owner::Source::Unknown:
+        default:
+            state->other_entries++;
+            break;
+        }
+        rptr = (rptr + rn_navi33::irq_owner::kEntryBytes) & mask;
+        count++;
+        if (count > ringBytes / rn_navi33::irq_owner::kEntryBytes) break;
+    }
+    state->processed = rptr;
+    state->ih_wptr = wptr;
+    if (count) {
+        WREG32_SOC15(RN_OSSSYS, 0, regIH_RB_RPTR, rptr);
+        state->ih_rptr = rptr;
+    }
+    return count;
+}
+
+static int sdmaRingEmit(struct rn_device *adev, struct rn_navi33_sdma_queue *q, const u32 *pk, u32 n) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !q || !q->workspace_cpu || !gDoorbellBase || !pk || !n || n >= kRingDwords - 16u)
+        return -EINVAL;
+    const u32 mask = kRingDwords - 1u;
+    volatile u32 *ring = q->workspace_cpu;
+    volatile u64 *rptrMem = reinterpret_cast<volatile u64 *>(
+        reinterpret_cast<volatile u8 *>(q->workspace_cpu) + kRptrOffset);
+    volatile u64 *wptrMem = reinterpret_cast<volatile u64 *>(
+        reinterpret_cast<volatile u8 *>(q->workspace_cpu) + kWptrOffset);
+    const u32 pad = (16u - ((q->wptr_dwords + n) & 15u)) & 15u;
+    const u32 total = n + pad;
+    u32 spins = 0;
+    u32 rptrDw = static_cast<u32>(rptrFromBytes(*rptrMem));
+    while (total > mask - ((q->wptr_dwords - rptrDw) & mask)) {
+        if (++spins > 200000u) return -EAGAIN;
+        udelay(10);
+        const u32 now = static_cast<u32>(rptrFromBytes(*rptrMem));
+        if (now != rptrDw) { rptrDw = now; spins = 1u; }
+    }
+    const u32 w = q->wptr_dwords;
+    for (u32 i = 0; i < n; i++) ring[(w + i) & mask] = pk[i];
+    for (u32 i = 0; i < pad; i++) ring[(w + n + i) & mask] = kOpNop;
+    const u32 nextWptr = w + total;
+    const u64 nextBytes = wptrToBytes(nextWptr);
+    *wptrMem = nextBytes;
+    (void)ring[(w + total - 1u) & mask];
+    __sync_synchronize();
+    rn_hdp_flush(adev);
+    *reinterpret_cast<volatile u64 *>(gDoorbellBase + kDoorbellDword * 4u) = nextBytes;
+    q->wptr_dwords = nextWptr;
+    return 0;
+}
+
+int rn_navi33_sdma_queue_map(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             struct rn_navi33_sdma_result *res) {
+    using namespace rn_navi33::sdma;
+    if (res) memset(res, 0, sizeof(*res));
+    if (!adev || !q || !q->workspace_cpu || !q->workspace_gpu_va ||
+        q->workspace_bytes < kTotalWorkspaceBytes || !gMesCtx.valid || !gDoorbellBase)
+        return -ENODEV;
+    q->active = 0;
+    q->wptr_dwords = 0;
+    q->fence_seq = 0;
+    memset(const_cast<u32 *>(q->workspace_cpu), 0, kTotalWorkspaceBytes);
+
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    int rc = -EIO;
+    rn_gc_safe_mode(adev, 1);
+
+    const u32 s2aBefore = RREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_2_CTRL);
+    const u32 s2aVal = encodeS2aDoorbellEntry2(s2aBefore, true, kDoorbellDword, kDoorbellRangeTotal * 2u);
+    WREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_2_CTRL, s2aVal);
+    const u32 s2aAfter = RREG32_SOC15(RN_NBIO, 0, regS2A_DOORBELL_ENTRY_2_CTRL);
+    if (res) { res->step = 1; res->s2a_before = s2aBefore; res->s2a_after = s2aAfter; }
+
+    {
+        MqdParams mp{};
+        mp.ringGpuVa = q->workspace_gpu_va;
+        mp.ringBytes = kRingBytes;
+        mp.rptrGpuVa = q->workspace_gpu_va + kRptrOffset;
+        mp.wptrGpuVa = q->workspace_gpu_va + kWptrOffset;
+        mp.csaGpuVa = q->workspace_gpu_va + kCsaOffset;
+        mp.fenceGpuVa = q->workspace_gpu_va + kFenceOffset;
+        mp.doorbellDword = kDoorbellDword;
+        const u32 ibCntl = RREG32_SOC15(RN_GC, 0, regSDMA0_QUEUE0_IB_CNTL);
+        mp.ibCntlDefault = (ibCntl != 0xffffffffu) ? (ibCntl | 1u) : 0x00000101u;
+        u32 mqdBuf[64];
+        if (!buildMqd(mqdBuf, 64u, mp)) { rc = -EINVAL; goto out; }
+        volatile u32 *mqdDst = q->workspace_cpu + (kMqdOffset / 4u);
+        for (u32 i = 0; i < 64u; i++) mqdDst[i] = mqdBuf[i];
+        (void)mqdDst[63];
+        __sync_synchronize();
+        if (res) res->step = 2;
+    }
+
+    {
+        union MESAPI__ADD_QUEUE p;
+        memset(&p, 0, sizeof(p));
+        p.header.type = MES_API_TYPE_SCHEDULER;
+        p.header.opcode = MES_SCH_API_ADD_QUEUE;
+        p.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+        p.pipe_id = 0;
+        p.queue_id = 0;
+        p.doorbell_offset = kDoorbellDword;
+        p.mqd_addr = q->workspace_gpu_va + kMqdOffset;
+        p.wptr_addr = q->workspace_gpu_va + kWptrOffset;
+        p.queue_type = MES_QUEUE_TYPE_SDMA;
+        p.map_legacy_kq = 1;
+        u32 st = 0;
+        const bool ok = mesSendLate(adev, &p, offsetof(union MESAPI__ADD_QUEUE, api_status) / 4, &st);
+        if (res) { res->step = 3; res->add_ok = ok ? 1u : 0u; res->add_status = st; }
+        if (!ok) goto out;
+    }
+
+    {
+        const u32 magic = 0x5D3A0001u;
+        volatile u32 *fenceCpu = q->workspace_cpu + (kFenceOffset / 4u);
+        *fenceCpu = 0u;
+        u32 pk[8];
+        const u32 n = buildFence(pk, 8u, q->workspace_gpu_va + kFenceOffset, magic, false);
+        if (!n || sdmaRingEmit(adev, q, pk, n) != 0) goto out;
+        u32 obs = 0;
+        for (int i = 0; i < 500; i++) {
+            obs = *fenceCpu;
+            if (obs == magic) break;
+            udelay(100);
+        }
+        if (res) {
+            res->step = 4;
+            res->fence_expected = magic;
+            res->fence_observed = obs;
+            res->fault_status = RREG32_SOC15(RN_GC, 0, regGCVM_L2_PROTECTION_FAULT_STATUS);
+        }
+        if (obs != magic) goto out;
+        *fenceCpu = 1u;
+        __sync_synchronize();
+    }
+
+    q->active = 1;
+    q->fence_seq = 1u;
+    if (res) res->ok = 1;
+    rc = 0;
+out:
+    rn_gc_safe_mode(adev, 0);
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    return rc;
+}
+
+void rn_navi33_sdma_queue_unmap(struct rn_device *adev, struct rn_navi33_sdma_queue *q) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !q || !q->active) return;
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    if (gMesCtx.valid) {
+        rn_gc_safe_mode(adev, 1);
+        union MESAPI__REMOVE_QUEUE r;
+        memset(&r, 0, sizeof(r));
+        r.header.type = MES_API_TYPE_SCHEDULER;
+        r.header.opcode = MES_SCH_API_REMOVE_QUEUE;
+        r.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+        r.doorbell_offset = kDoorbellDword;
+        r.pipe_id = 0;
+        r.queue_id = 0;
+        r.unmap_legacy_queue = 1;
+        r.queue_type = MES_QUEUE_TYPE_SDMA;
+        u32 st = 0;
+        (void)mesSendLate(adev, &r, offsetof(union MESAPI__REMOVE_QUEUE, api_status) / 4, &st);
+        rn_gc_safe_mode(adev, 0);
+    }
+    q->active = 0;
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+}
+
+int rn_navi33_sdma_fill_vram(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             u64 vram_offset, u32 value, u64 bytes, int interrupt) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !q || !q->active || !q->workspace_cpu) return -ENODEV;
+    if (!bytes || (vram_offset & 3ull) || (bytes & 3ull)) return -EINVAL;
+    u32 seq = 0;
+    volatile u32 *fenceCpu = nullptr;
+    int rc = 0;
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    {
+        u32 pk[64];
+        const u32 nFill = buildConstFill(pk, 56u, RN_VRAM_MC_BASE + vram_offset, value, bytes);
+        if (!nFill) { rc = -EINVAL; goto out_unlock; }
+        seq = ++q->fence_seq ? q->fence_seq : ++q->fence_seq;
+        const u32 nFence = buildFence(pk + nFill, 64u - nFill,
+                                      q->workspace_gpu_va + kFenceOffset, seq, interrupt != 0);
+        if (!nFence) { rc = -EINVAL; goto out_unlock; }
+        fenceCpu = q->workspace_cpu + (kFenceOffset / 4u);
+        rc = sdmaRingEmit(adev, q, pk, nFill + nFence);
+    }
+out_unlock:
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    if (rc == 0 && fenceCpu) {
+        int i = 0;
+        while (static_cast<int32_t>(*fenceCpu - seq) < 0) {
+            if (i < 50) udelay(10);
+            else if (i < 2050) msleep(1);
+            else { rc = -ETIMEDOUT; break; }
+            ++i;
+        }
+    }
+    return rc;
+}
+
+int rn_navi33_sdma_submit_ib(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             u64 ib_va, u32 ib_dwords, u64 fence_va, u32 fence_value,
+                             u32 vmid, int interrupt) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !q || !q->active || !q->workspace_cpu) return -ENODEV;
+    if (!ib_va || (ib_va & 31ull) || !ib_dwords || !fence_va || (fence_va & 3ull) || vmid > 15u)
+        return -EINVAL;
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    u32 pk[24];
+    u32 n = 0;
+    const u32 alignNops = ibAlignNops(q->wptr_dwords);
+    for (u32 i = 0; i < alignNops; i++) pk[n++] = kOpNop;
+    const u32 ibN = buildIndirectBuffer(pk + n, 24u - n, vmid, ib_va, ib_dwords,
+                                        q->workspace_gpu_va + kCsaOffset);
+    if (!ibN) { if (gSubmitLock) IOLockUnlock(gSubmitLock); return -EINVAL; }
+    n += ibN;
+    const u32 fnN = buildFence(pk + n, 24u - n, fence_va, fence_value, interrupt != 0);
+    if (!fnN) { if (gSubmitLock) IOLockUnlock(gSubmitLock); return -EINVAL; }
+    n += fnN;
+    const int rc = sdmaRingEmit(adev, q, pk, n);
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+    return rc;
+}
+
+int rn_navi33_cp_dma_fill_vram(struct rn_device *adev, u64 vram_offset, u32 value, u64 bytes,
+                               u64 scratch_ib_va, volatile u32 *scratch_ib_cpu, u32 scratch_ib_bytes,
+                               u64 fence_va, volatile u32 *fence_cpu, u32 *fence_seq) {
+    using namespace rn_navi33::sdma;
+    if (!adev || !scratch_ib_va || !scratch_ib_cpu || scratch_ib_bytes < 512u ||
+        !fence_va || !fence_cpu || !fence_seq)
+        return -EINVAL;
+    if (!bytes || (vram_offset & 3ull) || (bytes & 3ull)) return -EINVAL;
+    const u32 maxDw = scratch_ib_bytes / 4u;
+    const u32 ibDw = buildCpDmaFill(const_cast<u32 *>(scratch_ib_cpu), maxDw,
+                                    RN_VRAM_MC_BASE + vram_offset, value, bytes);
+    if (!ibDw) return -EINVAL;
+    (void)scratch_ib_cpu[ibDw - 1u];
+    __sync_synchronize();
+    const u32 seq = (++(*fence_seq) ? *fence_seq : ++(*fence_seq));
+    const int rc = rn_compute_submit_ib(adev, 0, rn_mes::kComputeBlock, rn_mes::kComputeRingBytes,
+                                        scratch_ib_va, ibDw, fence_va, seq, 0u);
+    if (rc != 0) return rc;
+    for (int i = 0; i < 40000; ++i) {
+        if (static_cast<int32_t>(*fence_cpu - seq) >= 0) return 0;
+        if (i < 1000) udelay(50);
+        else msleep(1);
+    }
+    return -ETIMEDOUT;
 }
 
 void rn_mes_start(struct rn_device *adev, u64 vaBase, u64 base, const struct rn_gmc *gmc, const u32 start[4], u32 maxStep, void (*progress)(void *, u32), void *ctx,
@@ -2546,6 +3206,8 @@ void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr) {
 int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32 count, u64 fenceVa, u32 fenceValue, u32 vmid, u64 tsVa) {
     if (!gGfxBlk || !count || count > 8) return -EINVAL;
     u32 pk[96];
+    const u32 mask = kGfxRingBytes / 4 - 1;
+    if (gSubmitLock) IOLockLock(gSubmitLock);
     u32 n = 0;
     // What amdgpu_ib_schedule sends for a job on the graphics ring: FRAME_CONTROL start, CONTEXT_CONTROL (load enable, plus the load flags when the context changed since the
     // last job: gfx_v11_0_ring_emit_cntxcntl), the INDIRECT_BUFFER (no INDIRECT_BUFFER_VALID bit on the graphics ring: gfx_v11_0_ring_emit_ib_gfx), the fence, FRAME_CONTROL end.
@@ -2574,8 +3236,6 @@ int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32
         pk[n++] = RN_PACKET3(RN_PACKET3_NOP, pad - 2);
         for (u32 i = 1; i < pad; i++) pk[n++] = 0;
     }
-    const u32 mask = kGfxRingBytes / 4 - 1;
-    if (gSubmitLock) IOLockLock(gSubmitLock);
     int rc = 0;
     u32 spins = 0, rptr = rn_vram_rd32(adev, gGfxBlk + 0x1000);
     while (n > mask - ((gGfxWptr - rptr) & mask)) {                         // the ring is never filled completely, a full ring would look empty
@@ -2673,7 +3333,10 @@ out:
 void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res, bool init33) {
     memset(res, 0, sizeof(*res));
     if (!gMesCtx.valid || !gDoorbellBase) return;
-    const u64 vaBase = gMesCtx.vaBase, blk = gMesCtx.qOff + 0x5C000;       // after the MES event log (base + 0x50000 .. 0x94000)
+    // Place Navi 33's graphics queue block in the driver's own area (0xA0000), clear of MES dbgext (< 0xA0000);
+    // preserve the legacy 0x9C000 offset on Navi 32.
+    const u64 gfxRel = init33 ? (rn_mes::kGraphicsBlockDriver - rn_mes::kComputeBlock) : (rn_mes::kGraphicsBlock - rn_mes::kComputeBlock);
+    const u64 vaBase = gMesCtx.vaBase, blk = gMesCtx.qOff + gfxRel;
     gGfxBlk = blk;
     gGfxWptr = 0;
     rn_gc_safe_mode(adev, 1);

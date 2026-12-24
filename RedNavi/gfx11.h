@@ -95,7 +95,9 @@ extern "C" {
 // Programs the GC memory hub: system aperture on the VRAM range, VMID 0 enabled with its page table, L1 TLB and L2 cache.
 void rn_gfxhub_enable(struct rn_device *adev, const struct rn_gmc *gmc);
 void rn_mmhub_enable(struct rn_device *adev, const struct rn_gmc *gmc);   // mmhub_v3_0_gart_enable: the same GART window and page table on the second memory hub (Linux does both)
+void rn_mmhub_enable_user_contexts(struct rn_device *adev, u64 startVa, u64 endVa, u32 depth, u32 firstVmid, u32 lastVmid);
 void rn_mmhub_state(struct rn_device *adev, u32 out[8]);
+void rn_mmhub_fault_state(struct rn_device *adev, u32 out[3]);   // status, addr_lo, addr_hi
 
 // The VMID 0 page table (VRAM, at gmc.pt_vram_offset) maps the GART window gmc.gart_start..gart_end in 4 KB pages. rn_gfxhub_enable
 // zeroes it; rn_gart_map_page then makes page `page` of the window point at a system memory page (bus address as the IOMMU or the
@@ -111,6 +113,65 @@ void rn_gart_map_vram_page(struct rn_device *adev, const struct rn_gmc *gmc, u32
 // Linux reserves for the GART (gmc_v11_0_flush_vm_hub). Returns 0 once the engine acknowledges, -1 on timeout.
 int rn_gart_update_page(struct rn_device *adev, const struct rn_gmc *gmc, u32 page, u64 bus_addr);
 int rn_gart_flush(struct rn_device *adev);
+int rn_mmhub_gart_flush(struct rn_device *adev);
+int rn_navi33_gart_flush_hubs(struct rn_device *adev, int flushMmhub);
+int rn_navi33_vm_invalidate_fast_hubs(struct rn_device *adev, u32 vmid, int flushMmhub);
+int rn_navi33_vm_invalidate_fast(struct rn_device *adev, u32 vmid);
+int rn_vm_bind_hubs(struct rn_device *adev, u32 vmid, u64 tableVramOffset, int bindMmhub, int useMesInv);
+
+enum {
+    RN_NAVI33_IRQ_OK = 0,
+    RN_NAVI33_IRQ_BAD_RING = 2,
+};
+
+struct rn_navi33_irq_result {
+    u32 error;
+    u32 ih_rb_cntl, ih_base_lo, ih_base_hi, ih_wptr, ih_rptr, me_int_cntl;
+    u32 processed, overflow, entries;
+    u32 last_client, last_src, last_ring_id, last_data0;
+    u32 first_words[8];
+    u32 cli_dcn, cli_gfx, cli_vcn, cli_vmc, cli_cp, cli_other;
+    u32 eop_entries, vcn_trap_entries, sdma_trap_entries;
+    u32 dcn_vupdate_entries, dcn_vstartup_entries, dcn_pflip_entries, dcn_hpd_entries, other_entries;
+    u32 dcn_pipe_vupdate_entries[4], dcn_pipe_vstartup_entries[4], dcn_pipe_pflip_entries[4];
+    u32 dcn_hpd_mask, dcn_vupdate_pipe_mask, dcn_vstartup_pipe_mask, dcn_pflip_pipe_mask;
+};
+
+int rn_navi33_irq_owner_enable(struct rn_device *adev, u64 ringVa, u32 ringBytes, u64 wptrShadowVa, int rearm,
+                               struct rn_navi33_irq_result *out);
+u32 rn_navi33_irq_drain(struct rn_device *adev, const volatile u32 *ring, const volatile u32 *wptrShadow,
+                        u32 ringBytes, struct rn_navi33_irq_result *state);
+
+struct rn_navi33_sdma_queue {
+    volatile u32 *workspace_cpu;
+    u64 workspace_gpu_va;
+    u32 workspace_bytes;
+    u32 wptr_dwords;
+    u32 fence_seq;
+    int active;
+};
+
+struct rn_navi33_sdma_result {
+    u32 step;
+    u32 s2a_before, s2a_after;
+    u32 add_ok, add_status;
+    u32 fence_expected, fence_observed;
+    u32 fault_status;
+    int ok;
+};
+
+int rn_navi33_sdma_queue_map(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             struct rn_navi33_sdma_result *res);
+void rn_navi33_sdma_queue_unmap(struct rn_device *adev, struct rn_navi33_sdma_queue *q);
+int rn_navi33_sdma_fill_vram(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             u64 vram_offset, u32 value, u64 bytes, int interrupt);
+int rn_navi33_sdma_submit_ib(struct rn_device *adev, struct rn_navi33_sdma_queue *q,
+                             u64 ib_va, u32 ib_dwords, u64 fence_va, u32 fence_value,
+                             u32 vmid, int interrupt);
+int rn_navi33_cp_dma_fill_vram(struct rn_device *adev, u64 vram_offset, u32 value, u64 bytes,
+                               u64 scratch_ib_va, volatile u32 *scratch_ib_cpu, u32 scratch_ib_bytes,
+                               u64 fence_va, volatile u32 *fence_cpu, u32 *fence_seq);
+void rn_compute_state_addresses(struct rn_device *adev, u32 out[6]);
 
 // Runs a packet list on SDMA0's gfx ring (the setup of rn_sdma0_test, reprogrammed) and waits for the read pointer to reach its end.
 // Addresses inside the packets are whatever the SDMA can translate: MC addresses in the VRAM aperture, or GART addresses.
@@ -195,7 +256,23 @@ struct rn_gfxq_result {
 };
 void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res, bool init33);
 void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr);   // the graphics ring's read pointer word (in memory) and the write counter
-void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]);   // GC clock gating and GUI idle interrupts; out: CGTT override, CGCG/CGLS, CP_INT_CNTL, CP_INT_CNTL_RING0
+void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]);
+struct rn_navi33_gfx_cg_result {
+    u32 flags, applied, verified, sdma_instances;
+    u32 safe_mode_acked;
+    u32 mgcg_before, mgcg_after;
+    u32 cgcg_before, cgcg_after;
+    u32 wptr_poll_before, wptr_poll_after;
+    u32 cp_int_before, cp_int_after;
+    u32 ring0_before, ring0_after;
+    u32 ring1_before, ring1_after;
+    u32 sdma0_before, sdma0_after;
+    u32 sdma1_before, sdma1_after;
+    u32 gpm_thread_before, gpm_thread_after;
+    u32 grbm_status_before;
+    u32 grbm_status, rlc_gpm_stat;
+};
+void rn_navi33_gfx_clock_gating(struct rn_device *adev, u32 flags, u32 sdma_instances, struct rn_navi33_gfx_cg_result *res);   // GC clock gating and GUI idle interrupts; out: CGTT override, CGCG/CGLS, CP_INT_CNTL, CP_INT_CNTL_RING0
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]);   // see gfx11.cpp; info as for rn_compute_queue_reset
 // An indirect buffer on the graphics queue followed by a fence write (the same two packets rn_compute_submit_ib sends); 0, -EAGAIN when the ring stayed full for 2 s without the
 // read position moving (nothing was written), -EINVAL.

@@ -23,11 +23,24 @@
 #include <execinfo.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include "rn_admission.h"
+
+static void rn_sim_env_apply(const char *key, const char *value, void *ctx) {
+    (void)ctx;
+    setenv(key, value, 0);
+}
+__attribute__((constructor(101))) static void rn_sim_env_init(void) {
+    extern const char *getprogname(void);
+    const char *prog = getprogname();
+    if (!prog || (strcmp(prog, "SimRenderServer") != 0 && strncmp(prog, "SimMetalHost", 12) != 0)) return;
+    rn_load_sim_env_file("/Users/Shared/rednavi-sim-env", getuid(), rn_sim_env_apply, NULL);
+}
 
 // The log goes to the unified log (subsystem org.rednavi.metal, category plugin: `log stream --predicate 'subsystem == "org.rednavi.metal"'`), which every process can write, WindowServer
 // and the other system daemons included. The long lists of selectors and capability answers a device is asked for go in at debug level (not kept unless asked). A process that was started
@@ -64,12 +77,22 @@ void rn_log(const char *fmt, ...) {
     gettimeofday(&tv, NULL);
     int n = snprintf(line, sizeof(line), "%ld.%03d pid %d %s: %s\n", (long)tv.tv_sec, (int)(tv.tv_usec / 1000), getpid(), name, text);
     if (n >= (int)sizeof(line)) n = sizeof(line) - 1;
-    char path[64];
-    snprintf(path, sizeof(path), var_tmp ? "/private/var/tmp/rednavi-metal-%d.log" : "/tmp/rednavi-metal-%d.log", (int)getuid());   // one file per user: a file made by a root process cannot be appended to by the others
-    mode_t old = umask(0);
-    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
-    umask(old);
-    if (fd >= 0) { write(fd, line, n); close(fd); }
+    static int log_fd = -1;
+    static pid_t log_pid = -1;
+    static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&log_mu);
+    const pid_t cur_pid = getpid();
+    if (log_fd < 0 || log_pid != cur_pid) {
+        if (log_fd >= 0) close(log_fd);
+        char path[64];
+        snprintf(path, sizeof(path), var_tmp ? "/private/var/tmp/rednavi-metal-%d.log" : "/tmp/rednavi-metal-%d.log", (int)getuid());   // one file per user: a file made by a root process cannot be appended to by the others
+        mode_t old = umask(0);
+        log_fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
+        umask(old);
+        log_pid = cur_pid;
+    }
+    if (log_fd >= 0) (void)write(log_fd, line, (size_t)n);
+    pthread_mutex_unlock(&log_mu);
 }
 
 
@@ -219,6 +242,7 @@ static BOOL rn_resolve_class(id self, SEL _cmd, SEL sel) {
 }
 
 static void rn_dump_methods(Class k, const char *label) {
+    if (!rn_diag) return;
     unsigned n = 0;
     Method *m = class_copyMethodList(k, &n);
     char buf[900];

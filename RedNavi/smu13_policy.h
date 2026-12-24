@@ -222,6 +222,9 @@ inline void publishFields(const rn_smu13_metrics &m, u64 now, const MetricsMonit
     if (m.fanPwm <= 100) add("fan_pwm_pct", m.fanPwm);
     if (m.gfxActivity <= 100) add("gfx_activity_pct", m.gfxActivity);
     if (m.uclkActivity <= 100) add("uclk_activity_pct", m.uclkActivity);
+    if (m.voltage[0] >= 1 && m.voltage[0] <= 2500) add("vdd_gfx_mv", m.voltage[0]);
+    if (m.voltage[1] >= 1 && m.voltage[1] <= 2500) add("vdd_soc_mv", m.voltage[1]);
+    if (m.voltage[2] >= 1 && m.voltage[2] <= 2500) add("vdd_mem_mv", m.voltage[2]);
 }
 
 enum class ThermalBand : u32 { Normal, Light, Warm, Hot };
@@ -248,6 +251,38 @@ struct LoadTracker {
         completed = busy;
         if (!ok) return 101;
         return jobs >= elapsed ? 100 : static_cast<u32>(jobs * 100 / elapsed);
+    }
+};
+
+// Integer EMA smoother for IOAccelerator's PerformanceStatistics["Device Utilization %"].
+// Completed-job GPU time arrives in bursts when jobs are harvested, so raw 1 s deltas
+// alternate sharply between spikes and 0%. Fixed-point basis points (0..10000 = 0..100%)
+// preserve low desktop load (1..4%) while flooring on update so idle decays cleanly to 0%.
+struct UtilizationSmoother {
+    u64 atNs = 0, busyNs = 0;
+    u32 smoothBp = 0;
+    bool primed = false;
+
+    u32 update(u64 nowNs, u64 totalBusyNs) {
+        if (!atNs || nowNs <= atNs) {
+            atNs = nowNs;
+            busyNs = totalBusyNs;
+            return (smoothBp + 50u) / 100u;
+        }
+        const u64 elapsed = nowNs - atNs;
+        const u64 delta = totalBusyNs >= busyNs ? totalBusyNs - busyNs : 0;
+        atNs = nowNs;
+        busyNs = totalBusyNs;
+        // Clamp before multiplying to avoid uint64 overflow on large deltas.
+        const u64 rawBp = delta >= elapsed ? 10000ull : (delta * 10000ull) / elapsed;
+        if (!primed) {
+            smoothBp = static_cast<u32>(rawBp);
+            primed = true;
+        } else {
+            // alpha = 1/4: damps alternating 25%/0% sawtooth to ~14%/11% and decays to exact 0.
+            smoothBp = static_cast<u32>((smoothBp * 3u + rawBp) / 4u);
+        }
+        return (smoothBp + 50u) / 100u;
     }
 };
 
@@ -389,11 +424,21 @@ inline uint8_t computeFanTargetPwm(u32 hotspotC, uint8_t previousPwm,
     return target;
 }
 
-enum class FanMode : u32 { PmfwAuto = 0, ThmManualCurve = 1 };
+enum class FanMode : u32 { PmfwAuto = 0, ThmManualCurve = 1, ThmFixedPwm = 2 };
 
 inline const char *fanModeName(FanMode mode) {
-    return mode == FanMode::ThmManualCurve ? "thm-manual-curve" : "pmfw-auto";
+    if (mode == FanMode::ThmManualCurve) return "thm-manual-curve";
+    if (mode == FanMode::ThmFixedPwm) return "thm-fixed-pwm";
+    return "pmfw-auto";
 }
+
+struct FanConfig {
+    u32 mode = 0; // 0: pmfw auto, 1: thm dynamic curve, 2: thm fixed PWM (thermal-floor protected)
+    uint8_t minPwm = 30;
+    bool zeroRpmEnabled = true;
+    uint8_t zeroRpmStopTemp = 50;
+    uint8_t fixedPwm = 50;
+};
 
 // THM 13.0.x static-PWM fan curve controller (matches Linux smu_v13_0_set_fan_speed_pwm):
 // avoids OverDriveTable_t layout coupling across PMFW driver_if_version values.
@@ -403,20 +448,34 @@ struct FanController {
     bool manualActive = false;
     bool failed = false;
     bool savedRegs = false;
+    FanConfig cfg {};
     u32 duty100 = 0;
+    u32 lastThmBase = 0, lastCtrl0 = 0, lastCtrl1 = 0, lastCtrl2 = 0;
     u32 origCtrl0 = 0;
     u32 origCtrl2 = 0;
     uint8_t appliedPwm = kFanAuto;
     uint8_t lastTargetPwm = kFanAuto;
     int error = 0;
 
-    void configure(u32 fanModeArg) {
+    void configure(const FanConfig &c) {
         *this = {};
-        enabled = fanModeArg == 1;
+        cfg = c;
+        if (cfg.minPwm > 100) cfg.minPwm = 30;
+        if (cfg.zeroRpmStopTemp < 30 || cfg.zeroRpmStopTemp > 65) cfg.zeroRpmStopTemp = 50;
+        if (cfg.fixedPwm < 20) cfg.fixedPwm = 20;
+        if (cfg.fixedPwm > 100) cfg.fixedPwm = 100;
+        enabled = (cfg.mode == 1u || cfg.mode == 2u);
+    }
+
+    void configure(u32 fanModeArg) {
+        FanConfig c {};
+        c.mode = fanModeArg;
+        configure(c);
     }
 
     FanMode mode() const {
-        return manualActive ? FanMode::ThmManualCurve : FanMode::PmfwAuto;
+        if (!manualActive) return FanMode::PmfwAuto;
+        return cfg.mode == 2u ? FanMode::ThmFixedPwm : FanMode::ThmManualCurve;
     }
 
     template <class Send>
@@ -439,8 +498,14 @@ struct FanController {
     template <class Send>
     bool apply(rn_device *adev, u32 runningLow, u32 hotspotC, bool staleOrInvalid, Send send) {
         const size_t nCurve = sizeof(kDefaultFanCurve) / sizeof(kDefaultFanCurve[0]);
-        const uint8_t target = computeFanTargetPwm(
-            hotspotC, lastTargetPwm, kDefaultFanCurve, nCurve, 30, true, 50, staleOrInvalid);
+        uint8_t target = computeFanTargetPwm(
+            hotspotC, lastTargetPwm, kDefaultFanCurve, nCurve,
+            cfg.minPwm, cfg.zeroRpmEnabled, cfg.zeroRpmStopTemp, staleOrInvalid);
+        if (cfg.mode == 2u && !staleOrInvalid) {
+            target = cfg.fixedPwm;
+            if (hotspotC >= 95u) target = 100u;
+            else if (hotspotC >= 85u && target < 85u) target = 85u;
+        }
         if (!enabled || failed) {
             lastTargetPwm = target;
             return true;
@@ -467,6 +532,11 @@ struct FanController {
             const u32 ctrl1 = RREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL1);
             const u32 ctrl2 = RREG32_SOC15(RN_THM, 0, regCG_FDO_CTRL2);
             const u32 d100 = REG_GET_FIELD(ctrl1, CG_FDO_CTRL1, FMAX_DUTY100);
+            lastThmBase = adev->reg_offset[RN_THM_HWIP][0][0];
+            lastCtrl0 = ctrl0;
+            lastCtrl1 = ctrl1;
+            lastCtrl2 = ctrl2;
+            duty100 = d100;
             if (d100 == 0 || d100 > 255) {
                 error = -ERANGE;
                 failed = true;

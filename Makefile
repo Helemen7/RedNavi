@@ -8,7 +8,7 @@ CONFIG := Debug
 OPT := -O0 -g -DDEBUG
 else
 CONFIG := Release
-OPT := -Os
+OPT := -Os -Wframe-larger-than=2048 -Werror=frame-larger-than
 endif
 
 SDK := MacKernelSDK
@@ -109,7 +109,7 @@ $(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/
 	@echo "built $(KEXT)"
 
 # The framebuffer is its own kext: IOGraphicsFamily is not in the boot kernel collection OpenCore injects into.
-$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/display_policy.h RedNavi/display_policy_io.h RedNavi/navi33_fb.h RedNavi/edid.h
+$(OUT)/fb_kern_fb.o: RedNaviFB/kern_fb.cpp RedNavi/display_policy.h RedNavi/display_policy_io.h RedNavi/navi33_fb.h RedNavi/navi33_cursor.h RedNavi/navi33_dcn_vbl_irq.h RedNavi/navi33_irq_owner.h RedNavi/rn_fb_interrupts.h RedNavi/edid.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -167,9 +167,9 @@ MTL_AIR_CFLAGS := $(if $(RN_AIR_STITCHING_UUID),-DRN_AIR_STITCHING_UUID='"$(RN_A
 MTL_BENCH_CFLAGS := $(if $(filter 1,$(RN_GOP_BENCH)),-DRN_GOP_BENCH)
 MTL_VIDEO_CFLAGS := $(if $(wildcard $(RN_FFMPEG_DIR)/include/libavcodec/avcodec.h),-DRN_HAVE_FFMPEG_HEADERS=1 -I$(RN_FFMPEG_DIR)/include,-DRN_HAVE_FFMPEG_HEADERS=0)
 
-$(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vt_decoder.m $(wildcard RedNaviVideo/*.c RedNaviVideo/*.h) $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
+$(MTLBUNDLE): RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vt_decoder.m $(wildcard RedNaviVideo/*.c RedNaviVideo/*.h) $(wildcard RedNaviMTL/*.h) RedNaviMTL/Info.plist
 	@mkdir -p $(MTLBUNDLE)/Contents/MacOS
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -fobjc-arc -I/opt/local/include $(MTL_AIR_CFLAGS) $(MTL_BENCH_CFLAGS) $(MTL_VIDEO_CFLAGS) -I$(RN_VULKAN_HEADERS) -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m -DRN_IN_MTL_PLUGIN RedNaviVideo/rn_vt_decoder.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c -framework IOSurface -lcompression -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -fobjc-arc -I/opt/local/include $(MTL_AIR_CFLAGS) $(MTL_BENCH_CFLAGS) $(MTL_VIDEO_CFLAGS) -I$(RN_VULKAN_HEADERS) -IRedNaviVideo -IRedNaviMTL -framework Foundation -framework Metal -framework IOKit RedNaviMTL/plugin.m RedNaviMTL/compute.m RedNaviMTL/metallib.c RedNaviMTL/rn_air.c RedNaviMTL/rn_admission.c RedNaviMTL/rn_caps.c RedNaviMTL/rn_hang.c RedNaviMTL/rn_vk.c RedNaviMTL/rn_vk_selftest.c RedNaviMTL/rn_vt_bridge.m -DRN_IN_MTL_PLUGIN RedNaviVideo/rn_vt_decoder.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c -framework IOSurface -lcompression -framework ImageIO -framework CoreGraphics -framework VideoToolbox -framework CoreMedia -framework CoreVideo -o $(MTLBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(MTLBUNDLE)/Contents/Info.plist
 	xattr -cr $(MTLBUNDLE)
 	$(call SIGN,$(MTLBUNDLE))
@@ -235,6 +235,62 @@ test:
 	./build/navi33_dcn_scanout_queue_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNaviFB tests/host/rn_fb_attr_policy_test.cpp -o build/rn_fb_attr_policy_test
 	./build/rn_fb_attr_policy_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/rn_fb_interrupts_test.cpp -o build/rn_fb_interrupts_test
+	./build/rn_fb_interrupts_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNaviAccel2 tests/host/scanout_rows_test.cpp -o build/scanout_rows_test
+	./build/scanout_rows_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNaviAccel2 tests/host/rn_accel2_bringup_test.cpp -o build/rn_accel2_bringup_test
+	./build/rn_accel2_bringup_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_gfx_cg_test.cpp -o build/navi33_gfx_cg_test
+	./build/navi33_gfx_cg_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_client_teardown_test.cpp -o build/navi33_client_teardown_test
+	./build/navi33_client_teardown_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/rn_gpu_client_policy_test.cpp -o build/rn_gpu_client_policy_test
+	./build/rn_gpu_client_policy_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_vram_pool_test.cpp -o build/navi33_vram_pool_test
+	./build/navi33_vram_pool_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/dma_pages_test.cpp -o build/dma_pages_test
+	./build/dma_pages_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/rn_queue_hang_policy_test.cpp -o build/rn_queue_hang_policy_test
+	./build/rn_queue_hang_policy_test
+	clang -std=gnu11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/metal_hang_test.c -pthread -o build/metal_hang_test
+	./build/metal_hang_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_irq_owner_policy_test.cpp -o build/navi33_irq_owner_policy_test
+	./build/navi33_irq_owner_policy_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_dcn_vbl_irq_test.cpp -o build/navi33_dcn_vbl_irq_test
+	./build/navi33_dcn_vbl_irq_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_irq_eop_test.cpp -o build/navi33_irq_eop_test
+	./build/navi33_irq_eop_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_sdma_queue_test.cpp -o build/navi33_sdma_queue_test
+	./build/navi33_sdma_queue_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_gfxoff_test.cpp -o build/navi33_gfxoff_test
+	./build/navi33_gfxoff_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_smu_dpm_test.cpp -o build/navi33_smu_dpm_test
+	./build/navi33_smu_dpm_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_smu_governor_test.cpp -o build/navi33_smu_governor_test
+	./build/navi33_smu_governor_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_smu_od_test.cpp -o build/navi33_smu_od_test
+	./build/navi33_smu_od_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_gov_activity_test.cpp -o build/navi33_gov_activity_test
+	./build/navi33_gov_activity_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_pm_suspend_test.cpp -o build/navi33_pm_suspend_test
+	./build/navi33_pm_suspend_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/rn_sync_order_test.cpp -o build/rn_sync_order_test
+	./build/rn_sync_order_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/rn_gfx_prio_test.cpp -o build/rn_gfx_prio_test
+	./build/rn_gfx_prio_test
+	clang -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_admission_test.c RedNaviMTL/rn_admission.c -o build/rn_admission_test
+	./build/rn_admission_test
+	clang -std=c11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/rn_surface_rows_test.c -o build/rn_surface_rows_test
+	./build/rn_surface_rows_test
+	@if [ -f "$(RN_VULKAN_HEADERS)/vulkan/vulkan.h" ]; then \
+		clang -std=c11 -Wall -Wextra -Werror -I$(RN_VULKAN_HEADERS) -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test && \
+		./build/rn_vk_video_encode_test && \
+		clang -std=c11 -Wall -Wextra -I$(RN_VULKAN_HEADERS) -IRedNaviMTL tests/host/rn_caps_test.c -pthread -ldl -o build/rn_caps_test && \
+		./build/rn_caps_test && \
+		env -u RN_MTL_TILE_SHADERS ./build/rn_caps_test --interlock-only && \
+		RN_MTL_TILE_SHADERS=1 ./build/rn_caps_test --interlock-only; \
+	else echo "skipped rn_vk_video_encode_test/rn_caps_test (no vulkan.h at $(RN_VULKAN_HEADERS))"; fi
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
 

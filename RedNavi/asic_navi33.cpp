@@ -27,4 +27,5 @@ extern const struct rn_asic kRNAsicNavi33 = {
         RN_CP_INIT_HALTED_RS64,
         1,
         0x35, // Linux smu13_driver_if_v13_0_7.h SMU13_0_7_DRIVER_IF_VERSION
+        0x00000343u, // Navi 33 GB_ADDR_CONFIG (Linux RX 7600 capture)
 };

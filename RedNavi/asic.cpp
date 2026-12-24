@@ -5,6 +5,7 @@
 // host tests (tests/host/asic_test.cpp).
 #include "asic.h"
 #include "gc_regs.h"
+#include "mmhub_regs.h"
 
 // Each ASIC translation unit exports one profile; add it to this registry.
 extern const struct rn_asic kRNAsicNavi32;
@@ -51,6 +52,7 @@ static bool sameVersion(const uint8_t *table, uint32_t len, uint16_t hw_id, cons
 }
 
 const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_t pci_device, const struct rn_asic_board **board, uint32_t vram_mb) {
+    if (board) *board = nullptr;
     for (const struct rn_asic *profile : kRNAsics) {
         const struct rn_asic &a = *profile;
         if (!sameVersion(table, len, RN_HWID_GC, a.gc) || !sameVersion(table, len, RN_HWID_DMU, a.dcn) ||
@@ -59,7 +61,7 @@ const struct rn_asic *rn_asic_lookup(const uint8_t *table, uint32_t len, uint16_
             continue;
         for (const struct rn_asic_board *bd = a.boards; bd->pci_device; bd++) {
             if (bd->pci_device != pci_device) continue;
-            if (vram_mb && (vram_mb + 64 < bd->vram_mb || vram_mb > bd->vram_mb + 64)) continue;
+            if (vram_mb && (vram_mb > bd->vram_mb ? vram_mb - bd->vram_mb : bd->vram_mb - vram_mb) > 64u) continue;
             if (board) *board = bd;
             return &a;
         }
@@ -73,7 +75,7 @@ enum rn_display_path rn_board_display(uint16_t pci_device, uint32_t vram_mb) {
     for (const struct rn_asic *profile : kRNAsics)
         for (const struct rn_asic_board *bd = profile->boards; bd->pci_device; bd++) {
             if (bd->pci_device != pci_device) continue;
-            if (vram_mb && (vram_mb + 64 < bd->vram_mb || vram_mb > bd->vram_mb + 64)) continue;
+            if ((vram_mb > bd->vram_mb ? vram_mb - bd->vram_mb : bd->vram_mb - vram_mb) > 64u) continue;
             if (bd->write_ok && bd->replay) return RN_DISPLAY_OWN;
             return bd->inherit_gop ? RN_DISPLAY_INHERIT : RN_DISPLAY_NONE;
         }
@@ -103,5 +105,14 @@ int rn_gc_select(struct rn_ip_version gc) {
     if (gc.major != 11 || gc.minor != 0) return 0;
     if (gc.rev == 3) { rn_gc = &kRNGcOffsets_primary; return 1; }
     if (gc.rev <= 2) { rn_gc = &kRNGcOffsets_alt; return 1; }
+    return 0;
+}
+
+const struct rn_mmhub_offsets *rn_mmhub = &kRNMmhubOffsets_300;
+
+int rn_mmhub_select(struct rn_ip_version mmhub) {
+    if (mmhub.major != 3 || mmhub.minor != 0) return 0;
+    if (mmhub.rev <= 1) { rn_mmhub = &kRNMmhubOffsets_300; return 1; }
+    if (mmhub.rev == 2) { rn_mmhub = &kRNMmhubOffsets_302; return 1; }
     return 0;
 }

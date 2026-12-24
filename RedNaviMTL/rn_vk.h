@@ -24,6 +24,60 @@ const char *rn_vk_image_last_error(void);          // why the last rn_vk_image_c
 void rn_vk_close(rn_vk *vk);
 const char *rn_vk_device_name(const rn_vk *vk);
 
+typedef struct {
+    char device_name[256];
+    uint32_t vendor_id, device_id;
+    uint32_t gpu_core_count;
+    uint32_t sample_counts;
+    uint32_t max_texel_buffer_elements;
+    uint32_t min_texel_buffer_offset_alignment;
+    uint32_t timestamp_valid_bits;
+    uint32_t subgroup_size;
+    uint32_t subgroup_ops;
+    int supports_bc;
+    int supports_mirror_clamp_to_edge;
+    int supports_sampler_reduction_mode;
+    int supports_dynamic_vstride;
+    int supports_occlusion_query;
+    int supports_multi_viewport;
+    int supports_depth_bounds;
+    int supports_ordered_fetch;
+    int supports_d24s8;
+    int supports_fp16;
+    int supports_simd_group;
+    int supports_simd_reduction;
+    int supports_simd_shuffle;
+    int supports_descriptor_indexing;
+    int supports_buffer_device_address;
+    int supports_pixel_interlock;
+    int supports_barycentric;
+    int supports_tessellation;
+    int supports_mesh_shader;
+    int supports_ray_tracing;
+    int supports_sparse_residency;
+    int supports_shading_rate;
+    int supports_sample_locations;
+    int supports_stencil_export;
+    int supports_atomic_float;
+    int supports_rw_texture_tier2;
+    int supports_32bit_msaa;
+    uint32_t max_uab_samplers;
+    uint32_t max_uab_sampled_images;
+    uint32_t max_custom_sample_positions;
+    uint64_t device_local_memory_bytes;
+    uint64_t max_storage_buffer_range;
+    uint32_t video_codec_ops;
+    uint32_t max_image_1d, max_image_2d, max_image_3d, max_image_cube, max_image_layers;
+    uint32_t max_color_attachments, max_vertex_attributes;
+    uint32_t max_compute_group_size[3], max_compute_invocations, max_compute_shared_memory;
+    uint64_t buffer_offset_alignment;
+} rn_vk_probe_info;
+
+// Instance-only lightweight physical-device query (no VkDevice, VMID, or GART pages).
+int rn_vk_probe(const char *dir, rn_vk_probe_info *out, char *err, size_t errlen);
+int rn_vk_probe_supports_sample_count(const rn_vk_probe_info *info, uint32_t samples);
+int rn_vk_probe_supports_ordered_fetch(const rn_vk_probe_info *info);
+
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
 int rn_vk_buffer_is_vram(const rn_vk_buffer *b);   // made by rn_vk_buffer_create_vram (a heap's range: its parent's placement is not known here)
@@ -95,7 +149,7 @@ void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
 // the AIR translator emits) and a pipeline is built for each local size that is dispatched; without it the module's own local size is used. specialize_local_size 2: the
 // translator's threads-dynamic kernels, which also take 48 bytes of push constants (push_bytes) per dispatch region and are run with rn_vk_dispatch_threads.
 #define RN_VK_MAX_BINDINGS 64
-enum { RN_VK_BUFFER = 0, RN_VK_SAMPLED_IMAGE = 1, RN_VK_STORAGE_IMAGE = 2, RN_VK_SAMPLER = 3, RN_VK_STATIC_SAMPLER = 4, RN_VK_INPUT_ATTACHMENT = 6 };    // the numbers of rn_air.h
+enum { RN_VK_BUFFER = 0, RN_VK_SAMPLED_IMAGE = 1, RN_VK_STORAGE_IMAGE = 2, RN_VK_SAMPLER = 3, RN_VK_STATIC_SAMPLER = 4, RN_VK_INPUT_ATTACHMENT = 6, RN_VK_UNIFORM_BUFFER = 10 };    // the numbers of rn_air.h
 // sampler: for RN_VK_STATIC_SAMPLER. element, count: one descriptor of an array binding (array<texture2d<float>, count> of the shader), element in 0 ... count - 1; the entries of
 // one array share `binding`, and the layout gets the binding once with count descriptors. count 0 or 1: a plain binding.
 typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; uint32_t element, count; } rn_vk_binding;
@@ -227,6 +281,10 @@ typedef struct {
 int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out);
 int rn_vk_video_client_allowed(void);             // not WindowServer, and RN_VIDEO_DISABLE unset
 uint32_t rn_vk_video_codec_ops(const rn_vk *vk);  // the decode codec operations of the GPU's video decode queue family (0: none)
+typedef void (*rn_vk_hang_reporter)(void *ctx, const char *path, uint64_t serial, int wait_result, int recovered);
+void rn_vk_set_hang_reporter(rn_vk_hang_reporter reporter, void *ctx);
+int rn_vk_supports_ordered_fetch(const rn_vk *vk);
+void rn_vk_vulkan_handles(const rn_vk *vk, void **inst, void **pd, void **gipa);
 int rn_vk_selftest(const char *dir);
 
 #ifdef __cplusplus

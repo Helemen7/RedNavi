@@ -34,4 +34,5 @@ extern const struct rn_asic kRNAsicNavi32 = {
         RN_CP_INIT_LEGACY,
         0,
         0,
+        0x00000444u,
 };

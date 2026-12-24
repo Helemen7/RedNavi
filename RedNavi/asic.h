@@ -94,6 +94,7 @@ struct rn_asic {
     uint8_t cp_init;                          // enum rn_cp_init_policy
     uint8_t ladder_bringup;                   // 1: allows the opt-in staged bring-up ladder when write_ok == 0
     uint32_t smu_ref_driver_if;               // public reference SMU driver_if_version (0 = unchecked legacy)
+    uint32_t gb_addr_config;                  // GB_ADDR_CONFIG value returned for AMDGPU_INFO_READ_MMR_REG (0x263e); 0 = legacy 0x444
 };
 
 // Each ASIC translation unit exports one profile; the registry is kept in asic.cpp.
@@ -135,5 +136,9 @@ static inline bool rn_dcn_is_321(const struct rn_asic *asic) {
 // Select the GC register offsets (gc_regs.h, read through rn_gc) for a GC version: 11.0.3 has its own memory hub offsets; 11.0.0 to 11.0.2 use the gc_11_0_0 ones
 // (Linux has no gc_11_0_2 headers). Returns 0 for a version without a table. Until it is called rn_gc points at the 11.0.3 table.
 int rn_gc_select(struct rn_ip_version gc);
+
+// Select the MMHUB register offsets (mmhub_regs.h, read through rn_mmhub) for an MMHUB version: 3.0.0/3.0.1 use the primary table;
+// 3.0.2 (Navi 33) uses the -0x80 offset table. Returns 0 for an unsupported version. Until called rn_mmhub points at 3.0.0.
+int rn_mmhub_select(struct rn_ip_version mmhub);
 
 #endif

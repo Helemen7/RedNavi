@@ -94,6 +94,19 @@ int main() {
     check(!rn_navi33::fb::detailedTiming(&m, sizeof(m), 1920, 1080, &t),
           "a front porch and sync past the blanking is refused");
 
+    // Padded GOP stride is preserved only for the matching active mode and valid 4-byte alignment.
+    const Mode activeMode {1920, 1080, 60, 0};
+    check(rn_navi33::fb::queryPitch(activeMode, true, 1920, 1080, 8192, 7680) == 8192,
+          "current mode keeps padded GOP pitch");
+    check(rn_navi33::fb::queryPitch(activeMode, false, 1920, 1080, 8192, 7680) == 7680,
+          "non-current mode uses allocated pitch");
+    check(rn_navi33::fb::queryPitch({1280, 720, 60, 1}, true, 1920, 1080, 8192, 5120) == 5120,
+          "mismatched mode geometry uses allocated pitch");
+    check(rn_navi33::fb::queryPitch(activeMode, true, 1920, 1080, 7676, 7680) == 7680,
+          "pitch narrower than width falls back to allocated pitch");
+    check(rn_navi33::fb::queryPitch(activeMode, true, 1920, 1080, 8193, 7680) == 7680,
+          "unaligned pitch falls back to allocated pitch");
+
     if (failures) {
         std::printf("%d failures\n", failures);
         return 1;

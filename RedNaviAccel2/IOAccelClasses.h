@@ -116,7 +116,7 @@ class IOAccelResource2 : public OSObject {
     OSDeclareAbstractStructors(IOAccelResource2)
 public:
     uint8_t rn_pad_IOAccelResource2[368];
-    virtual void initSurfaceBuffer(IOAccelSurface*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int);   // slot 35
+    virtual bool initSurfaceBuffer(IOAccelSurface*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int);   // slot 35
     virtual void allocMemory(IOAccelShared2*);   // slot 36
     virtual void allocDataBufferMemory(IOAccelShared2*, bool, unsigned int);   // slot 37
     virtual void allocFallbackMemory();   // slot 38

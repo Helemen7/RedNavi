@@ -15,8 +15,10 @@ u32 pollResponse(struct rn_device *adev, unsigned long timeout_us) {
     for (;;) {
         u32 r = RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90);
         if (r) return r;
-        if (ktime_us_delta(ktime_get(), start) >= (s64)timeout_us) return 0;
-        udelay(2);
+        const s64 elapsedUs = ktime_us_delta(ktime_get(), start);
+        if (elapsedUs >= (s64)timeout_us) return 0;
+        if (elapsedUs < 2000) udelay(2);
+        else msleep(1);
     }
 }
 

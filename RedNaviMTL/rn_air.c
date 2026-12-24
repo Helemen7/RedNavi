@@ -24,6 +24,13 @@ typedef int (*translate_fc_fn)(unsigned, const void *, size_t, const char *, con
 static translate_fc_fn g_translate_fc;
 typedef int (*translate_tg_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, const rn_air_tg_length *, unsigned, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
 static translate_tg_fn g_translate_tg;
+typedef int (*translate_rp_fn)(unsigned, const void *, size_t, const char *, const rn_air_const *, unsigned, const rn_air_tg_length *, unsigned, const rn_air_render_state *, rn_air_kernel_info *, uint32_t **, size_t *, char *, size_t);
+static translate_rp_fn g_translate_rp;
+typedef uint32_t (*set_vk_features_fn)(void *, void *, void *, uint32_t);
+static set_vk_features_fn g_set_vk_features;
+static void *g_vk_inst, *g_vk_pd, *g_vk_gipa;
+static uint32_t g_vk_features, g_features_accepted;
+static int g_vk_registered;
 static free_fn g_free;
 typedef int (*stitch_fn)(const char *, const rn_air_stitch_fn *, unsigned, const rn_air_stitch_node *, unsigned, char **, size_t *, char *, size_t);
 static stitch_fn g_stitch;
@@ -61,8 +68,25 @@ static int load_locked(const char *dir, char *err, size_t errlen) {
     }
     g_abi_layout = RN_AIR_ABI_LEGACY_60;
 #else
-    (void)abi_ver_sym;
-    g_abi_layout = RN_AIR_ABI_NATIVE;
+    if (abi_ver_sym) {
+        typedef int (*abi_version_fn)(void);
+        typedef int (*abi_layout_fn)(rn_air_abi_layout_v1_info *, size_t);
+        const int abi_ver = ((abi_version_fn)abi_ver_sym)();
+        abi_layout_fn abi_lay = (abi_layout_fn)dlsym(g_lib, "rn_air_abi_layout_v1");
+        rn_air_abi_layout_v1_info lay;
+        memset(&lay, 0, sizeof(lay));
+        enum rn_air_abi_layout detected = RN_AIR_ABI_NATIVE;
+        if (!abi_lay || abi_lay(&lay, sizeof(lay)) || rn_air_classify_abi_v1(abi_ver, &lay, &detected)) {
+            snprintf(err, errlen, "unsupported AIR translator ABI (version %d, binding %u, info %u)",
+                     abi_ver, lay.binding_bytes, lay.kernel_info_bytes);
+            dlclose(g_lib);
+            g_lib = NULL;
+            return 1;
+        }
+        g_abi_layout = detected;
+    } else {
+        g_abi_layout = RN_AIR_ABI_NATIVE;
+    }
 #endif
     // tools next to the library, if any
     static const char *const tools[][2] = {{"METAL2VULKAN_LLVM_DIS", "llvm-dis"}, {"METAL2VULKAN_SPIRV_VAL", "spirv-val"}};
@@ -74,6 +98,8 @@ static int load_locked(const char *dir, char *err, size_t errlen) {
     g_translate = (translate_stage_fn)translate_sym;
     g_translate_fc = (translate_fc_fn)dlsym(g_lib, "rn_air_translate_stage_fc");
     g_translate_tg = (translate_tg_fn)dlsym(g_lib, "rn_air_translate_stage_tg");
+    g_translate_rp = (translate_rp_fn)dlsym(g_lib, "rn_air_translate_stage_rp");
+    g_set_vk_features = (set_vk_features_fn)dlsym(g_lib, "rn_air_set_vk_device_features_v1");
     g_free = (free_fn)dlsym(g_lib, "rn_air_free");
     g_stitch = (stitch_fn)dlsym(g_lib, "rn_air_stitch");
     g_stitch_function = (stitch_function_fn)dlsym(g_lib, "rn_air_stitch_function");
@@ -91,15 +117,42 @@ static int load_locked(const char *dir, char *err, size_t errlen) {
         return 1;
     }
     lib_stamp = lib_identity(path);
+    if (g_vk_registered && g_set_vk_features) {
+        g_features_accepted = g_set_vk_features(g_vk_inst, g_vk_pd, g_vk_gipa, g_vk_features) & g_vk_features;
+    }
     return 0;
 }
 
+static pthread_mutex_t g_air_load_mu = PTHREAD_MUTEX_INITIALIZER;
 static int load(const char *dir, char *err, size_t errlen) {
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&g_air_load_mu);
     int rc = load_locked(dir, err, errlen);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&g_air_load_mu);
     return rc;
+}
+
+void rn_air_bind_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr, uint32_t features) {
+    pthread_mutex_lock(&g_air_load_mu);
+    if (!g_vk_registered && vk_instance && vk_physical_device && vk_get_instance_proc_addr) {
+        g_vk_inst = vk_instance;
+        g_vk_pd = vk_physical_device;
+        g_vk_gipa = vk_get_instance_proc_addr;
+        g_vk_features = features;
+        g_vk_registered = 1;
+        if (g_translate && g_set_vk_features) {
+            g_features_accepted = g_set_vk_features(g_vk_inst, g_vk_pd, g_vk_gipa, g_vk_features) & g_vk_features;
+        }
+    }
+    pthread_mutex_unlock(&g_air_load_mu);
+}
+
+int rn_air_has_render_state(const char *dir) {
+    char err[256] = "";
+    return !load(dir, err, sizeof(err)) && g_translate_rp != NULL;
+}
+
+int rn_air_ordered_fetch_active(void) {
+    return (g_features_accepted & RN_AIR_VK_ORDERED_COLOR) != 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- translation cache
@@ -272,18 +325,38 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
 }
 
 int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg_length *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+    return rn_air_translate_stage_rp(dir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, NULL, info, spirv, spirv_bytes, err, errlen);
+}
+
+int rn_air_translate_stage_rp(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg_length *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
     if (load(dir, err, errlen)) return 1;
-    if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
-    if (ntgs && !g_translate_tg) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_tg (threadgroup lengths)"); return 1; }
+    if (rs && !g_translate_rp) rs = NULL;
+    if (nconsts && !g_translate_fc && !rs) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
+    if (ntgs && !g_translate_tg && !rs) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_tg (threadgroup lengths)"); return 1; }
     const char *cdir = cache_dir();
     uint64_t key = 0;
     if (cdir) {
         key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts);
         for (unsigned i = 0; i < ntgs; i++) key = fnv(key, &tgs[i], sizeof(tgs[i]));   // each set of lengths is its own module
+        if (rs) {
+            const uint32_t rs_tag = 0x52505331u; // "RPS1"
+            key = fnv(key, &rs_tag, sizeof(rs_tag));
+            key = fnv(key, &rs->nattachments, sizeof(rs->nattachments));
+            if (rs->attachments && rs->nattachments)
+                key = fnv(key, rs->attachments, (size_t)rs->nattachments * sizeof(rs->attachments[0]));
+            key = fnv(key, &rs->depth_or_stencil, sizeof(rs->depth_or_stencil));
+            key = fnv(key, &rs->alpha_to_coverage, sizeof(rs->alpha_to_coverage));
+            key = fnv(key, &rs->raster_sample_count, sizeof(rs->raster_sample_count));
+            key = fnv(key, &rs->rasterization_enabled, sizeof(rs->rasterization_enabled));
+            key = fnv(key, &rs->max_call_stack_depth, sizeof(rs->max_call_stack_depth));
+            key = fnv(key, &rs->texture_write_rounding, sizeof(rs->texture_write_rounding));
+        }
         if (cache_load(cdir, key, info, spirv, spirv_bytes)) return 0;
         cache_miss_log(key, stage, bitcode, bytes, entry, consts, nconsts);
     }
-    const int rc = ntgs ? g_translate_tg((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
+    if (info) memset(info, 0, sizeof(*info));
+    const int rc = rs ? g_translate_rp((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, rs, info, spirv, spirv_bytes, err, errlen)
+                 : ntgs ? g_translate_tg((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
                  : nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
                            : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
     if (!rc && g_abi_layout == RN_AIR_ABI_LEGACY_60 && rn_air_expand_legacy60(info)) {
@@ -345,4 +418,10 @@ int rn_air_link_visible(const char *dir, const void *kernel, size_t bytes, const
     if (load(dir, err, errlen)) return 1;
     if (!g_link_visible) { snprintf(err, errlen, "the AIR translator library has no rn_air_link_visible (linked functions)"); return 1; }
     return g_link_visible(kernel, bytes, fns, nfns, text, text_bytes, err, errlen);
+}
+
+// arch-generic uses the baseline AIR translator without tile/mesh/tess/dynamic entry points.
+uint32_t rn_air_probe_caps(const char *dir) {
+    (void)dir;
+    return 0u;
 }

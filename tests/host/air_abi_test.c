@@ -83,6 +83,42 @@ int main(void) {
     assert(rn_air_expand_legacy60(&bad) != 0);
     assert(rn_air_expand_legacy60(NULL) != 0);
 
+    // Runtime ABI v1 classification: native 68-byte, ABI v2/v3 60-byte, and malformed layouts.
+    enum rn_air_abi_layout out = RN_AIR_ABI_NATIVE;
+    rn_air_abi_layout_v1_info v3_60 = {
+        .binding_count = 64, .binding_bytes = 60, .binding_kind_offset = 12, .binding_lod_offset = 52,
+        .kernel_info_bytes = 3928, .bindings_offset = 4, .local_size_offset = 3844,
+        .push_bytes_offset = 3868, .descriptor_set_offset = 3872, .render_targets_offset = 3880,
+        .vertex_index_offset = 3912, .constant_bytes = 32, .constant_data_offset = 24,
+        .threadgroup_bytes = 8,
+    };
+    assert(rn_air_classify_abi_v1(3, &v3_60, &out) == 0 && out == RN_AIR_ABI_LEGACY_60);
+    rn_air_abi_layout_v1_info v2_60 = v3_60;
+    v2_60.kernel_info_bytes = 3920;
+    assert(rn_air_classify_abi_v1(2, &v2_60, &out) == 0 && out == RN_AIR_ABI_LEGACY_60);
+
+    rn_air_abi_layout_v1_info native68 = v3_60;
+    native68.binding_bytes = 68;
+    native68.kernel_info_bytes = 4432;
+    native68.local_size_offset = 4356;
+    native68.push_bytes_offset = 4380;
+    native68.descriptor_set_offset = 4384;
+    native68.render_targets_offset = 4392;
+    native68.vertex_index_offset = 4424;
+    assert(rn_air_classify_abi_v1(3, &native68, &out) == 0 && out == RN_AIR_ABI_NATIVE);
+
+    rn_air_abi_layout_v1_info overflow = v3_60;
+    overflow.kernel_info_bytes = 4433;
+    assert(rn_air_classify_abi_v1(3, &overflow, &out) != 0);
+    assert(rn_air_classify_abi_v1(1, &v3_60, &out) != 0);
+    assert(rn_air_classify_abi_v1(4, &v3_60, &out) != 0);
+    rn_air_abi_layout_v1_info short60 = v3_60;
+    short60.kernel_info_bytes = 3919;
+    assert(rn_air_classify_abi_v1(3, &short60, &out) != 0);
+    rn_air_abi_layout_v1_info bad_set = v3_60;
+    bad_set.descriptor_set_offset = 3876;
+    assert(rn_air_classify_abi_v1(3, &bad_set, &out) != 0);
+
     puts("air_abi_test: ok");
     return 0;
 }

@@ -17,20 +17,30 @@
 #define PPSMC_MSG_EnableAllSmuFeatures 0x6
 #define PPSMC_MSG_EnableSmuFeaturesLow 0x8
 #define PPSMC_MSG_DisableSmuFeaturesLow 0xA
+#define PPSMC_MSG_DisableSmuFeaturesHigh 0xB
 #define PPSMC_MSG_SetDriverDramAddrHigh 0xE
 #define PPSMC_MSG_SetDriverDramAddrLow 0xF
 #define PPSMC_MSG_SetToolsDramAddrHigh 0x10
 #define PPSMC_MSG_SetToolsDramAddrLow 0x11
 #define PPSMC_MSG_RunDcBtc 0x36
 #define PPSMC_MSG_TransferTableSmu2Dram 0x12
+#define PPSMC_MSG_TransferTableDram2Smu 0x13
 #define PPSMC_MSG_GetMinDpmFreq 0x1D          // smu_v13_0_7_ppsmc.h
 #define PPSMC_MSG_GetMaxDpmFreq 0x1E
 #define PPSMC_MSG_GetDpmFreqByIndex 0x1F
 #define PPSMC_MSG_NotifyPowerSource 0x35
 #define PPSMC_MSG_SetSoftMinByFreq 0x19      // smu_v13_0_0_ppsmc.h; argument (PPCLK_e << 16) | MHz
 #define PPSMC_MSG_SetSoftMaxByFreq 0x1A
+#define PPSMC_MSG_SetHardMinByFreq 0x1B
+#define PPSMC_MSG_SetHardMaxByFreq 0x1C
 #define PPSMC_MSG_AllowGfxOff 0x28
 #define PPSMC_MSG_DisallowGfxOff 0x29
+#define PPSMC_MSG_PowerUpVcn 0x2A
+#define PPSMC_MSG_PowerDownVcn 0x2B
+#define PPSMC_MSG_PrepareMp1ForUnload 0x2E
+#define PPSMC_MSG_Mode1Reset 0x2F
+#define PPSMC_MSG_SetPptLimit 0x32
+#define PPSMC_MSG_GetPptLimit 0x33
 #define PPSMC_MSG_GetRunningSmuFeaturesLow 0xC
 #define PPSMC_MSG_GetRunningSmuFeaturesHigh 0xD
 

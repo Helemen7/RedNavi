@@ -50,7 +50,7 @@ typedef struct {
 } rn_air_binding;
 #define RN_AIR_DIM_MS 16
 #define RN_AIR_DIM_ADDRESS_TABLE 0x100   // a buffer binding (kind RN_AIR_BUFFER, metal_index 0xFFFF) with this dim is the table of GPU addresses of the kernel's buffers: 64-bit entry n is the address of the buffer at Metal index n (plus its offset), 32 + n the same for a buffer the kernel sees as array_ref; the plug-in fills it at each dispatch
-enum { RN_AIR_BUFFER = 0, RN_AIR_TEXTURE = 1, RN_AIR_STORAGE_IMAGE = 2, RN_AIR_SAMPLER = 3, RN_AIR_STATIC_SAMPLER = 4, RN_AIR_NULL_TEXTURE = 5, RN_AIR_COLOR_INPUT = 6 };   // 5: a texture the translator adds where the real one is absent in this variant: the plug-in binds a 1 x 1 texture; 6: a [[color(n)]] framebuffer-fetch input (metal_index n): an input attachment of the fragment stage, descriptor set 3, the plug-in binds render target n
+enum { RN_AIR_BUFFER = 0, RN_AIR_TEXTURE = 1, RN_AIR_STORAGE_IMAGE = 2, RN_AIR_SAMPLER = 3, RN_AIR_STATIC_SAMPLER = 4, RN_AIR_NULL_TEXTURE = 5, RN_AIR_COLOR_INPUT = 6, RN_AIR_UNIFORM_BUFFER = 10 };   // 5: a texture the translator adds where the real one is absent in this variant: the plug-in binds a 1 x 1 texture; 6: a [[color(n)]] framebuffer-fetch input (metal_index n): an input attachment of the fragment stage, descriptor set 3, the plug-in binds render target n; 10: constant/uniform buffer emitted by ABI v2/v3 translators
 
 typedef struct {
     uint32_t binding_count;
@@ -82,6 +82,28 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
 // 2048 bytes; each listed one is built into the module at its length, so a different length is a different module (rn_air_translate_stage_tg).
 typedef struct { uint32_t index; uint32_t bytes; } rn_air_tg_length;
 int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg_length *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
+#define RN_AIR_VK_ORDERED_COLOR (1u << 0)
+typedef struct {
+    uint32_t pixel_format;
+    uint32_t blending_enabled;
+    uint32_t write_mask;
+    uint32_t src_rgb, dst_rgb, src_a, dst_a;
+    uint32_t op_rgb, op_a;
+} rn_air_attachment;
+typedef struct {
+    const rn_air_attachment *attachments;
+    uint32_t nattachments;
+    uint32_t depth_or_stencil;
+    uint32_t alpha_to_coverage;
+    uint32_t raster_sample_count;
+    uint32_t rasterization_enabled;
+    uint32_t max_call_stack_depth;
+    uint32_t texture_write_rounding;
+} rn_air_render_state;
+void rn_air_bind_vk_device(void *vk_instance, void *vk_physical_device, void *vk_get_instance_proc_addr, uint32_t features);
+int rn_air_has_render_state(const char *dir);
+int rn_air_ordered_fetch_active(void);
+int rn_air_translate_stage_rp(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg_length *tgs, unsigned ntgs, const rn_air_render_state *rs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen);
 void rn_air_free(uint32_t *spirv, size_t bytes);
 
 // Function stitching (newLibraryWithStitchedDescriptor:, which CoreImage compiles its filter graphs with). One graph of calls to stitchable functions becomes the LLVM text of one compute kernel
@@ -112,6 +134,16 @@ int rn_air_link_visible(const char *dir, const void *kernel, size_t bytes, const
 // slot, and each lookup dispatches on the word it reads, so the table can be filled after the pipeline exists. A kernel without a table is linked as rn_air_link_visible does. A
 // translator library without rn_air_link_runtime links with rn_air_link_visible, which has no tables. Text released with rn_air_stitch_free().
 int rn_air_link_runtime(const char *dir, const void *kernel, size_t bytes, const rn_air_stitch_fn *fns, unsigned nfns, char **text, size_t *text_bytes, char *err, size_t errlen);
+
+// Bitmask of optional Metal 3 shader lowering entry points exported by the translator.
+#define RN_AIR_CAP_TILE_PIPELINES            (1u << 0)
+#define RN_AIR_CAP_TESS_PIPELINES            (1u << 1)
+#define RN_AIR_CAP_MESH_PIPELINES            (1u << 2)
+#define RN_AIR_CAP_FUNCTION_POINTERS         (1u << 3)
+#define RN_AIR_CAP_DYNAMIC_LIBRARIES         (1u << 4)
+#define RN_AIR_CAP_RENDER_FUNCTION_POINTERS  (1u << 5)
+#define RN_AIR_CAP_RENDER_DYNAMIC_LIBRARIES  (1u << 6)
+uint32_t rn_air_probe_caps(const char *dir);
 
 #ifdef __cplusplus
 }

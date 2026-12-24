@@ -9,12 +9,15 @@
 #include <string.h>
 #include "gfx11.h"
 #include "gc_regs.h"
+#include "mmhub_regs.h"
 
 const rn_gc_offsets *rn_gc = &kRNGcOffsets_alt;
+const rn_mmhub_offsets *rn_mmhub = &kRNMmhubOffsets_300;
 static rn_device dev;
 static rn_device *adev = &dev;
 // Form the base index before expanding the register table macro.
 #define GC(reg) (dev.reg_offset[RN_GC_HWIP][0][reg##_BASE_IDX] + (reg))
+#define MM(reg) (dev.reg_offset[RN_MMHUB_HWIP][0][reg##_BASE_IDX] + (reg))
 static constexpr u64 ring = 0x0c010000;
 static constexpr u32 hdp = 0x10000 + 0xf7;
 static constexpr u32 halt = 0x14000000, reset = 0x003c0000;
@@ -60,6 +63,10 @@ extern "C" u32 rn_rreg32(rn_device *, u32 reg) {
     if (reg == GC(regSCRATCH_REG0) && hw.inject == Inject::Seed) return 0xdeadbeef;
     if (reg == GC(regGCVM_L2_PROTECTION_FAULT_STATUS) &&
         (hw.inject == Inject::Fault || (hw.inject == Inject::LateFault && hw.kicks))) return 0xd32;
+    if (dev.reg_offset[RN_MMHUB_HWIP][0][0]) {
+        if (reg == MM(regMMVM_INVALIDATE_ENG17_SEM)) return 1u;
+        if (reg == MM(regMMVM_INVALIDATE_ENG17_ACK)) return 1u;
+    }
     return hw.regs[reg];
 }
 
@@ -188,6 +195,20 @@ int main() {
         assert(!legacy.verified_entries && !legacy.init_error);
         assert(legacy.rb0_base_hi_rd == ring + 0x2000);  // legacy diagnostic is MQD low
     }
+    // MMHUB semaphore-guarded GART flush on both 3.0.0 (Navi 32) and 3.0.2 (Navi 33),
+    // plus pre-MES fallback return code for rn_navi33_vm_invalidate_fast.
+    for (const auto *mmTable : {&kRNMmhubOffsets_300, &kRNMmhubOffsets_302}) {
+        rn_mmhub = mmTable;
+        prepare(Inject::None);
+        dev.reg_offset[RN_MMHUB_HWIP][0][0] = 0x2000;
+        assert(rn_mmhub_gart_flush(adev) == 0);
+        assert(hw.regs[MM(regMMVM_INVALIDATE_ENG17_REQ)] == 0x00f80001u);
+        assert(hw.regs[MM(regMMVM_INVALIDATE_ENG17_SEM)] == 0u);
+        assert((hw.regs[MM(regMMVM_L2_BANK_SELECT_RESERVED_CID2)] & (1u << 25)) != 0u);
+        assert(rn_navi33_vm_invalidate_fast(adev, 0) < 0);
+        assert(rn_navi33_vm_invalidate_fast(adev, 1) == 2);
+    }
+    rn_mmhub = &kRNMmhubOffsets_300;
     puts("navi33_gfx_test: ok");
     return 0;
 }

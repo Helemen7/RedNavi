@@ -40,6 +40,7 @@
 #include <stdarg.h>
 #include "../RedNavi/display_policy_io.h"
 #include "accel_abi.h"
+#include "scanout_rows.h"
 
 static_assert(sizeof(IOGraphicsAccelerator2) == 3544, "the family class is 3544 bytes in the registry (docs/M6_ACCEL_ABI.md)");
 
@@ -664,8 +665,10 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     }
     uint32_t sw = surf->getWidth(), sh = surf->getHeight(), sp = surf->getBytesPerRow(), fmt = surf->getPixelFormat();
     if (say) rnNote("  surface %ux%u pitch %u format %08x; scanout %llux%llu pitch %llu", sw, sh, sp, fmt, width, height, pitch);
-    if (fmt != 0x42475241 || sw != width || sh != height || sp < sw * 4 || sp % 4) {
-        if (say) rnNote("  surface does not match the scanout (BGRA, same size): not copied");
+    const bool isBgra = (fmt == 0x42475241u);
+    const bool isL10r = (fmt == 0x6c313072u);
+    if ((!isBgra && !isL10r) || sw != width || sh != height || sp < sw * 4 || sp % 4) {
+        if (say) rnNote("  surface does not match the scanout (BGRA/l10r, same size): not copied");
         if (rnOrderedInherit() && gSelf) gSelf->setProperty("display-tx-skipped-count", gPresCounters.recordTx(false), 32);
         return 0;
     }
@@ -683,11 +686,42 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     IOReturn pr = md->prepare();
     IOMemoryMap *src = pr == kIOReturnSuccess ? md->map(kIOMapReadOnly) : nullptr;
     const bool copied = dst && src;
+    const char *copyMode = "memcpy";
     if (copied) {
         const uint8_t *sb = reinterpret_cast<const uint8_t *>(src->getVirtualAddress());
         size_t row = sp < pitch ? sp : pitch;
-        for (uint64_t y = 0; y < height; y++) memcpy(dst + y * pitch, sb + y * sp, row);
-        __sync_synchronize();   // the scanout mapping is write-combined: the stores must have left the CPU before the display engine is let at them
+        static uint32_t streamOpt = 0, streamRead = 0;
+        if (!streamRead) {
+            streamRead = 1;
+            if (!PE_parse_boot_argn("rednavi_accel2_stream", &streamOpt, sizeof(streamOpt)))
+                streamOpt = rnOrderedInherit() ? 1u : 0u;
+        }
+        const bool useStream = (streamOpt == 1u);
+        bool streamed = false;
+        if (useStream) {
+            if (isL10r) {
+                streamed = rn_scanout::copyL10rToBgraRows(dst, static_cast<size_t>(pitch), sb, sp, sw, static_cast<size_t>(height));
+                if (streamed) copyMode = "movnti-l10r";
+            } else {
+                const size_t packed = static_cast<size_t>(sw) * 4u;
+                streamed = rn_scanout::copyPackedRows(dst, static_cast<size_t>(pitch), sb, sp, packed < row ? packed : row, static_cast<size_t>(height));
+                if (streamed) copyMode = "movnti";
+            }
+        }
+        if (streamed) {
+            __asm__ volatile("sfence" ::: "memory");
+        } else if (isL10r) {
+            copyMode = "scalar-l10r";
+            for (uint64_t y = 0; y < height; y++) {
+                const uint32_t *inRow = reinterpret_cast<const uint32_t *>(sb + y * sp);
+                uint32_t *outRow = reinterpret_cast<uint32_t *>(dst + y * pitch);
+                for (uint32_t x = 0; x < sw; x++) outRow[x] = rn_scanout::packArgb2101010ToBgra8(inRow[x]);
+            }
+            __sync_synchronize();
+        } else {
+            for (uint64_t y = 0; y < height; y++) memcpy(dst + y * pitch, sb + y * sp, row);
+            __sync_synchronize();   // the scanout mapping is write-combined: the stores must have left the CPU before the display engine is let at them
+        }
         if (say && !rnOrderedInherit()) {   // a sample of the surface that was copied: how many of 4096 spread pixels are not black (alpha ignored), and a few values
             unsigned nz = 0; uint32_t v0 = 0, v1 = 0, v2 = 0;
             for (unsigned i = 0; i < 4096; i++) {
@@ -696,7 +730,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
                 if (px & 0x00ffffff) nz++;
                 if (i == 0) v0 = px; else if (i == 1) v1 = px; else if (i == 2) v2 = px;
             }
-            rnNote("  copied; %u of 4096 sampled pixels are not black (first three: %08x %08x %08x)", nz, v0, v1, v2);
+            rnNote("  copied (%s); %u of 4096 sampled pixels are not black (first three: %08x %08x %08x)", copyMode, nz, v0, v1, v2);
         }
     } else if (say) rnNote("  copy skipped: scanout map %p, surface prepare %x, map %p", (void *)dst, pr, (void *)src);
     if (src) src->release();
@@ -711,6 +745,7 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
             if (cnt == 1 || !(cnt & 15)) {
                 gSelf->setProperty("display-tx-count", cnt, 32);
                 gSelf->setProperty("display-tx-last-copy-ns", copyNs, 64);
+                gSelf->setProperty("display-tx-copy-mode", copyMode);
             }
         } else {
             gSelf->setProperty("display-tx-skipped-count", cnt, 32);
@@ -1184,6 +1219,9 @@ IOReturn RedNaviAccel2::newUserClient(task_t owningTask, void *securityID, UInt3
         r = ready ? IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, properties, handler)
                   : kIOReturnNotReady;
         if (r == kIOReturnSuccess && !*handler) r = kIOReturnError;
+        if (r == kIOReturnSuccess && gFb && gFb->getProvider()) {
+            gFb->getProvider()->callPlatformFunction("rednavi-set-display-owner", false, owningTask, nullptr, nullptr, nullptr);
+        }
         setProperty("display-pipe-open-result", static_cast<uint32_t>(r), 32);
         rnNote("ordered-inherit display client: pipe created %d, open 0x%x", (int)ready, (unsigned)r);
         return r;

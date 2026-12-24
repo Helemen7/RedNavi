@@ -212,6 +212,32 @@ int main() {
     assert(!fc.apply(&dev, running, 80, false, fanSend));
     assert(fc.failed && !fc.manualActive && fanCalls == 0 && fc.error == -ERANGE);
 
+    // Fixed PWM mode respects configured duty and forces thermal safety floor at >=85C / >=95C.
+    FanConfig fixedCfg{};
+    fixedCfg.mode = 2;
+    fixedCfg.fixedPwm = 40;
+    fc.configure(fixedCfg);
+    gThmCtrl1 = 200u;
+    failFanMsg = 0;
+    assert(fc.apply(&dev, running, 50, false, fanSend) && fc.manualActive && fc.appliedPwm == 40);
+    assert(fc.mode() == FanMode::ThmFixedPwm);
+    assert(fc.apply(&dev, running, 86, false, fanSend) && fc.appliedPwm == 85);
+    assert(fc.apply(&dev, running, 96, false, fanSend) && fc.appliedPwm == 100);
+    assert(fc.apply(&dev, running, 60, true, fanSend) && !fc.manualActive && fc.appliedPwm == kFanAuto);
+
+    // publishFields exposes live GFX/SOC/MEM voltages in mV when plausible.
+    rn_smu13_metrics vm = makeSample(200, 50, 60, 45, 1600, 0, 0);
+    vm.voltage[0] = 890;
+    vm.voltage[1] = 950;
+    vm.voltage[2] = 1350;
+    u32 sawGfxMv = 0, sawSocMv = 0, sawMemMv = 0;
+    publishFields(vm, 12345, mon, [&](const char *k, u64 v) {
+        if (!strcmp(k, "vdd_gfx_mv")) sawGfxMv = static_cast<u32>(v);
+        if (!strcmp(k, "vdd_soc_mv")) sawSocMv = static_cast<u32>(v);
+        if (!strcmp(k, "vdd_mem_mv")) sawMemMv = static_cast<u32>(v);
+    });
+    assert(sawGfxMv == 890 && sawSocMv == 950 && sawMemMv == 1350);
+
     // DisableSmuFeaturesLow error leaves THM registers untouched.
     fc.configure(1);
     gThmCtrl1 = 200u;
@@ -229,6 +255,40 @@ int main() {
     rn_smu13_metrics busy = makeSample(2, 60, 70, 90, 2200, 1200, 45);
     assert(gov2.tick(busy, 80, true, fakeSend));
     assert(gov2.band == ThermalBand::Normal && lastFreq == 0xFFFFu && gov2.appliedMhz == 0);
+
+    // 9. UtilizationSmoother damps sawtooth bursts, handles reset/clamp, preserves low load, decays to 0.
+    {
+        constexpr u64 kSec = 1000000000ull;
+        UtilizationSmoother us;
+        u64 t = kSec, b = 0;
+        assert(us.update(t, b) == 0);                          // baseline only
+        t += kSec; b += kSec / 4;
+        assert(us.update(t, b) == 25);                         // first interval primes immediately
+        // Alternating 0% / 25% sawtooth settles into a narrow band around ~12.5%.
+        u32 lo = 100, hi = 0;
+        for (int i = 0; i < 20; ++i) {
+            t += kSec;
+            if (i % 2 == 1) b += kSec / 4;
+            const u32 pct = us.update(t, b);
+            if (i >= 12) { if (pct < lo) lo = pct; if (pct > hi) hi = pct; }
+        }
+        assert(lo >= 10 && hi <= 15 && (hi - lo) <= 4);
+        // Idle decays cleanly all the way to exact 0.
+        for (int i = 0; i < 40; ++i) { t += kSec; (void)us.update(t, b); }
+        assert(us.smoothBp == 0 && us.update(t + kSec, b) == 0);
+        // Counter decrease is clamped to 0% rather than wrapping.
+        assert(us.update(t + 2 * kSec, b - 100) == 0);
+        // Low steady desktop load (2%) stays visible.
+        u64 t2 = kSec, b2 = 0;
+        UtilizationSmoother low;
+        (void)low.update(t2, b2);
+        u32 pct2 = 0;
+        for (int i = 0; i < 10; ++i) { t2 += kSec; b2 += 20000000ull; pct2 = low.update(t2, b2); }
+        assert(pct2 == 2);
+        // Over-100% dual-queue burst clamps cleanly to 100%.
+        t2 += kSec; b2 += 3 * kSec;
+        assert(low.update(t2, b2) <= 100 && low.smoothBp <= 10000);
+    }
 
     puts("smu13_policy_test: ok");
     return 0;

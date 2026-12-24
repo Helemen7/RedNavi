@@ -37,7 +37,11 @@ enum {
     RN_UC_VRAM_PEEK = 18,        // in rn_uc_vram_peek, out rn_uc_vram_peek_result (debugging: reads VRAM through the index/data registers, any offset)
     RN_UC_BO_USERPTR = 21,       // in rn_uc_bo_userptr, out rn_uc_bo_info: a buffer over a page-aligned range of the caller's own memory (an IOSurface's), wired for the buffer's life
     RN_UC_FB_OVERRIDE = 20,      // in: n x 24 bytes (kind, selector, result, unused, value), 0 to 16 entries: the answers RedNaviFB gives to framebuffer attributes (experiments; an empty input clears them)
-    RN_UC_COUNT
+    // Strictly additive selectors beyond UAPI 11 (RN_UAPI_VERSION stays 11 for prebuilt RADV compatibility).
+    RN_UC_COMPUTE_CAPS = 22,     // out rn_uc_compute_caps
+    RN_UC_IRQ_STATE = 23,        // out rn_uc_irq_state
+    RN_UC_CAPS = 30,             // out rn_uc_caps
+    RN_UC_COUNT = 39
 };
 
 // A buffer is mapped into the caller with IOConnectMapMemory64(connection, handle, ...): the memory type is the handle.
@@ -288,5 +292,65 @@ struct rn_uc_diag {
     uint32_t queue_resets, gfx_queue_resets;  // resets of the compute and of the graphics queue since boot (all connections)
     uint32_t gfx_rptr, gfx_wptr;              // the graphics ring's read pointer word and the dwords written to it (modulo 2^32)
 };
+
+// Additive capability and diagnostic structs (selectors >= 22, UAPI 11 layout untouched).
+#define RN_CAP_GPU_CLOCK 1u
+#define RN_CAP_PRT 2u
+#define RN_CAP_SHARE 4u
+#define RN_CAP_SMU_TELEMETRY 8u
+#define RN_CAP_SMU_DPM_SET 16u
+#define RN_CAP_DISPLAY_ROLE 32u
+#define RN_CAP_DISPLAY_ROLE_ENFORCED 64u
+#define RN_CAP_SHARED_SURFACE 128u
+#define RN_CAP_DCN_ASYNC_FENCE 256u
+#define RN_CAP_VA_MTYPE_UC 512u
+#define RN_CAP_COMPUTE_CHAIN 1024u
+#define RN_CAP_SDMA 2048u
+
+#define RN_UC_RESET_UNSUPPORTED 0xfeu
+#define RN_PRESENT_CHECK 2u
+
+struct rn_uc_caps {
+    uint32_t caps;
+    uint32_t pad;
+    uint64_t reserved[3];
+};
+
+struct rn_uc_compute_caps {
+    uint32_t pgm_lo;
+    uint32_t pgm_rsrc1;
+    uint32_t pgm_rsrc3;
+    uint32_t start_x;
+    uint32_t num_workgroups_x;
+    uint32_t resource_limits;
+    uint32_t gc_base;
+};
+
+struct rn_uc_irq_state {
+    uint32_t owner_up;
+    uint32_t msi;
+    uint32_t interrupts;
+    uint32_t eop;
+    uint32_t ring_entries;
+    uint32_t last_client;
+    uint32_t last_src;
+    uint32_t last_ring_id;
+    uint32_t last_data0;
+    uint32_t waits_by_irq;
+    uint32_t waits_total;
+    uint32_t ih_rb_cntl;
+    uint32_t me_int_cntl;
+};
+
+_Static_assert(sizeof(struct rn_uc_info) == 120, "rn_uc_info ABI size changed");
+_Static_assert(sizeof(struct rn_uc_bo_info) == 24, "rn_uc_bo_info ABI size changed");
+_Static_assert(sizeof(struct rn_uc_va_map) == 32, "rn_uc_va_map ABI size changed");
+_Static_assert(sizeof(struct rn_uc_wait_seq_result) == 16, "rn_uc_wait_seq_result ABI size changed");
+_Static_assert(sizeof(struct rn_uc_reset_result) == 16, "rn_uc_reset_result ABI size changed");
+_Static_assert(sizeof(struct rn_uc_submit) == 280, "rn_uc_submit ABI size changed");
+_Static_assert(sizeof(struct rn_uc_submit_chain) == 368, "rn_uc_submit_chain ABI size changed");
+_Static_assert(sizeof(struct rn_uc_caps) == 32, "rn_uc_caps size mismatch");
+_Static_assert(sizeof(struct rn_uc_compute_caps) == 28, "rn_uc_compute_caps size mismatch");
+_Static_assert(sizeof(struct rn_uc_irq_state) == 52, "rn_uc_irq_state size mismatch");
 
 #endif

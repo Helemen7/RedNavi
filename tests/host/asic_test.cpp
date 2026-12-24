@@ -6,6 +6,7 @@
 //   build/asic_test table.bin [pci device ID in hex]
 #include "../../RedNavi/asic.h"
 #include "../../RedNavi/gc_regs.h"
+#include "../../RedNavi/mmhub_regs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +73,7 @@ static void testLookup() {
     uint32_t len = static_cast<uint32_t>(t.size());
     const rn_asic_board *board = nullptr;
     const rn_asic *a = rn_asic_lookup(t.data(), len, 0x747E, &board);
-    CHECK(a && !strcmp(a->name, "Navi 32") && board && board->vram_mb == 16384 && !strcmp(board->model, "AMD Radeon RX 7800 XT"));
+    CHECK(a && !strcmp(a->name, "Navi 32") && a->gb_addr_config == 0x00000444u && board && board->vram_mb == 16384 && !strcmp(board->model, "AMD Radeon RX 7800 XT"));
     CHECK(!rn_asic_uses_halted_rs64(a) && a && !a->ladder_bringup);
     CHECK(!rn_mmhub_is_302(t.data(), len));
     {
@@ -86,7 +87,8 @@ static void testLookup() {
     CHECK(!strcmp(rn_display_mode_name(RN_DISPLAY_NONE), "none"));
     CHECK(!strcmp(rn_display_mode_name(RN_DISPLAY_OWN), "own"));
     CHECK(!strcmp(rn_display_mode_name(RN_DISPLAY_INHERIT), "inherit-gop"));
-    CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr));              // right versions, a device ID that is not a Navi 32 board
+    const rn_asic_board *missBoard = board;
+    CHECK(!rn_asic_lookup(t.data(), len, 0x7480, &missBoard) && !missBoard); // right versions, a device ID that is not a Navi 32 board; clears *board
     CHECK(board && board->write_ok == 1);
     // Boards that share the device ID are told apart by the memory size the register reports (16368 MB on the 7800 XT, about 12272 MB on the 7700 XT).
     const rn_asic_board *bd = nullptr;
@@ -157,7 +159,7 @@ static void testRealNavi33() {
     for (uint16_t dev : {0x747E, 0x744C, 0x1586}) CHECK(!rn_asic_lookup(t.data(), len, dev, nullptr));
     const rn_asic_board *board = nullptr;
     const rn_asic *a = rn_asic_lookup(t.data(), len, 0x7480, &board, 8176);
-    CHECK(a && !strcmp(a->name, "Navi 33") && board && !strcmp(board->model, "AMD Radeon RX 7600") && board->vram_mb == 8192);
+    CHECK(a && !strcmp(a->name, "Navi 33") && a->gb_addr_config == 0x00000343u && board && !strcmp(board->model, "AMD Radeon RX 7600") && board->vram_mb == 8192);
     CHECK(rn_asic_uses_halted_rs64(a) && a && a->ladder_bringup == 1);
     CHECK(rn_mmhub_is_302(t.data(), len));
     CHECK(board && board->write_ok == 0 && !board->replay && board->psp_tmr_mb == 8128 && (uint64_t)board->psp_tmr_mb < board->vram_mb);
@@ -195,6 +197,12 @@ int main(int argc, char **argv) {
     CHECK(rn_gc_select({11, 0, 2}) == 1 && regGCMC_VM_FB_LOCATION_BASE == 0x1678 && regGCVM_L2_CNTL == 0x15bc);
     CHECK(rn_gc_select({11, 0, 3}) == 1 && regGCMC_VM_FB_LOCATION_BASE == 0x1688 && regGCVM_L2_CNTL == 0x15c0);
     CHECK(rn_gc_select({11, 5, 0}) == 0 && regGCMC_VM_FB_LOCATION_BASE == 0x1688);   // no table: the selection stays
+    // MMHUB register offsets: 3.0.0/3.0.1 (Navi 32) vs 3.0.2 (Navi 33)
+    CHECK(regMMVM_L2_CNTL == 0x0700 && regMMVM_L2_PROTECTION_FAULT_STATUS == 0x070c);
+    CHECK(rn_mmhub_select({3, 0, 2}) == 1 && regMMVM_L2_CNTL == 0x0680 && regMMVM_L2_PROTECTION_FAULT_STATUS == 0x068c);
+    CHECK(rn_mmhub_select({3, 0, 1}) == 1 && regMMVM_L2_CNTL == 0x0700);
+    CHECK(rn_mmhub_select({3, 0, 0}) == 1 && regMMVM_L2_CNTL == 0x0700);
+    CHECK(rn_mmhub_select({3, 1, 0}) == 0 && regMMVM_L2_CNTL == 0x0700);   // no table: the selection stays
     testVersions();
     testLookup();
     testBad();
