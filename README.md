@@ -4,8 +4,8 @@
 
 # RedNavi
 
-**A native macOS display driver for AMD Navi 32 (RDNA 3) GPUs.**
-Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan through RADV, and Metal on the way.
+**A native macOS display driver for AMD RDNA 3 GPUs.**
+Radeon RX 7800 XT, RX 7700 XT and RX 7600: native display, Vulkan through RADV, and Metal on top of it.
 
 [![Licence](https://img.shields.io/badge/LICENCE-GPL--3.0-a8123a?style=for-the-badge&labelColor=555)](LICENSE)
 [![Status](https://img.shields.io/badge/STATUS-EXPERIMENTAL-a8123a?style=for-the-badge&labelColor=555)](#)
@@ -19,9 +19,15 @@ Starting with the Radeon RX 7800 XT (`1002:747E`): native display, Vulkan throug
 </div>
 
 > [!WARNING]
-> **Experimental, not a final release.** The RX 7700 XT runs: on one tester's card the driver takes over the display and the GPU draws the desktop through Metal, at 3440x1440 up to 240 Hz. Its start is unfinished: without a wait it hung on that card on 2026-12-23, so the accelerator starts 30 seconds later there by default (`rednavi_accel2_delay`). A build with all the firmware headers does the full start by default on this card. Boot with `rednavi_safe=1` to keep the firmware's picture, and have a USB stick with an OpenCore EFI without the RedNavi kexts.
+> **Experimental.** RedNavi needs OpenCore and SIP turned off, it writes to the GPU from the kernel, and it can hang or crash your machine. Do not install it on a machine you depend on, and have a USB stick with a working OpenCore EFI without the RedNavi kexts. What works and what does not is in the [release notes](docs/RELEASE_NOTES.md).
 
-> **For developers only.** This is a research prototype, not a driver you can install and use. It needs OpenCore and SIP turned off, it writes to the GPU from the kernel, and it can hang or crash your machine. Keep a backup EFI on a USB stick. Vulkan (Mesa's RADV, through a bridge to the kext) runs on the card in test programs. Metal is at an early stage: on the development machine WindowServer composes the desktop on the GPU through our plug-in, and since 2026-11-21 without the visual glitches it had.
+| Card | State | Guide |
+|---|---|---|
+| **RX 7800 XT** | The development card. Starts without boot-args; GPU-drawn desktop, Metal, video decoding | [INSTALL.md](docs/INSTALL.md) |
+| **RX 7700 XT** | Runs on one tester's card, up to 3440x1440 at 240 Hz. The accelerator starts 30 seconds late, because the start hung there without the wait | [INSTALL.md](docs/INSTALL.md) |
+| **RX 7600** | Runs on two testers' cards, with its own files and boot-args. No video decoding | [INSTALL_RX7600.md](docs/INSTALL_RX7600.md) |
+
+No other card works: on those the driver only reads.
 
 **Join the community:** [Discord](https://discord.gg/7G3bVnKgQM) for questions, test results and hardware support (RX 7600, RX 7700 XT, APUs), and the [issues](https://github.com/Helemen7/RedNavi/issues) for the work itself. Testers with a Linux or Hackintosh machine are welcome: the first step, a read-only capture, is in [docs/ADDING_A_GPU.md](docs/ADDING_A_GPU.md).
 
@@ -62,7 +68,7 @@ RedNavi is built from scratch in my spare time. If this driver saves you time or
 
 ## Status
 
-**Pre-alpha.** On the development machine (RX 7800 XT, macOS Sequoia):
+**Experimental.** On the development machine (RX 7800 XT, macOS Tahoe 26.7.3):
 
 - **Display:** our own kext drives the DCN 3.2 display engine, with no GOP/VESA framebuffer; DisplayPort and HDMI, modes from the EDID up to 1920x1080 at 144 Hz, changed live from System Settings.
 - **Acceleration:** PSP, SMU, GFX, MES and SDMA firmware loaded by the kext; compute and graphics queues; Mesa's RADV (Vulkan) runs on top.
@@ -94,9 +100,9 @@ make DEBUG=1
 
 ## Installing
 
-**RX 7800 XT: follow [docs/INSTALL.md](docs/INSTALL.md).** No `rednavi_*` boot-arg is needed; every one of them, with its default, is in [docs/BOOT_ARGS.md](docs/BOOT_ARGS.md). `rednavi_safe=1` turns the driver off for recovery.
+**RX 7800 XT and RX 7700 XT: follow [docs/INSTALL.md](docs/INSTALL.md). RX 7600: follow [docs/INSTALL_RX7600.md](docs/INSTALL_RX7600.md).** On the first two no `rednavi_*` boot-arg is needed; every one of them, with its default, is in [docs/BOOT_ARGS.md](docs/BOOT_ARGS.md). `rednavi_safe=1` turns the driver off for recovery.
 
-A build with the firmware headers writes to the RX 7800 XT **without being asked**. On any other card, and in a build without firmware (the CI artifacts), the probe only reads:
+A build with the firmware headers writes to the RX 7800 XT and the RX 7700 XT **without being asked**. On any other card, and in a build without firmware (the CI artifacts), the probe only reads:
 
 ```
 ioreg -rn RedNaviProbe -l -x > probe.txt
