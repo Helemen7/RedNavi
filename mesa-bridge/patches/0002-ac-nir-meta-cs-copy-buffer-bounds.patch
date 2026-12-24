@@ -1,0 +1,174 @@
+diff --git a/src/amd/common/nir/ac_nir_meta_cs_clear_copy_buffer.c b/src/amd/common/nir/ac_nir_meta_cs_clear_copy_buffer.c
+index b4a5921..a4dc7e7 100644
+--- a/src/amd/common/nir/ac_nir_meta_cs_clear_copy_buffer.c
++++ b/src/amd/common/nir/ac_nir_meta_cs_clear_copy_buffer.c
+@@ -73,6 +73,33 @@ load_buffer_sparse(nir_builder *b, const ac_cs_clear_copy_buffer_key *const key,
+    return load_buffer(b, key, num_components, bit_size, buf, offset, access, align_mul, align_offset);
+ }
+ 
++/* Load exactly count elements into comps[dst_start .. dst_start + count - 1]
++ * without rounding the load size up past the end of the source buffer.
++ */
++static void
++load_buffer_exact_range(nir_builder *b, const ac_cs_clear_copy_buffer_key *const key,
++                        nir_def **comps, unsigned dst_start, unsigned count,
++                        const unsigned bit_size, nir_def *buf, nir_def *offset,
++                        const enum gl_access_qualifier access, const unsigned align_mul,
++                        const unsigned align_offset, const bool sparse)
++{
++   unsigned elem_bytes = bit_size / 8;
++   unsigned loaded = 0;
++
++   while (loaded < count) {
++      unsigned remaining = count - loaded;
++      unsigned chunk = remaining >= 8 ? 8 : remaining >= 4 ? 4 : remaining;
++      unsigned byte_off = loaded * elem_bytes;
++      nir_def *chunk_val =
++         load_buffer_sparse(b, key, chunk, bit_size, buf,
++                            byte_off ? nir_iadd_imm(b, offset, byte_off) : offset,
++                            access, align_mul, (align_offset + byte_off) % align_mul, sparse);
++      for (unsigned i = 0; i < chunk; i++)
++         comps[dst_start + loaded + i] = chunk == 1 ? chunk_val : nir_channel(b, chunk_val, i);
++      loaded += chunk;
++   }
++}
++
+ static nir_def *
+ load_buffer_addr_from_user_data(nir_builder *b,
+                 nir_def *user_data, const unsigned user_data_index)
+@@ -216,8 +243,6 @@ ac_create_clear_copy_buffer_cs(const ac_cs_clear_copy_buffer_options *const opti
+                            (unsigned)realign_offset % 2 == 0 ? 2 : 1;
+       unsigned bit_size = alignment * 8;
+       unsigned num_comps = key->dwords_per_thread * 4 / alignment;
+-      nir_if *if_first_thread = NULL;
+-      nir_def *value0 = NULL;
+       nir_def *src_buf;
+ 
+       if (key->addr_user_data)
+@@ -225,45 +250,95 @@ ac_create_clear_copy_buffer_cs(const ac_cs_clear_copy_buffer_options *const opti
+       else
+          src_buf = nir_imm_int(&b, 0);
+ 
+-      if (realign_offset < 0) {
+-         /* if src_align_offset is less than dst_align_offset, realign_offset is
+-          * negative, which causes the first thread to use a negative buffer offset, which goes
+-          * entirely out of bounds because the offset is treated as unsigned. Instead of that,
+-          * the first thread should load from offset 0 by not loading the bytes before
+-          * the beginning of the buffer.
++      if (key->dst_single_thread_unaligned) {
++         /* Single thread unaligned on both ends: load only the exact in-bounds source
++          * components covering [dst_align_offset .. dst_last_thread_bytes) so raw global
++          * loads (addr_user_data) never read past the end of the source buffer.
+           */
+-         if_first_thread = nir_push_if(&b, nir_ieq_imm(&b, thread_id, 0));
+-         {
+-            unsigned num_removed_comps = -realign_offset / alignment;
+-            unsigned num_inbounds_comps = num_comps - num_removed_comps;
+-
+-            /* Only 8 and 16 component vectors are valid after 5 in NIR. */
+-            while (!nir_num_components_valid(num_inbounds_comps))
+-               num_inbounds_comps = util_next_power_of_two(num_inbounds_comps);
++         unsigned first_comp = key->dst_align_offset / alignment;
++         unsigned end_comp = DIV_ROUND_UP(key->dst_last_thread_bytes, alignment);
++         unsigned count = end_comp - first_comp;
++         int load_off = (int)(first_comp * alignment) + realign_offset;
++         assert(load_off >= 0 && count > 0 && end_comp <= num_comps);
++
++         nir_def *comps[16];
++         assert(num_comps <= ARRAY_SIZE(comps));
++         for (unsigned i = 0; i < num_comps; i++)
++            comps[i] = nir_undef(&b, 1, bit_size);
++
++         load_buffer_exact_range(&b, key, comps, first_comp, count, bit_size, src_buf,
++                                 load_off ? nir_iadd_imm(&b, offset, load_off) : offset,
++                                 ACCESS_RESTRICT, 4, (unsigned)load_off % 4,
++                                 key->src_scalarize_for_sparse);
++         value = nir_vec(&b, comps, num_comps);
++      } else {
++         nir_if *if_first_thread = NULL, *if_last_thread = NULL;
++         nir_def *value0 = NULL, *value_last = NULL;
++
++         if (realign_offset < 0) {
++            /* if src_align_offset is less than dst_align_offset, realign_offset is
++             * negative, which causes the first thread to use a negative buffer offset, which goes
++             * entirely out of bounds because the offset is treated as unsigned. Instead of that,
++             * the first thread should load from offset 0 by not loading the bytes before
++             * the beginning of the buffer.
++             */
++            if_first_thread = nir_push_if(&b, nir_ieq_imm(&b, thread_id, 0));
++            {
++               unsigned num_removed_comps = -realign_offset / alignment;
++               unsigned num_inbounds_comps = num_comps - num_removed_comps;
++
++               nir_def *comps[16];
++               assert(num_comps <= ARRAY_SIZE(comps));
++               for (unsigned i = 0; i < num_comps; i++)
++                  comps[i] = nir_undef(&b, 1, bit_size);
+ 
+-            value0 = load_buffer_sparse(&b, key, num_inbounds_comps, bit_size, src_buf, offset,
+-                                        ACCESS_RESTRICT, 4, 0, key->src_scalarize_for_sparse);
++               load_buffer_exact_range(&b, key, comps, num_removed_comps, num_inbounds_comps,
++                                       bit_size, src_buf, offset, ACCESS_RESTRICT, 4, 0,
++                                       key->src_scalarize_for_sparse);
++               value0 = nir_vec(&b, comps, num_comps);
++            }
++            nir_push_else(&b, if_first_thread);
++         }
+ 
+-            /* Add the components that we didn't load as undef. */
+-            nir_def *comps[16];
+-            assert(num_comps <= ARRAY_SIZE(comps));
+-            for (unsigned i = 0; i < num_comps; i++) {
+-               if (i < num_removed_comps)
++         unsigned num_last_comps =
++            key->dst_last_thread_bytes ? DIV_ROUND_UP(key->dst_last_thread_bytes, alignment) : num_comps;
++         if (key->dst_last_thread_bytes && key->addr_user_data && num_last_comps < num_comps) {
++            /* Raw global loads (addr_user_data) have no hardware descriptor bounds check.
++             * Clamp the last thread's load to only the components it actually writes so it
++             * cannot read past the end of the source buffer into an unmapped page.
++             */
++            nir_def *last_thread_id = nir_channel(&b, user_data, last_thread_user_data_index);
++            if_last_thread = nir_push_if(&b, nir_ieq(&b, thread_id, last_thread_id));
++            {
++               assert(num_last_comps > 0 && num_last_comps < num_comps);
++
++               nir_def *comps[16];
++               assert(num_comps <= ARRAY_SIZE(comps));
++               for (unsigned i = 0; i < num_comps; i++)
+                   comps[i] = nir_undef(&b, 1, bit_size);
+-               else
+-                  comps[i] = nir_channel(&b, value0, i - num_removed_comps);
++
++               load_buffer_exact_range(&b, key, comps, 0, num_last_comps, bit_size, src_buf,
++                                       nir_iadd_imm(&b, offset, realign_offset), ACCESS_RESTRICT,
++                                       4, (unsigned)realign_offset % 4,
++                                       key->src_scalarize_for_sparse);
++               value_last = nir_vec(&b, comps, num_comps);
+             }
+-            value0 = nir_vec(&b, comps, num_comps);
++            nir_push_else(&b, if_last_thread);
+          }
+-         nir_push_else(&b, if_first_thread);
+-      }
+ 
+-      value = load_buffer_sparse(&b, key, num_comps, bit_size, src_buf, nir_iadd_imm(&b, offset, realign_offset),
+-                                 ACCESS_RESTRICT, 4, (unsigned)realign_offset % 4, key->src_scalarize_for_sparse);
++         value = load_buffer_sparse(&b, key, num_comps, bit_size, src_buf,
++                                    nir_iadd_imm(&b, offset, realign_offset),
++                                    ACCESS_RESTRICT, 4, (unsigned)realign_offset % 4,
++                                    key->src_scalarize_for_sparse);
+ 
+-      if (if_first_thread) {
+-         nir_pop_if(&b, if_first_thread);
+-         value = nir_if_phi(&b, value0, value);
++         if (if_last_thread) {
++            nir_pop_if(&b, if_last_thread);
++            value = nir_if_phi(&b, value_last, value);
++         }
++         if (if_first_thread) {
++            nir_pop_if(&b, if_first_thread);
++            value = nir_if_phi(&b, value0, value);
++         }
+       }
+ 
+       /* Bitcast the vector to 32 bits. */
