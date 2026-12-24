@@ -61,7 +61,11 @@ class AMDRedNaviFB : public IOFramebuffer {
     IOTimerEventSource *diagTimer {nullptr};
     IOTimerEventSource *vblTimer {nullptr};                          // at the mode's refresh rate while a vertical blank procedure is registered (bit 4)
     uint64_t vblNext {0};                                            // absolute time of its next tick
+    // Seqlock-protected (vblLast, vblPeriod) pair read by getVBLTime() without tearing.
+    volatile uint32_t vblSeq {0};
     volatile uint64_t vblLast {0}, vblPeriod {0};                    // the last tick and the period, as getVBLTime reports them (WindowServer's display link paces on them)
+    uint64_t vblPeriodNs {0};
+    uint32_t vblTicks {0};
     // The family registers the vertical blank type more than once (its own handler, which keeps the shared-memory vblTime/vblDelta/vblCount that WindowServer paces on, and others):
     // every registration is kept, each with its own handle, and the timer calls all of them that are enabled.
     struct VblReg { IOFBInterruptProc proc; OSObject *target; void *ref; bool enabled; } vblRegs[4] {};
@@ -77,7 +81,13 @@ class AMDRedNaviFB : public IOFramebuffer {
         attrLog[attrPos & 15] = kind;
         attrRaw[attrPos & 15] = sel;
         attrPos++;
-        publishDiag();
+        // Defer BAR0 reads and IORegistry writes to the 1 Hz diagTimer so high-rate setCursorState() calls never stall vblTimer.
+    }
+
+    void publishVblStats() {
+        setProperty("vbl-ticks", static_cast<uint64_t>(vblTicks), 32);
+        setProperty("vbl-period-ns", vblPeriodNs, 64);
+        setProperty("fb-refresh", static_cast<uint64_t>(fbRefresh), 32);
     }
 
     void publishDiag() {
@@ -544,6 +554,7 @@ public:
                     if (self->removeBootFramebuffer(self->getProvider())) self->ghostGone = true;
                 }
                 self->publishDiag();
+                self->publishVblStats();
                 // Power: a framebuffer at power state 0 never tells the accelerator's display machine it is on ("isFramebufferActive" false: the display pipe is inactive and
                 // WindowServer's request for it, client type 4, is refused). A real framebuffer sits at its top state (2). The state is published and, while it is not 2, raised
                 // (rednavi_fb_pm=0 leaves it alone).
@@ -576,16 +587,24 @@ public:
             if (fbExp() & 16) {
                 vblTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *t) {
                     AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(o);
-                    static uint32_t ticks;
                     // The period is the active mode's refresh rate and the next tick is an absolute time (the previous one plus a period), so the callback's own latency does not add up
                     // (found by the code review of 2026-11-08: a fixed 16667 us timer made WindowServer pace a 120 Hz mode at 60).
                     uint64_t per = 0, now = 0;
-                    nanoseconds_to_absolutetime(1000000000ull / (self->fbRefresh ? self->fbRefresh : 60), &per);
+                    const uint64_t periodNs = 1000000000ull / (self->fbRefresh ? self->fbRefresh : 60);
+                    nanoseconds_to_absolutetime(periodNs, &per);
                     clock_get_uptime(&now);
                     VblReg regs[4]; memcpy(regs, self->vblRegs, sizeof(regs));
-                    self->vblPeriod = per; self->vblLast = self->vblNext ? self->vblNext : now;
+                    const uint64_t last = self->vblNext ? self->vblNext : now;
+                    __atomic_fetch_add(&self->vblSeq, 1u, __ATOMIC_ACQ_REL);
+                    self->vblPeriod = per;
+                    self->vblLast = last;
+                    __atomic_fetch_add(&self->vblSeq, 1u, __ATOMIC_RELEASE);
+                    self->vblPeriodNs = periodNs;
                     bool any = false; for (const VblReg &r : regs) if (r.proc && r.enabled) { any = true; r.proc(r.target, r.ref); }
-                    if (any) { ticks++; if (ticks == 1 || ticks % 3600 == 0) IOLog("RedNaviFB: vertical blank tick %u\n", ticks); }
+                    if (any) {
+                        const uint32_t ticks = ++self->vblTicks;
+                        if (ticks == 1 || ticks % 3600 == 0) IOLog("RedNaviFB: vertical blank tick %u\n", ticks);
+                    }
                     self->vblNext += per;
                     if (self->vblNext <= now) self->vblNext = now + per;     // fell behind (or the rate changed): start again from now
                     t->wakeAtTime(self->vblNext);
@@ -620,9 +639,21 @@ public:
     }
     // The family's own answer comes from state its vertical blank handler keeps; this driver calls the registered procedure from a timer, so report the timer's own tick and period.
     void getVBLTime(AbsoluteTime *time, AbsoluteTime *delta) APPLE_KEXT_OVERRIDE {
-        if (!(fbExp() & 16) || !vblLast) { IOFramebuffer::getVBLTime(time, delta); return; }
-        if (time) AbsoluteTime_to_scalar(time) = vblLast;
-        if (delta) AbsoluteTime_to_scalar(delta) = vblPeriod;
+        if (!(fbExp() & 16)) { IOFramebuffer::getVBLTime(time, delta); return; }
+        uint64_t last = 0, period = 0;
+        bool ok = false;
+        for (int tries = 0; tries < 8; tries++) {
+            const uint32_t s1 = __atomic_load_n(&vblSeq, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            last = vblLast;
+            period = vblPeriod;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s2 = __atomic_load_n(&vblSeq, __ATOMIC_RELAXED);
+            if (s1 == s2) { ok = true; break; }
+        }
+        if (!ok || !last) { IOFramebuffer::getVBLTime(time, delta); return; }
+        if (time) AbsoluteTime_to_scalar(time) = last;
+        if (delta) AbsoluteTime_to_scalar(delta) = period;
     }
     IOReturn unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 16)) return IOFramebuffer::unregisterInterrupt(interruptRef);

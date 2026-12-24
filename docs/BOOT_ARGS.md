@@ -106,6 +106,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 | `rednavi_uclk` | Fixes the memory clock, 96 to 1300 MHz. Too low for the display mode gives black flashes. | follows the display mode |
 | `rednavi_uclk_lock` | 1: memory clock always at the top. 0: never raised. | 2, follows the display mode |
 | `rednavi_hwcursor` | 0: cursor drawn by software. | hardware cursor |
+| `rednavi_accel2_stream` | Fallback CPU scanout copy path (used when direct scanout is unavailable). 1: x86_64 integer `movnti` streaming stores. 0: `memcpy`. | 1 (`movnti` when aligned) |
 | `rednavi_hang_ms` | Time before a GPU job counts as hung, 100 to 9000 ms. | 8000 |
 | `rednavi_power_watch` | 0: no `smu-power` readings (watts, clocks, temperatures) once a second. | on |
 | `rednavi_userptr_uc` | 1: host memory mapped uncached for the GPU. 0: cached. | 1 where the PCIe path supports atomics, else 0 |

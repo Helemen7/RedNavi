@@ -37,6 +37,7 @@
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <stdarg.h>
+#include "scanout_rows.h"
 
 static_assert(sizeof(IOGraphicsAccelerator2) == 3544, "the family class is 3544 bytes in the registry (docs/M6_ACCEL_ABI.md)");
 
@@ -631,15 +632,32 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
     IOMemoryDescriptor *md = surf->getMemoryDescriptor();
     if (!md) { if (say) rnNote("  surface has no memory descriptor"); return 0; }
     if (!gXferLock) return 0;
+    uint64_t copyStart = 0, copyEnd = 0;
+    clock_get_uptime(&copyStart);
     IOLockLock(gXferLock);
     uint8_t *dst = scanoutCPU(phys, pitch * height);
     IOReturn pr = md->prepare();
     IOMemoryMap *src = pr == kIOReturnSuccess ? md->map(kIOMapReadOnly) : nullptr;
-    if (dst && src) {
+    const bool copied = dst && src;
+    const char *copyMode = "memcpy";
+    if (copied) {
         const uint8_t *sb = reinterpret_cast<const uint8_t *>(src->getVirtualAddress());
         size_t row = sp < pitch ? sp : pitch;
-        for (uint64_t y = 0; y < height; y++) memcpy(dst + y * pitch, sb + y * sp, row);
-        __sync_synchronize();   // the scanout mapping is write-combined: the stores must have left the CPU before the display engine is let at them
+        static uint32_t streamOpt = 1, streamRead = 0;
+        if (!streamRead) {
+            streamRead = 1;
+            bootArg("rednavi_accel2_stream", &streamOpt, sizeof(streamOpt));
+        }
+        const size_t packed = static_cast<size_t>(sw) * 4u;
+        const bool streamed = (streamOpt != 0u) &&
+            rn_scanout::copyPackedRows(dst, static_cast<size_t>(pitch), sb, sp, packed < row ? packed : row, static_cast<size_t>(height));
+        if (streamed) {
+            copyMode = "movnti";
+            __asm__ volatile("sfence" ::: "memory");
+        } else {
+            for (uint64_t y = 0; y < height; y++) memcpy(dst + y * pitch, sb + y * sp, row);
+            __sync_synchronize();   // the scanout mapping is write-combined: the stores must have left the CPU before the display engine is let at them
+        }
         if (say) {   // a sample of the surface that was copied: how many of 4096 spread pixels are not black (alpha ignored), and a few values
             unsigned nz = 0; uint32_t v0 = 0, v1 = 0, v2 = 0;
             for (unsigned i = 0; i < 4096; i++) {
@@ -648,12 +666,24 @@ long RedNaviDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *tx) 
                 if (px & 0x00ffffff) nz++;
                 if (i == 0) v0 = px; else if (i == 1) v1 = px; else if (i == 2) v2 = px;
             }
-            rnNote("  copied; %u of 4096 sampled pixels are not black (first three: %08x %08x %08x)", nz, v0, v1, v2);
+            rnNote("  copied (%s); %u of 4096 sampled pixels are not black (first three: %08x %08x %08x)", copyMode, nz, v0, v1, v2);
         }
     } else if (say) rnNote("  copy skipped: scanout map %p, surface prepare %x, map %p", (void *)dst, pr, (void *)src);
     if (src) src->release();
     if (pr == kIOReturnSuccess) md->complete();
     IOLockUnlock(gXferLock);
+    if (copied && gSelf) {
+        clock_get_uptime(&copyEnd);
+        uint64_t copyNs = 0;
+        absolutetime_to_nanoseconds(copyEnd - copyStart, &copyNs);
+        static uint32_t txCount = 0;
+        const uint32_t cnt = __atomic_add_fetch(&txCount, 1u, __ATOMIC_RELAXED);
+        if (cnt == 1 || !(cnt & 15)) {
+            gSelf->setProperty("display-tx-count", cnt, 32);
+            gSelf->setProperty("display-tx-last-copy-ns", copyNs, 64);
+            gSelf->setProperty("display-tx-copy-mode", copyMode);
+        }
+    }
     return 0;
 }
 
