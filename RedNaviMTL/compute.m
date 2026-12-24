@@ -511,6 +511,9 @@ static _Atomic unsigned g_ndirty;
     [heap_ rn_aliased:self];
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+- (BOOL)isComplete { return YES; }
+- (BOOL)isWriteComplete { return YES; }
+- (void)waitUntilComplete {}
 @end
 
 // Textures (docs/M6_METAL_ON_RADV.md): 2D, one level, one sample, in RADV memory with a host copy that is kept in step at the borders of each dispatch (rn_vk_image). A texture made
@@ -538,7 +541,22 @@ static int rn_vk_format_of(MTLPixelFormat pf) {
     case MTLPixelFormatR32Uint: return RN_VK_R32U;
     case MTLPixelFormatR32Sint: return RN_VK_R32I;
     case MTLPixelFormatRGBA8Uint: return RN_VK_RGBA8U;
+    case MTLPixelFormatRGBA8Sint: return RN_VK_RGBA8I;
+    case MTLPixelFormatRGBA8Snorm: return RN_VK_RGBA8S;
+    case MTLPixelFormatRGBA16Uint: return RN_VK_RGBA16U;
+    case MTLPixelFormatRGBA16Sint: return RN_VK_RGBA16I;
+    case MTLPixelFormatRGBA32Uint: return RN_VK_RGBA32U;
+    case MTLPixelFormatRGBA32Sint: return RN_VK_RGBA32I;
+    case MTLPixelFormatR8Uint: return RN_VK_R8U;
+    case MTLPixelFormatR8Sint: return RN_VK_R8I;
+    case MTLPixelFormatRG8Uint: return RN_VK_RG8U;
+    case MTLPixelFormatRG8Sint: return RN_VK_RG8I;
+    case MTLPixelFormatR16Uint: return RN_VK_R16U;
+    case MTLPixelFormatR16Sint: return RN_VK_R16I;
     case MTLPixelFormatRG16Uint: return RN_VK_RG16U;      // QuartzCore's backdrop luma (macOS 26)
+    case MTLPixelFormatRG16Sint: return RN_VK_RG16I;
+    case MTLPixelFormatRG32Uint: return RN_VK_RG32U;
+    case MTLPixelFormatRG32Sint: return RN_VK_RG32I;
     default: return 0;
     }
 }
@@ -635,6 +653,7 @@ static void rn_zc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
 - (void)syncToSurface;
 - (RedNaviMTLTexture *)viewWithPixelFormat:(MTLPixelFormat)pf swizzle:(const MTLTextureSwizzleChannels *)sw;
 - (RedNaviMTLTexture *)viewWithPixelFormat:(MTLPixelFormat)pf swizzle:(const MTLTextureSwizzleChannels *)sw levels:(NSRange)lv;
+- (RedNaviMTLTexture *)viewWithPixelFormat:(MTLPixelFormat)pf swizzle:(const MTLTextureSwizzleChannels *)sw levels:(NSRange)lv slices:(NSRange)sl asType:(MTLTextureType)type;
 @end
 static MTLSharedTextureHandle *rn_shared_texture_handle_of(RedNaviMTLTexture *t);
 // A commit returns before its command buffer has run (the bodies run on one serial queue). Metal's rule is that a committed command buffer sees the textures as they were when it was
@@ -660,7 +679,7 @@ static void rn_tex_wait_idle(RedNaviMTLTexture *t) {
 // A cube texture is kept as a 2D array of six faces, so that it can be made, filled face by face and read back (Maps' ground textures are cubes). Sampling it as a cube in a shader is not done yet.
 // A 1D array is a 2D array of slices one row high. RADV samples a 1D array as a 2D array (x, layer); kept as one 2D image with a row per slice, every sample read slice 0, and SkyLight's
 // colour correction (a texture1d_array LUT, one curve per slice) applied its "to linear" curve twice: screen captures and recordings came out dark (2026-12-21).
-#define RN_LAYERED(tt) ((tt) == MTLTextureType2DArray || (tt) == MTLTextureTypeCube || (tt) == MTLTextureType1DArray)
+#define RN_LAYERED(tt) ((tt) == MTLTextureType2DArray || (tt) == MTLTextureTypeCube || (tt) == MTLTextureType1DArray || (tt) == MTLTextureTypeCubeArray)
 static NSUInteger rn_tex_rows(RedNaviMTLTexture *t) { return RN_LAYERED(t->ttype) ? t->h * t->d : t->h; }
 static BOOL rn_slice_rows(RedNaviMTLTexture *t, NSUInteger slice, MTLOrigin *o) {
     if (!t) return NO;
@@ -702,7 +721,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     if (!(self = [super init])) return nil;
     const BOOL is3d = desc.textureType == MTLTextureType3D;
     const BOOL is2da = RN_LAYERED(desc.textureType);   // OpenGL's GL_TEXTURE_2D_ARRAY (kitty's glyph atlas): the slices are kept like the depth of a 3D texture
-    const BOOL is1d = desc.textureType == MTLTextureType1D || desc.textureType == MTLTextureType1DArray;
+    const BOOL is1d = desc.textureType == MTLTextureType1D || desc.textureType == MTLTextureType1DArray || desc.textureType == MTLTextureTypeTextureBuffer;
     const BOOL isms = desc.textureType == MTLTextureType2DMultisample;
     ttype = desc.textureType; samples_ = isms && desc.sampleCount > 1 ? desc.sampleCount : 1; alen = desc.textureType == MTLTextureType1DArray ? (desc.arrayLength ? desc.arrayLength : 1) : 1;
     if ((desc.textureType != MTLTextureType2D && !isms && !is3d && !is1d && !is2da) || (desc.arrayLength > 1 && !is2da) || (desc.sampleCount > 1 && !isms) || (!is3d && desc.depth > 1)) {
@@ -710,18 +729,19 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         return nil;
     }
     levels_ = 1;
-    if (rn_depth_format_of(desc.pixelFormat)) {
+    const int df = rn_depth_format_of(desc.pixelFormat);
+    if (df && (desc.textureType == MTLTextureType2D || isms) && ((desc.usage & MTLTextureUsageRenderTarget) || !(desc.usage & MTLTextureUsageShaderRead))) {
         rn_vk *dvk = rn_vk_shared();
-        dep = dvk && (desc.textureType == MTLTextureType2D || isms) ? rn_vk_depth_create_ms(dvk, rn_depth_format_of(desc.pixelFormat), (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)samples_) : NULL;
+        dep = dvk ? rn_vk_depth_create_ms(dvk, df, (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)samples_) : NULL;
         if (!dep) { rn_log("depth texture %lux%lu pixel format %lu: not supported (type %ld, %s)", (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat, (long)desc.textureType, dvk ? "no depth image on the card" : "RADV is not available"); return nil; }
         dev = d; pf = desc.pixelFormat; w = desc.width; h = desc.height; self->d = 1; usage_ = desc.usage; texel = 4;
         site_ = rn_site_enter('T');
         return self;
     }
-    const int f = rn_vk_format_of(desc.pixelFormat);
+    const int f = df ? (df == RN_VK_D16 ? RN_VK_R16 : RN_VK_R32F) : rn_vk_format_of(desc.pixelFormat);
     rn_vk *vk = f ? rn_vk_shared() : NULL;
     const NSUInteger rows = is1d ? 1 : desc.height;
-    const NSUInteger slices = is3d ? desc.depth : desc.textureType == MTLTextureTypeCube ? 6 : is2da ? (desc.arrayLength ? desc.arrayLength : 1) : 1;
+    const NSUInteger slices = is3d ? desc.depth : desc.textureType == MTLTextureTypeCube ? 6 : desc.textureType == MTLTextureTypeCubeArray ? 6 * (desc.arrayLength ? desc.arrayLength : 1) : is2da ? (desc.arrayLength ? desc.arrayLength : 1) : 1;
     const NSUInteger askLevels = desc.mipmapLevelCount > 1 && !is1d && !isms ? desc.mipmapLevelCount : 1;
     img = !vk ? NULL : samples_ > 1 ? rn_vk_image_create_ms(vk, f, (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)samples_) : rn_vk_image_create_mips(vk, f, (uint32_t)desc.width, (uint32_t)rows, (uint32_t)slices, is2da, (uint32_t)askLevels);
     if (img) levels_ = rn_vk_image_levels(img);
@@ -997,7 +1017,13 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
 - (RedNaviMTLTexture *)viewWithPixelFormat:(MTLPixelFormat)newPf swizzle:(const MTLTextureSwizzleChannels *)sw { return [self viewWithPixelFormat:newPf swizzle:sw levels:NSMakeRange(0, levels_ ? levels_ : 1)]; }
 // A view of some of the levels (a level of a blur chain as a render target): its size is that of its first level, its level l is the texture's level lv.location + l.
 - (RedNaviMTLTexture *)viewWithPixelFormat:(MTLPixelFormat)newPf swizzle:(const MTLTextureSwizzleChannels *)sw levels:(NSRange)lv {
-    const int f = rn_vk_format_of(newPf);
+    const NSUInteger n = RN_LAYERED(ttype) ? (d ? d : 1) : 1;
+    return [self viewWithPixelFormat:newPf swizzle:sw levels:lv slices:NSMakeRange(0, n) asType:ttype];
+}
+- (RedNaviMTLTexture *)viewWithPixelFormat:(MTLPixelFormat)newPf swizzle:(const MTLTextureSwizzleChannels *)sw levels:(NSRange)lv slices:(NSRange)sl asType:(MTLTextureType)type {
+    if (!img && dep) return self;
+    const int dfv = rn_depth_format_of(newPf);
+    const int f = dfv ? (dfv == RN_VK_D16 ? RN_VK_R16 : RN_VK_R32F) : rn_vk_format_of(newPf);
     rn_vk *vk = f ? rn_vk_shared() : NULL;
     if (!vk) { rn_log("texture view: pixel format %lu is not supported", (unsigned long)newPf); return nil; }
     unsigned comp[4], *cp = NULL;
@@ -1007,10 +1033,11 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
         for (int i = 0; i < 4; i++) comp[i] = in[i] < 6 ? map[in[i]] : 0;
         cp = comp;
     }
-    rn_vk_image *v = rn_vk_image_view_levels(vk, img, f, cp, (uint32_t)lv.location, (uint32_t)lv.length);
-    if (!v) { rn_log("texture view: pixel format %lu does not fit the texture (texel size), cannot be sampled, or levels %lu+%lu are outside it", (unsigned long)newPf, (unsigned long)lv.location, (unsigned long)lv.length); return nil; }
+    const int as2d = (type == MTLTextureType2D && sl.length == 1) ? 1 : (type == MTLTextureType2DArray ? 2 : 0);
+    rn_vk_image *v = rn_vk_image_view_slice(vk, img, f, cp, (uint32_t)lv.location, (uint32_t)lv.length, (uint32_t)sl.location, (uint32_t)sl.length, as2d);
+    if (!v) { rn_log("texture view: pixel format %lu does not fit the texture (texel size), cannot be sampled, or levels %lu+%lu / slices %lu+%lu are outside it", (unsigned long)newPf, (unsigned long)lv.location, (unsigned long)lv.length, (unsigned long)sl.location, (unsigned long)sl.length); return nil; }
     RedNaviMTLTexture *t = [[RedNaviMTLTexture alloc] init];
-    t->img = v; t->dev = dev; t->pf = newPf; t->w = rn_lvl(w, lv.location); t->h = rn_lvl(h, lv.location); t->d = RN_LAYERED(ttype) ? d : rn_lvl(d, lv.location); t->ttype = ttype; t->alen = alen; t->texel = texel; t->usage_ = usage_;
+    t->img = v; t->dev = dev; t->pf = newPf; t->w = rn_lvl(w, lv.location); t->h = rn_lvl(h, lv.location); t->d = RN_LAYERED(type) ? sl.length : (type == MTLTextureType3D ? rn_lvl(d, lv.location) : 1); t->ttype = type; t->alen = (type == MTLTextureType1DArray) ? sl.length : (type == MTLTextureType1D ? 1 : alen); t->texel = texel; t->usage_ = usage_;
     t->levels_ = lv.length; t->samples_ = samples_;
     t->parent = parent ? parent : self;
     t->zeroCopy = t->parent->zeroCopy;
@@ -1020,25 +1047,29 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
     return t;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)newPf { return (id)[self viewWithPixelFormat:newPf swizzle:NULL]; }
-// A view must cover the whole texture: all its slices, one level, the same type (a 2D array of one slice may also be viewed as 2D).
-static BOOL rn_whole_view(RedNaviMTLTexture *t, MTLTextureType type, NSRange levels, NSRange slices) {
+static BOOL rn_slice_view_ok(RedNaviMTLTexture *t, MTLTextureType type, NSRange levels, NSRange slices) {
     const MTLTextureType own = t.textureType;
-    const NSUInteger n = own == MTLTextureType2DArray ? t.arrayLength : own == MTLTextureTypeCube ? 6 : 1;
-    if ((type == own || (type == MTLTextureType2D && own == MTLTextureType2DArray && n == 1)) && levels.length && levels.location + levels.length <= t.mipmapLevelCount && slices.location == 0 && slices.length == n) return YES;
-    rn_log("texture view: only all the slices of a texture can be viewed (type %ld of %ld, slices %lu+%lu, levels %lu+%lu of %lu)", (long)type, (long)own, (unsigned long)slices.location, (unsigned long)slices.length, (unsigned long)levels.location, (unsigned long)levels.length, (unsigned long)t.mipmapLevelCount);
+    const NSUInteger n = own == MTLTextureType2DArray ? t.arrayLength : own == MTLTextureTypeCube ? 6 : own == MTLTextureTypeCubeArray ? 6 * t.arrayLength : own == MTLTextureType1DArray ? t.arrayLength : 1;
+    if (levels.length && levels.location + levels.length <= t.mipmapLevelCount && slices.length && slices.location + slices.length <= n) {
+        if (type == own || (type == MTLTextureType2D && slices.length == 1 && RN_LAYERED(own)) || (type == MTLTextureType2DArray && own == MTLTextureType2D && slices.length == 1)) return YES;
+    }
+    rn_log("texture view: unsupported view (type %ld of %ld, slices %lu+%lu of %lu, levels %lu+%lu of %lu)", (long)type, (long)own, (unsigned long)slices.location, (unsigned long)slices.length, (unsigned long)n, (unsigned long)levels.location, (unsigned long)levels.length, (unsigned long)t.mipmapLevelCount);
     return NO;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)newPf textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {
-    if (!rn_whole_view(self, type, levels, slices)) return nil;
-    return (id)[self viewWithPixelFormat:newPf swizzle:NULL levels:levels];
+    if (!rn_slice_view_ok(self, type, levels, slices)) return nil;
+    return (id)[self viewWithPixelFormat:newPf swizzle:NULL levels:levels slices:slices asType:type];
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)newPf textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
-    if (!rn_whole_view(self, type, levels, slices)) return nil;
-    return (id)[self viewWithPixelFormat:newPf swizzle:&swizzle levels:levels];
+    if (!rn_slice_view_ok(self, type, levels, slices)) return nil;
+    return (id)[self viewWithPixelFormat:newPf swizzle:&swizzle levels:levels slices:slices asType:type];
 }
 - (MTLTextureSwizzleChannels)swizzle { return swz.red == swz.green && swz.green == swz.blue && swz.blue == swz.alpha && swz.red == 0 && !parent ? (MTLTextureSwizzleChannels){MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha} : swz; }
 // Private: the swizzle packed one channel per byte, red in the low byte (identity 0x05040302). AppleMetalOpenGLRenderer compares it with the swizzle a GL texture wants before it
 // makes a view; the generic answer 0 is no valid swizzle, and the renderer then gave up on the view ("unhandled ... diffSwizzleKey").
+- (BOOL)isWriteComplete { RedNaviMTLTexture *r = parent ? parent : self; return atomic_load(&r->queued_) <= 0; }
+- (BOOL)isComplete { return [self isWriteComplete]; }
+- (void)waitUntilComplete { rn_tex_wait_idle(self); }
 - (uint32_t)swizzleKey { const MTLTextureSwizzleChannels c = [self swizzle]; return (uint32_t)c.red | (uint32_t)c.green << 8 | (uint32_t)c.blue << 16 | (uint32_t)c.alpha << 24; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (MTLResourceID)gpuResourceID { MTLResourceID r = {img ? rn_vk_bindless_image_slot(rn_vk_shared(), img) : 0}; return r; }
@@ -1422,6 +1453,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
 @interface RedNaviMTLRenderPipelineState : NSObject {
 @public
     BOOL discard;                                   // a vertex-only pipeline with rasterization off: nothing reaches a pass, so its draws are skipped (the vertex function's own stores are not run)
+    BOOL openglClip;                                // MTLRenderPipelineDescriptor.openGLModeEnabled: clip z to [-w, w] (OpenGL's clip space)
     NSData *spv[2];                                 // vertex, fragment
     unsigned n[2], kind[2][RN_VK_MAX_BINDINGS], mi[2][RN_VK_MAX_BINDINGS];
     rn_vk_binding binds[2][RN_VK_MAX_BINDINGS];
@@ -1472,7 +1504,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     memset(&d, 0, sizeof(d));
     d.vs = spv[0].bytes; d.vs_bytes = spv[0].length; d.fs = spv[1].bytes; d.fs_bytes = spv[1].length;
     d.nvbind = n[0]; d.vbinds = binds[0]; d.nfbind = n[1]; d.fbinds = binds[1];
-    d.depth_format = dfmt; d.samples = samples; d.ntargets = nt; d.topology = prim; d.cull_mode = cull; d.front_clockwise = cw;
+    d.depth_format = dfmt; d.samples = samples; d.opengl_clip = openglClip ? 1 : 0; d.ntargets = nt; d.topology = prim; d.cull_mode = cull; d.front_clockwise = cw;
     for (unsigned i = 0; i < nt; i++) { d.target_formats[i] = tfmt[i]; d.blend[i] = blend[i]; }
     d.nvattr = nvattr; d.vattrs = vattr; d.nvlayout = nvlayout; d.vlayouts = vlayout;
     byKey[key] = rn_vk_render_create(vk, &d);
@@ -1497,7 +1529,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
         memset(&d, 0, sizeof(d));
         d.vs = spv[0].bytes; d.vs_bytes = spv[0].length; d.fs = spv[1].bytes; d.fs_bytes = spv[1].length;
         d.nvbind = self->n[0]; d.vbinds = binds[0]; d.nfbind = self->n[1]; d.fbinds = binds[1];
-        d.depth_format = dfmt; d.samples = samples; d.ntargets = nt; d.topology = prim; d.cull_mode = cull; d.front_clockwise = cw;
+        d.depth_format = dfmt; d.samples = samples; d.opengl_clip = openglClip ? 1 : 0; d.ntargets = nt; d.topology = prim; d.cull_mode = cull; d.front_clockwise = cw;
         for (unsigned i = 0; i < nt; i++) { d.target_formats[i] = fm[i]; d.blend[i] = blend[i]; }
         d.nvattr = nvattr; d.vattrs = vattr; d.nvlayout = nvlayout; d.vlayouts = vlayout;
         rn_vk_render *r = rn_vk_render_create(vk, &d);
@@ -2174,6 +2206,12 @@ static NSString *rn_run_blit(RNBlit *b) {
     hasViewport = YES;
     viewport[0] = v.originX; viewport[1] = v.originY; viewport[2] = v.width; viewport[3] = v.height; viewport[4] = v.znear; viewport[5] = v.zfar;
 }
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)idx { if (pass && idx < 8) pass->store[idx] = (action != MTLStoreActionDontCare); }
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)idx { (void)options; (void)idx; }
+- (void)setDepthStoreAction:(MTLStoreAction)action { (void)action; }
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
+- (void)setStencilStoreAction:(MTLStoreAction)action { (void)action; }
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
 - (void)setScissorRect:(MTLScissorRect)r { hasScissor = YES; scissor[0] = (uint32_t)r.x; scissor[1] = (uint32_t)r.y; scissor[2] = (uint32_t)r.width; scissor[3] = (uint32_t)r.height; }
 // The arrayed forms: one viewport and one scissor are kept (no viewport index in the shaders), so the first of each is used, as setViewport: / setScissorRect: would set it.
 - (void)setViewports:(const MTLViewport [])v count:(NSUInteger)n { if (n) [self setViewport:v[0]]; if (n > 1) [self ignored:"viewports beyond the first"]; }
@@ -3287,12 +3325,15 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         rp->tex[i] = (RedNaviMTLTexture *)ca.texture;
         // A pass into a lower mipmap level: QuartzCore's glass on macOS 26 draws each level of its blur pyramid into level n of one texture, sampling level n - 1 with an explicit LOD.
         // Drawn into level 0 instead, the level the next pass samples stayed black (a dark rectangle in the Dock and the Finder sidebar). The pass targets a view of that one level.
-        if (ca.level) {
-            RedNaviMTLTexture *lt = ca.level < rp->tex[i].mipmapLevelCount ? [rp->tex[i] viewWithPixelFormat:rp->tex[i]->pf swizzle:NULL levels:NSMakeRange(ca.level, 1)] : nil;
+        if (ca.level || ca.slice || RN_LAYERED(rp->tex[i]->ttype)) {
+            const NSUInteger nsl = RN_LAYERED(rp->tex[i]->ttype) ? (rp->tex[i]->d ? rp->tex[i]->d : 1) : 1;
+            RedNaviMTLTexture *lt = (ca.level < rp->tex[i].mipmapLevelCount && ca.slice < nsl)
+                ? [rp->tex[i] viewWithPixelFormat:rp->tex[i]->pf swizzle:NULL levels:NSMakeRange(ca.level, 1) slices:NSMakeRange(ca.slice, 1) asType:MTLTextureType2D]
+                : nil;
             if (lt) rp->tex[i] = lt;
-            else { static int said; if (said++ < 8) rn_log("renderCommandEncoder: attachment %lu level %lu of a texture with %lu levels: no view, drawn into level 0", (unsigned long)i, (unsigned long)ca.level, (unsigned long)rp->tex[i].mipmapLevelCount); }
+            else { static int said; if (said++ < 8) rn_log("renderCommandEncoder: attachment %lu level %lu slice %lu of texture (%lu levels, %lu slices): no view", (unsigned long)i, (unsigned long)ca.level, (unsigned long)ca.slice, (unsigned long)rp->tex[i].mipmapLevelCount, (unsigned long)nsl); }
         }
-        if (ca.slice || ca.depthPlane) { static int said; if (said++ < 8) rn_log("renderCommandEncoder: attachment %lu slice %lu depth plane %lu ignored (drawn into the first)", (unsigned long)i, (unsigned long)ca.slice, (unsigned long)ca.depthPlane); }
+        if (ca.depthPlane) { static int said; if (said++ < 8) rn_log("renderCommandEncoder: attachment %lu depth plane %lu ignored (drawn into the first)", (unsigned long)i, (unsigned long)ca.depthPlane); }
         rp->clear[i] = ca.loadAction == MTLLoadActionClear;
         rp->store[i] = ca.storeAction != MTLStoreActionDontCare;
         if ((ca.storeAction == MTLStoreActionMultisampleResolve || ca.storeAction == MTLStoreActionStoreAndMultisampleResolve) && ca.resolveTexture) {
@@ -4916,22 +4957,29 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     NSData *bc = hit[0];
     NSArray<NSDictionary *> *args = hit.count > 1 ? hit[1] : nil;
     if (!bc) {
-        char path[PATH_MAX];
-        if (!confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path))) strlcpy(path, "/tmp/", sizeof(path));
-        strlcat(path, "rn_gl_XXXXXX", sizeof(path));
-        const int fd = mkstemp(path);
-        if (fd < 0) { *why = @"OpenGL function: no temporary file"; return nil; }
-        unlink(path);
+        // Use an in-memory pipe instead of mkstemp so strictly sandboxed GPU processes
+        // (e.g. Firefox GPU Helper, which denies all file-write*) can extract GL AIR bitcode.
+        int pfd[2] = {-1, -1};
+        if (pipe(pfd) != 0) { *why = @"OpenGL function: no pipe"; return nil; }
+        NSMutableData * __block d = [NSMutableData data];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        const int rfd = pfd[0];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            uint8_t buf[16384];
+            ssize_t got;
+            while ((got = read(rfd, buf, sizeof(buf))) > 0) [d appendBytes:buf length:(NSUInteger)got];
+            close(rfd);
+            dispatch_semaphore_signal(done);
+        });
         void *ctx = ctx_create();
         void *mod = gen(ctx, req.bytes, (uint32_t)req.length);
-        const int werr = mod ? to_fd(mod, fd, 0, 0) : -1;
+        const int werr = mod ? to_fd(mod, pfd[1], 0, 0) : -1;
+        close(pfd[1]);
         args = mod ? rn_gl_args(mod) : nil;
         if (mod) mod_dispose(mod);
         ctx_dispose(ctx);
-        const off_t n = lseek(fd, 0, SEEK_END);
-        NSMutableData *d = (!werr && n > 0) ? [NSMutableData dataWithLength:(NSUInteger)n] : nil;
-        if (d && pread(fd, d.mutableBytes, (size_t)n, 0) != n) d = nil;
-        close(fd);
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        if (werr || d.length == 0) d = nil;
         if (!d) { *why = [NSString stringWithFormat:@"OpenGL function: the GL code generator failed (request kind %u, %lu bytes)", *(const uint32_t *)req.bytes, (unsigned long)req.length]; return nil; }
         bc = d;
         os_unfair_lock_lock(&lock);
@@ -5178,6 +5226,9 @@ static id rn_render_pso_from_descriptor_body(id<MTLDevice> dev, MTLRenderPipelin
             p->vlayout[p->nvlayout++] = (rn_vk_vlayout){(unsigned)i, constant ? 0u : (unsigned)l.stride, l.stepFunction == MTLVertexStepFunctionPerInstance};
         }
         p->dfmt = rn_depth_format_of(desc.depthAttachmentPixelFormat) ?: rn_depth_format_of(desc.stencilAttachmentPixelFormat);
+        SEL oglSel = sel_registerName("openGLModeEnabled");
+        p->openglClip = [desc respondsToSelector:oglSel] && ((BOOL (*)(id, SEL))objc_msgSend)(desc, oglSel);
+        if (p->openglClip) { static int saidOgl; if (saidOgl++ < 4) rn_log("render pipeline: openGLModeEnabled=1 (using [-w, w] depth clip)"); }
         if (!p->nt && p->dfmt) {                                   // a pass with only depth: one colour target that nothing is written to (the pass supplies a scratch image of the depth's size)
             p->tfmt[0] = RN_VK_RGBA8; p->blend[0] = (rn_vk_blend){.src_rgb = 1, .src_a = 1, .write_mask = 0}; p->nt = 1;
         }
