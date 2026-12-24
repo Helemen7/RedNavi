@@ -3944,13 +3944,14 @@ class IOAccelRedNaviClient : public IOUserClient {
         maps[i].used = false;
     }
     void freeAll() {
-        // A program killed in the middle of a video leaves jobs on the VCN queue. The VCN does not survive losing the pages of a running job and has no reset here: every
-        // later decode hung until the next boot (2026-12-23, after 11 kills). The jobs take a few ms each, so let them finish first; a second is enough for a full ring.
-        if (fenceIdx >= 0 && vcnSeqSubmitted) {
-            uint32_t ms = 0;
-            while (!reached(vcnSeqSubmitted) && ms < 1000) { IOSleep(1); ms++; }
-            if (ms == 1000) IOLog("RedNavi: a VCN job was still running when its program closed\n");
-        }
+        // A program that goes away while it draws leaves jobs on the shared queues. They must finish before their pages, the fence page and the VMID are released. The VCN does not
+        // survive losing the pages of a running job and has no reset here: every later decode hung until the next boot (2026-12-23, after 11 kills). The graphics queue hung
+        // on an RX 7700 XT when four drawing browser windows closed at once, and its reset failed (2026-12-24); this wait is the likely fix, not yet confirmed there.
+        // A job takes a few ms, but other programs' jobs can be ahead of it in the ring.
+        uint32_t ms = 0;
+        while (!idle() && ms < 2000) { IOSleep(1); ms++; }
+        if (ms == 2000) IOLog("RedNavi: a job was still running when its program closed (compute %d, graphics %d, video %d)\n", seqSubmitted && !reached(seqSubmitted),
+                              gfxSeqSubmitted && !reached(gfxSeqSubmitted), vcnSeqSubmitted && !reached(vcnSeqSubmitted));
         for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used) unmapSlot(i);   // the GPU must not reach a page after it is released
         if (space > 0) {
             IOLockLock(gpuOwner->queueLock);
