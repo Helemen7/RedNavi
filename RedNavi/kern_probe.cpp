@@ -105,6 +105,7 @@
 #include "asic.h"
 #include "rn_boot_args.h"
 #include "rn_progress.h"
+#include "rn_splash_art.h"
 #include "rn_scanout_layout.h"
 #include "rn_dp_stream.h"
 #include "rn_dsc.h"
@@ -584,7 +585,7 @@ private:
     struct ProgressLine { uint32_t ms; char text[kRNProgressCols - 7]; };
     ProgressLine progressLog[kRNProgressSteps] {};
     char progressAccel[48] {};           // the accelerator's last step
-    uint32_t progressCount {0}, progressBeats {0};
+    uint32_t progressCount {0}, progressBeats {0}, progressTicks {0};
     IOLock *progressLock {nullptr};
     IOMemoryDescriptor *progressMd {nullptr};
     IOMemoryMap *progressMap {nullptr};
@@ -3339,9 +3340,11 @@ void RedNaviProbe::progressDraw(bool all) {
     (void)v.fb[0];                                     // a read back, so that the text is on the card before the step it names runs
 }
 
+// Every 50 ms for the title and the bar (rn_splash_art.h), every tenth time also the heartbeat with the counters.
 void RedNaviProbe::progressBeat() {
+    const bool beat = progressTicks % (500u / kRNSplashTickMs) == 0;
     char accel[sizeof(progressAccel)] = "";
-    if (IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+    if (IORegistryEntry *opt = beat ? IORegistryEntry::fromPath("/options", gIODTPlane) : nullptr) {
         OSObject *o = opt->copyProperty("rednavi-trace-accel");
         if (OSString *str = OSDynamicCast(OSString, o)) strlcpy(accel, str->getCStringNoCopy(), sizeof(accel));
         else if (OSData *d = OSDynamicCast(OSData, o)) {
@@ -3353,13 +3356,24 @@ void RedNaviProbe::progressBeat() {
         opt->release();
     }
     IOLockLock(progressLock);
-    progressBeats++;
-    strlcpy(progressAccel, accel, sizeof(progressAccel));
-    progressDraw(false);
+    if (beat) {
+        progressBeats++;
+        strlcpy(progressAccel, accel, sizeof(progressAccel));
+        progressDraw(false);
+    }
+    if (progressMap && selPitch) {
+        const rn_progress_view v = progressSurface();
+        if (progressOurs(v)) {
+            rn_splash_title(&v, progressTicks, &progressOwner);
+            rn_splash_bar(&v, progressTicks, &progressOwner);
+            __asm__ volatile("sfence" ::: "memory");
+        }
+    }
+    progressTicks++;
     IOLockUnlock(progressLock);
     if (progressStop || progressFlips || progressBeats > 1200) return;           // the desktop is up, or ten minutes have passed: the text is left alone
     uint64_t deadline;
-    clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
+    clock_interval_to_deadline(kRNSplashTickMs, NSEC_PER_MSEC, &deadline);
     thread_call_enter_delayed(progressCall, deadline);
 }
 
