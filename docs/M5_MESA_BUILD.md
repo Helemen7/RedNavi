@@ -141,7 +141,7 @@ RADV now reports a queue family with GRAPHICS (flags 0xf) next to the compute-on
 
 `VK_KHR_swapchain` works on the headless surface, which is the display (docs/M6_PLAN.md, step 1b): `__APPLE__` branches in `wsi_common_headless.c`, `radv_wsi.[ch]`, a `stride_align` for CPU images in the common WSI code. `mesa-bridge/test/vk_swapchain.c` is the test.
 
-### Faster `dlopen` with `LC_DYLD_CHAINED_FIXUPS` (2026-12-24)
+## Faster `dlopen` with `LC_DYLD_CHAINED_FIXUPS` (2026-12-24)
 
 Linking `libvulkan_radeon.dylib` with `-Wl,-undefined,dynamic_lookup` leaves ~6,600 unimplemented weak Vulkan dispatch entrypoints as flat-namespace dynamic binds (`LC_DYLD_INFO_ONLY`, ~304 KB / 26,210 binds), making every process's cold `dlopen(libvulkan_radeon.dylib)` take ~500 ms.
 

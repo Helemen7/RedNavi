@@ -44,7 +44,7 @@ new file mode 100644
 index 0000000..90cb84e
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1498 @@
+@@ -0,0 +1,1500 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -619,7 +619,9 @@ index 0000000..90cb84e
 +{
 +   switch (device->dev_info.device_id) {
 +   case 0x7480: return "AMD Radeon RX 7600";
-+   case 0x747e: return "AMD Radeon RX 7800 XT";
++   /* Copyright (c) 2026 Mateusz Bierowiec (@SzybkiPoPiwo) - RX 7700 XT RADV patch integration.
++    * Match the standalone RedNavi bridge for the shared Navi 32 device ID. */
++   case 0x747e: return device->dev_info.pci_rev == 0xff ? "AMD Radeon RX 7700 XT" : "AMD Radeon RX 7800 XT";
 +   default: return "AMD Radeon Graphics";
 +   }
 +}
