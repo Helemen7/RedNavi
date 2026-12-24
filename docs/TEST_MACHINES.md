@@ -34,13 +34,15 @@ Until WindowServer draws the desktop, the monitor shows the RedNavi splash (`ass
 A boot that stops on the splash with no SSH keeps nothing in RAM. What survives a power cycle are the NVRAM breadcrumbs the kexts write, and the previous boot's values are copied by `RedNaviProbe::start()` before the new boot overwrites them. **Read them after the first boot that follows the hang, and do not reboot again before:** a second boot replaces `*-prev` with its own trace.
 
 ```
-nvram rednavi-trace-prev rednavi-trace-accel-prev rednavi-trace-dmcub-prev rednavi-trace-modeset-prev
+nvram rednavi-trace-prev rednavi-trace-accel-prev rednavi-trace-dmcub-prev rednavi-trace-modeset-prev rednavi-trace-gpu-prev rednavi-trace-beat-prev
 ```
 
 | Variable | What it holds |
 | --- | --- |
 | `rednavi-trace` | the last stage of `RedNaviProbe::start()` (`start: hdmi`, `start: dmcub`, ...) and of the live mode changes |
 | `rednavi-trace-accel` | the last stage of `RedNaviAccel2::start()` (`accel2 start: ...`, with the parts of the family's start that call us) and, after it, the step of the display bring-up that was about to run (`bring-up: ...`). `bring-up: done` is a complete one. `accel2 start: done` means the bring-up never began: the family did not make a display pipe, or did not return from making it. `bring-up: enter` means it was waiting for the pipe |
+| `rednavi-trace-gpu` | after `start: done`, with the uptime in ms: the first graphics and compute job, DisplayPort mode sets, queue resets, programs that closed with a job still running (the first 240 characters of the boot) |
+| `rednavi-trace-beat` | written every 5 s for the first 3 minutes: the last uptime at which the kernel still ran, frames shown, connections, queue resets. A beat that goes on to 3 minutes on a dead screen means that the kernel was alive |
 | `rednavi-trace-dmcub` | the result of each load of the driver's DMCUB, both attempts in one value: `attempt 1: running after 557 ms`, or `attempt 1: failed, no DMCUB after N ms; attempt 2: ...` (`failed, firmware's DMCUB kept` when nothing was touched yet) |
 | `rednavi-trace-modeset` | the last HDMI mode set: written at its start as `<caller> <mode>: started` (so a hang inside it names the caller and the mode, and `rednavi-trace` the step) and at its end with who asked (`ws` for WindowServer, `hpd` for the hot plug poll), the mode, `ok 0` or `failed step N` (the `failAt` number in `hdmiProgram`), whether the DMCUB was up and how many commands it did not consume in time. `disabled: no DMCUB` if the mode sets were switched off at boot |
 

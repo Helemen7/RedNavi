@@ -580,6 +580,14 @@ private:
     void trace(const char *what);
     void runLadder(uint32_t rung, const char *key);
     void traceKey(const char *key, const char *what);
+    // What the card does after start() has returned, for a boot that hangs later: rednavi-trace-gpu (first jobs, resets, DisplayPort mode sets; the first 240 characters of the boot) and
+    // rednavi-trace-beat (every 5 s for the first 3 minutes: the last uptime at which the kernel still ran).
+    void bootMark(const char *what);
+    void bootBeat();
+    IOLock *bootMarkLock {nullptr};
+    char bootMarks[240] {};
+    thread_call_t bootBeatCall {nullptr};
+    uint32_t bootBeats {0};
     // The steps on the screen (rednavi_progress=1, rn_progress.h), written through BAR0: the indexed VRAM access has no lock and the heartbeat runs beside the start.
     struct ProgressLine { uint32_t ms; char text[kRNProgressCols - 7]; };
     ProgressLine progressLog[kRNProgressSteps] {};
@@ -2160,6 +2168,7 @@ bool RedNaviProbe::dpProgram(const rn_mode &m) {
     uint32_t b2 = 0;
     if (!n || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
     bool ok = false;
+    bootMark("DP mode");
     for (unsigned i = 0; i < n && !ok; i++) {
         if (t[i].dsc && !dscReady(m, t[i].bpc)) continue;                    // the next way is without
         liveSwitch = true;                                                   // no page flips while the pipe is down
@@ -2174,6 +2183,7 @@ bool RedNaviProbe::dpProgram(const rn_mode &m) {
         setProperty("dp-tries", log);
         IOLog("RedNavi: DP mode %ux%u@%u rate %x, %u bits, try %u: %s\n", m.hactive, m.vactive, m.refresh_hz, t[i].rate, t[i].bpc, i + 1, ok ? "picture" : up ? "the monitor sees no stream" : "the pipe did not start");
     }
+    bootMark(ok ? "DP mode ok" : "DP mode FAILED");
     return ok;
 }
 
@@ -3285,6 +3295,30 @@ static uint32_t rnUptimeMs() {
     clock_get_uptime(&t);
     absolutetime_to_nanoseconds(t, &ns);
     return static_cast<uint32_t>(ns / 1000000);
+}
+
+void RedNaviProbe::bootMark(const char *what) {
+    if (!bootMarkLock) return;
+    IOLockLock(bootMarkLock);
+    const size_t at = strlen(bootMarks);
+    if (at + strlen(what) + 14 < sizeof(bootMarks)) {
+        snprintf(bootMarks + at, sizeof(bootMarks) - at, "%u:%s; ", rnUptimeMs(), what);
+        traceKey("rednavi-trace-gpu", bootMarks);
+    }
+    IOLockUnlock(bootMarkLock);
+}
+
+void RedNaviProbe::bootBeat() {
+    char t[96];
+    snprintf(t, sizeof(t), "%u ms flips %d clients %d resets %u/%u", rnUptimeMs(), static_cast<int>(progressFlips), static_cast<int>(progressClients), queueResets, gfxQueueResets);
+    if (IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane)) {      // not traceKey: the beat is not a step for the screen
+        if (OSString *str = OSString::withCString(t)) { opt->setProperty("rednavi-trace-beat", str); str->release(); }
+        opt->release();
+    }
+    if (++bootBeats >= 36) return;
+    uint64_t deadline;
+    clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
+    thread_call_enter_delayed(bootBeatCall, deadline);
 }
 
 // A step for the screen. The steps before the pipe is taken over are kept and drawn when it is.
@@ -4624,6 +4658,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         // A job takes a few ms, but other programs' jobs can be ahead of it in the ring.
         uint32_t ms = 0;
         while (!idle() && ms < 2000) { IOSleep(1); ms++; }
+        if (ms == 2000) gpuOwner->bootMark("client closed, job still running");
         if (ms == 2000) IOLog("RedNavi: a job was still running when its program closed (compute %d, graphics %d, video %d)\n", seqSubmitted && !reached(seqSubmitted),
                               gfxSeqSubmitted && !reached(gfxSeqSubmitted), vcnSeqSubmitted && !reached(vcnSeqSubmitted));
         for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used) unmapSlot(i);   // the GPU must not reach a page after it is released
@@ -5030,6 +5065,10 @@ public:
                     } else rc = r == -EAGAIN ? kIOReturnBusy : kIOReturnNoSpace;
                     break;
                 }
+                {   // the first job of each queue in this boot
+                    static bool said[2];
+                    if (!said[gfx]) { said[gfx] = true; gpuOwner->bootMark(gfx ? "first graphics job" : "first compute job"); }
+                }
                 rn_gc_safe_mode(&gpuOwner->gpu, 1);                  // the graphics block stays awake until the wait returns
                 harvestGpuTime();
                 const uint32_t tsRing = gfx ? 1 : 0, tsSlot = seq % kTsSlots;
@@ -5377,7 +5416,9 @@ int RedNaviProbe::resetQueue(uint32_t info[4]) {
     rn_compute_diag(&gpu, state);                      // as the hang left it
     uint32_t *const before = resetBefore;
     for (uint32_t v = 1; v <= kVmSpaces; v++) before[v] = vmClient[v] ? vmClient[v]->fenceNow() : 0;
+    bootMark("compute reset");
     const int rr = rn_compute_queue_reset(&gpu, info);
+    bootMark(rr ? "reset FAILED" : "reset ok");
     queueResets++;
     publishReset(false, rr, info, state);
     if (rr != 0) return rr;
@@ -5398,7 +5439,9 @@ int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
     rn_compute_diag(&gpu, state);
     uint32_t *const before = resetBefore;
     for (uint32_t v = 1; v <= kVmSpaces; v++) before[v] = vmClient[v] ? vmClient[v]->fenceWord(1) : 0;
+    bootMark("graphics reset");
     const int rr = rn_gfx_queue_reset(&gpu, info);
+    bootMark(rr ? "reset FAILED" : "reset ok");
     gfxQueueResets++;
     publishReset(true, rr, info, state);
     if (rr != 0) return rr;
@@ -6801,6 +6844,8 @@ bool RedNaviProbe::start(IOService *provider) {
             savePrev("rednavi-trace-accel", "rednavi-trace-accel-prev");
             savePrev("rednavi-trace-dmcub", "rednavi-trace-dmcub-prev");
             savePrev("rednavi-trace-modeset", "rednavi-trace-modeset-prev");
+            savePrev("rednavi-trace-gpu", "rednavi-trace-gpu-prev");
+            savePrev("rednavi-trace-beat", "rednavi-trace-beat-prev");
             opt->release();
         }
     }
@@ -6983,6 +7028,10 @@ bool RedNaviProbe::start(IOService *provider) {
     trace("start: register service");
     registerService();
     trace("start: done");
+    if (!bootMarkLock) bootMarkLock = IOLockAlloc();
+    bootMark("start done");
+    if (!bootBeatCall) bootBeatCall = thread_call_allocate([](thread_call_param_t self, thread_call_param_t) { static_cast<RedNaviProbe *>(self)->bootBeat(); }, this);
+    if (bootBeatCall) thread_call_enter(bootBeatCall);
     return true;
 }
 
@@ -7090,6 +7139,7 @@ void RedNaviProbe::stop(IOService *provider) {
     if (powerNote) { powerNote->remove(); powerNote = nullptr; }
     progressStop = true;
     if (progressCall) { thread_call_cancel_wait(progressCall); thread_call_cancel(progressCall); thread_call_free(progressCall); progressCall = nullptr; }
+    if (bootBeatCall) { bootBeats = 36; thread_call_cancel_wait(bootBeatCall); }
     if (progressLock) IOLockLock(progressLock);
     OSSafeReleaseNULL(progressMap);
     OSSafeReleaseNULL(progressMd);
