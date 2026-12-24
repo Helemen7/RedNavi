@@ -1,5 +1,7 @@
 # RX 7600 (Navi 33): the bring-up ladder
 
+State (2026-12-24): the RX 7600 runs a desktop drawn by the GPU, reported by two testers. darrenintr's card shows it at 1920x1080 and 100 Hz over HDMI, with page flips (#45), and insideee's runs WindowServer on Metal and Firefox on OpenGL on macOS 26 (#58, #59). That code is on `feat/gop-inherit` and the testers' branches; on `main` the row stays fail-closed (`write_ok = 0`, `replay = nullptr`), and nobody has repeated their runs. The rest of this file is the record of the bring-up up to 2026-11-22.
+
 State (2026-11-22): the staged RX 7600 runs recorded below have progressed through PSP/SMU, GC, SDMA, graphics and compute queues, MES, a user-client shader dispatch, RADV Vulkan compute/graphics tests, and the 14-test Metal suite (four consecutive boots after the late-attach accelerator change). These are meaningful Navi 33 compute/graphics results, but **they do not establish native display support**: the test machine's display was on another GPU, and presentation, WindowServer composition and RX 7600 framebuffer output were not tested. The production ASIC row on `main` remains fail-closed (`write_ok = 0`, `replay = nullptr`); the staged test results must not be read as permission to enable the generic write path.
 
 ## Why a ladder
