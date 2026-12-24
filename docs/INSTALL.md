@@ -20,7 +20,7 @@ You need the release folder. It contains `RedNavi.kext`, `RedNaviFB.kext`, `RedN
 In `EFI/OC/config.plist`, under `NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
 
 1. Set `csr-active-config` to `FF0F0000`. This turns System Integrity Protection off.
-2. Add `amfi_get_out_of_my_way=1` to `boot-args`.
+2. Add `amfi_get_out_of_my_way=1 ipc_control_port_options=0` to `boot-args`. Without the second one, Firefox and some Electron programs can be killed at launch when SIP and AMFI are off (`EXC_GUARD`, `GUARD_TYPE_MACH_PORT`).
 3. If the CPU has integrated graphics, also add `-wegnoigpu` (it needs WhateverGreen.kext).
 4. Remove every `rednavi_...` boot-arg left from an earlier test.
 

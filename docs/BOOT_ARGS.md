@@ -206,6 +206,7 @@ For work on the driver. They publish properties on the `RedNaviProbe` node or ch
 |---|---|
 | `-wegnoigpu` | WhateverGreen: hides the Intel graphics, so the card is the only display, as on the tested machine. |
 | `amfi_get_out_of_my_way=1` | Lets macOS load the plug-in with its ad hoc signature. Set on the tested machine; never tried without it. |
+| `ipc_control_port_options=0` | macOS setting, not ours: programs may pass their task port around again. With SIP and AMFI off, Firefox was killed at launch on a tester's machine (macOS 15.8.5, `EXC_GUARD`, `GUARD_TYPE_MACH_PORT`); other Hackintosh projects report that this argument cures it. Not tested here yet. |
 | `-v`, `keepsyms=1` | Text at boot and readable panics. Useful when testing, not needed. |
 
 The tested machine also had `e1000=0`, `-igfxonln`, `revpatch=sbvmm`, `-revbeta` and `-lilubetaall`. They belong to its network card, iGPU and macOS set-up, not to RedNavi: do not copy them.
