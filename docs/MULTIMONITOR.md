@@ -47,7 +47,7 @@ Everything below exists once and has to become per pipe or per output.
 
 ## Suggested order (unverified)
 
-1. Capture Linux with two monitors lit: the register and DMUB trace of the second one coming up, and a full dump of both pipes. `tools/linux_hotplug_trace.sh` has a step for this (step 6), but its recording of 2026-11-29 shows no second monitor. Work from the capture, not from guesses.
+1. Capture Linux with two monitors lit: the register and DMUB trace of the second one coming up, and a full dump of both pipes. `sudo bash tools/linux_hotplug_trace.sh dual` records this (not yet run on Linux). It saves the register writes and DMUB commands of each step and the driver's display state after it, not a dump of every register. The single-monitor recording of 2026-11-29 shows no second monitor. Work from the capture, not from guesses.
 2. In the kext, light a second pipe (OTG1 and its plane) with a test picture while the first keeps running. Use a boot-arg that is off by default.
 3. Move the per-display state into a structure and index the register offsets, keeping the one-monitor tests above passing.
 4. Bandwidth: watermarks, DISPCLK and DPPCLK for two displays.

@@ -6,11 +6,14 @@
 # (tracepoint amdgpu_dc_wreg), the commands sent to the display microcontroller (a kprobe on the DMUB queue function), the kernel log and
 # the display state after each move. It changes nothing but tracing settings, which it restores. Run on an RX 7800 XT.
 #
-# usage: sudo bash linux_hotplug_trace.sh
-# The result is rn_hotplug_<time>.tar.gz next to the script. It can contain monitor serial numbers (kernel log): do not publish it as is.
+# usage: sudo bash linux_hotplug_trace.sh          one monitor moved between the connectors
+#        sudo bash linux_hotplug_trace.sh dual     two monitors: the second one coming up, going away and moving
+# The result is rn_hotplug_<single or dual>_<time>.tar.gz next to the script. It can contain monitor serial numbers (kernel log): do not publish it as is.
 
 [ "$(id -u)" = 0 ] || { echo "Run it with sudo: sudo bash $0"; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
+MODE=${1:-single}
+[ "$MODE" = single ] || [ "$MODE" = dual ] || { echo "usage: sudo bash $0 [dual]"; exit 1; }
 T=/sys/kernel/tracing
 [ -d "$T/events" ] || mount -t tracefs nodev "$T" 2>/dev/null
 [ -d "$T/events" ] || T=/sys/kernel/debug/tracing
@@ -81,25 +84,32 @@ echo 0x1e > /sys/module/drm/parameters/debug
 echo 1 > "$WREG/enable"
 [ -d "$T/events/kprobes" ] && echo 1 > "$T/events/kprobes/enable"
 
+if [ "$MODE" = dual ]; then
+    steps=("plug the second monitor into DP-1" "unplug the second monitor" "plug the second monitor into DP-1 again"
+        "move the second monitor to HDMI-2" "unplug the first monitor (HDMI-1), keep the second" "plug the first monitor back into HDMI-1"
+        "move the second monitor to DP-2")
+    printf '\nStart with only the first monitor connected, on the HDMI port you are using now (HDMI-1).'
+else
+    steps=("move the cable to HDMI-2" "move the cable back to HDMI-1" "move the monitor to DP-1 (DisplayPort cable)" "move the cable to DP-2"
+        "move the monitor back to HDMI-1" "second monitor only: plug it into DP-1 and keep HDMI-1 (otherwise do nothing for 90 s)")
+fi
 cat <<'EOF'
 
 Ports: call the HDMI port you are using now HDMI-1, the other one HDMI-2, the two DisplayPorts DP-1 and DP-2.
 Do one step at a time. After each move the script beeps and prints the next one when the picture has had 15 seconds to settle.
 If the screen stays black, wait 30 seconds and go on with the next step from this list:
-  1. HDMI-2        2. HDMI-1        3. DP-1        4. DP-2        5. HDMI-1
-  6. (only with a second monitor) leave HDMI-1, plug the second monitor into DP-1
 EOF
+for ((i = 0; i < ${#steps[@]}; i++)); do echo "  $((i + 1)). ${steps[i]}"; done
 
 snapshot 0
 sleep 5
 n=0
-for step in "move the cable to HDMI-2" "move the cable back to HDMI-1" "move the monitor to DP-1 (DisplayPort cable)" "move the cable to DP-2" \
-    "move the monitor back to HDMI-1" "second monitor only: plug it into DP-1 and keep HDMI-1 (otherwise do nothing for 90 s)"; do
+for step in "${steps[@]}"; do
     n=$((n + 1))
     before=$(status)
     say "STEP $n: $step"
     limit=300
-    [ "$n" = 6 ] && limit=90
+    [ "$MODE" = single ] && [ "$n" = 6 ] && limit=90
     # a change of the connected set that ends with at least one connector
     for ((i = 0; i < limit; i++)); do
         sleep 1
@@ -116,5 +126,5 @@ say "done"
 cleanup
 trap - EXIT INT TERM
 dmesg > "$OUT/dmesg_after.txt"
-R="$HERE/rn_hotplug_$(date +%Y%m%d_%H%M%S).tar.gz"
+R="$HERE/rn_hotplug_${MODE}_$(date +%Y%m%d_%H%M%S).tar.gz"
 tar -czf "$R" -C "$OUT" . && sync && echo "Saved: $R ($(du -h "$R" | cut -f1)). Register writes recorded: $(grep -c amdgpu_dc_wreg "$OUT/trace.txt")" || echo "Could not save next to the script; the files are in $OUT"

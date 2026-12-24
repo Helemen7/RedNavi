@@ -5799,27 +5799,18 @@ void rn_compute_install(Class k, Class sup) {
             rn_log("supportsFeatureSet: %ld -> %d", (long)set, yes);
             return yes;
         }), mfs ? method_getTypeEncoding(mfs) : "B24@0:8Q16");
-        // -architecture: +[MTLLoader sliceIDForDevice:...] (binary archives, used by Notes and RenderBox) asserts "Target device architecture is nil" when it is nil. The base class
-        // reads it from tables the plug-in's device does not have, so the answer is an MTLArchitecture subclass made here whose name is the card's (unverified on hardware until the Notes check).
+        // -targetDeviceArchitecture: the binary archive loader (+[MTLLoader sliceIDForDevice:...], used by Notes through RenderBox) reads it and asserts "Target device architecture is nil"
+        // when it is nil, which is what the base class answers for a device made by this plug-in. The answer is an MTLTargetDeviceArchitecture left at zero: RenderBox's archive then loads
+        // without the abort (checked on the 7800 XT, 2026-11-30). The public -architecture, which the loader does not read, stays as the base class answers it.
         {
-            Class archBase = NSClassFromString(@"MTLArchitecture");
-            SEL sarch = sel_registerName("architecture");
-            // Opt-in (the file /Users/Shared/rednavi-arch): with the answer installed kitty (OpenGL through AppleMetalOpenGLRenderer) drew glitches, 2026-11-29; bisect pending, not verified to be this block.
-            if (archBase && access("/Users/Shared/rednavi-arch", F_OK) == 0) {
-                Class ak = objc_allocateClassPair(archBase, "RNMTLArchitecture", 0);
-                if (ak) {
-                    class_addMethod(ak, sel_registerName("name"), imp_implementationWithBlock(^id(id self) { return @"rednavi-navi32"; }), "@16@0:8");
-                    class_addMethod(ak, sel_registerName("copyWithZone:"), imp_implementationWithBlock(^id(id self, void *zone) { return self; }), "@24@0:8^{_NSZone=}16");
-                    objc_registerClassPair(ak);
-                    static id archObj;
-                    archObj = [[ak alloc] init];
-                    // Only Metal.framework itself (the binary archive loader) gets it; other callers (Chromium's Dawn and ANGLE, Skia) get what they got before, nil, so they keep their paths (Brave drew squares with it for every caller, 2026-11-28).
-                    class_addMethod(k, sarch, imp_implementationWithBlock(^id(id self) {
-                        Dl_info di;
-                        if (dladdr(__builtin_return_address(0), &di) && di.dli_fname && strstr(di.dli_fname, "/Metal.framework/")) return archObj;
-                        return nil;
-                    }), "@16@0:8");
-                }
+            SEL starget = sel_registerName("targetDeviceArchitecture");
+            Method mt = class_getInstanceMethod(sup, starget);
+            Class archClass = NSClassFromString(@"MTLTargetDeviceArchitecture");
+            if (mt && archClass) {
+                typedef id (*imp_id)(id, SEL);
+                imp_id ot = (imp_id)method_getImplementation(mt);
+                id arch = [[archClass alloc] init];
+                class_addMethod(k, starget, imp_implementationWithBlock(^id(id self) { return rn_gate() ? arch : ot(self, starget); }), method_getTypeEncoding(mt));
             }
         }
         static const struct { const char *name; BOOL value; } caps[] = {
