@@ -74,6 +74,7 @@ struct rn_vk {
     uint32_t computeUnits;
     VkDevice dev;
     VkQueue queue;
+    int clipctl;                                // the device has VK_EXT_depth_clip_control: pipelines can use OpenGL's depth range
     int bindless;                               // the device has descriptor indexing: a global set 2 of sampled images and samplers that argument buffers index (rn_vk_bindless_*)
     VkDescriptorSetLayout bdsl, edsl;           // that set's layout, and an empty one for set 1
     VkDescriptorPool bpool;
@@ -290,8 +291,18 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     static const char *const diExt[] = {"VK_EXT_external_memory_host", "VK_EXT_extended_dynamic_state", "VK_KHR_buffer_device_address", "VK_EXT_descriptor_indexing"};
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT dif = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT, .runtimeDescriptorArray = VK_TRUE, .descriptorBindingPartiallyBound = VK_TRUE,
                                                          .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE, .descriptorBindingUpdateUnusedWhilePending = VK_TRUE, .shaderSampledImageArrayNonUniformIndexing = VK_TRUE};
+    // OpenGL's clip space (depth -w..w) for the pipelines of Apple's OpenGL on Metal (VK_EXT_depth_clip_control): tried first, on top of all the others.
+    static const char *const clipExt[] = {"VK_EXT_external_memory_host", "VK_EXT_extended_dynamic_state", "VK_KHR_buffer_device_address", "VK_EXT_descriptor_indexing", "VK_EXT_depth_clip_control"};
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dccf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, .pNext = &edsf, .depthClipControl = VK_TRUE};
     r = VK_ERROR_INITIALIZATION_FAILED;
     if (!getenv("RN_VK_NO_BDA") && !getenv("RN_VK_NO_BINDLESS")) {
+        bdaf.pNext = &dif; edsf.pNext = &bdaf;
+        dci.enabledExtensionCount = 5; dci.ppEnabledExtensionNames = clipExt; dci.pNext = &dccf;
+        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        vk->clipctl = vk->bda = vk->bindless = r == VK_SUCCESS;
+        edsf.pNext = NULL; bdaf.pNext = NULL;
+    }
+    if (r != VK_SUCCESS && !getenv("RN_VK_NO_BDA") && !getenv("RN_VK_NO_BINDLESS")) {
         bdaf.pNext = &dif; edsf.pNext = &bdaf;
         dci.enabledExtensionCount = 4; dci.ppEnabledExtensionNames = diExt; dci.pNext = &edsf;
         r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
@@ -1025,11 +1036,11 @@ uint64_t rn_vk_storage_offset_alignment(const rn_vk *vk) { return vk->storageAli
 
 unsigned rn_vk_format_texel_bytes(int f) {
     switch (f) {
-    case RN_VK_R8: case RN_VK_A8: return 1;
-    case RN_VK_RG8: case RN_VK_R16F: case RN_VK_R16: return 2;
-    case RN_VK_RGBA8: case RN_VK_BGRA8: case RN_VK_RGBA8_SRGB: case RN_VK_BGRA8_SRGB: case RN_VK_RGB10A2: case RN_VK_BGR10A2: case RN_VK_RG16F: case RN_VK_RG16: case RN_VK_R32F: case RN_VK_R32U: case RN_VK_R32I: case RN_VK_RGBA8U: case RN_VK_RG16U: return 4;
-    case RN_VK_RGBA16F: case RN_VK_RG32F: case RN_VK_RGBA16: return 8;
-    case RN_VK_RGBA32F: case RN_VK_RGBA32U: return 16;
+    case RN_VK_R8: case RN_VK_A8: case RN_VK_R8U: case RN_VK_R8I: case RN_VK_R8S: return 1;
+    case RN_VK_RG8: case RN_VK_R16F: case RN_VK_R16: case RN_VK_R16U: case RN_VK_R16I: case RN_VK_R16S: case RN_VK_RG8U: case RN_VK_RG8I: case RN_VK_RG8S: return 2;
+    case RN_VK_RGBA8: case RN_VK_BGRA8: case RN_VK_RGBA8_SRGB: case RN_VK_BGRA8_SRGB: case RN_VK_RGB10A2: case RN_VK_BGR10A2: case RN_VK_RG16F: case RN_VK_RG16: case RN_VK_R32F: case RN_VK_R32U: case RN_VK_R32I: case RN_VK_RGBA8U: case RN_VK_RG16U: case RN_VK_RG16I: case RN_VK_RG16S: case RN_VK_RGBA8I: case RN_VK_RGBA8S: case RN_VK_RGB10A2U: case RN_VK_RG11B10F: return 4;
+    case RN_VK_RGBA16F: case RN_VK_RG32F: case RN_VK_RGBA16: case RN_VK_RG32U: case RN_VK_RG32I: case RN_VK_RGBA16U: case RN_VK_RGBA16I: case RN_VK_RGBA16S: return 8;
+    case RN_VK_RGBA32F: case RN_VK_RGBA32U: case RN_VK_RGBA32I: return 16;
     default: return 0;
     }
 }
@@ -1057,6 +1068,27 @@ static VkFormat vk_format(int f) {
     case RN_VK_RGBA8U: return VK_FORMAT_R8G8B8A8_UINT;
     case RN_VK_RG16U: return VK_FORMAT_R16G16_UINT;
     case RN_VK_RGBA32U: return VK_FORMAT_R32G32B32A32_UINT;
+    case RN_VK_R8U: return VK_FORMAT_R8_UINT;
+    case RN_VK_R8I: return VK_FORMAT_R8_SINT;
+    case RN_VK_R8S: return VK_FORMAT_R8_SNORM;
+    case RN_VK_R16U: return VK_FORMAT_R16_UINT;
+    case RN_VK_R16I: return VK_FORMAT_R16_SINT;
+    case RN_VK_R16S: return VK_FORMAT_R16_SNORM;
+    case RN_VK_RG8U: return VK_FORMAT_R8G8_UINT;
+    case RN_VK_RG8I: return VK_FORMAT_R8G8_SINT;
+    case RN_VK_RG8S: return VK_FORMAT_R8G8_SNORM;
+    case RN_VK_RG16I: return VK_FORMAT_R16G16_SINT;
+    case RN_VK_RG16S: return VK_FORMAT_R16G16_SNORM;
+    case RN_VK_RGBA8I: return VK_FORMAT_R8G8B8A8_SINT;
+    case RN_VK_RGBA8S: return VK_FORMAT_R8G8B8A8_SNORM;
+    case RN_VK_RGB10A2U: return VK_FORMAT_A2B10G10R10_UINT_PACK32;
+    case RN_VK_RG11B10F: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    case RN_VK_RG32U: return VK_FORMAT_R32G32_UINT;
+    case RN_VK_RG32I: return VK_FORMAT_R32G32_SINT;
+    case RN_VK_RGBA16U: return VK_FORMAT_R16G16B16A16_UINT;
+    case RN_VK_RGBA16I: return VK_FORMAT_R16G16B16A16_SINT;
+    case RN_VK_RGBA16S: return VK_FORMAT_R16G16B16A16_SNORM;
+    case RN_VK_RGBA32I: return VK_FORMAT_R32G32B32A32_SINT;
     default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -2268,7 +2300,7 @@ static int make_layout(rn_vk *vk, unsigned n, const rn_vk_binding *binds, VkShad
 }
 
 static VkFormat render_vkformat(int f) { return vk_format(f); }
-int rn_vk_image_rnfmt(const rn_vk_image *img) { if (img) for (int f = 1; f <= RN_VK_RGBA32U; f++) if (vk_format(f) == img->fmt) return f; return 0; }
+int rn_vk_image_rnfmt(const rn_vk_image *img) { if (img) for (int f = 1; f < RN_VK_FORMAT_END; f++) if (vk_format(f) == img->fmt) return f; return 0; }
 
 
 // A shader of the translator carries no float-controls execution mode, so the driver may assume that no NaN occurs and compile Metal's half-precision clamp (the translator's NClamp)
@@ -2448,7 +2480,8 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
                                                .vertexAttributeDescriptionCount = d->nvattr, .pVertexAttributeDescriptions = va};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topo[d->topology < 5 ? d->topology : 3],
                                                          .primitiveRestartEnable = (d->topology == 2 || d->topology == 4) ? VK_TRUE : VK_FALSE};   // Metal restarts a strip at the maximum index (0xFFFF or 0xFFFFFFFF) of an indexed draw, always
-    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    VkPipelineViewportDepthClipControlCreateInfoEXT vpc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT, .negativeOneToOne = VK_TRUE};
+    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .pNext = d->gl_clip && vk->clipctl ? &vpc : NULL, .viewportCount = 1, .scissorCount = 1};
     VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = d->cull_mode,
                                                  .frontFace = d->front_clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)r->samples};

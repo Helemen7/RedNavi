@@ -213,6 +213,7 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
     NSUInteger options;
     NSString *label_;
     void *userPtr;                                   // newBufferWithBytesNoCopy: the caller's memory, copied in before and out after each command buffer
+    void *seen_;                                     // what the last copy in read from it: only bytes the card changed since are copied out
     uint64_t site_;
     void (^userDealloc)(void *, NSUInteger);
     BOOL hostBudget_;                                // its memory is host memory counted in rn_buf_budget_take
@@ -293,6 +294,7 @@ static _Atomic long g_hb_live, g_hb_bytes, g_hb_alias, g_hb_reuse, g_hb_new;
     if (userPtr) { @synchronized([RedNaviMTLBuffer class]) { [[RedNaviMTLBuffer noCopyBuffers] removeObject:self]; } if (userDealloc) userDealloc(userPtr, len); }
     if (shadow_) munmap(shadow_, len ? len : 1);
     free(dirty_);
+    free(seen_);
     if (b) { if (!backing && hostBudget_) rn_buf_budget_give(len ? len : 1); rn_vk_buffer_destroy(rn_vk_shared(), b); }   // a heap's buffer: only its range (the heap's memory is the backing's)
 }
 + (NSHashTable *)noCopyBuffers { static NSHashTable *t; static dispatch_once_t o; dispatch_once(&o, ^{ t = [NSHashTable weakObjectsHashTable]; }); return t; }
@@ -341,12 +343,37 @@ static BOOL rn_copy_from_caller(void *dst, const void *src, size_t n) {
 static BOOL rn_copy_to_caller(void *dst, const void *src, size_t n) {
     return vm_write(mach_task_self(), (vm_address_t)dst, (vm_offset_t)src, (mach_msg_type_number_t)n) == KERN_SUCCESS;
 }
+// Copies out only what the card changed. The program may write other parts of its memory while the command buffer runs: OpenGL streams vertices through one buffer with unsynchronized
+// maps, and copying the whole buffer back can put the old bytes over new vertices.
+static BOOL rn_copy_changed(uint8_t *dst, const uint8_t *now, uint8_t *seen, size_t n) {
+    BOOL ok = YES;
+    for (size_t page = 0; page < n; page += 4096) {
+        const size_t end = n - page < 4096 ? n : page + 4096;
+        if (!memcmp(now + page, seen + page, end - page)) continue;
+        for (size_t i = page; i < end; ) {
+            if (now[i] == seen[i]) { i++; continue; }
+            size_t j = i + 1;                    // one past the last changed byte; equal bytes in gaps under 64 go along (a write is a system call)
+            for (size_t k = j; k < end && k - j < 64; k++) if (now[k] != seen[k]) j = k + 1;
+            ok = rn_copy_to_caller(dst + i, now + i, j - i) && ok;
+            i = j;
+        }
+        memcpy(seen + page, now + page, end - page);
+    }
+    return ok;
+}
 // Only the buffers this command buffer uses are copied: in before its work, out after it, and out only if it succeeded.
 + (void)syncNoCopy:(NSSet *)used in:(BOOL)in {
     for (RedNaviMTLBuffer *x in used) {
         if (!x->userPtr || !x->b) continue;
         static unsigned said;
-        BOOL ok = in ? rn_copy_from_caller(rn_vk_buffer_contents(x->b), x->userPtr, x->len) : rn_copy_to_caller(x->userPtr, rn_vk_buffer_contents(x->b), x->len);
+        uint8_t *c = rn_vk_buffer_contents(x->b);
+        BOOL ok;
+        if (in) {
+            ok = rn_copy_from_caller(c, x->userPtr, x->len);
+            if (!x->seen_) x->seen_ = malloc(x->len);
+            if (x->seen_ && ok) memcpy(x->seen_, c, x->len);
+            else { free(x->seen_); x->seen_ = NULL; }
+        } else ok = x->seen_ ? rn_copy_changed(x->userPtr, c, x->seen_, x->len) : rn_copy_to_caller(x->userPtr, c, x->len);
         if (!ok && said++ < 20) rn_log("buffer over caller memory %p (%lu bytes): the memory cannot be %s, skipped", x->userPtr, (unsigned long)x->len, in ? "read" : "written");
     }
 }
@@ -540,6 +567,28 @@ static int rn_vk_format_of(MTLPixelFormat pf) {
     case MTLPixelFormatRGBA8Uint: return RN_VK_RGBA8U;
     case MTLPixelFormatRG16Uint: return RN_VK_RG16U;      // QuartzCore's backdrop luma (macOS 26)
     case MTLPixelFormatRGBA32Uint: return RN_VK_RGBA32U;  // VideoToolbox on macOS 15 writes four BGRA texels at a time through it
+    // the rest of the integer and signed formats: programs drawn with OpenGL use them for data (Firefox: RGBA32Sint and RGBA8Sint)
+    case MTLPixelFormatR8Uint: return RN_VK_R8U;
+    case MTLPixelFormatR8Sint: return RN_VK_R8I;
+    case MTLPixelFormatR8Snorm: return RN_VK_R8S;
+    case MTLPixelFormatR16Uint: return RN_VK_R16U;
+    case MTLPixelFormatR16Sint: return RN_VK_R16I;
+    case MTLPixelFormatR16Snorm: return RN_VK_R16S;
+    case MTLPixelFormatRG8Uint: return RN_VK_RG8U;
+    case MTLPixelFormatRG8Sint: return RN_VK_RG8I;
+    case MTLPixelFormatRG8Snorm: return RN_VK_RG8S;
+    case MTLPixelFormatRG16Sint: return RN_VK_RG16I;
+    case MTLPixelFormatRG16Snorm: return RN_VK_RG16S;
+    case MTLPixelFormatRGBA8Sint: return RN_VK_RGBA8I;
+    case MTLPixelFormatRGBA8Snorm: return RN_VK_RGBA8S;
+    case MTLPixelFormatRGB10A2Uint: return RN_VK_RGB10A2U;
+    case MTLPixelFormatRG11B10Float: return RN_VK_RG11B10F;
+    case MTLPixelFormatRG32Uint: return RN_VK_RG32U;
+    case MTLPixelFormatRG32Sint: return RN_VK_RG32I;
+    case MTLPixelFormatRGBA16Uint: return RN_VK_RGBA16U;
+    case MTLPixelFormatRGBA16Sint: return RN_VK_RGBA16I;
+    case MTLPixelFormatRGBA16Snorm: return RN_VK_RGBA16S;
+    case MTLPixelFormatRGBA32Sint: return RN_VK_RGBA32I;
     default: return 0;
     }
 }
@@ -1434,6 +1483,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     int tfmt[8];
     int dfmt;                                        // RN_VK_D16, D32 or D32S8 when the pipeline has a depth or stencil attachment
     unsigned samples;                                // rasterSampleCount (1: plain targets)
+    BOOL glClip;                                     // openGLModeEnabled: depth -w..w is visible, not 0..w
     rn_vk_blend blend[8];
     NSString *names[2];                              // vertex and fragment function names (for logs)
     uint32_t spvHash[2];                             // FNV-1a of each stage's SPIR-V: names a module in logs (the files of RN_DUMP_SPV, the report of a failed batch)
@@ -1476,7 +1526,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
     memset(&d, 0, sizeof(d));
     d.vs = spv[0].bytes; d.vs_bytes = spv[0].length; d.fs = spv[1].bytes; d.fs_bytes = spv[1].length;
     d.nvbind = n[0]; d.vbinds = binds[0]; d.nfbind = n[1]; d.fbinds = binds[1];
-    d.depth_format = dfmt; d.samples = samples; d.ntargets = nt; d.topology = prim; d.cull_mode = cull; d.front_clockwise = cw;
+    d.depth_format = dfmt; d.gl_clip = glClip; d.samples = samples; d.ntargets = nt; d.topology = prim; d.cull_mode = cull; d.front_clockwise = cw;
     for (unsigned i = 0; i < nt; i++) { d.target_formats[i] = tfmt[i]; d.blend[i] = blend[i]; }
     d.nvattr = nvattr; d.vattrs = vattr; d.nvlayout = nvlayout; d.vlayouts = vlayout;
     byKey[key] = rn_vk_render_create(vk, &d);
@@ -1501,7 +1551,7 @@ static unsigned rn_vk_write_mask(MTLColorWriteMask m) {
         memset(&d, 0, sizeof(d));
         d.vs = spv[0].bytes; d.vs_bytes = spv[0].length; d.fs = spv[1].bytes; d.fs_bytes = spv[1].length;
         d.nvbind = self->n[0]; d.vbinds = binds[0]; d.nfbind = self->n[1]; d.fbinds = binds[1];
-        d.depth_format = dfmt; d.samples = samples; d.ntargets = nt; d.topology = prim; d.cull_mode = cull; d.front_clockwise = cw;
+        d.depth_format = dfmt; d.gl_clip = glClip; d.samples = samples; d.ntargets = nt; d.topology = prim; d.cull_mode = cull; d.front_clockwise = cw;
         for (unsigned i = 0; i < nt; i++) { d.target_formats[i] = fm[i]; d.blend[i] = blend[i]; }
         d.nvattr = nvattr; d.vattrs = vattr; d.nvlayout = nvlayout; d.vlayouts = vlayout;
         rn_vk_render *r = rn_vk_render_create(vk, &d);
@@ -1645,6 +1695,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 @public
     NSString *shmName;
     NSString *label_;
+    id local;
 }
 @end
 @implementation RedNaviSharedEventHandle
@@ -1676,7 +1727,16 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     static _Atomic unsigned counter;
     if (create) name = [NSString stringWithFormat:@"/rnev.%d.%u", getpid(), atomic_fetch_add(&counter, 1)];
     const int fd = shm_open(name.UTF8String, create ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR, 0600);
-    if (fd < 0) { rn_log("shared event %s: shm_open failed (%d)", name.UTF8String, errno); return nil; }
+    if (fd < 0) {
+        // A sandbox without POSIX shared memory (Firefox's GPU process, 2026-12-24): private memory orders the work of this process, only a handle for another process cannot work.
+        // Without an event ANGLE failed every WebGL command buffer.
+        const int e = errno;
+        void *m = create ? mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0) : MAP_FAILED;
+        static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 8) rn_log("shared event %s: shm_open failed (%d), %s", name.UTF8String, e, m == MAP_FAILED ? "no event" : "usable in this process only");
+        if (m == MAP_FAILED) return nil;
+        val = m; dev = d;
+        return self;
+    }
     if (create && ftruncate(fd, 4096) != 0) { close(fd); shm_unlink(name.UTF8String); return nil; }
     void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
@@ -1710,6 +1770,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
 - (MTLSharedEventHandle *)newSharedEventHandle {
     RedNaviSharedEventHandle *h = [RedNaviSharedEventHandle new];
     h->shmName = shmName; h->label_ = label_;
+    if (!shmName) h->local = self;               // no shared memory: the handle opens this same event, in this process only
     return h;
 }
 @end
@@ -3413,9 +3474,9 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
                 for (unsigned q = 0; q < 24 && q < d->texs[0][0]->w * d->texs[0][0]->h && to < 280; q++) to += snprintf(tx + to, sizeof(tx) - to, " %x", tv[q]);
                 rn_log("draw %lu: vertex texture 0 (%lux%lu type %ld):%s", (unsigned long)k, (unsigned long)d->texs[0][0]->w, (unsigned long)d->texs[0][0]->h, (long)d->texs[0][0]->ttype, tx);
             }
-            rn_log("draw %lu: pso %p %s + %s, prim %u, %u vertices from %u x %u instances%s, blend %d, viewport %d (%g %g %g %g) scissor %d (%u %u %u %u) cull %d, textures:%s", (unsigned long)k, p, p->names[0].UTF8String, p->names[1].UTF8String, d->prim, d->vertexCount, d->vertexStart, d->instanceCount, d->indexBuf ? " (indexed)" : "", p->blend[0].enabled, d->hasViewport, d->viewport[0], d->viewport[1], d->viewport[2], d->viewport[3], d->hasScissor, (unsigned)d->scissor[0], (unsigned)d->scissor[1], (unsigned)d->scissor[2], (unsigned)d->scissor[3], (int)d->cull, tb);
+            rn_log("draw %lu: pso %p %s + %s, prim %u, %u vertices from %u x %u instances%s, blend %d, viewport %d (%g %g %g %g) scissor %d (%u %u %u %u) cull %d, depth test %d write %d compare %u range %g %g, textures:%s", (unsigned long)k, p, p->names[0].UTF8String, p->names[1].UTF8String, d->prim, d->vertexCount, d->vertexStart, d->instanceCount, d->indexBuf ? " (indexed)" : "", p->blend[0].enabled, d->hasViewport, d->viewport[0], d->viewport[1], d->viewport[2], d->viewport[3], d->hasScissor, (unsigned)d->scissor[0], (unsigned)d->scissor[1], (unsigned)d->scissor[2], (unsigned)d->scissor[3], (int)d->cull, d->ds.depth_test, d->ds.depth_write, d->ds.depth_cmp, d->viewport[4], d->viewport[5], tb);
         }
-        if (logPass && d->indexBuf && rn_bufp(d->indexBuf->b, 0)) {                                    // the indices of the draw, as the card will read them
+        if ((logPass || (rn_diag && getenv("RN_LOG_DRAWS"))) && d->indexBuf && rn_bufp(d->indexBuf->b, 0)) {                                    // the indices of the draw, as the card will read them
             const uint8_t *ip = rn_vk_buffer_contents(d->indexBuf->b) + d->indexOffset;
             const unsigned isz = d->index32 ? 4 : 2;
             char ix[200] = ""; int io = 0;
@@ -4922,22 +4983,31 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
     NSData *bc = hit[0];
     NSArray<NSDictionary *> *args = hit.count > 1 ? hit[1] : nil;
     if (!bc) {
-        char path[PATH_MAX];
-        if (!confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path))) strlcpy(path, "/tmp/", sizeof(path));
-        strlcat(path, "rn_gl_XXXXXX", sizeof(path));
-        const int fd = mkstemp(path);
-        if (fd < 0) { *why = @"OpenGL function: no temporary file"; return nil; }
-        unlink(path);
+        // Apple's library writes the bitcode to a file descriptor only. It goes through a pipe: a browser's GPU process runs in a sandbox that lets it make no file, and with a
+        // temporary file every pipeline of Firefox failed (a white window).
+        int fds[2];
+        if (pipe(fds)) { *why = @"OpenGL function: no pipe"; return nil; }
+        NSMutableData *out = [NSMutableData data];
+        const int rfd = fds[0];
+        dispatch_group_t reader = dispatch_group_create();
+        dispatch_group_async(reader, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            uint8_t part[16384];
+            for (;;) {
+                const ssize_t r = read(rfd, part, sizeof(part));
+                if (r > 0) [out appendBytes:part length:(NSUInteger)r];
+                else if (r == 0 || errno != EINTR) break;
+            }
+        });
         void *ctx = ctx_create();
         void *mod = gen(ctx, req.bytes, (uint32_t)req.length);
-        const int werr = mod ? to_fd(mod, fd, 0, 0) : -1;
+        const int werr = mod ? to_fd(mod, fds[1], 0, 0) : -1;
+        close(fds[1]);                                       // the reader sees the end
+        dispatch_group_wait(reader, DISPATCH_TIME_FOREVER);
+        close(rfd);
         args = mod ? rn_gl_args(mod) : nil;
         if (mod) mod_dispose(mod);
         ctx_dispose(ctx);
-        const off_t n = lseek(fd, 0, SEEK_END);
-        NSMutableData *d = (!werr && n > 0) ? [NSMutableData dataWithLength:(NSUInteger)n] : nil;
-        if (d && pread(fd, d.mutableBytes, (size_t)n, 0) != n) d = nil;
-        close(fd);
+        NSData *d = !werr && out.length ? out : nil;
         if (!d) { *why = [NSString stringWithFormat:@"OpenGL function: the GL code generator failed (request kind %u, %lu bytes)", *(const uint32_t *)req.bytes, (unsigned long)req.length]; return nil; }
         bc = d;
         os_unfair_lock_lock(&lock);
@@ -5189,6 +5259,10 @@ static id rn_render_pso_from_descriptor_body(id<MTLDevice> dev, MTLRenderPipelin
         }
         if (!why && !p->nt) why = @"a render pipeline needs a colour attachment";
         p->samples = desc.rasterSampleCount > 1 ? (unsigned)desc.rasterSampleCount : 1;
+        // Private: AppleMetalOpenGLRenderer sets it on its pipelines and leaves OpenGL's clip space in the shaders. Without it every primitive with a negative z was clipped (Firefox's
+        // WebRender puts all but the first there: the window showed the cleared tiles only, 2026-12-24).
+        const SEL glMode = sel_registerName("openGLModeEnabled");
+        p->glClip = [desc respondsToSelector:glMode] && ((BOOL (*)(id, SEL))objc_msgSend)(desc, glMode);
         if (!why && p->samples > 1 && !(rn_vk_sample_counts(rn_vk_shared()) & p->samples)) why = [NSString stringWithFormat:@"rasterSampleCount %u is not supported", p->samples];
         tTranslated = mach_absolute_time();
         if (!why && ![p renderForPrimitive:3 cull:0 clockwise:YES]) why = @"RADV refused the pipeline";
@@ -5554,7 +5628,9 @@ void rn_compute_install(Class k, Class sup) {
     }), me2 ? method_getTypeEncoding(me2) : "@16@0:8");
     class_addMethod(k, se3, imp_implementationWithBlock(^uintptr_t(id self, id handle) {
         if (!rn_gate() || ![handle isKindOfClass:[RedNaviSharedEventHandle class]]) return oe3 ? oe3(self, se3, handle) : 0;
-        return (uintptr_t)CFBridgingRetain([[RedNaviMTLSharedEvent alloc] initWithDevice:(id<MTLDevice>)self shmName:((RedNaviSharedEventHandle *)handle)->shmName create:NO]);
+        RedNaviSharedEventHandle *h = handle;
+        if (!h->shmName) return (uintptr_t)CFBridgingRetain(h->local);     // nil for a handle that came from another process
+        return (uintptr_t)CFBridgingRetain([[RedNaviMTLSharedEvent alloc] initWithDevice:(id<MTLDevice>)self shmName:h->shmName create:NO]);
     }), me3 ? method_getTypeEncoding(me3) : "@24@0:8@16");
     SEL s7b = sel_registerName("newTextureWithDescriptor:iosurface:plane:");
     Method m7b = class_getInstanceMethod(sup, s7b);
