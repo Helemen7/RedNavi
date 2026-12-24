@@ -19,6 +19,11 @@ fi
 for f in RedNaviFB.kext RedNaviAccel2.kext RedNaviMTLDriver.bundle rn_install.sh; do [ -e "$f" ] || { echo "$f is missing: use the whole release folder"; exit 1; }; done
 csrutil status | grep -qi "disabled\|unknown\|custom" || { echo "SIP is on: set csr-active-config first (step 2 of INSTALL.md) and restart"; exit 1; }
 
+# Left over from tests, these files keep the plug-in out of programs. Kept out of WindowServer it means a black screen at every boot.
+for f in off on deny; do
+  [ ! -e "/Users/Shared/rednavi-$f" ] || { echo "/Users/Shared/rednavi-$f is left from an earlier test: delete it (sudo rm /Users/Shared/rednavi-$f) and run this again"; exit 1; }
+done
+
 # The plug-in goes first: with the accelerator kext and no plug-in WindowServer has no Metal device. A file from a browser carries the quarantine attribute, which macOS refuses here.
 xattr -cr RedNaviFB.kext RedNaviAccel2.kext RedNaviMTLDriver.bundle
 mkdir -p /Library/GPUBundles

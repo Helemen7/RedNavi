@@ -27,6 +27,7 @@ clean() { grep -viE '"vbios[^"]*" = |edid|serial|DisplayAttributes|IODisplayPref
         codesign -v "$f" 2>/dev/null && s=signed || s="NOT SIGNED"
         echo "$(md5 -q "$f") $s $f"
     done
+    echo "== switches"; ls -l /Users/Shared/ 2>&1 | grep rednavi
     echo "== displays"; system_profiler SPDisplaysDataType 2>/dev/null | clean
 } > "$W/system.txt" 2>&1
 ioreg -rn RedNaviProbe -l -x -w 0 2>/dev/null | clean > "$W/probe.txt"
