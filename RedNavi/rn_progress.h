@@ -18,6 +18,26 @@
 // The surface: `pitch`, `width` and `height` in pixels; `rows` is what is mapped, nothing is written past it.
 struct rn_progress_view { volatile uint32_t *fb; uint32_t pitch, width, height, rows; };
 
+// Whose surface it is. A GPU frame is counted in `frames`. But without the accelerator, or before it starts (rednavi_accel2_delay), WindowServer draws the desktop with the CPU into
+// this same surface, and nothing tells the driver. So eight pixels along the edges get a value that looks black and that nobody else draws: once one of them has changed, macOS has
+// drawn here and the surface is no longer the splash screen's.
+#define kRNProgressMarks 8u
+#define kRNProgressMark  0x00010203u
+struct rn_progress_owner { const volatile int32_t *frames; uint32_t at[kRNProgressMarks]; };      // `at`: pixels from the start of the surface, so a mode change does not move them
+
+static inline void rn_progress_claim(const struct rn_progress_view *v, struct rn_progress_owner *o, const volatile int32_t *frames) {
+    const uint32_t right = v->width - 1u, bottom = (v->rows < v->height ? v->rows : v->height) - 1u;
+    const uint32_t x[kRNProgressMarks] = {0u, right / 2u, right, 0u, right, 0u, right / 2u, right}, y[kRNProgressMarks] = {0u, 0u, 0u, bottom / 2u, bottom / 2u, bottom, bottom, bottom};
+    o->frames = frames;
+    for (uint32_t i = 0; i < kRNProgressMarks; i++) { o->at[i] = y[i] * v->pitch + x[i]; v->fb[o->at[i]] = kRNProgressMark; }
+}
+
+static inline bool rn_progress_ours(const struct rn_progress_view *v, const struct rn_progress_owner *o) {
+    if (!o->frames || *o->frames) return false;
+    for (uint32_t i = 0; i < kRNProgressMarks; i++) if ((v->fb[o->at[i]] & 0x00FFFFFFu) != kRNProgressMark) return false;
+    return true;
+}
+
 // 5x7 glyphs, one byte a row, bit 4 is the left dot. Lower case is drawn as upper case, anything unknown as a box.
 static inline const uint8_t *rn_glyph(char c) {
     static const uint8_t letters[26][7] = {

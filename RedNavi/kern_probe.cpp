@@ -592,6 +592,9 @@ private:
     bool progressStop {false};
     bool keepConsole {false};            // rednavi_progress=2: the plane stays on the firmware's surface, where the kernel writes its verbose log and a panic
     volatile SInt32 progressFlips {0}, progressClients {0}, progressCalls {0};
+    rn_progress_owner progressOwner {};
+    rn_progress_view progressSurface() const;
+    bool progressOurs(const rn_progress_view &v);
     void progressAdd(const char *what);
     void progressStart();
     void progressDraw(bool all);
@@ -3300,11 +3303,26 @@ void RedNaviProbe::progressAdd(const char *what) {
     IOLockUnlock(progressLock);
 }
 
+rn_progress_view RedNaviProbe::progressSurface() const {
+    return {reinterpret_cast<volatile uint32_t *>(progressMap->getVirtualAddress()), selPitch, selMode.hactive, selMode.vactive,
+            static_cast<uint32_t>(progressMap->getLength() / (static_cast<uint64_t>(selPitch) * 4))};
+}
+
+// False from the first frame of macOS on, whether the GPU or the CPU has drawn it.
+bool RedNaviProbe::progressOurs(const rn_progress_view &v) {
+    if (progressFlips) return false;
+    if (rn_progress_ours(&v, &progressOwner)) return true;
+    OSIncrementAtomic(&progressFlips);
+    IOLog("RedNavi: splash: macOS draws with the CPU, the steps end after %u ms\n", rnUptimeMs());
+    setProperty("progress-cpu-frame-ms", rnUptimeMs(), 32);
+    return false;
+}
+
 // Called with progressLock held: the counters, and with `all` the steps. Nothing once macOS shows frames: the surface is the desktop's then.
 void RedNaviProbe::progressDraw(bool all) {
-    if (!progressMap || !selPitch || progressFlips) return;
-    rn_progress_view v = {reinterpret_cast<volatile uint32_t *>(progressMap->getVirtualAddress()), selPitch, selMode.hactive, selMode.vactive,
-                          static_cast<uint32_t>(progressMap->getLength() / (static_cast<uint64_t>(selPitch) * 4))};
+    if (!progressMap || !selPitch) return;
+    const rn_progress_view v = progressSurface();
+    if (!progressOurs(v)) return;
     char line[kRNProgressCols + 1];
     if (all) {
         const uint32_t fit = rn_progress_steps(&v), count = progressCount < fit ? progressCount : fit;
@@ -3357,6 +3375,8 @@ void RedNaviProbe::progressStart() {
     if (!progressCall) { if (map) map->release(); return; }
     IOLockLock(progressLock);
     progressMap = map;
+    { const rn_progress_view v = progressSurface(); rn_progress_claim(&v, &progressOwner, &progressFlips); }
+    __asm__ volatile("sfence" ::: "memory");
     progressDraw(true);
     IOLockUnlock(progressLock);
     thread_call_enter(progressCall);

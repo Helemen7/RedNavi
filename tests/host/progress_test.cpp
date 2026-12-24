@@ -69,6 +69,27 @@ int main(int argc, char **argv) {
         rn_progress_step(&v, 0, 1, "");
         for (uint32_t x = 768; x < 768 + kRNProgressCols * 12; x++) if (fb[466u * 1920 + x] != 0) { printf("old text left\n"); bad++; break; }
     }
+    // the surface is ours until macOS draws anywhere along the edges with the CPU, or shows a frame of the GPU; the text never touches the marks, and the marks look black
+    for (const auto &s : sizes) {
+        std::vector<uint32_t> fb(static_cast<size_t>(s[0]) * s[2], 0u);
+        const rn_progress_view v = {fb.data(), s[0], s[1], s[2], s[3]};
+        volatile int32_t frames = 0;
+        rn_progress_owner o = {};
+        if (rn_progress_ours(&v, &o)) { printf("%ux%u: ours before the claim\n", s[1], s[2]); bad++; }
+        rn_progress_claim(&v, &o, &frames);
+        if (s[3] == s[2]) draw(v, true);                                       // the driver maps the whole mode; in a shorter mapping only the place of the marks is checked
+        if (!rn_progress_ours(&v, &o)) { printf("%ux%u: the text covers a mark\n", s[1], s[2]); bad++; }
+        for (uint32_t i = 0; i < kRNProgressMarks; i++) {
+            if (o.at[i] % s[0] >= s[1] || o.at[i] / s[0] >= s[3] || o.at[i] / s[0] >= s[2]) { printf("%ux%u: mark %u is outside\n", s[1], s[2], i); bad++; continue; }
+            for (uint32_t desktop : {0u, 0xFF000000u, 0xFFFFFFFFu, 0xFF1E1E1Eu}) {
+                fb[o.at[i]] = desktop;
+                if (rn_progress_ours(&v, &o)) { printf("%ux%u: mark %u drawn over with %08x and still ours\n", s[1], s[2], i, desktop); bad++; }
+            }
+            fb[o.at[i]] = kRNProgressMark;
+        }
+        frames = 1;
+        if (rn_progress_ours(&v, &o)) { printf("ours after a frame of the GPU\n"); bad++; }
+    }
     printf(bad ? "progress_test: %d failure(s)\n" : "progress_test: ok\n", bad);
     return bad != 0;
 }
