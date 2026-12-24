@@ -70,6 +70,7 @@ void rn_log(const char *fmt, ...) {
     int fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
     umask(old);
     if (fd >= 0) { write(fd, line, n); close(fd); }
+    else write(STDERR_FILENO, line, n);      // a sandboxed process (a browser's GPU process) can write neither the file nor the unified log
 }
 
 
