@@ -2,11 +2,21 @@
 
 **Experimental.** Only for the plain **Radeon RX 7600** (PCI `1002:7480`), on macOS booted with OpenCore. The files of this folder are for that card only: do not mix them with the RX 7800 XT / RX 7700 XT folder.
 
-> This version was built from a tree that darrenintr runs on their own RX 7600. The exact files of this folder have **not been booted by me**. RedNavi writes to the GPU from the kernel and can hang the machine. Do not start without the USB stick of step 1.
+> This version was built from a tree that darrenintr runs on their own RX 7600, with the two changes of RC4 added; those two changes have not run on any RX 7600. The exact files of this folder have **not been booted by me**. RedNavi writes to the GPU from the kernel and can hang the machine. Do not start without the USB stick of step 1.
 
 No `rednavi_...` boot-arg is needed: the driver turns on what this card needs. Hardware video decoding is not included for this card.
 
 You need the release folder. It contains `RedNavi.kext`, `RedNaviFB.kext`, `RedNaviAccel2.kext`, `RedNaviMTLDriver.bundle` and `install.sh`.
+
+## Release candidate 4 (RC4)
+
+RC4 contains a fix for a hang at the boot splash that was seen with RC3 on the RX 7800 XT: the accelerator started the display a fixed 1 ms after the display pipe was made, and now waits until the pipe is really in place. On the RX 7600 the driver normally starts the display another way (the ordered bring-up), which this fix does not change. It is not proven that this was the cause of the hang. RC4 also leaves more marks in NVRAM during the boot, so that a boot that stops can be traced. Everything else is the same as in RC3.
+
+If a boot still stops at the splash:
+
+1. Take a photo of the whole screen, including the bottom right corner.
+2. Power off and boot from the backup EFI on the USB stick. Do not boot with RedNavi again before step 3: that boot would overwrite the marks the stopped boot left in NVRAM.
+3. In the release folder, run `sh collect.sh --no-test` and send the zip it leaves in your home folder, together with the photo.
 
 ## 1. Prepare the way back
 
@@ -55,7 +65,7 @@ It must show the RX 7600 with Metal support and your monitor.
 
 | What you see | What to do |
 |---|---|
-| Black screen, or the boot does not end | Wait two minutes, then power off. Boot the USB stick, disable `RedNavi.kext` in the internal `config.plist` or add `rednavi_safe=1` to its `boot-args`, then restart from the internal disk. |
+| Black screen, or the boot does not end | Wait two minutes, then follow the steps of [RC4](#release-candidate-4-rc4) (photo, backup EFI, `collect.sh`). Then, still from the USB stick, disable `RedNavi.kext` in the internal `config.plist` or add `rednavi_safe=1` to its `boot-args`, then restart from the internal disk. |
 | No Metal support | Run `ioreg -rn RedNaviProbe -l \| grep rednavi-defaults`. It must say `Yes`. Send the report below. |
 | Black screen or flicker after changing the resolution | Add `rednavi_dcn321_modeset=0` to `boot-args`: the driver then stays at the resolution the BIOS started. |
 

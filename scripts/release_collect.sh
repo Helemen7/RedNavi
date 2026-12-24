@@ -20,7 +20,8 @@ clean() { grep -viE '"vbios[^"]*" = |edid|serial|DisplayAttributes|IODisplayPref
 {
     sw_vers; sysctl -n hw.model machdep.cpu.brand_string kern.bootargs
     csrutil status
-    echo "== OpenCore trace"; for v in "" -accel -dmcub -modeset; do nvram "rednavi-trace$v" 2>&1; nvram "rednavi-trace$v-prev" 2>&1; done
+    # Every rednavi-trace* variable the kexts leave in NVRAM (-accel, -dmcub, -modeset, -gpu, -beat and the -prev copy of each), so a new one is never missed.
+    echo "== NVRAM traces"; t=$(nvram -p 2>&1 | grep -a '^rednavi-trace' | sort); echo "${t:-no rednavi-trace variable in NVRAM}"
     echo "== kexts"; kmutil showloaded --list-only 2>/dev/null | grep -i rednavi
     for f in /Library/Extensions/RedNavi*.kext/Contents/MacOS/* /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/MacOS/* /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/*.dylib; do
         [ -f "$f" ] || continue

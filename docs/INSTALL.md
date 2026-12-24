@@ -4,9 +4,19 @@ For a **Radeon RX 7800 XT** on macOS Tahoe or Sequoia, booted with OpenCore. The
 
 > RedNavi is experimental. It writes to the GPU from the kernel and can hang the machine. Do not start without the USB stick of step 1.
 
-Tested on one machine: Sapphire RX 7800 XT, ASUS Z490-G, i7-10700K. This version was booted there on macOS 26.7.3 without any `rednavi_*` boot-arg on 2026-12-23, with the video decoder; earlier versions ran on macOS 15.8.2. There the kexts were approved over SSH (see [Without the Allow button](#without-the-allow-button)), so the Allow button of step 3 is **not tested**.
+Tested on one machine: Sapphire RX 7800 XT, ASUS Z490-G, i7-10700K. Earlier versions were booted there on macOS 26.7.3 without any `rednavi_*` boot-arg (2026-12-23, with the video decoder) and on macOS 15.8.2. The two kexts that changed in RC4, `RedNavi.kext` and `RedNaviAccel2.kext`, had not finished their boot test there when this folder was made. There the kexts were approved over SSH (see [Without the Allow button](#without-the-allow-button)), so the Allow button of step 3 is **not tested**.
 
 You need the release folder. It contains `RedNavi.kext`, `RedNaviFB.kext`, `RedNaviAccel2.kext`, `RedNaviMTLDriver.bundle` and `install.sh`. To make it yourself, see [Building the release folder](#building-the-release-folder).
+
+## Release candidate 4 (RC4)
+
+RC4 is meant to fix a hang at the boot splash that was seen with RC3: the accelerator started the display a fixed 1 ms after the display pipe was made, and now waits until the pipe is really in place. It is not proven that this was the cause of the hang. RC4 also leaves more marks in NVRAM during the boot, so that a boot that stops can be traced. Everything else is the same as in RC3.
+
+If a boot still stops at the splash:
+
+1. Take a photo of the whole screen, including the bottom right corner.
+2. Power off and boot from the backup EFI on the USB stick. Do not boot with RedNavi again before step 3: that boot would overwrite the marks the stopped boot left in NVRAM.
+3. In the release folder, run `sh collect.sh --no-test` and send the zip it leaves in your home folder, together with the photo.
 
 ## 1. Prepare the way back
 
@@ -60,7 +70,7 @@ Hardware video decoding (H.264 and HEVC) needs nothing more: `ioreg -rn RedNaviP
 
 | What you see | What to do |
 |---|---|
-| Black screen or stuck splash | Wait two minutes, then power off. Boot the USB stick, add **`rednavi_safe=1`** to the `boot-args` of the internal EFI, restart from the internal disk. |
+| Black screen or stuck splash | Wait two minutes, then follow the steps of [RC4](#release-candidate-4-rc4) (photo, backup EFI, `collect.sh`). Then, still from the USB stick, add **`rednavi_safe=1`** to the `boot-args` of the internal EFI, restart from the internal disk. |
 | Allow does not appear, or `install.sh` keeps saying "not loaded yet" | Run the command under [Without the Allow button](#without-the-allow-button). |
 | It still does not boot | Boot the USB stick and disable `RedNavi.kext` in the internal `config.plist`. |
 | `"rednavi-defaults" = No` | The line `rednavi-defaults-why` says why: another card, a build without firmware, or `rednavi_safe=1`. |
