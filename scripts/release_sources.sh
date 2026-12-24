@@ -23,7 +23,8 @@ mkdir -p "$OUT"
 for t in "$@"; do
   c=$(git -C "$t" rev-parse --short HEAD)
   git -C "$t" archive --format=tar.gz --prefix="RedNavi-$c/" -o "$(cd "$OUT" && pwd)/RedNavi-$c.tar.gz" HEAD
-  if tar tzf "$OUT/RedNavi-$c.tar.gz" | grep -E '(psp|smu|gc|dmub|vcn)_fw\.h$|\.bin$'; then fail "the archive of $t contains firmware"; fi
+  # The IP discovery tables in docs/logs are dumps of the testers' cards, not firmware.
+  if tar tzf "$OUT/RedNavi-$c.tar.gz" | grep -E '(psp|smu|gc|dmub|vcn)_fw\.h$|\.bin$' | grep -v '/amdgpu_discovery\.bin$'; then fail "the archive of $t contains firmware"; fi
 done
 cp "$TR" "$OUT/rn-air2spirv-source.tar.gz"
 cp "$FF" "$OUT/"
