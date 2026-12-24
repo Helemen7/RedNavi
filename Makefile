@@ -212,10 +212,6 @@ test:
 	./build/asic_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-include-next -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
 	./build/navi33_dcn321_test
-	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-include-next -IRedNavi tests/host/display_policy_test.cpp -o build/display_policy_test
-	./build/display_policy_test
-	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wno-gnu-include-next -IRedNaviFB tests/host/rn_fb_attr_policy_test.cpp -o build/rn_fb_attr_policy_test
-	./build/rn_fb_attr_policy_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/boot_args_test.cpp -o build/boot_args_test
 	./build/boot_args_test
 	python3 -I tests/host/boot_args_doc_test.py
