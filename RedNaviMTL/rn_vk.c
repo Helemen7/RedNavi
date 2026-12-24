@@ -223,7 +223,17 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
     // Experiment (2026-11-11): the first rows of the scanout held words that look like compression metadata (0xffffffff with two-bit fields cleared, 256-byte runs of zero), and the
     // desktop shows black squares of tile size. RADV's DCC and fast clears are turned off unless /Users/Shared/rednavi-dcc exists. Unverified whether they are the cause.
+    // novrsflatshading: RADV shades draws without interpolated inputs (a plain colour) in blocks of 2x2 pixels. On this card such a draw and its neighbours in the pass can then land in the
+    // wrong order at single pixels (125 of 570 frames of a test that mixes opaque and blended plain colour draws, 0 of 5340 without it). It is what the barriers between draws were hiding.
+    // Added to a value that is there already: a program started by one that uses the plug-in inherits what was set here. RN_VK_VRSFLAT=1 leaves RADV's shading on.
     if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
+    {
+        const char *rd = getenv("RADV_DEBUG");
+        if (!getenv("RN_VK_VRSFLAT") && (!rd || !strstr(rd, "novrsflatshading"))) {
+            char nv[512]; snprintf(nv, sizeof(nv), "%s%snovrsflatshading", rd ? rd : "", rd && *rd ? "," : "");
+            setenv("RADV_DEBUG", nv, 1);
+        }
+    }
     rn_vk *vk = calloc(1, sizeof(*vk));
     if (!vk) return NULL;
     // The bridge puts mappable buffers that RADV would like in VRAM (command buffers, shaders, descriptors, upload rings) in host memory unless RN_BRIDGE_VRAM_FIRST is set: every
@@ -2922,6 +2932,9 @@ static void snap_record(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *img, unsigne
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
     vk->snap[vk->nsnap].b = b; vk->snap[vk->nsnap].seq = rn_vk_snap_seq; vk->snap[vk->nsnap].draw = draw; vk->snap[vk->nsnap].w = img->w; vk->snap[vk->nsnap].h = img->h; vk->nsnap++;
 }
+int rn_vk_drawsync = -1, rn_vk_blendsync = -1;      // the barriers between the draws of a pass, see rn_vk_render_pass_ds; -1: not read from the environment yet (a test sets them between frames)
+// Without RADV's 2x2 shading of plain colours (rn_vk_open) the draws keep their order by themselves. WindowServer keeps both barriers until it has been tested there without them.
+static int draws_need_sync(void) { const char *r = getenv("RADV_DEBUG"); return !strcmp(getprogname(), "WindowServer") || !r || !strstr(r, "novrsflatshading"); }
 int rn_vk_render_pass(rn_vk *vk, const rn_vk_target *targets, unsigned nt, const rn_vk_draw *draws, unsigned nd) { return rn_vk_render_pass_ds(vk, targets, nt, NULL, draws, nd); }
 int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, const rn_vk_depth_target *dt, const rn_vk_draw *draws, unsigned nd) {
     if (!nt || nt > 8) return 6;
@@ -3133,7 +3146,8 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             // stretched copy of the corner (RX 7800 XT, RADV; reproduced offline with tools/rn_replay.c, RN_ONEPASS). Any barrier
             // fixes it, this is the cheapest tested one. EXPERIMENTAL: the root cause inside the driver is not known, the scope (every
             // draw of every pass) and the cost are not measured. RN_VK_DRAWSYNC=0 turns it off.
-            static int ds = -1; if (ds < 0) ds = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : 1;
+            // It costs a third of the frame with thousands of draws in a pass, and it is not needed without 2x2 shading (draws_need_sync). RN_VK_DRAWSYNC=1 brings it back.
+            int ds = rn_vk_drawsync; if (ds < 0) ds = rn_vk_drawsync = getenv("RN_VK_DRAWSYNC") ? atoi(getenv("RN_VK_DRAWSYNC")) : draws_need_sync();
             if (d && ds) vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
         }
         {   // A colour barrier before a blended draw that follows other draws of the pass. Vulkan's rasterization order should already order
@@ -3141,7 +3155,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             // removed it (found by darrenintr, offscreen CoreAnimation test, 23 of 1200 frames bad before, 0 after). Here on every
             // card, because the 7800 XT shows rectangular grey bars in the tab strip of Brave too: UNVERIFIED that it is the same defect.
             // The root cause in the driver is not known. RN_VK_BLENDSYNC=0 turns it off.
-            static int bs = -1; if (bs < 0) bs = getenv("RN_VK_BLENDSYNC") ? atoi(getenv("RN_VK_BLENDSYNC")) : 1;
+            int bs = rn_vk_blendsync; if (bs < 0) bs = rn_vk_blendsync = getenv("RN_VK_BLENDSYNC") ? atoi(getenv("RN_VK_BLENDSYNC")) : draws_need_sync();
             if (d && bs && dr->pipe->blended && !(feedback || prevFeedback)) {
                 VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                       .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
