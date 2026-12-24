@@ -1,0 +1,207 @@
+# Boot-args
+
+A normal installation on the RX 7800 XT needs **no `rednavi_*` boot-arg** ([INSTALL.md](INSTALL.md)). This page is for recovery, tuning and development.
+
+## How they work
+
+- What you give wins over the built-in default. `NAME=0` turns a stage off.
+- The defaults apply only on a board verified for writing (today only the RX 7800 XT) and in a build with all four firmware headers. Otherwise a boot-arg that is not given is unset, so the RX 7700 XT, the RX 7600 and the CI builds stay read-only.
+- `ioreg -rn RedNaviProbe -l | grep rednavi-defaults` shows whether they apply, and why not.
+- The kernel keeps only the first **1024 characters** of the boot-args and drops the rest without a word. Check with `sysctl -n kern.bootargs`.
+- The table is `RedNavi/rn_boot_args.h`. `make test` fails when this page and the code disagree.
+
+**Verified on the RX 7800 XT (macOS 26.7.3):** boots with no `rednavi_*` boot-arg at all, with the video decoder on (2026-12-23: 1920x1080 at 144 Hz, desktop drawn by the GPU, all 16 Metal tests passed, H.264 and HEVC decoded by the VCN), and a boot with `rednavi_safe=1` (2026-12-22, a build without the video decoder: the firmware's framebuffer, no acceleration). **Not verified:** moving the cable between connectors with the defaults.
+
+## Recovery
+
+| Boot-arg | Effect |
+|---|---|
+| `rednavi_safe` | `=1`: every other `rednavi_*` boot-arg and every default is ignored. Nothing is written to the card's engines and the firmware's framebuffer stays. |
+
+To go back in smaller steps: `rednavi_accel2=0` (display works, no Metal), `rednavi_gfx_cg=0`, `rednavi_dp_switch=0`.
+
+## On by default
+
+### Firmware
+
+| Default | What it does |
+|---|---|
+| `rednavi_psp_load=1` | Loads the PSP firmware chain up to the secure OS. |
+| `rednavi_psp_ring=1` | Creates the PSP command ring. Everything the PSP loads later needs it. |
+| `rednavi_psp_toc=1` | Sends the table of contents; the answer is the size of the protected memory (TMR). |
+| `rednavi_psp_tmr=2` | Sets the TMR up. 2: at the top of VRAM, where Linux puts it. 1: at 32 MB, with which the DMCUB does not start. |
+| `rednavi_smu_load=1` | Loads the SMU firmware. |
+| `rednavi_gc_load=1` | Loads the graphics, RLC, MES and SDMA firmware. |
+| `rednavi_smu=1` | Talks to the SMU. |
+| `rednavi_smu_enable=1` | Turns the SMU features on (clocks, power). The graphics core does not boot without them. |
+| `rednavi_dmub_load=1` | Replaces the firmware's display microcontroller (DMCUB) with ours. The second DisplayPort connector needs it. |
+| `rednavi_dmub_psp=1` | Loads it through the PSP, the only way that works on this card. |
+
+### Graphics core
+
+Some names say "test" because they began as one. They now gate the bring-up itself: with any of the first five at 0 there is no acceleration.
+
+| Default | What it does |
+|---|---|
+| `rednavi_sdma_test=1` | Gate of the whole graphics bring-up: GART, VRAM allocator, SDMA and all that follows. |
+| `rednavi_gfx_test=1` | Starts the command processor. |
+| `rednavi_compute_test=1` | Gate of doorbells, compute and the MES. |
+| `rednavi_doorbell_test=1` | Maps the doorbell BAR. Programs cannot submit work without it. |
+| `rednavi_mes_step=5` | How far the MES scheduler is brought up. 5: complete, with the compute queue. |
+| `rednavi_mes_clean=1` | The MES maps the compute queue itself; no queue is made by hand first. |
+| `rednavi_doorbell_s2a=1` | Routes the doorbells to the graphics core and the MES. |
+| `rednavi_mmhub=1` | Sets up the second memory hub (display, video, SDMA side). |
+| `rednavi_gc_init=1` | Writes the constant graphics registers Linux writes at start. |
+| `rednavi_gc_awake=1` | Keeps the graphics core out of GFXOFF, which loses the queues. |
+| `rednavi_gfx_queue=1` | Adds the graphics queue. Metal and Vulkan drawing need it. |
+| `rednavi_gfx_cg=1` | Clock gating. Idle went from about 180 W to about 64 W. |
+
+### Video
+
+| Default | What it does |
+|---|---|
+| `rednavi_vcn=3` | Starts the video decoder (VCN). 0: off, macOS decodes on the CPU. 1 and 2 are start modes that do not work ([VCN_BRINGUP.md](VCN_BRINGUP.md)). Needs `vcn_fw.h` in the build. |
+
+The Metal plug-in then offers H.264 and HEVC decoding to every program but WindowServer. The file `/Users/Shared/rednavi-vtdec-off` turns only that part off.
+
+### Programs
+
+| Default | What it does |
+|---|---|
+| `rednavi_uc_anyone=1` | Any program may use the GPU, not only an administrator's. WindowServer and apps need it. See the note below. |
+| `rednavi_bo_budget_mb=4096` | Most host memory, in MB, that GPU buffers may wire. 16 to 8192. Lower it on a machine with 8 GB of RAM. |
+
+**Security note on `rednavi_uc_anyone`:** every local program can submit GPU work, and video memory is not cleared before it is given to another program, so one program may read what another left there. Do not use RedNavi on a machine shared with people you do not trust.
+
+### Display
+
+| Default | What it does |
+|---|---|
+| `rednavi_hdmi=1` | Takes over the picture the firmware lit, on HDMI **or** DisplayPort. 0 selects the older DisplayPort-only path (see below). |
+| `rednavi_dp_switch=3` | Moving the cable among all four connectors. 0: HDMI connectors only. 1 and 2 are bring-up stages. |
+| `rednavi_hpd_watch=1` | Watches the connectors for a plugged cable. |
+| `rednavi_fb=1` | Gives the screen to macOS through `RedNaviFB.kext`. 0: the firmware's framebuffer stays. |
+| `rednavi_fb_exp=63` | Bit mask of framebuffer behaviours WindowServer expects (the bits are listed in `RedNaviFB/kern_fb.cpp`). |
+| `rednavi_fb_pmreg=2` | Registers the framebuffer's power states. 1 stops the boot at the splash screen. |
+
+### Accelerator
+
+These five and the two `fb_` ones above were verified as a set. Changing one alone is untested.
+
+| Default | What it does |
+|---|---|
+| `rednavi_accel2=3` | The Metal accelerator. 3: registered with macOS. 2: loaded, not registered. 0: off. |
+| `rednavi_accel2_exp=127` | Bit mask of accelerator behaviours (the bits are listed in `RedNaviAccel2/kern_accel2.cpp`). |
+| `rednavi_accel2_pipe_class=1` | Our own display pipe class, which the GPU-composed desktop uses. |
+| `rednavi_accel2_pipe_hand=1` | Our kext makes WindowServer's display pipe client. 0 leaves it to Apple's family code. |
+| `rednavi_accel2_earlyreg=1` | Registers the accelerator at once. 0 waits for the display, for 90 s at most; try it if a boot hangs at the splash screen now and then. |
+
+## Tuning
+
+Not needed. "If absent" is what happens without the boot-arg.
+
+| Boot-arg | Effect | If absent |
+|---|---|---|
+| `rednavi_gfxclk` | Fixes the graphics clock, 500 to 2800 MHz. | automatic |
+| `rednavi_uclk` | Fixes the memory clock, 96 to 1300 MHz. Too low for the display mode gives black flashes. | follows the display mode |
+| `rednavi_uclk_lock` | 1: memory clock always at the top. 0: never raised. | 2, follows the display mode |
+| `rednavi_hwcursor` | 0: cursor drawn by software. | hardware cursor |
+| `rednavi_hang_ms` | Time before a GPU job counts as hung, 100 to 9000 ms. | 8000 |
+| `rednavi_power_watch` | 0: no `smu-power` readings (watts, clocks, temperatures) once a second. | on |
+| `rednavi_userptr_uc` | 1: host memory mapped uncached for the GPU. 0: cached. | 1 where the PCIe path supports atomics, else 0 |
+| `rednavi_hdmi_modes` | 0: keep the mode the firmware chose. | modes from the EDID |
+| `rednavi_hdmi_switch` | 0: do not follow the cable to the other HDMI connector. | on |
+| `rednavi_kill_boot_fb` | What to do with a leftover firmware framebuffer (a second, nameless display). 0: keep it. **1 and 3 panic.** | 4, remove it |
+
+## Other cards
+
+| Boot-arg | Effect |
+|---|---|
+| `rednavi_ladder33` | RX 7600 only: 1 to 4, how far the bring-up goes. It takes **no defaults**: each stage's boot-arg must be given ([NAVI33_LADDER.md](NAVI33_LADDER.md)). |
+| `rednavi_psp_tmr_off_mb` | Places the TMR at this VRAM offset instead of the board's own. |
+
+## The older DisplayPort path
+
+Used only with `rednavi_hdmi=0`: it trains the link itself instead of taking over the firmware's picture. It needs `rednavi_dp_init=1 rednavi_edid=1 rednavi_dp_train=1 rednavi_dcn_replay=14`.
+
+| Boot-arg | Effect |
+|---|---|
+| `rednavi_dp_init` | Prepares the DisplayPort transmitter. |
+| `rednavi_edid` | Reads the monitor's EDID over AUX. |
+| `rednavi_dp_train` | Trains the link. |
+| `rednavi_dp_rate` | Link rate code: 0x06 RBR, 0x14 HBR2. |
+| `rednavi_dcn_replay` | 1 to 14, how many register groups of the Linux capture are replayed. The framebuffer needs 14. |
+| `rednavi_mode` | Start mode, for example `1920x1080@60`. |
+| `rednavi_testpattern` | 1: colour bars instead of the splash screen. |
+
+## Diagnostics and experiments
+
+For work on the driver. They publish properties on the `RedNaviProbe` node or change one detail for a comparison. Several can hang the machine.
+
+| Boot-arg | Effect |
+|---|---|
+| `rednavi_dcn_dump_unsafe` | Reads every display register. **Hangs the machine.** |
+| `rednavi_kiq_rlc` | Also writes `RLC_CP_SCHEDULERS` in the KIQ test. **Hung the machine.** |
+| `rednavi_hdmi_survey` | Reads the firmware's display pipe and stops there: no bring-up. |
+| `rednavi_psp_cmd` | Sends one harmless PSP query. This card answers "not supported". |
+| `rednavi_smu_setup` | Sends the remaining SMU set-up messages of Linux. |
+| `rednavi_gart_test` | SDMA test through four pages of host memory. |
+| `rednavi_bo_test` | Buffer test. Needs `rednavi_gart_test=1` and `rednavi_mes_clean=0`. |
+| `rednavi_dispatch_test` | First shader dispatch. Does nothing with `rednavi_mes_clean=1`, like the next four. |
+| `rednavi_dispatch_store` | The shader of that test stores a value. |
+| `rednavi_dispatch_gart` | It stores into host memory. |
+| `rednavi_ih_test` | Interrupt ring test. |
+| `rednavi_msi_test` | Delivers that interrupt to the CPU. |
+| `rednavi_mes_probe` | Publishes the state of the MES. |
+| `rednavi_mes_host` | 0: MES working memory in VRAM instead of host memory. |
+| `rednavi_kiq_test` | Maps a queue through the KIQ. Needs `rednavi_mes_clean=0`. |
+| `rednavi_kiq_step` | How far that test goes. |
+| `rednavi_kiq_pipe` | Its pipe. |
+| `rednavi_kiq_queue` | Its queue. |
+| `rednavi_keepalive` | Resubmits work on every tick of the queue watch. |
+| `rednavi_queue_watch` | Samples the compute queue for two minutes. |
+| `rednavi_dmub_cmd` | Asks our DMCUB for its features. |
+| `rednavi_dmub_mode` | 1: DMCUB windows as VRAM offsets. |
+| `rednavi_dmub_min` | 1: only releases the DMCUB reset. |
+| `rednavi_vcn_enc_ib` | Adds an encoder job to the VCN self-test. |
+| `rednavi_vcn_host` | 0: VCN working memory in VRAM. Programs then get no video queue. |
+| `rednavi_vcn_inst` | 1: the second VCN instance. |
+| `rednavi_vcn_smudpm` | 0: the VCN firmware does not ask the SMU for its clocks. |
+| `rednavi_vcn_ungate` | 1: software clock control with every VCN clock on. |
+| `rednavi_fb_pm` | 0: does not ask for the full power state. |
+| `rednavi_fb_pmtrace` | Records the power calls in `pm-trace`. |
+| `rednavi_fb_notify` | Sends the power notifications from the power attribute. |
+| `rednavi_fb_accbacked` | Marks the modes as accelerator-backed. |
+| `rednavi_fb_dependent` | No effect any more. |
+| `rednavi_accel2_pipe` | 0: no display pipe bring-up. |
+| `rednavi_accel2_pipe_nores` | 1: no resource for the scanout. |
+| `rednavi_accel2_pipe_retain` | 0: leaves out the extra reference of the hand-made client. WindowServer's exit then panicked the kernel. |
+| `rednavi_accel2_legacy_pipe` | Apple's legacy pipe class. Only with `rednavi_accel2_pipe_class=0`. |
+| `rednavi_accel2_headless` | 1: reports the family's own answer to "headless?". |
+| `rednavi_accel2_delay` | Seconds to wait before the display bring-up. |
+| `rednavi_accel2_wait` | 1: start only after the probe has finished. |
+| `rednavi_accel2_regwait` | 1: register only after the probe has finished. |
+| `rednavi_accel2_wsaa` | Walks through the WindowServer transitions and logs them. |
+| `rednavi_accel2_cfg` | Patches the accelerator configuration, `offset=value,...` in hex. |
+| `rednavi_accel2_em_n` | Event machine: first init argument. |
+| `rednavi_accel2_em_m` | Event machine: number of stamps. |
+| `rednavi_accel2_em_early` | Event machine: stamp address set before init. |
+| `rednavi_accel2_stampsize` | Stamp buffer length. |
+| `rednavi_accel2_stampfill` | Value for every stamp word. |
+| `rednavi_accel2_stampslot` | Value for the first word of every stamp slot. |
+| `rednavi_accel2_stampreport` | Stamp size told to the family. |
+
+## No longer used
+
+- `rednavi_keep_boot_fb`: no kext reads it. Remove it.
+- `rednavi_accel_link`, `rednavi_accel_answer`, `rednavi_accel_caps`: the old `RedNaviAccel.kext`, which must not be installed.
+
+## Boot-args that are not ours
+
+| Boot-arg | Why |
+|---|---|
+| `-wegnoigpu` | WhateverGreen: hides the Intel graphics, so the card is the only display, as on the tested machine. |
+| `amfi_get_out_of_my_way=1` | Lets macOS load the plug-in with its ad hoc signature. Set on the tested machine; never tried without it. |
+| `-v`, `keepsyms=1` | Text at boot and readable panics. Useful when testing, not needed. |
+
+The tested machine also had `e1000=0`, `-igfxonln`, `revpatch=sbvmm`, `-revbeta` and `-lilubetaall`. They belong to its network card, iGPU and macOS set-up, not to RedNavi: do not copy them.

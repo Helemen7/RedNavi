@@ -12,20 +12,27 @@ STAGE=${RN_STAGE:-/Users/Shared/rnfb}
 REBOOT=0
 if [ "$1" = "-r" ]; then REBOOT=1; shift; fi
 [ $# -gt 0 ] || { echo "usage: sudo sh $0 [-r] RedNaviFB RedNaviAccel2 ..."; exit 2; }
-CHANGED=0
+CHANGED=0; PENDING=0
 for N in "$@"; do
   SRC="$STAGE/$N.kext"; DST="/Library/Extensions/$N.kext"
   [ -d "$SRC" ] || { echo "$N: $SRC not found"; exit 1; }
   if [ -f "$DST/Contents/MacOS/$N" ] && cmp -s "$SRC/Contents/MacOS/$N" "$DST/Contents/MacOS/$N" && cmp -s "$SRC/Contents/Info.plist" "$DST/Contents/Info.plist"; then
-    echo "$N: already installed and identical, left alone"; continue
+    if kmutil load -p "$DST" >/dev/null 2>&1; then echo "$N: already installed and identical, left alone"
+    else echo "$N: already installed and identical, but not loaded"; PENDING=1; fi
+    continue
   fi
   rm -rf "$DST"
   cp -R "$SRC" "$DST"
   chown -R root:wheel "$DST"
   chmod -R 755 "$DST"
   if ! codesign --verify --strict "$DST" 2>/dev/null; then echo "$N: not validly signed, signing ad hoc"; codesign -f -s - "$DST"; fi
-  kmutil load -p "$DST"
-  echo "$N: installed and loaded"
+  # The first install of a kext is refused until it is approved; that must not stop the kexts after it.
+  if kmutil load -p "$DST"; then echo "$N: installed and loaded"
+  else echo "$N: installed, not loaded yet"; PENDING=1; fi
   CHANGED=1
 done
+if [ "$PENDING" = 1 ]; then
+  echo "macOS did not load every kext. Open System Settings > Privacy & Security, press Allow for the RedNavi kexts, then run this command again before restarting."
+  exit 3
+fi
 if [ "$CHANGED" = 1 ] && [ "$REBOOT" = 1 ]; then echo "rebooting"; shutdown -r now; fi

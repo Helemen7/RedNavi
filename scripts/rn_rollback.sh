@@ -11,12 +11,13 @@
 #   scripts/rn_rollback.sh [-n] set ARG=VALUE ...       backup, then set (or add) those boot-args; the plist is checked with plutil -lint and read back
 #   scripts/rn_rollback.sh [-n] unset NAME ...          backup, then remove boot-args (a name ending in * is a prefix: rednavi_accel2*)
 #   scripts/rn_rollback.sh [-n] safe                    = set rednavi_accel2=2 (the accelerator answers but is not registered: Metal sees no device, WindowServer is untouched)
-#   scripts/rn_rollback.sh [-n] off                     = unset rednavi_accel2* (the accelerator kext does nothing)
+#   scripts/rn_rollback.sh [-n] off                     = set rednavi_accel2=0 and drop the other rednavi_accel2* (the accelerator kext does nothing)
+#   scripts/rn_rollback.sh [-n] set rednavi_safe=1      all the kexts do nothing and the firmware framebuffer stays (docs/BOOT_ARGS.md)
 #   scripts/rn_rollback.sh [-n] restore [FILE]          put a backup back (default: the newest pre-rollback-*), after a backup of the current file
 #   scripts/rn_rollback.sh processes                    stop the test programs (test_window, ca_renderer_test, mtl_init_harness) on the desktop
 #   scripts/rn_rollback.sh root-help                    the commands that need the desktop's password
 # -n: show what would change and change nothing. A boot-arg change takes effect at the next boot (OpenCore applies the config then); this script does not reboot.
-# Environment: RN_HOST (default helemen7@mac-desktop.lab). The EFI is accepted only if it is internal and its config.plist has the rednavi boot-args (CLAUDE.md: never write to another EFI).
+# Environment: RN_HOST (default helemen7@mac-desktop.lab). The EFI is accepted only if it is internal and its config.plist loads RedNavi.kext (CLAUDE.md: never write to another EFI).
 set -e
 HOST=${RN_HOST:-helemen7@mac-desktop.lab}
 DRY=0
@@ -49,12 +50,12 @@ find_efi() {
     for v in /Volumes/EFI*; do
         [ -f "$v/EFI/OC/config.plist" ] || continue
         diskutil info "$v" 2>/dev/null | grep -q "Device Location: *Internal" || continue
-        grep -q "rednavi_psp_load" "$v/EFI/OC/config.plist" || continue
+        grep -q "RedNavi.kext" "$v/EFI/OC/config.plist" || continue
         echo "$v"; return 0
     done
     return 1
 }
-EFI=$(find_efi) || fail "no mounted internal EFI with the rednavi boot-args under /Volumes (mount it: diskutil mount <internal EFI partition>)"
+EFI=$(find_efi) || fail "no mounted internal EFI whose config.plist loads RedNavi.kext under /Volumes (mount it: diskutil mount <internal EFI partition>)"
 P=$EFI/EFI/OC/config.plist
 args() { $PB -c "Print $KEY" "$P"; }
 newest_backup() { ls -t "$EFI"/EFI/OC/config.plist.pre-rollback-* 2>/dev/null | head -1; }
@@ -129,7 +130,7 @@ safe)
     apply_args "$new"
     ;;
 off)
-    cur=$(args); new=$(without 'rednavi_accel2*' "$cur")
+    cur=$(args); new="$(without 'rednavi_accel2*' "$cur")rednavi_accel2=0"
     do_backup "rollback-$(stamp)"
     apply_args "$(echo "$new" | sed 's/ *$//')"
     ;;
@@ -139,7 +140,7 @@ restore)
     case "$src" in /*) ;; *) src="$EFI/EFI/OC/$src";; esac
     [ -f "$src" ] || fail "$src is not a file"
     plutil -lint "$src" >/dev/null || fail "$src does not lint, not restoring it"
-    grep -q rednavi_psp_load "$src" || fail "$src has no rednavi boot-args: not the right file"
+    grep -q "RedNavi.kext" "$src" || fail "$src does not load RedNavi.kext: not the right file"
     do_backup "restore-$(stamp)" 2>&1 | sed 's/^/  /'
     if [ "$DRY" = 1 ]; then echo "would restore $src"; exit 0; fi
     cp -p "$src" "$P" && cmp -s "$src" "$P" || fail "restore failed: compare $src and $P"

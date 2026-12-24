@@ -56,7 +56,7 @@ The subject line is `Area: what changed`, in plain English.
 
 RedNavi is licensed under the GNU General Public License, version 3 (GPL-3.0-only, see `LICENSE`). Files contributed while the project was BSD-3-Clause keep that licence and their authors' copyright; they are listed in `NOTICE`.
 
-- A pull request that is accepted enters the repository under the repository's licence (GPL-3.0-only; a change to a file that keeps another licence is under that file's licence), and it can be merged into `main` with credit to its author: the commits keep your authorship, and you are named in the `Credits & Contributors` section of `README.md`.
+- A pull request that is accepted enters the repository under the repository's licence (GPL-3.0-only with the additional permission of `LICENSES/GPL-3.0-exception.txt`, which allows builds that contain AMD's firmware; a change to a file that keeps another licence is under that file's licence), and it can be merged into `main` with credit to its author: the commits keep your authorship, and you are named in the `Credits & Contributors` section of `README.md`.
 - In a file that already carries a copyright or licence header, keep that header as it is. Do not remove or change another author's notice, and do not relicense a file that is BSD-3-Clause, LGPL or MIT; add your changes under the licence the file already has.
 - New hand-written files start with these two header lines:
 
@@ -119,4 +119,4 @@ After removing code from a kext, run `nm -u` on the binary: an unresolved symbol
 
 ## Safety
 
-Test on a machine whose display does not depend on the card under test, keep SSH enabled and keep a USB copy of the OpenCore EFI without the kexts. Every stage that writes to the card stays opt-in through a `rednavi_*` boot-arg until it is proven. Do not read whole register lists of the display block: clock- or power-gated blocks hang the machine.
+Test on a machine whose display does not depend on the card under test, keep SSH enabled and keep a USB copy of the OpenCore EFI without the kexts. Every stage that writes to the card starts as opt-in through a `rednavi_*` boot-arg, read with `rn_boot_arg()` and listed in [docs/BOOT_ARGS.md](docs/BOOT_ARGS.md). It becomes a default in `RedNavi/rn_boot_args.h` once it is proven on the board. Do not read whole register lists of the display block: clock- or power-gated blocks hang the machine.

@@ -4,8 +4,8 @@ Native macOS display driver for the AMD Radeon RX 7800 XT (Navi 32, RDNA 3, PCI 
 
 ## Layout
 
-- `RedNavi/`: the probe kext (`kern_probe.cpp`, matches the GPU; every stage that writes to the card is opt-in through a `rednavi_*` boot-arg), `smu13.cpp`, the generated `dcn_reglist.h` and `dcn_replay.h`.
-- `RedNaviFB/`: the `IOFramebuffer` kext. It is separate because IOGraphicsFamily is in the system kernel collection, which OpenCore cannot link against; see `docs/DP_BRINGUP.md` for installing it.
+- `RedNavi/`: the probe kext (`kern_probe.cpp`, matches the GPU; the stages that write to the card run by default only on a `write_ok` board in a build with all the firmware headers; the defaults are `RedNavi/rn_boot_args.h`, every boot-arg is in `docs/BOOT_ARGS.md`, and new stages start as opt-in), `smu13.cpp`, the generated `dcn_reglist.h` and `dcn_replay.h`.
+- `RedNaviFB/`: the `IOFramebuffer` kext. It is separate because IOGraphicsFamily is in the system kernel collection, which OpenCore cannot link against; see `docs/INSTALL.md` for installing it.
 - `mesa-bridge/`: Mesa's `ac_drm_*` layer over the kext's user client, the RADV patch set and the Vulkan test programs (`mesa-bridge/README.md`, `docs/M5_MESA_BUILD.md`). `RedNavi/rn_uapi.h` is the kext's user interface and must stay in step with the bridge's copy.
 - `compat/`: LinuxKPI-style compatibility layer (`docs/COMPAT.md`). `tests/host/`: host tests, run with `make test`.
 - `tools/`: Python helpers (IP discovery decoder, VBIOS and EDID parsers, firmware header generators, Linux register-dump scripts).
@@ -39,6 +39,7 @@ make test                   # host tests for the compat layer
 - Reading all registers of the DCN list (`tools/dcn32_reglist.txt`) hangs the machine (clock- or power-gated blocks). Read only registers of live blocks.
 - `IODisplay::readFramebufferEDID` calls `getAttributeForConnection` with a NULL value pointer.
 - The verbose boot console lags the kernel: the last visible line can be stale.
+- After a hang with no SSH, the only record is NVRAM: `nvram rednavi-trace-prev rednavi-trace-accel-prev rednavi-trace-dmcub-prev rednavi-trace-modeset-prev`, read after the first boot that follows, before any second reboot (it overwrites them). See `docs/TEST_MACHINES.md`.
 - A kext with an unresolved symbol of its own (a global whose definition was deleted, only an `extern` left) builds and links, and then fails when it is linked into the kernel collection at boot: frozen test screen, no SSH, recovery needs the emergency stick. The Makefile fails the build on any unresolved `_g[A-Z]` symbol; run `nm -u` on the binary after removing code. The kernel stack is 16 KB and cannot be widened: big local structs in `sdmaTest` are `static`.
 - GART pages of system memory need the Linux PTE: `VALID | SYSTEM | SNOOPED | EXECUTABLE | READABLE | WRITEABLE | MTYPE_UC << 48` (`MTYPE_UC` is 3, `navi10_enum.h`). Without the MTYPE the MES scheduler read its ring from host memory but never wrote its answers back.
 - The MES log area is 0x4000 bytes of log plus 0x40000 of scratch (0x44000; read it off the size of `debugfs amdgpu_mes_event_log`). A smaller area is overrun by the firmware, in host memory with a GCVM fault one page past the buffer, in VRAM over whatever follows (it was the GART page table).

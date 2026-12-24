@@ -40,9 +40,9 @@
 extern void rn_log(const char *fmt, ...);
 extern int rn_diag;                      // diagnostics on (plugin.m): /Users/Shared/rednavi-log, or a test process
 
-// Which processes get the plug-in's queues, textures and the rest. Until now only the ones started with RN_METAL_COMPUTE in their environment, so WindowServer kept its software
-// compositor. The environment variable still works; for every process (WindowServer included) the files /Users/Shared/rednavi-on (switch it on) and /Users/Shared/rednavi-off (wins
-// over everything, the way back: it can be created over SSH without a password and is read at the next start of a process, or of the machine) decide. Both are looked at once per process.
+// Which processes get the plug-in's queues, textures and the rest: all of them by default. For tests, the file /Users/Shared/rednavi-on with names in it limits the plug-in to those
+// processes, /Users/Shared/rednavi-deny keeps the named ones off, and /Users/Shared/rednavi-off (wins over everything) switches it off for all: with the card as the only display that is
+// not a way back, WindowServer then crashes in a loop. RN_METAL_COMPUTE in the environment switches one process on. The files are looked at once per process.
 static BOOL rn_gate(void) {
     static BOOL on;
     static dispatch_once_t once;
@@ -60,9 +60,9 @@ static BOOL rn_gate(void) {
         }
         // rednavi-on empty: every process; with lines in it: only the processes with these names (one per line), so a test can start with WindowServer alone
         FILE *f = fopen("/Users/Shared/rednavi-on", "r");
-        // A sandboxed process (Maps, the icon services) cannot read /Users/Shared: the profile refuses it with EPERM. It cannot see the files, so it takes the default of the project: on.
-        // A file that does not exist (ENOENT) is the old default, off.
-        if (!f) { if (errno == EPERM || errno == EACCES) on = YES; return; }
+        // No file is the default: on. Who installed the plug-in wants it, and with the accelerator kext loaded WindowServer crashes in a loop when its only card has no Metal device.
+        // A sandboxed process (Maps, the icon services) cannot read /Users/Shared (EPERM) and gets the same answer.
+        if (!f) { on = YES; return; }
         char line[128], name[64]; extern const char *getprogname(void);
         strlcpy(name, getprogname(), sizeof(name));
         BOOL listed = NO, any = NO;

@@ -128,6 +128,7 @@ All of this was tested on the RX 7800 XT development machine (`rednavi_fb=1`, `r
 - `RedNaviAccel2::start()` now holds `provider->adjustBusy(1)` when `rednavi_fb=1` (with a 90 s fallback watchdog) and defers `registerService()` until the end of `rnBringUp()` (after `attachGraphicsControl()`, `found_framebuffer`, and `framebuffer_did_power_on`), then releases `adjustBusy(-1)`. Boot-arg `rednavi_accel2_earlyreg=1` restores the old immediate registration.
 - `RedNaviAccel2::newUserClient` refuses `type 4` with `kIOReturnNotReady` when `rednavi_accel2_pipe_hand=1` is set and the framebuffer/pipe is not active yet.
 - `RedNaviProbe::start()` handles both `OSString` and `OSData` when saving `rednavi-trace-prev` and `rednavi-trace-accel-prev`.
+- Later (2026-12-02, `docs/TEST_MACHINES.md`, "After a hang on the splash"): the registration no longer waits for the 90 s fallback but for `AMDRedNaviFB`, and `rednavi-trace-dmcub-prev` and `rednavi-trace-modeset-prev` are kept too.
 
 **Black top-third flash under GPU load.** With `rednavi_smu_enable=1` and static `DCHUBBUB` watermarks from `dcn_replay.h`, dynamic `UCLK` DPM / P-state transitions under GPU memory load could starve `DCHUBBUB` prefetch at the top of active scan; transient load could also trip `stagedQuarantine` after 8 timeouts.
 

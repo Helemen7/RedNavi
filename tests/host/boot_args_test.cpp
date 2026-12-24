@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
+
+// Host tests for RedNavi/rn_boot_args.h. Run with `make test`.
+#include <cstdio>
+#include <map>
+#include <string>
+#include "rn_boot_args.h"
+
+static std::map<std::string, uint32_t> given;      // the boot-args of the test
+extern "C" int PE_parse_boot_argn(const char *name, void *value, int) {
+    const auto it = given.find(name);
+    if (it == given.end()) return 0;
+    memcpy(value, &it->second, sizeof(uint32_t));
+    return 1;
+}
+
+static int failures;
+static void check(const char *what, bool ok) { if (!ok) { printf("FAIL %s\n", what); failures++; } }
+
+int main() {
+    uint32_t v = 77;
+    check("a board without defaults leaves the value alone", !rn_boot_arg(false, "rednavi_psp_tmr", &v, sizeof(v)) && v == 77);
+    check("a verified board takes the table", rn_boot_arg(true, "rednavi_psp_tmr", &v, sizeof(v)) && v == 2);
+    v = 77;
+    check("a name outside the table stays unset", !rn_boot_arg(true, "rednavi_dcn_dump_unsafe", &v, sizeof(v)) && v == 77);
+    given["rednavi_dp_switch"] = 0;
+    check("0 turns a default off", rn_boot_arg(true, "rednavi_dp_switch", &v, sizeof(v)) && v == 0);
+    given["rednavi_ladder33"] = 4;
+    check("an explicit boot-arg works without defaults", rn_boot_arg(false, "rednavi_ladder33", &v, sizeof(v)) && v == 4);
+    given["rednavi_safe"] = 0;
+    check("rednavi_safe=0 is not safe mode", rn_boot_arg(true, "rednavi_psp_load", &v, sizeof(v)) && v == 1);
+    given["rednavi_safe"] = 1;
+    given["rednavi_psp_load"] = 1;
+    v = 77;
+    check("safe mode ignores the defaults", !rn_boot_arg(true, "rednavi_fb", &v, sizeof(v)) && v == 77);
+    check("safe mode ignores explicit boot-args", !rn_boot_arg(true, "rednavi_psp_load", &v, sizeof(v)) && v == 77);
+    given.clear();
+    char text[32] = "x";
+    check("a string boot-arg has no default", !rn_boot_arg(true, "rednavi_mode", text, sizeof(text)) && text[0] == 'x');
+    for (const auto &a : kRNBootDefaults)
+        for (const auto &b : kRNBootDefaults)
+            if (&a != &b && !strcmp(a.name, b.name)) check(a.name, false);
+    printf(failures ? "boot_args_test: %d failure(s)\n" : "boot_args_test: ok\n", failures);
+    return failures != 0;
+}
