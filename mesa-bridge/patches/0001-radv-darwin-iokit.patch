@@ -2177,18 +2177,20 @@ index 92fe3d1..e3cd080 100644
  if with_tools.contains('drm-shim')
    subdir('drm-shim')
 diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
-index 9e122fd..f1502f2 100644
+index 9e122fd..742eefa 100644
 --- a/src/amd/vulkan/meson.build
 +++ b/src/amd/vulkan/meson.build
-@@ -269,6 +269,15 @@ if with_platform_android
+@@ -269,6 +269,17 @@ if with_platform_android
    radv_deps += dep_android
  endif
  
 +if host_machine.system() == 'darwin'
-+  # RedNavi: the amdgpu winsys talks to the kext through IOKit (src/amd/common/apple)
++  # RedNavi: the amdgpu winsys talks to the kext through IOKit (src/amd/common/apple).
++  # Unimplemented weak dispatch entrypoints are nulled at build time via
++  # vk_darwin_null_weak_entrypoints.py so ld emits LC_DYLD_CHAINED_FIXUPS without
++  # -Wl,-undefined,dynamic_lookup.
 +  radv_deps += [dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])]
-+  # optional layer entrypoints are weak references (radv_entrypoints --weak); Mach-O needs this to leave them null
-+  radv_darwin_link_args = ['-Wl,-undefined,dynamic_lookup']
++  radv_darwin_link_args = []
 +else
 +  radv_darwin_link_args = []
 +endif
@@ -2196,24 +2198,121 @@ index 9e122fd..f1502f2 100644
  radv_build_id = get_option('radv-build-id')
  if radv_build_id != ''
    radv_flags += '-DRADV_BUILD_ID_OVERRIDE="' + radv_build_id + '"'
-@@ -285,7 +294,7 @@ libvulkan_radeon = shared_library(
-   vs_module_defs : vulkan_api_def,
-   include_directories : [
-     inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,
+@@ -279,34 +290,86 @@ if radv_u_trace
+   radv_flags += '-DRADV_U_TRACE=1'
+ endif
+ 
+-libvulkan_radeon = shared_library(
+-  'vulkan_radeon',
+-  [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
+-  vs_module_defs : vulkan_api_def,
+-  include_directories : [
+-    inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,
 -    inc_util, inc_virtio_gpu
-+    inc_util, inc_virtio_gpu, inc_amd_apple
-   ],
-   link_with : [
-     libamd_common, libamd_common_llvm, libamdgpu_addrlib,
-@@ -300,7 +309,7 @@ libvulkan_radeon = shared_library(
-   c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
-   cpp_args : [radv_flags, cpp_msvc_compat_args],
-   link_args : [
+-  ],
+-  link_with : [
+-    libamd_common, libamd_common_llvm, libamdgpu_addrlib,
+-  ],
+-  dependencies : [
+-    dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
+-    dep_valgrind, radv_deps, idep_aco,
+-    idep_mesautil, idep_nir, idep_vulkan_util, idep_vulkan_wsi,
+-    idep_vulkan_runtime, idep_amd_generated_headers, idep_xmlconfig,
+-    idep_radv_tracepoints,
+-  ],
+-  c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
+-  cpp_args : [radv_flags, cpp_msvc_compat_args],
+-  link_args : [
 -    ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args,
-+    ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args, radv_darwin_link_args,
-   ],
-   link_depends : vulkan_icd_link_depends,
-   gnu_symbol_visibility : 'hidden',
+-  ],
+-  link_depends : vulkan_icd_link_depends,
+-  gnu_symbol_visibility : 'hidden',
+-  name_prefix : host_machine.system() == 'windows' ? '' : [],
+-  install : true,
+-)
++radv_inc = [
++  inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,
++  inc_util, inc_virtio_gpu, inc_amd_apple
++]
++radv_common_deps = [
++  dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
++  dep_valgrind, radv_deps, idep_aco,
++  idep_mesautil, idep_nir, idep_vulkan_util, idep_vulkan_wsi,
++  idep_vulkan_runtime, idep_amd_generated_headers, idep_xmlconfig,
++]
++
++if host_machine.system() == 'darwin'
++  # Compile RADV's own sources into a static library first so
++  # vk_darwin_null_weak_entrypoints.py can inspect its defined symbols before
++  # radv_entrypoints_darwin.c is compiled. Pass only header-only Vulkan deps
++  # here so link_whole archives (vulkan_runtime, vulkan_wsi) are not folded into
++  # libradv_core.a and linked a second time by libvulkan_radeon.
++  libradv_core = static_library(
++    'radv_core',
++    [libradv_files, radv_entrypoints[0], radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
++    include_directories : radv_inc,
++    dependencies : [
++      dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
++      dep_valgrind, radv_deps, idep_aco,
++      idep_mesautil, idep_nir_headers, idep_vulkan_util_headers,
++      idep_vulkan_wsi_headers, idep_vulkan_runtime_headers,
++      idep_amd_generated_headers, idep_xmlconfig, idep_radv_tracepoints,
++    ],
++    c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
++    cpp_args : [radv_flags, cpp_msvc_compat_args],
++    gnu_symbol_visibility : 'hidden',
++    build_by_default : false,
++  )
++  radv_entrypoints_darwin = custom_target(
++    'radv_entrypoints_darwin',
++    input : [vk_darwin_null_weak_entrypoints, radv_entrypoints[1], libradv_core],
++    output : 'radv_entrypoints_darwin.c',
++    command : [prog_python, '@INPUT0@', '--in-c', '@INPUT1@', '--out-c', '@OUTPUT@', '@INPUT2@'],
++  )
++  libvulkan_radeon = shared_library(
++    'vulkan_radeon',
++    [radv_entrypoints[0], radv_entrypoints_darwin],
++    vs_module_defs : vulkan_api_def,
++    include_directories : radv_inc,
++    link_whole : [libradv_core],
++    link_with : [
++      libamd_common, libamd_common_llvm, libamdgpu_addrlib,
++    ],
++    dependencies : radv_common_deps,
++    c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
++    cpp_args : [radv_flags, cpp_msvc_compat_args],
++    link_args : [
++      ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args, radv_darwin_link_args,
++    ],
++    link_depends : vulkan_icd_link_depends,
++    gnu_symbol_visibility : 'hidden',
++    name_prefix : host_machine.system() == 'windows' ? '' : [],
++    install : true,
++  )
++else
++  libvulkan_radeon = shared_library(
++    'vulkan_radeon',
++    [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
++    vs_module_defs : vulkan_api_def,
++    include_directories : radv_inc,
++    link_with : [
++      libamd_common, libamd_common_llvm, libamdgpu_addrlib,
++    ],
++    dependencies : [radv_common_deps, idep_radv_tracepoints],
++    c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
++    cpp_args : [radv_flags, cpp_msvc_compat_args],
++    link_args : [
++      ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args, radv_darwin_link_args,
++    ],
++    link_depends : vulkan_icd_link_depends,
++    gnu_symbol_visibility : 'hidden',
++    name_prefix : host_machine.system() == 'windows' ? '' : [],
++    install : true,
++  )
++endif
+ 
+ if with_symbols_check
+   test(
 diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
 index 66190a5..cc0104c 100644
 --- a/src/amd/vulkan/radv_instance.c
@@ -2526,7 +2625,7 @@ index 1b556be..7a1b86f 100644
  
  #ifndef U_SYNC_PROVIDER_H
 diff --git a/src/vulkan/runtime/meson.build b/src/vulkan/runtime/meson.build
-index 0ac4d48..a4f6f09 100644
+index 0ac4d48..b10e3b6 100644
 --- a/src/vulkan/runtime/meson.build
 +++ b/src/vulkan/runtime/meson.build
 @@ -58,6 +58,9 @@ vulkan_lite_runtime_deps = [
@@ -2539,6 +2638,122 @@ index 0ac4d48..a4f6f09 100644
  endif
  
  if with_platform_android
+@@ -172,9 +175,7 @@ vk_format_info = custom_target(
+ )
+ 
+ vulkan_lite_runtime_files += [
+-  vk_cmd_enqueue_entrypoints,
+   vk_cmd_queue,
+-  vk_common_entrypoints,
+   vk_dispatch_trampolines,
+   vk_format_info,
+   vk_physical_device_features,
+@@ -182,6 +183,12 @@ vulkan_lite_runtime_files += [
+   vk_physical_device_spirv_caps,
+   vk_synchronization_helpers,
+ ]
++if host_machine.system() != 'darwin'
++  vulkan_lite_runtime_files += [
++    vk_cmd_enqueue_entrypoints,
++    vk_common_entrypoints,
++  ]
++endif
+ 
+ # as a runtime library dep to ensure header gen order
+ vulkan_lite_runtime_header_gen_deps = declare_dependency(
+@@ -231,19 +238,46 @@ idep_vulkan_lite_runtime_headers = declare_dependency(
+   dependencies : [vulkan_lite_runtime_header_gen_deps]
+ )
+ 
++if host_machine.system() == 'darwin'
++  vk_common_entrypoints_lite_darwin = custom_target(
++    'vk_common_entrypoints_lite_darwin',
++    input : [vk_darwin_null_weak_entrypoints, vk_common_entrypoints[1], libvulkan_lite_runtime, libvulkan_lite_instance],
++    output : 'vk_common_entrypoints_lite_darwin.c',
++    command : [prog_python, '@INPUT0@', '--in-c', '@INPUT1@', '--out-c', '@OUTPUT@', '@INPUT2@', '@INPUT3@'],
++  )
++  vk_cmd_enqueue_entrypoints_lite_darwin = custom_target(
++    'vk_cmd_enqueue_entrypoints_lite_darwin',
++    input : [vk_darwin_null_weak_entrypoints, vk_cmd_enqueue_entrypoints[1], libvulkan_lite_runtime, libvulkan_lite_instance],
++    output : 'vk_cmd_enqueue_entrypoints_lite_darwin.c',
++    command : [prog_python, '@INPUT0@', '--in-c', '@INPUT1@', '--out-c', '@OUTPUT@', '@INPUT2@', '@INPUT3@'],
++  )
++  libvulkan_lite_runtime_entrypoints = static_library(
++    'vulkan_lite_runtime_entrypoints',
++    [vk_common_entrypoints_lite_darwin, vk_cmd_enqueue_entrypoints_lite_darwin],
++    include_directories : [inc_include, inc_src],
++    dependencies : vulkan_lite_runtime_deps,
++    c_args : [c_msvc_compat_args, soong_compat_c_args],
++    gnu_symbol_visibility : 'hidden',
++    build_by_default : false,
++  )
++  vulkan_lite_runtime_link_libs = [libvulkan_lite_runtime, libvulkan_lite_instance, libvulkan_lite_runtime_entrypoints]
++else
++  vulkan_lite_runtime_link_libs = [libvulkan_lite_runtime, libvulkan_lite_instance]
++endif
++
+ # This is likely a bug in the Meson VS backend, as MSVC with ninja works fine.
+ # See this discussion here:
+ # https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/10506
+ if get_option('backend').startswith('vs')
+   idep_vulkan_lite_runtime = declare_dependency(
+-    link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
++    link_with : vulkan_lite_runtime_link_libs,
+     dependencies : [idep_vulkan_lite_runtime_headers, vulkan_lite_runtime_deps]
+   )
+ else
+   idep_vulkan_lite_runtime = declare_dependency(
+     # Instruct users of this library to link with --whole-archive.  Otherwise,
+     # our weak function overloads may not resolve properly.
+-    link_whole : [libvulkan_lite_runtime, libvulkan_lite_instance],
++    link_whole : vulkan_lite_runtime_link_libs,
+     dependencies : [idep_vulkan_lite_runtime_headers, vulkan_lite_runtime_deps]
+   )
+ endif
+@@ -309,14 +343,41 @@ libvulkan_instance = static_library(
+   build_by_default : false,
+ )
+ 
++if host_machine.system() == 'darwin'
++  vk_common_entrypoints_darwin = custom_target(
++    'vk_common_entrypoints_darwin',
++    input : [vk_darwin_null_weak_entrypoints, vk_common_entrypoints[1], libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
++    output : 'vk_common_entrypoints_darwin.c',
++    command : [prog_python, '@INPUT0@', '--in-c', '@INPUT1@', '--out-c', '@OUTPUT@', '@INPUT2@', '@INPUT3@', '@INPUT4@'],
++  )
++  vk_cmd_enqueue_entrypoints_darwin = custom_target(
++    'vk_cmd_enqueue_entrypoints_darwin',
++    input : [vk_darwin_null_weak_entrypoints, vk_cmd_enqueue_entrypoints[1], libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
++    output : 'vk_cmd_enqueue_entrypoints_darwin.c',
++    command : [prog_python, '@INPUT0@', '--in-c', '@INPUT1@', '--out-c', '@OUTPUT@', '@INPUT2@', '@INPUT3@', '@INPUT4@'],
++  )
++  libvulkan_runtime_entrypoints = static_library(
++    'vulkan_runtime_entrypoints',
++    [vk_common_entrypoints_darwin, vk_cmd_enqueue_entrypoints_darwin],
++    include_directories : [inc_include, inc_src],
++    dependencies : vulkan_runtime_deps,
++    c_args : [c_msvc_compat_args, soong_compat_c_args],
++    gnu_symbol_visibility : 'hidden',
++    build_by_default : false,
++  )
++  vulkan_runtime_link_libs = [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance, libvulkan_runtime_entrypoints]
++else
++  vulkan_runtime_link_libs = [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance]
++endif
++
+ if get_option('backend').startswith('vs')
+   idep_vulkan_runtime_body = declare_dependency(
+-    link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
++    link_with : vulkan_runtime_link_libs,
+     dependencies : vulkan_runtime_deps,
+   )
+ else
+   idep_vulkan_runtime_body = declare_dependency(
+-    link_whole : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
++    link_whole : vulkan_runtime_link_libs,
+     dependencies : vulkan_runtime_deps,
+   )
+ endif
 diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
 index 57de98e..4e387bd 100644
 --- a/src/vulkan/runtime/vk_drm_syncobj.c
@@ -2553,6 +2768,183 @@ index 57de98e..4e387bd 100644
  
  #include "drm-uapi/drm.h"
  
+diff --git a/src/vulkan/util/meson.build b/src/vulkan/util/meson.build
+index 086eb6e..ef83de0 100644
+--- a/src/vulkan/util/meson.build
++++ b/src/vulkan/util/meson.build
+@@ -57,6 +57,7 @@ vk_struct_type_cast_depend_files = [
+ ]
+ 
+ vk_entrypoints_gen = files('vk_entrypoints_gen.py')
++vk_darwin_null_weak_entrypoints = files('vk_darwin_null_weak_entrypoints.py')
+ vk_extensions_gen = files('vk_extensions_gen.py')
+ vk_icd_gen = files('vk_icd_gen.py')
+ vk_cmd_queue_gen = files('vk_cmd_queue_gen.py')
+diff --git a/src/vulkan/util/vk_darwin_null_weak_entrypoints.py b/src/vulkan/util/vk_darwin_null_weak_entrypoints.py
+new file mode 100755
+index 0000000..e8f824b
+--- /dev/null
++++ b/src/vulkan/util/vk_darwin_null_weak_entrypoints.py
+@@ -0,0 +1,69 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026 insideee and RedNavi contributors
++"""Replace unimplemented weak Vulkan dispatch entrypoints with NULL on Darwin.
++
++On ELF, weak undefined declarations in Mesa's generated *_entrypoints.c tables
++resolve to NULL at link time. On Mach-O, leaving them undefined requires
++`-Wl,-undefined,dynamic_lookup`, which disables LC_DYLD_CHAINED_FIXUPS and
++makes dlopen(libvulkan_radeon.dylib) ~200x slower.
++
++This helper inspects the built static archives (.a) for a subsystem with `nm`
++and replaces any dispatch-table entry whose target symbol is not defined in
++those archives with NULL.
++"""
++
++import argparse
++import re
++import subprocess
++from pathlib import Path
++
++ENTRY_RE = re.compile(
++    r"^(\s*\.\w+\s*=\s*)([A-Za-z_][A-Za-z0-9_]*)(,\s*)$",
++    re.MULTILINE,
++)
++
++
++def collect_defined_symbols(archives: list[str]) -> set[str]:
++    out = subprocess.check_output(
++        ["nm", "-g", "-U", "--defined-only"] + archives,
++        stderr=subprocess.DEVNULL,
++        text=True,
++        errors="ignore",
++    )
++    defined: set[str] = set()
++    for line in out.splitlines():
++        parts = line.split()
++        if len(parts) >= 3 and parts[1] in ("T", "D", "S", "B", "C", "R"):
++            sym = parts[2]
++            defined.add(sym[1:] if sym.startswith("_") else sym)
++    if not defined:
++        raise SystemExit(
++            f"vk_darwin_null_weak_entrypoints: no defined symbols found in {archives}"
++        )
++    return defined
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--in-c", required=True)
++    parser.add_argument("--out-c", required=True)
++    parser.add_argument("archives", nargs="+")
++    args = parser.parse_args()
++
++    defined = collect_defined_symbols(args.archives)
++    src = Path(args.in_c).read_text()
++
++    def repl(m: re.Match) -> str:
++        sym = m.group(2)
++        if sym in ("NULL", "vk_entrypoint_stub") or sym in defined:
++            return m.group(0)
++        return f"{m.group(1)}NULL{m.group(3)}"
++
++    dst = ENTRY_RE.sub(repl, src)
++    Path(args.out_c).write_text(dst)
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
+index f39caca..4d188af 100644
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -54,19 +54,55 @@ wsi_entrypoints = custom_target(
+   depend_files : vk_entrypoints_gen_depend_files,
+ )
+ 
+-libvulkan_wsi = static_library(
+-  'vulkan_wsi',
+-  [files_vulkan_wsi, wsi_entrypoints],
+-  include_directories : [inc_include, inc_src],
+-  dependencies : [
+-    vulkan_wsi_deps, dep_libdrm, dep_libudev, idep_vulkan_util_headers,
+-    idep_vulkan_runtime_headers, idep_xmlconfig, idep_mesautil, platform_deps,
+-    idep_blake3
+-  ],
+-  link_with: links_vulkan_wsi,
+-  gnu_symbol_visibility : 'hidden',
+-  build_by_default : false,
+-)
++if host_machine.system() == 'darwin'
++  libvulkan_wsi_impl = static_library(
++    'vulkan_wsi_impl',
++    [files_vulkan_wsi, wsi_entrypoints[0]],
++    include_directories : [inc_include, inc_src],
++    dependencies : [
++      vulkan_wsi_deps, dep_libdrm, dep_libudev, idep_vulkan_util_headers,
++      idep_vulkan_runtime_headers, idep_xmlconfig, idep_mesautil, platform_deps,
++      idep_blake3
++    ],
++    link_with: links_vulkan_wsi,
++    gnu_symbol_visibility : 'hidden',
++    build_by_default : false,
++  )
++  wsi_entrypoints_darwin = custom_target(
++    'wsi_entrypoints_darwin',
++    input : [vk_darwin_null_weak_entrypoints, wsi_entrypoints[1], libvulkan_wsi_impl],
++    output : 'wsi_common_entrypoints_darwin.c',
++    command : [prog_python, '@INPUT0@', '--in-c', '@INPUT1@', '--out-c', '@OUTPUT@', '@INPUT2@'],
++  )
++  libvulkan_wsi = static_library(
++    'vulkan_wsi',
++    [wsi_entrypoints[0], wsi_entrypoints_darwin],
++    include_directories : [inc_include, inc_src],
++    dependencies : [
++      vulkan_wsi_deps, dep_libdrm, dep_libudev, idep_vulkan_util_headers,
++      idep_vulkan_runtime_headers, idep_xmlconfig, idep_mesautil, platform_deps,
++      idep_blake3
++    ],
++    gnu_symbol_visibility : 'hidden',
++    build_by_default : false,
++  )
++  vulkan_wsi_link_libs = [libvulkan_wsi_impl, libvulkan_wsi]
++else
++  libvulkan_wsi = static_library(
++    'vulkan_wsi',
++    [files_vulkan_wsi, wsi_entrypoints],
++    include_directories : [inc_include, inc_src],
++    dependencies : [
++      vulkan_wsi_deps, dep_libdrm, dep_libudev, idep_vulkan_util_headers,
++      idep_vulkan_runtime_headers, idep_xmlconfig, idep_mesautil, platform_deps,
++      idep_blake3
++    ],
++    link_with: links_vulkan_wsi,
++    gnu_symbol_visibility : 'hidden',
++    build_by_default : false,
++  )
++  vulkan_wsi_link_libs = [libvulkan_wsi]
++endif
+ 
+ idep_vulkan_wsi_headers = declare_dependency(
+   sources : wsi_entrypoints[0],
+@@ -79,14 +115,14 @@ idep_vulkan_wsi_headers = declare_dependency(
+ # https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/10506
+ if get_option('backend').startswith('vs')
+   idep_vulkan_wsi = declare_dependency(
+-    link_with : libvulkan_wsi,
++    link_with : vulkan_wsi_link_libs,
+     dependencies : idep_vulkan_wsi_headers
+   )
+ else
+   idep_vulkan_wsi = declare_dependency(
+     # Instruct users of this library to link with --whole-archive.  Otherwise,
+     # our weak function overloads may not resolve properly.
+-    link_whole : libvulkan_wsi,
++    link_whole : vulkan_wsi_link_libs,
+     dependencies : [
+       idep_vulkan_wsi_headers, dep_libudev
+     ]
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
 index e7e077f..d66abb1 100644
 --- a/src/vulkan/wsi/wsi_common.c
