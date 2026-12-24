@@ -4,22 +4,10 @@
 #ifndef REDNAVI_NAVI33_SMU_OD_H
 #define REDNAVI_NAVI33_SMU_OD_H
 
-// Host-portable read-only baseline inspector and safe dynamic voltage-offset
-// controller for Navi 33 SMU 13.0.7 OverDriveTable_t (TABLE_OVERDRIVE = 8).
-//
-// Safety model:
-// - Read-only TransferTableSmu2Dram(TABLE_OVERDRIVE) is always safe to inspect.
-// - Writes via TransferTableDram2Smu(TABLE_OVERDRIVE) are NEVER issued unless:
-//   1) targetOffsetMv < 0 (strictly clamped to [-50, 0] mV; never overvolts),
-//   2) vfMaskBit != 0 (caller supplies the verified OD_FEATURE_GFX_VF_CURVE bit;
-//      this header never guesses an unverified FeatureCtrlMask bit position),
-//   3) driverIfVersion == kRefDriverIfVersion (0x35) OR (allowUnverified &&
-//      isBaselineSane(baseline) passed on the live table read),
-//   4) baseline read succeeded and hotspot < kThermalRollbackC (85 C).
-// - Every write is read-modify-write from the live baseline, preserving all
-//   unrelated FeatureCtrlMask bits and all non-voltage OverDriveTable fields.
-// - Any thermal spike, stale/invalid metrics, SMU error, or teardown restores
-//   the original FeatureCtrlMask and VoltageOffsetPerZoneBoundary[] values.
+// Host-portable read-only baseline inspector for Navi 33 SMU 13.0.7
+// OverDriveTable_t (TABLE_OVERDRIVE = 8). Read-only TransferTableSmu2Dram is
+// used to derive thermal limits for the GFXCLK governor; OverDrive writes are
+// intentionally omitted until wired and verified on hardware.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -29,16 +17,10 @@ namespace rn_navi33 {
 namespace smu_od {
 
 constexpr uint32_t kMsgTransferTableSmu2Dram = 0x12u;
-constexpr uint32_t kMsgTransferTableDram2Smu = 0x13u;
 constexpr uint32_t kTableOverDrive = 8u;
 constexpr uint32_t kRefDriverIfVersion = 0x35u;
 constexpr uint32_t kNumOdFanMaxPoints = 6u;
 constexpr uint32_t kNumVfZones = 6u;
-
-constexpr int32_t kMinVoltOffsetMv = -50;
-constexpr int32_t kMaxVoltOffsetMv = 0;
-constexpr uint32_t kThermalRollbackC = 85u;
-constexpr uint64_t kDefaultWriteCooldownNs = 1000000000ull; // 1 s
 
 struct OverDriveTable {
     uint32_t FeatureCtrlMask;
@@ -83,15 +65,6 @@ struct Transport {
     void *ctx = nullptr;
     int (*send)(void *ctx, uint32_t msg, uint32_t arg, uint32_t *out) = nullptr;
     uint32_t (*rd32)(void *ctx, uint64_t vramOff) = nullptr;
-    void (*wr32)(void *ctx, uint64_t vramOff, uint32_t val) = nullptr;
-};
-
-struct Config {
-    int32_t targetOffsetMv = 0;   // clamped to [-50, 0]
-    bool dynamic = false;         // apply offset only on active tier >= 1
-    bool allowUnverified = false; // allow write when driverIf != 0x35 AND baseline is sane
-    uint32_t vfMaskBit = 0u;      // required non-zero bitmask for FeatureCtrlMask
-    uint64_t cooldownNs = kDefaultWriteCooldownNs;
 };
 
 struct Snapshot {
@@ -101,12 +74,6 @@ struct Snapshot {
     uint32_t driverIfVersion = 0u;
     OverDriveTable table{};
 };
-
-inline int32_t clampOffsetMv(int32_t mv) {
-    if (mv < kMinVoltOffsetMv) return kMinVoltOffsetMv;
-    if (mv > kMaxVoltOffsetMv) return kMaxVoltOffsetMv;
-    return mv;
-}
 
 inline bool isBaselineSane(const OverDriveTable &t) {
     if (t.FanZeroRpmEnable > 1u || t.FanMode > 2u) return false;
@@ -149,124 +116,6 @@ inline bool readSnapshot(const Transport &tx, uint64_t tableVramOff,
     out.sane = isBaselineSane(out.table);
     return true;
 }
-
-inline void writeTable(const Transport &tx, uint64_t tableVramOff, const OverDriveTable &t) {
-    const uint8_t *src = reinterpret_cast<const uint8_t *>(&t);
-    for (uint32_t off = 0; off < sizeof(OverDriveTable); off += 4u) {
-        uint32_t word = 0u;
-        memcpy(&word, src + off, sizeof(word));
-        tx.wr32(tx.ctx, tableVramOff + off, word);
-    }
-}
-
-struct VoltageOdController {
-    Config cfg{};
-    Snapshot baseline{};
-    bool active = false;
-    bool failed = false;
-    int32_t targetOffsetMv = 0;
-    int32_t appliedOffsetMv = 0;
-    int32_t lastWriteRc = 0;
-    uint32_t writes = 0u;
-    uint64_t lastWriteNs = 0u;
-    const char *status = "uninitialized";
-
-    void configure(const Config &c) {
-        *this = {};
-        cfg = c;
-        cfg.targetOffsetMv = clampOffsetMv(c.targetOffsetMv);
-        if (cfg.targetOffsetMv == 0) status = "read-only (volt_mv=0)";
-        else status = "priming";
-    }
-
-    bool loadBaseline(const Transport &tx, uint64_t tableVramOff, uint32_t driverIfVersion) {
-        const bool ok = readSnapshot(tx, tableVramOff, driverIfVersion, baseline);
-        if (!ok) {
-            status = "baseline-read-failed";
-            return false;
-        }
-        if (!baseline.sane) {
-            status = "blocked: baseline-sanity-failed";
-            return false;
-        }
-        if (cfg.targetOffsetMv == 0) {
-            status = "read-only (volt_mv=0)";
-        } else if (cfg.vfMaskBit == 0u) {
-            status = "blocked: vf_mask_unset";
-        } else if (driverIfVersion != kRefDriverIfVersion && !cfg.allowUnverified) {
-            status = "blocked: unverified driver_if_version";
-        } else {
-            status = "armed";
-        }
-        return true;
-    }
-
-    bool writesPermitted() const {
-        if (failed || cfg.targetOffsetMv >= 0 || !baseline.valid || !baseline.sane) return false;
-        if (cfg.vfMaskBit == 0u) return false;
-        if (baseline.driverIfVersion != kRefDriverIfVersion && !cfg.allowUnverified) return false;
-        return true;
-    }
-
-    int32_t computeDesired(uint32_t govTier, uint32_t hotspotC, bool staleOrInvalid) const {
-        if (!writesPermitted() || staleOrInvalid || hotspotC == 0u || hotspotC >= kThermalRollbackC)
-            return 0;
-        if (cfg.dynamic && govTier == 0u) return 0;
-        return clampOffsetMv(cfg.targetOffsetMv);
-    }
-
-    // Caller must hold smuLock. Returns true when state is healthy (even if no write was needed).
-    bool tick(const Transport &tx, uint64_t tableVramOff, uint64_t nowNs,
-              uint32_t govTier, uint32_t hotspotC, bool staleOrInvalid) {
-        targetOffsetMv = computeDesired(govTier, hotspotC, staleOrInvalid);
-        if (targetOffsetMv == appliedOffsetMv) return !failed;
-        if (targetOffsetMv != 0 && lastWriteNs != 0u && nowNs >= lastWriteNs &&
-            (nowNs - lastWriteNs) < cfg.cooldownNs) {
-            return true;
-        }
-        if (!tx.send || !tx.wr32 || !baseline.valid) return false;
-
-        OverDriveTable mod = baseline.table;
-        if (targetOffsetMv == 0) {
-            // Restore exact original feature mask and voltage offsets.
-            mod.FeatureCtrlMask = baseline.table.FeatureCtrlMask;
-            memcpy(mod.VoltageOffsetPerZoneBoundary, baseline.table.VoltageOffsetPerZoneBoundary,
-                   sizeof(mod.VoltageOffsetPerZoneBoundary));
-        } else {
-            mod.FeatureCtrlMask |= cfg.vfMaskBit;
-            for (uint32_t i = 0; i < kNumVfZones; ++i) {
-                mod.VoltageOffsetPerZoneBoundary[i] = static_cast<int16_t>(targetOffsetMv);
-            }
-        }
-        writeTable(tx, tableVramOff, mod);
-        const int rc = tx.send(tx.ctx, kMsgTransferTableDram2Smu, kTableOverDrive, nullptr);
-        lastWriteRc = rc;
-        lastWriteNs = nowNs;
-        if (rc != 0) {
-            failed = true;
-            active = false;
-            status = "write-failed (disabled)";
-            return false;
-        }
-        appliedOffsetMv = targetOffsetMv;
-        active = (appliedOffsetMv != 0);
-        ++writes;
-        status = active ? (cfg.dynamic ? "active: dynamic-undervolt" : "active: static-undervolt")
-                        : (staleOrInvalid || hotspotC >= kThermalRollbackC ? "rollback: stock-voltage" : "idle: stock-voltage");
-        return true;
-    }
-
-    void restore(const Transport &tx, uint64_t tableVramOff) {
-        targetOffsetMv = 0;
-        if (!active && appliedOffsetMv == 0) return;
-        if (!tx.send || !tx.wr32 || !baseline.valid) return;
-        writeTable(tx, tableVramOff, baseline.table);
-        lastWriteRc = tx.send(tx.ctx, kMsgTransferTableDram2Smu, kTableOverDrive, nullptr);
-        appliedOffsetMv = 0;
-        active = false;
-        status = "restored: stock-voltage";
-    }
-};
 
 } // namespace smu_od
 } // namespace rn_navi33

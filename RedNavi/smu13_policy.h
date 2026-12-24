@@ -21,9 +21,6 @@
 
 namespace rn_smu13 {
 
-constexpr u32 kSamplePeriodMs = 1000;
-constexpr u32 kDpmFeatureGfxclkBit = 1u << 1;
-constexpr u32 kDpmFeatureThrottlersBit = 1u << 24;
 constexpr u32 kDpmFeatureFanControlBit = 1u << 30;
 constexpr uint8_t kFanAuto = 0xFF;
 
@@ -38,325 +35,11 @@ static_assert(offsetof(rn_smu13_metrics, temperature) == 0x78);
 static_assert(offsetof(rn_smu13_metrics, fanPwm) == 0x96);
 static_assert(offsetof(rn_smu13_metrics, fanRpm) == 0x98);
 
-template <class Read>
-inline const char *checkSetup(const rn_device &gpu, u64 vramBase, Read read,
-                              u32 *outFwVersion = nullptr, u32 *outDriverIf = nullptr) {
-    const u32 mp1 = gpu.reg_offset[RN_MP1_HWIP][0][0];
-    if (!gpu.rmmio || !mp1 || mp1 != read("smu-info", "mp1_base") ||
-        (static_cast<u64>(mp1) + mmMP1_SMN_C2PMSG_90 + 1) * 4 > gpu.rmmio_size) {
-        return "invalid MP1 mapping";
-    }
-    const u32 fwVer = read("smu-info", "smu_version_arg");
-    const u32 drvIf = read("smu-info", "driver_if_version_arg");
-    if (read("smu-info", "smu_version_rc") || !fwVer || fwVer == ~0u ||
-        read("smu-info", "driver_if_version_rc") || !drvIf || drvIf == ~0u) {
-        return "SMU version query failed";
-    }
-    const u64 table = vramBase + RN_SMU_DRIVER_TABLE_OFF;
-    if (read("smu-info", "drv_hi_rc") || read("smu-info", "drv_lo_rc") ||
-        read("smu-info", "drv_hi_arg") != static_cast<u32>(table >> 32) ||
-        read("smu-info", "drv_lo_arg") != static_cast<u32>(table) ||
-        read("smu-info", "enable_all_rc") || read("smu-info", "running_lo_rc") ||
-        read("smu-info", "running_hi_rc")) {
-        return "incomplete SMU setup";
-    }
-    if (outFwVersion) *outFwVersion = fwVer;
-    if (outDriverIf) *outDriverIf = drvIf;
-    return nullptr;
+inline bool temperaturesPlausible(const rn_smu13_metrics &m) {
+    if (m.temperature[0] < 1u || m.temperature[0] > 160u) return false;
+    if (m.temperature[1] < 1u || m.temperature[1] > 160u) return false;
+    return m.temperature[1] + 5u >= m.temperature[0];
 }
-
-template <class Reject>
-inline bool validFields(const rn_smu13_metrics &m, Reject reject) {
-    bool ok = true;
-    auto check = [&](const char *key, u32 value, u32 low, u32 high) {
-        if (value < low || value > high) { reject(key, value); ok = false; }
-    };
-    check("bad_edge", m.temperature[0], 1, 160);
-    check("bad_hotspot", m.temperature[1], 1, 160);
-    check("bad_socket", m.socketPower, 1, 1000);
-    check("bad_gfxclk", m.gfxclkPostDs, 0, 6000);
-    check("bad_uclk", m.uclkPostDs, 0, 6000);
-    check("bad_fclk", m.fclkPostDs, 0, 6000);
-    check("bad_socclk", m.currClock[1], 0, 6000);
-    if (m.temperature[1] + 5u < m.temperature[0]) {
-        reject("inconsistent_temperatures", 1);
-        ok = false;
-    }
-    return ok;
-}
-
-inline bool plausible(const rn_smu13_metrics &m) {
-    return validFields(m, [](const char *, u32) {});
-}
-
-enum class SampleResult : u32 { Priming, Fresh, Stale, Stalled, Invalid, Failed };
-enum class SampleStage : u32 { Setup, Mailbox, AddressHigh, AddressLow, Transfer, Decode, Freshness };
-enum class CounterMode : u32 { Unknown = 0, Monotonic = 1, PerInterval = 2 };
-
-inline const char *counterModeName(CounterMode mode) {
-    switch (mode) {
-    case CounterMode::Monotonic: return "monotonic";
-    case CounterMode::PerInterval: return "per-interval";
-    default: return "unknown";
-    }
-}
-
-struct MetricsMonitor {
-    bool primed = false;
-    bool stopped = true;
-    bool provisional = false;
-    u32 fwVersion = 0;
-    u32 driverIf = 0;
-    u32 refDriverIf = 0;
-    u32 lastCounter = 0;
-    u32 repeats = 0;
-    u32 counterDrops = 0;
-    int error = 0;
-    SampleStage stage = SampleStage::Setup;
-    CounterMode counterMode = CounterMode::Unknown;
-    u64 destination = 0;
-    uint8_t lastBytes[sizeof(rn_smu13_metrics)] {};
-
-    template <class Read>
-    const char *start(const rn_device &gpu, u64 vramBase, u32 expectedRefIf, Read read) {
-        *this = {};
-        if (const char *reason = checkSetup(gpu, vramBase, read, &fwVersion, &driverIf)) return reason;
-        refDriverIf = expectedRefIf;
-        provisional = expectedRefIf != 0 && driverIf != expectedRefIf;
-        destination = vramBase + RN_SMU_DRIVER_TABLE_OFF;
-        stopped = false;
-        return nullptr;
-    }
-
-    // Caller must hold smuLock across all three mailbox commands and the table copy.
-    SampleResult sample(rn_device *adev, rn_smu13_metrics &m) {
-        if (stopped) return SampleResult::Failed;
-        stopped = true;
-        stage = SampleStage::Mailbox;
-        if (RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90) != PPSMC_Result_OK) {
-            error = -EIO;
-            return SampleResult::Failed;
-        }
-        stage = SampleStage::AddressHigh;
-        error = rn_smu13_send(adev, PPSMC_MSG_SetDriverDramAddrHigh, static_cast<u32>(destination >> 32), nullptr, nullptr, 100000);
-        if (error) return SampleResult::Failed;
-        stage = SampleStage::AddressLow;
-        error = rn_smu13_send(adev, PPSMC_MSG_SetDriverDramAddrLow, static_cast<u32>(destination), nullptr, nullptr, 100000);
-        if (error) return SampleResult::Failed;
-        stage = SampleStage::Transfer;
-        error = rn_smu13_read_metrics(adev, RN_SMU_DRIVER_TABLE_OFF, &m);
-        if (error) return SampleResult::Failed;
-        stage = SampleStage::Decode;
-        if (!plausible(m)) return SampleResult::Invalid;
-        stage = SampleStage::Freshness;
-        const bool samePayload = primed && memcmp(lastBytes, &m, sizeof(m)) == 0;
-        if (primed) {
-            if (samePayload && m.metricsCounter == lastCounter) {
-                if (++repeats >= 3) return SampleResult::Stalled;
-                stopped = false;
-                return SampleResult::Stale;
-            }
-            if (m.metricsCounter < lastCounter) {
-                // PMFW may reset MetricsCounter after writing each interval table.
-                // Accept when non-zero and payload/fields stay valid; record the mode.
-                if (m.metricsCounter == 0 && samePayload) return SampleResult::Invalid;
-                counterMode = CounterMode::PerInterval;
-                ++counterDrops;
-            } else if (m.metricsCounter > lastCounter && counterMode == CounterMode::Unknown) {
-                counterMode = CounterMode::Monotonic;
-            }
-        }
-        const bool first = !primed;
-        primed = true;
-        lastCounter = m.metricsCounter;
-        memcpy(lastBytes, &m, sizeof(m));
-        repeats = 0;
-        stopped = false;
-        return first ? SampleResult::Priming : SampleResult::Fresh;
-    }
-
-    template <class Add>
-    void diagnostics(const rn_smu13_metrics &m, Add add) const {
-        add("stage", static_cast<u32>(stage));
-        add("driver_if_version", driverIf);
-        add("ref_driver_if_version", refDriverIf);
-        if (primed) add("previous_counter", lastCounter);
-        if (counterDrops) add("counter_drops", counterDrops);
-        if (stage != SampleStage::Decode && stage != SampleStage::Freshness) return;
-        add("counter", m.metricsCounter);
-        if (stage == SampleStage::Freshness) {
-            if (repeats) add("repeats", repeats);
-            return;
-        }
-        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&m);
-        bool zero = true, ones = true;
-        for (size_t i = 0; i < sizeof(m); ++i) {
-            zero &= bytes[i] == 0;
-            ones &= bytes[i] == 0xFF;
-        }
-        if (zero) add("empty_prefix", 1);
-        else if (ones) add("all_ones_prefix", 1);
-        else validFields(m, add);
-    }
-};
-
-template <class Add>
-inline void publishFields(const rn_smu13_metrics &m, u64 now, const MetricsMonitor &mon, Add add) {
-    add("sample_uptime_ns", now);
-    add("counter", m.metricsCounter);
-    add("counter_drops", mon.counterDrops);
-    add("telemetry_provisional", mon.provisional ? 1u : 0u);
-    add("driver_if_version", mon.driverIf);
-    add("temp_edge_c", m.temperature[0]);
-    add("temp_hotspot_c", m.temperature[1]);
-    if (m.temperature[4] && m.temperature[4] <= 160) add("temp_mem_c", m.temperature[4]);
-    add("socket_power_w", m.socketPower);
-    if (m.boardPower && m.boardPower <= 1000) add("board_power_w", m.boardPower);
-    add("gfxclk_mhz", m.gfxclkPostDs);
-    add("uclk_mhz", m.uclkPostDs);
-    add("fclk_mhz", m.fclkPostDs);
-    add("socclk_mhz", m.currClock[1]);
-    if (m.currClock[0] <= 6000) add("gfxclk_current_mhz", m.currClock[0]);
-    if (m.currClock[2] <= 6000) add("uclk_current_mhz", m.currClock[2]);
-    if (m.fanRpm <= 20000) add("fan_rpm", m.fanRpm);
-    if (m.fanPwm <= 100) add("fan_pwm_pct", m.fanPwm);
-    if (m.gfxActivity <= 100) add("gfx_activity_pct", m.gfxActivity);
-    if (m.uclkActivity <= 100) add("uclk_activity_pct", m.uclkActivity);
-    if (m.voltage[0] >= 1 && m.voltage[0] <= 2500) add("vdd_gfx_mv", m.voltage[0]);
-    if (m.voltage[1] >= 1 && m.voltage[1] <= 2500) add("vdd_soc_mv", m.voltage[1]);
-    if (m.voltage[2] >= 1 && m.voltage[2] <= 2500) add("vdd_mem_mv", m.voltage[2]);
-}
-
-enum class ThermalBand : u32 { Normal, Light, Warm, Hot };
-enum class ControlMode : u32 { Off, Preview, Apply };
-
-inline ControlMode selectControlMode(u32 arg, bool pinned, u32 runningLow,
-                                     bool provisional, bool allowUnverified) {
-    if (arg == 1) return ControlMode::Preview;
-    if (arg != 2 || pinned || runningLow == ~0u) return ControlMode::Off;
-    if (provisional && !allowUnverified) return ControlMode::Off;
-    constexpr u32 required = kDpmFeatureGfxclkBit | kDpmFeatureThrottlersBit;
-    if ((runningLow & required) != required) return ControlMode::Off;
-    return ControlMode::Apply;
-}
-
-struct LoadTracker {
-    u64 at = 0, completed = 0;
-    // Returns 101 when no valid interval was measured (never infer idle on a gap).
-    u32 update(u64 now, u64 busy) {
-        const u64 elapsed = now - at, jobs = busy - completed;
-        const bool ok = at && now > at && busy >= completed &&
-                        elapsed >= 500000000ull && elapsed <= 2500000000ull;
-        at = now;
-        completed = busy;
-        if (!ok) return 101;
-        return jobs >= elapsed ? 100 : static_cast<u32>(jobs * 100 / elapsed);
-    }
-};
-
-// Integer EMA smoother for IOAccelerator's PerformanceStatistics["Device Utilization %"].
-// Completed-job GPU time arrives in bursts when jobs are harvested, so raw 1 s deltas
-// alternate sharply between spikes and 0%. Fixed-point basis points (0..10000 = 0..100%)
-// preserve low desktop load (1..4%) while flooring on update so idle decays cleanly to 0%.
-struct UtilizationSmoother {
-    u64 atNs = 0, busyNs = 0;
-    u32 smoothBp = 0;
-    bool primed = false;
-
-    u32 update(u64 nowNs, u64 totalBusyNs) {
-        if (!atNs || nowNs <= atNs) {
-            atNs = nowNs;
-            busyNs = totalBusyNs;
-            return (smoothBp + 50u) / 100u;
-        }
-        const u64 elapsed = nowNs - atNs;
-        const u64 delta = totalBusyNs >= busyNs ? totalBusyNs - busyNs : 0;
-        atNs = nowNs;
-        busyNs = totalBusyNs;
-        // Clamp before multiplying to avoid uint64 overflow on large deltas.
-        const u64 rawBp = delta >= elapsed ? 10000ull : (delta * 10000ull) / elapsed;
-        if (!primed) {
-            smoothBp = static_cast<u32>(rawBp);
-            primed = true;
-        } else {
-            // alpha = 1/4: damps alternating 25%/0% sawtooth to ~14%/11% and decays to exact 0.
-            smoothBp = static_cast<u32>((smoothBp * 3u + rawBp) / 4u);
-        }
-        return (smoothBp + 50u) / 100u;
-    }
-};
-
-struct ThermalGovernor {
-    ControlMode mode = ControlMode::Off;
-    ThermalBand band = ThermalBand::Normal;
-    u32 light = 0, cooling = 0, good = 0;
-    u32 floorMhz = 0, ceilingMhz = 0, appliedMhz = 0, targetMhz = 0;
-    int error = 0;
-
-    void pause() { light = cooling = good = 0; }
-
-    void decide(u32 hotspotC, u32 loadPct, bool pending) {
-        if (hotspotC >= 95) {
-            band = ThermalBand::Hot;
-            light = cooling = 0;
-        } else if (band == ThermalBand::Hot || band == ThermalBand::Warm) {
-            const u32 release = band == ThermalBand::Hot ? 88 : 78;
-            cooling = hotspotC <= release ? cooling + 1 : 0;
-            if (cooling >= 5) {
-                band = band == ThermalBand::Hot ? ThermalBand::Warm : ThermalBand::Normal;
-                cooling = 0;
-            }
-        } else if (hotspotC >= 85) {
-            band = ThermalBand::Warm;
-            light = 0;
-        } else if (pending || loadPct > 15) {
-            band = ThermalBand::Normal;
-            light = 0;
-        } else if (loadPct <= 10) {
-            if (light < 5) ++light;
-            if (light == 5) band = ThermalBand::Light;
-        } else if (band != ThermalBand::Light) {
-            light = 0;
-        }
-    }
-
-    template <class Send>
-    bool tick(const rn_smu13_metrics &m, u32 loadPct, bool pending, Send send) {
-        if (mode == ControlMode::Off || error) return !error;
-        if (!plausible(m)) {
-            error = -EINVAL;
-            return false;
-        }
-        if (loadPct > 100) {
-            pause();
-            return true;
-        }
-        decide(m.temperature[1], loadPct, pending);
-        if (good < 3) ++good;
-        if (mode == ControlMode::Preview || good < 3) return true;
-        if (!ceilingMhz) {
-            error = send(PPSMC_MSG_GetMinDpmFreq, 0, &floorMhz);
-            if (error) return false;
-            error = send(PPSMC_MSG_GetMaxDpmFreq, 0, &ceilingMhz);
-            if (error) return false;
-            if (floorMhz < 100 || floorMhz >= ceilingMhz || ceilingMhz > 4000) {
-                error = -ERANGE;
-                return false;
-            }
-        }
-        const u32 span = ceilingMhz - floorMhz;
-        targetMhz = band == ThermalBand::Hot ? floorMhz
-                  : band == ThermalBand::Warm ? floorMhz + span / 3
-                  : band == ThermalBand::Light ? floorMhz + span / 2
-                  : ceilingMhz;
-        if (targetMhz == appliedMhz || (!appliedMhz && targetMhz == ceilingMhz)) return true;
-        const u32 reqArg = targetMhz == ceilingMhz ? 0xFFFFu : targetMhz;
-        error = send(PPSMC_MSG_SetSoftMaxByFreq, reqArg, nullptr);
-        if (error) return false;
-        appliedMhz = targetMhz == ceilingMhz ? 0u : targetMhz;
-        return true;
-    }
-};
 
 struct FanCurvePoint {
     uint8_t tempC;
@@ -364,7 +47,7 @@ struct FanCurvePoint {
 };
 
 inline constexpr FanCurvePoint kDefaultFanCurve[] = {
-    {45, 0},
+    {45, 30},
     {55, 30},
     {65, 45},
     {75, 65},
@@ -382,14 +65,6 @@ inline bool validateFanCurve(const FanCurvePoint *points, size_t count) {
     return points[count - 1].tempC <= 95 && points[count - 1].pwmPct >= 80;
 }
 
-// OverDriveTable_t uploads are blocked unless driver_if_version matches a
-// verified layout and firmware FAN_CONTROL is active.
-inline bool canOverrideFan(u32 driverIfVersion, u32 verifiedOdIfVersion,
-                           u32 runningLow) {
-    return verifiedOdIfVersion != 0 && driverIfVersion == verifiedOdIfVersion &&
-           runningLow != ~0u && (runningLow & kDpmFeatureFanControlBit) != 0;
-}
-
 // Pure linear interpolation with hysteresis on step-down and fail-safe kFanAuto
 // on stale/invalid telemetry so PMFW retains thermal protection.
 inline uint8_t computeFanTargetPwm(u32 hotspotC, uint8_t previousPwm,
@@ -397,7 +72,8 @@ inline uint8_t computeFanTargetPwm(u32 hotspotC, uint8_t previousPwm,
                                    uint8_t minPwm, bool zeroRpmEnabled,
                                    uint8_t zeroRpmStopTemp, bool staleOrInvalid,
                                    uint32_t stepDownHysteresisC = 4) {
-    if (staleOrInvalid || !validateFanCurve(curve, count) || minPwm > 100) return kFanAuto;
+    if (staleOrInvalid || hotspotC == 0 || hotspotC > 160 || !validateFanCurve(curve, count) || minPwm > 100)
+        return kFanAuto;
     if (hotspotC >= 95) return 100;
     uint8_t target = curve[count - 1].pwmPct;
     if (zeroRpmEnabled && hotspotC <= zeroRpmStopTemp) {
@@ -414,7 +90,7 @@ inline uint8_t computeFanTargetPwm(u32 hotspotC, uint8_t previousPwm,
             }
         }
     }
-    if (target > 0 && target < minPwm) target = minPwm;
+    if ((!zeroRpmEnabled || target > 0) && target < minPwm) target = minPwm;
     if (previousPwm != kFanAuto && target < previousPwm) {
         const u32 cooled = hotspotC + stepDownHysteresisC;
         const uint8_t held = computeFanTargetPwm(cooled, kFanAuto, curve, count, minPwm,

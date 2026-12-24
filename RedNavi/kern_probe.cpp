@@ -471,10 +471,13 @@ private:
     volatile uint32_t dcn321OdFanTargetTemp {0};
     volatile bool dcn321GovStopping {false};
     rn_smu13::FanController fanCtrl {};
-    rn_navi33::smu_od::VoltageOdController dcn321OdCtrl {};
+    rn_navi33::smu_od::Snapshot dcn321OdBaseline {};
     bool dcn321OdReadTried {false};
     bool managedFanOrGov {false};
-    rn_smu13::MetricsMonitor smuMonitor {};
+    rn_smu13_metrics smuMetricsLast {};
+    uint32_t smuMetricsLastCounter {0};
+    uint32_t smuMetricsStaleRepeats {0};
+    bool smuMetricsPrevValid {false};
     uint32_t smuRefDriverIf() const { return isNavi33() ? 0x35u : 0u; }
     volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
     uint64_t utilBusyNs {0}, utilAtNs {0};
@@ -1272,6 +1275,7 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
         rnPublishOne(out, "m0_81", rd((mp0 + 0x91) * 4));
     }
     static const struct { const char *name; uint32_t msg; uint32_t arg; } msgs[] = {
+        {"smu_version", PPSMC_MSG_GetSmuVersion, 0},
         {"driver_if_version", PPSMC_MSG_GetDriverIfVersion, 0},
         {"test", PPSMC_MSG_TestMessage, 0x12345678},
     };
@@ -5815,37 +5819,23 @@ void RedNaviProbe::publishDcn321OdSnapshot() {
         OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(v), 64);
         if (n) { dict->setObject(k, n); n->release(); }
     };
-    addU("valid", dcn321OdCtrl.baseline.valid ? 1u : 0u);
-    addU("sane", dcn321OdCtrl.baseline.sane ? 1u : 0u);
-    addI("read_rc", dcn321OdCtrl.baseline.readRc);
-    addU("driver_if", dcn321OdCtrl.baseline.driverIfVersion);
-    addU("feature_mask", dcn321OdCtrl.baseline.table.FeatureCtrlMask);
-    addI("gfx_fmin", dcn321OdCtrl.baseline.table.GfxclkFmin);
-    addI("gfx_fmax", dcn321OdCtrl.baseline.table.GfxclkFmax);
-    addU("uclk_fmin", dcn321OdCtrl.baseline.table.UclkFmin);
-    addU("uclk_fmax", dcn321OdCtrl.baseline.table.UclkFmax);
-    addI("ppt", dcn321OdCtrl.baseline.table.Ppt);
-    addI("tdc", dcn321OdCtrl.baseline.table.Tdc);
-    addU("fan_min_pwm", dcn321OdCtrl.baseline.table.FanMinimumPwm);
-    addU("fan_target_temp", dcn321OdCtrl.baseline.table.FanTargetTemperature);
-    addU("fan_zero_rpm", dcn321OdCtrl.baseline.table.FanZeroRpmEnable);
-    addU("fan_zero_temp", dcn321OdCtrl.baseline.table.FanZeroRpmStopTemp);
-    addU("fan_mode", dcn321OdCtrl.baseline.table.FanMode);
-    addU("max_op_temp", dcn321OdCtrl.baseline.table.MaxOpTemp);
-    addI("volt_target_mv", dcn321OdCtrl.targetOffsetMv);
-    addI("volt_applied_mv", dcn321OdCtrl.appliedOffsetMv);
-    addI("volt_write_rc", dcn321OdCtrl.lastWriteRc);
-    addU("volt_writes", dcn321OdCtrl.writes);
-    addU("volt_dyn", dcn321OdCtrl.cfg.dynamic ? 1u : 0u);
-    addU("vf_mask_cfg", dcn321OdCtrl.cfg.vfMaskBit);
-    if (dcn321OdCtrl.baseline.valid) {
-        addI("volt_off_0", dcn321OdCtrl.baseline.table.VoltageOffsetPerZoneBoundary[0]);
-        addI("volt_off_5", dcn321OdCtrl.baseline.table.VoltageOffsetPerZoneBoundary[5]);
-    }
-    if (OSString *st = OSString::withCString(dcn321OdCtrl.status ? dcn321OdCtrl.status : "unknown")) {
-        dict->setObject("volt_status", st);
-        st->release();
-    }
+    addU("valid", dcn321OdBaseline.valid ? 1u : 0u);
+    addU("sane", dcn321OdBaseline.sane ? 1u : 0u);
+    addI("read_rc", dcn321OdBaseline.readRc);
+    addU("driver_if", dcn321OdBaseline.driverIfVersion);
+    addU("feature_mask", dcn321OdBaseline.table.FeatureCtrlMask);
+    addI("gfx_fmin", dcn321OdBaseline.table.GfxclkFmin);
+    addI("gfx_fmax", dcn321OdBaseline.table.GfxclkFmax);
+    addU("uclk_fmin", dcn321OdBaseline.table.UclkFmin);
+    addU("uclk_fmax", dcn321OdBaseline.table.UclkFmax);
+    addI("ppt", dcn321OdBaseline.table.Ppt);
+    addI("tdc", dcn321OdBaseline.table.Tdc);
+    addU("fan_min_pwm", dcn321OdBaseline.table.FanMinimumPwm);
+    addU("fan_target_temp", dcn321OdBaseline.table.FanTargetTemperature);
+    addU("fan_zero_rpm", dcn321OdBaseline.table.FanZeroRpmEnable);
+    addU("fan_zero_temp", dcn321OdBaseline.table.FanZeroRpmStopTemp);
+    addU("fan_mode", dcn321OdBaseline.table.FanMode);
+    addU("max_op_temp", dcn321OdBaseline.table.MaxOpTemp);
     setProperty("navi33-smu-od", dict);
     dict->release();
 }
@@ -5952,7 +5942,7 @@ void RedNaviProbe::tickDcn321Gov() {
         rn_navi33::smu_governor::recordApplyResult(dcn321Gov, ok, dec.targetMaxMhz, dec.syncSoftMin, dec.targetMinMhz);
         const char *const gn[] = {"enabled", "thermal_only", "tier", "target_min_mhz", "target_max_mhz",
                                   "applied_min_mhz", "applied_max_mhz", "busy_pct", "submits",
-                                  "hotspot_c", "hot_block_c", "transitions", "volt_target_mv", "volt_applied_mv"};
+                                  "hotspot_c", "hot_block_c", "transitions"};
         const uint32_t gv[] = {
             dcn321Gov.enabled ? 1u : 0u,
             dcn321Gov.thermalOnlyCap ? 1u : 0u,
@@ -5966,8 +5956,6 @@ void RedNaviProbe::tickDcn321Gov() {
             gs.hotspotTempC,
             dcn321Gov.thermal.hotBlockC,
             dcn321Gov.transitions,
-            static_cast<uint32_t>(dcn321OdCtrl.targetOffsetMv),
-            static_cast<uint32_t>(dcn321OdCtrl.appliedOffsetMv),
         };
         rnPublish(this, "navi33-smu-gov", gn, gv, sizeof(gv) / sizeof(gv[0]));
     }
@@ -5994,20 +5982,18 @@ void RedNaviProbe::powerStop() {
 
 void RedNaviProbe::powerStart() {
     uint32_t arg = 1, fanArg = 0, fanMinPwm = 30, fanZeroRpm = 0, fanZeroTemp = 50, fanFixedPwm = 0;
-    int32_t voltMv = 0;
-    uint32_t voltDyn = 0u, odAllowUnverified = 0u, odVfMask = 0u;
     bootArg("rednavi_power_watch", &arg, sizeof(arg));
     bootArg("rednavi_fan_mode", &fanArg, sizeof(fanArg));
     bootArg("rednavi_fan_min_pwm", &fanMinPwm, sizeof(fanMinPwm));
     bootArg("rednavi_fan_zero_rpm", &fanZeroRpm, sizeof(fanZeroRpm));
     bootArg("rednavi_fan_zero_temp", &fanZeroTemp, sizeof(fanZeroTemp));
     bootArg("rednavi_fan_pwm", &fanFixedPwm, sizeof(fanFixedPwm));
-    bootArg("rednavi_navi33_volt_mv", &voltMv, sizeof(voltMv));
-    bootArg("rednavi_navi33_volt_dyn", &voltDyn, sizeof(voltDyn));
-    bootArg("rednavi_navi33_od_allow_unverified", &odAllowUnverified, sizeof(odAllowUnverified));
-    bootArg("rednavi_navi33_od_vf_mask", &odVfMask, sizeof(odVfMask));
     if (!smuEnabled || arg == 0 || powerTimer) return;
-    managedFanOrGov = (fanArg != 0u || dcn321GovOptIn || (isNavi33() && voltMv != 0));
+    smuMetricsPrevValid = false;
+    smuMetricsStaleRepeats = 0;
+    dcn321OdBaseline = {};
+    dcn321OdReadTried = false;
+    managedFanOrGov = (fanArg != 0u || dcn321GovOptIn);
     if (managedFanOrGov) {
         ipBase(3u, &gpu.reg_offset[RN_THM_HWIP][0][0]);
         rn_smu13::FanConfig fanCfg {};
@@ -6017,15 +6003,6 @@ void RedNaviProbe::powerStart() {
         fanCfg.zeroRpmStopTemp = static_cast<uint8_t>(fanZeroTemp);
         fanCfg.fixedPwm = static_cast<uint8_t>(fanFixedPwm);
         fanCtrl.configure(fanCfg);
-        if (isNavi33()) {
-            rn_navi33::smu_od::Config odCfg {};
-            odCfg.targetOffsetMv = voltMv;
-            odCfg.dynamic = (voltDyn != 0u);
-            odCfg.allowUnverified = (odAllowUnverified == 1u);
-            odCfg.vfMaskBit = odVfMask;
-            dcn321OdCtrl.configure(odCfg);
-            dcn321OdReadTried = false;
-        }
         if (fanCtrl.enabled)
             setProperty("smu-fan-status", fanArg == 2u ? "armed: thm-fixed-pwm" : "armed: thm-manual-curve");
     }
@@ -6074,8 +6051,35 @@ void RedNaviProbe::powerStep() {
     if (smuLock) IOLockLock(smuLock);
     const int rc = rn_smu13_read_metrics(&gpu, 0x0C300000ull, &m);
     if (smuLock) IOLockUnlock(smuLock);
-    if (rc) { IOLog("RedNavi: SMU metrics: %d, telemetry stops\n", rc); return; }   // an SMU that does not answer is left alone
-    __atomic_store_n(&dcn321LastHotspotC, static_cast<uint32_t>(m.temperature[1]), __ATOMIC_RELAXED);
+    if (rc) {
+        __atomic_store_n(&dcn321LastHotspotC, 0u, __ATOMIC_RELAXED);
+        if (fanCtrl.enabled && smuLock) {
+            IOLockLock(smuLock);
+            fanCtrl.restoreAuto(&gpu, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+                return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000u);
+            });
+            IOLockUnlock(smuLock);
+            const char *const fn[] = {"thm_base", "ctrl0", "ctrl1", "ctrl2", "duty100", "applied_pwm", "errno"};
+            const uint32_t fv[] = {fanCtrl.lastThmBase, fanCtrl.lastCtrl0, fanCtrl.lastCtrl1, fanCtrl.lastCtrl2,
+                                   fanCtrl.duty100, fanCtrl.appliedPwm, static_cast<uint32_t>(rc)};
+            rnPublish(this, "smu-fan-diag", fn, fv, sizeof(fv) / sizeof(fv[0]));
+            setProperty("smu-fan-status", "fallback: pmfw-auto");
+        }
+        IOLog("RedNavi: SMU metrics: %d, telemetry stops\n", rc);
+        return;   // an SMU that does not answer is left alone after restoring PMFW auto fan control
+    }
+    const bool tempInvalid = !rn_smu13::temperaturesPlausible(m);
+    if (smuMetricsPrevValid && m.metricsCounter == smuMetricsLastCounter &&
+        memcmp(&m, &smuMetricsLast, sizeof(m)) == 0) {
+        if (smuMetricsStaleRepeats < 255u) smuMetricsStaleRepeats++;
+    } else {
+        smuMetricsStaleRepeats = 0u;
+        smuMetricsLastCounter = m.metricsCounter;
+        smuMetricsLast = m;
+        smuMetricsPrevValid = true;
+    }
+    const bool staleOrInvalid = tempInvalid || (smuMetricsStaleRepeats >= 3u);
+    __atomic_store_n(&dcn321LastHotspotC, tempInvalid ? 0u : static_cast<uint32_t>(m.temperature[1]), __ATOMIC_RELAXED);
     if (isNavi33() && dcn321GovOptIn && !dcn321OdReadTried && smuLock) {
         dcn321OdReadTried = true;
         rn_navi33::smu_od::Transport odTx {};
@@ -6088,17 +6092,13 @@ void RedNaviProbe::powerStep() {
             auto *self = static_cast<RedNaviProbe *>(ctx);
             return rn_vram_rd32(&self->gpu, off);
         };
-        odTx.wr32 = [](void *ctx, uint64_t off, uint32_t val) {
-            auto *self = static_cast<RedNaviProbe *>(ctx);
-            rn_vram_wr32(&self->gpu, off, val);
-        };
         uint32_t drvIf = smuRefDriverIf();
         IOLockLock(smuLock);
-        const bool ok = dcn321OdCtrl.loadBaseline(odTx, RN_SMU_DRIVER_TABLE_OFF, drvIf);
+        const bool ok = rn_navi33::smu_od::readSnapshot(odTx, RN_SMU_DRIVER_TABLE_OFF, drvIf, dcn321OdBaseline);
         IOLockUnlock(smuLock);
-        if (ok && dcn321OdCtrl.baseline.sane) {
-            __atomic_store_n(&dcn321OdFanTargetTemp, dcn321OdCtrl.baseline.table.FanTargetTemperature, __ATOMIC_RELAXED);
-            __atomic_store_n(&dcn321OdMaxOpTemp, dcn321OdCtrl.baseline.table.MaxOpTemp, __ATOMIC_RELEASE);
+        if (ok && dcn321OdBaseline.sane) {
+            __atomic_store_n(&dcn321OdFanTargetTemp, dcn321OdBaseline.table.FanTargetTemperature, __ATOMIC_RELAXED);
+            __atomic_store_n(&dcn321OdMaxOpTemp, dcn321OdBaseline.table.MaxOpTemp, __ATOMIC_RELEASE);
         }
         publishDcn321OdSnapshot();
     }
@@ -6106,14 +6106,14 @@ void RedNaviProbe::powerStep() {
         uint32_t runningLow = 0u;
         IOLockLock(smuLock);
         (void)rn_smu13_send(&gpu, PPSMC_MSG_GetRunningSmuFeaturesLow, 0, &runningLow, nullptr, 100000u);
-        fanCtrl.apply(&gpu, runningLow, m.temperature[1], false, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
+        fanCtrl.apply(&gpu, runningLow, m.temperature[1], staleOrInvalid, [this](uint32_t msg, uint32_t arg, uint32_t *out) {
             return rn_smu13_send(&gpu, msg, arg, out, nullptr, 100000u);
         });
         IOLockUnlock(smuLock);
         const char *const fn[] = {"thm_base", "ctrl0", "ctrl1", "ctrl2", "duty100", "applied_pwm", "errno"};
         const uint32_t fv[] = {fanCtrl.lastThmBase, fanCtrl.lastCtrl0, fanCtrl.lastCtrl1, fanCtrl.lastCtrl2, fanCtrl.duty100, fanCtrl.appliedPwm, static_cast<uint32_t>(fanCtrl.error)};
         rnPublish(this, "smu-fan-diag", fn, fv, sizeof(fv) / sizeof(fv[0]));
-        setProperty("smu-fan-status", fanCtrl.failed ? "fallback: pmfw-auto" : (fanCtrl.manualActive ? "active: thm-manual" : "pmfw-auto"));
+        setProperty("smu-fan-status", (fanCtrl.failed || staleOrInvalid) ? "fallback: pmfw-auto" : (fanCtrl.manualActive ? "active: thm-manual" : "pmfw-auto"));
     }
     if (OSDictionary *out = OSDictionary::withCapacity(20)) {
         rnPublishOne(out, "socket_power_w", m.socketPower);
