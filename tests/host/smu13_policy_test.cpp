@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 
 #include <assert.h>

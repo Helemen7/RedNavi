@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
 // Host unit tests for Navi 33 dynamic GFXCLK soft-max governor.
 #include <assert.h>
 

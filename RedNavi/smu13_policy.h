@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 
 // Generic SMU 13.0.x telemetry monitor, thermal/clock governor, and fan-curve
