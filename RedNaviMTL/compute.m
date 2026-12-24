@@ -4318,9 +4318,17 @@ static NSString *rn_stitch_graph(id<MTLDevice> dev, id graph, NSArray *fnObjs, R
     return nil;
 }
 
+// The functions with those of source libraries (newLibraryWithSource:, which CoreImage compiles +kernelWithString: with) replaced by ours; one that cannot be stays as it is.
+static RedNaviMTLFunction *rn_source_function(id f, id<MTLDevice> dev);
+static NSMutableArray *rn_own_functions(NSArray *fns, id<MTLDevice> dev) {
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:fns.count];
+    for (id f in fns) [out addObject:([f isKindOfClass:[RedNaviMTLFunction class]] ? nil : rn_source_function(f, dev)) ?: f];
+    return out;
+}
+
 static id rn_stitched_library(id<MTLDevice> dev, id desc, NSError **error) {
     if (error) *error = nil;
-    NSArray *fnObjs = [desc valueForKey:@"functions"];
+    NSArray *fnObjs = rn_own_functions([desc valueForKey:@"functions"], dev);
     RedNaviMTLLibrary *lib = [RedNaviMTLLibrary new];
     lib->dev = dev; lib->funcs = [NSMutableDictionary new];
     NSMutableArray *names = [NSMutableArray new];
@@ -4416,6 +4424,7 @@ static NSString *rn_dag_function(id<MTLDevice> dev, NSString *dname, NSString *b
 
 static id rn_dag_library(id<MTLDevice> dev, NSString *dag, NSArray *fnObjs, NSError **error) {
     if (error) *error = nil;
+    fnObjs = rn_own_functions(fnObjs, dev);
     RedNaviMTLLibrary *lib = [RedNaviMTLLibrary new];
     lib->dev = dev; lib->funcs = [NSMutableDictionary new];
     NSMutableArray *names = [NSMutableArray new];
@@ -4443,7 +4452,6 @@ static id rn_dag_library(id<MTLDevice> dev, NSString *dag, NSArray *fnObjs, NSEr
 // The kernel of a compute pipeline descriptor with its linked functions (MTLLinkedFunctions: visible functions of a DAG library, which the kernel calls through
 // @<name>.MTL_VISIBLE_FN_REF declarations) linked into it: a copy of the kernel whose "bitcode" is the LLVM text of rn_air_link_visible, with the kernel's constants. Without linked
 // functions it is the kernel itself.
-static RedNaviMTLFunction *rn_source_function(id f, id<MTLDevice> dev);
 static id rn_linked_kernel(id<MTLDevice> dev, MTLComputePipelineDescriptor *desc, NSError **error) {
     id k = desc.computeFunction;
     if (k && ![k isKindOfClass:[RedNaviMTLFunction class]]) { RedNaviMTLFunction *s = rn_source_function(k, dev); if (s) k = s; }       // a function of a source library
@@ -4454,11 +4462,7 @@ static id rn_linked_kernel(id<MTLDevice> dev, MTLComputePipelineDescriptor *desc
     if (getenv("RN_LOG_LINKED") || lf.binaryFunctions.count || lf.groups.count || desc.preloadedLibraries.count)
         rn_log("compute pipeline for %s: linked functions %lu, private %lu, binary %lu, groups %lu, preloaded libraries %lu", [[k name] UTF8String], (unsigned long)lf.functions.count,
                (unsigned long)lf.privateFunctions.count, (unsigned long)lf.binaryFunctions.count, (unsigned long)lf.groups.count, (unsigned long)desc.preloadedLibraries.count);
-    for (NSUInteger i = 0; i < all.count; i++) {
-        if ([all[i] isKindOfClass:[RedNaviMTLFunction class]]) continue;
-        RedNaviMTLFunction *s = rn_source_function(all[i], dev);
-        if (s) all[i] = s;
-    }
+    all = rn_own_functions(all, dev);
     if (!all.count || ![k isKindOfClass:[RedNaviMTLFunction class]]) return k;
     RedNaviMTLFunction *kf = k;
     [all addObjectsFromArray:rn_static_deps(all, NO)];       // not the kernel's own references: those are what the pipeline links (and stubs when absent)
@@ -4634,7 +4638,7 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
 
 // The pipeline reflection (MTLRenderPipelineReflection): its vertexArguments and fragmentArguments, one RNArgument (an MTLArgument and MTLBinding look-alike) per buffer, texture and
 // sampler of the stage. AppleMetalOpenGLRenderer asks for it and binds only the arguments it lists.
-@interface RNArgument : NSObject { @public NSDictionary *d; NSString *name_; }
+@interface RNArgument : NSObject { @public NSDictionary *d; NSString *name_; id desc; }
 @end
 @implementation RNArgument
 + (void)initialize { if (self == [RNArgument class]) rn_add_default_resolver(self); }
@@ -4644,7 +4648,8 @@ static id rn_pso_build(id<MTLDevice> dev, RedNaviMTLFunction *f, const rn_air_tg
 - (BOOL)isActive { return YES; }
 - (BOOL)isUsed { return YES; }
 - (BOOL)isArgument { return NO; }
-- (MTLBindingAccess)access { return [d[@"writable"] boolValue] ? MTLBindingAccessReadWrite : MTLBindingAccessReadOnly; }
+- (id)dataTypeDescription { return desc; }                      // visible functions only (rn_visible_reflection.inc)
+- (MTLBindingAccess)access { return d[@"access"] ? (MTLBindingAccess)[d[@"access"] unsignedIntegerValue] : [d[@"writable"] boolValue] ? MTLBindingAccessReadWrite : MTLBindingAccessReadOnly; }
 - (NSUInteger)bufferAlignment { return 16; }
 - (NSUInteger)bufferDataSize { return [d[@"size"] unsignedIntegerValue]; }
 - (MTLDataType)bufferDataType { return self.type == MTLArgumentTypeBuffer ? MTLDataTypeStruct : MTLDataTypeNone; }
@@ -4749,8 +4754,9 @@ static id rn_render_pso_from_descriptor(id<MTLDevice> dev, MTLRenderPipelineDesc
 // program, 4 an ARB program) and its data. Apple's own libGLVMPlugin turns it into an AIR module (oglCodeGenServiceGenerateIR, the entry MTLCompiler uses), Apple's LLVM writes it
 // as bitcode, and the function goes on as one of our own: entry "#main", no function constants. Results are kept by request, since the renderer asks for the same functions again
 // with every change of pipeline state.
-// The LLVM C API of libLLVMContainer that reads the AIR metadata of a module (rn_gl_args).
-static struct {
+// The part of the LLVM C API that reads the metadata of a module: from Apple's libLLVMContainer for the module it made (rn_gl_args), from the LLVM next to RADV for
+// AIR bitcode (rn_visible_reflection.inc), which libLLVMContainer is too old to read.
+typedef struct {
     unsigned (*nmd_count)(void *, const char *);
     void (*nmd_ops)(void *, const char *, void **);
     unsigned (*md_count)(void *);
@@ -4758,12 +4764,20 @@ static struct {
     const char *(*md_string)(void *, unsigned *);
     void *(*is_int)(void *);
     unsigned long long (*int_value)(void *);
-} rn_llvm_md;
+} rn_llvm_md_api;
+static rn_llvm_md_api rn_llvm_md;
+static BOOL rn_llvm_md_ok;
+static BOOL rn_llvm_md_load(rn_llvm_md_api *a, void *ll) {
+    a->nmd_count = dlsym(ll, "LLVMGetNamedMetadataNumOperands"); a->nmd_ops = dlsym(ll, "LLVMGetNamedMetadataOperands");
+    a->md_count = dlsym(ll, "LLVMGetMDNodeNumOperands"); a->md_ops = dlsym(ll, "LLVMGetMDNodeOperands");
+    a->md_string = dlsym(ll, "LLVMGetMDString"); a->is_int = dlsym(ll, "LLVMIsAConstantInt"); a->int_value = dlsym(ll, "LLVMConstIntGetZExtValue");
+    return a->nmd_count && a->nmd_ops && a->md_count && a->md_ops && a->md_string && a->is_int && a->int_value;
+}
 // The arguments of an OpenGL function as the AIR metadata lists them (the third operand of the air.vertex or air.fragment node): one dictionary per air.buffer, air.texture
 // and air.sampler with @"type" (MTLArgumentType), @"index" (air.location_index), @"size" (air.buffer_size) and for textures @"textureType" and @"dataType", from air.arg_type_name.
 // AppleMetalOpenGLRenderer binds only what the pipeline reflection lists (2026-11-21: without it no uniform buffer and no texture reached a draw).
 static NSArray<NSDictionary *> *rn_gl_args(void *mod) {
-    if (!rn_llvm_md.nmd_count || !rn_llvm_md.nmd_ops || !rn_llvm_md.md_count || !rn_llvm_md.md_ops || !rn_llvm_md.md_string || !rn_llvm_md.is_int || !rn_llvm_md.int_value) return nil;
+    if (!rn_llvm_md_ok) return nil;
     const char *stage = rn_llvm_md.nmd_count(mod, "air.vertex") ? "air.vertex" : rn_llvm_md.nmd_count(mod, "air.fragment") ? "air.fragment" : NULL;
     if (!stage) return nil;
     void *fnode = NULL;
@@ -4826,6 +4840,20 @@ static NSArray<NSDictionary *> *rn_gl_args(void *mod) {
     return out;
 }
 
+// The AIR bitcode of one of the base class's functions (bitcodeType 0), nil when it holds something else.
+static NSData *rn_air_bitcode(id f) {
+    if (![f respondsToSelector:@selector(bitcodeData)] || ![f respondsToSelector:@selector(bitcodeType)] ||
+        ((NSUInteger (*)(id, SEL))objc_msgSend)(f, @selector(bitcodeType)) != 0) return nil;
+    id bd = [f performSelector:@selector(bitcodeData)];
+    NSData *bc = [bd isKindOfClass:[NSData class]] ? bd : nil;
+    if (!bc && bd) { const void *p0; size_t len; dispatch_data_t m = dispatch_data_create_map((dispatch_data_t)bd, &p0, &len); bc = [NSData dataWithBytes:p0 length:len]; (void)m; }
+    if (bc.length < 8) return nil;
+    const uint32_t magic = *(const uint32_t *)bc.bytes;
+    if (magic != 0x0B17C0DE && magic != 0xDEC04342) return nil;      // bitcode wrapper or raw bitcode ('BC' 0xC0DE)
+    return bc;
+}
+#include "rn_visible_reflection.inc"
+
 // A function of a library the base class made from Metal source (newLibraryWithSource:, which Chromium's Dawn and ANGLE use for every shader): an _MTLFunctionInternal whose
 // bitcodeData (bitcodeType 0) is the AIR bitcode Apple's compiler service wrote (verified 2026-11-22: 0x0B17C0DE wrapper, like a metallib entry). It goes on as one of our own.
 // Function constants given to the base class's newFunctionWithName:constantValues: are not carried over (not seen in use yet).
@@ -4836,14 +4864,8 @@ static RedNaviMTLFunction *rn_source_function(id f, id<MTLDevice> dev) {
     static int on = -1;
     if (on < 0) on = getenv("RN_METAL_SRCLIB") || (!rn_is_ws() && !getenv("RN_METAL_NOSRCLIB") && access("/Users/Shared/rednavi-nosrclib", F_OK) != 0);
     if (!on) return nil;
-    if (![f respondsToSelector:@selector(bitcodeData)] || ![f respondsToSelector:@selector(bitcodeType)] ||
-        ((NSUInteger (*)(id, SEL))objc_msgSend)(f, @selector(bitcodeType)) != 0) return nil;
-    id bd = [f performSelector:@selector(bitcodeData)];
-    NSData *bc = [bd isKindOfClass:[NSData class]] ? bd : nil;
-    if (!bc && bd) { const void *p0; size_t len; dispatch_data_t m = dispatch_data_create_map((dispatch_data_t)bd, &p0, &len); bc = [NSData dataWithBytes:p0 length:len]; (void)m; }
-    if (bc.length < 8) return nil;
-    const uint32_t magic = *(const uint32_t *)bc.bytes;
-    if (magic != 0x0B17C0DE && magic != 0xDEC04342) return nil;      // bitcode wrapper or raw bitcode ('BC' 0xC0DE)
+    NSData *bc = rn_air_bitcode(f);
+    if (!bc) return nil;
     RedNaviMTLFunction *w = [RedNaviMTLFunction new];
     w->name = [(id<MTLFunction>)f name];
     w->type = [(id<MTLFunction>)f functionType];
@@ -4854,7 +4876,7 @@ static RedNaviMTLFunction *rn_source_function(id f, id<MTLDevice> dev) {
         if (w->name && ![g_srcnames containsObject:w->name]) {
             [g_srcnames addObject:w->name];
             NSUInteger nfc = [f respondsToSelector:@selector(functionConstantsDictionary)] ? [[f functionConstantsDictionary] count] : 0;
-            rn_log("srclib: function %s (%s), bitcode %lu bytes, %lu function constants", w->name.UTF8String, w->type == MTLFunctionTypeKernel ? "kernel" : w->type == MTLFunctionTypeVertex ? "vertex" : "fragment", (unsigned long)bc.length, (unsigned long)nfc);
+            rn_log("srclib: function %s (%s), bitcode %lu bytes, %lu function constants", w->name.UTF8String, w->type == MTLFunctionTypeKernel ? "kernel" : w->type == MTLFunctionTypeVertex ? "vertex" : w->type == MTLFunctionTypeVisible ? "visible" : "fragment", (unsigned long)bc.length, (unsigned long)nfc);
             if (getenv("RN_DUMP_SRCLIB")) {
                 char p[PATH_MAX]; snprintf(p, sizeof p, "/tmp/rednavi-src-%s.bc", w->name.UTF8String);
                 [bc writeToFile:@(p) atomically:NO];
@@ -4877,9 +4899,7 @@ static RedNaviMTLFunction *rn_gl_function(id f, id<MTLDevice> dev, NSString **wh
         if (gl && ll) {
             ctx_create = dlsym(ll, "LLVMContextCreate"); ctx_dispose = dlsym(ll, "LLVMContextDispose"); mod_dispose = dlsym(ll, "LLVMDisposeModule");
             to_fd = dlsym(ll, "LLVMWriteBitcodeToFD"); gen = dlsym(gl, "oglCodeGenServiceGenerateIR");
-            rn_llvm_md.nmd_count = dlsym(ll, "LLVMGetNamedMetadataNumOperands"); rn_llvm_md.nmd_ops = dlsym(ll, "LLVMGetNamedMetadataOperands");
-            rn_llvm_md.md_count = dlsym(ll, "LLVMGetMDNodeNumOperands"); rn_llvm_md.md_ops = dlsym(ll, "LLVMGetMDNodeOperands");
-            rn_llvm_md.md_string = dlsym(ll, "LLVMGetMDString"); rn_llvm_md.is_int = dlsym(ll, "LLVMIsAConstantInt"); rn_llvm_md.int_value = dlsym(ll, "LLVMConstIntGetZExtValue");
+            rn_llvm_md_ok = rn_llvm_md_load(&rn_llvm_md, ll);
         }
         cache = [NSMutableDictionary new];
     });
@@ -5387,6 +5407,7 @@ static char rn_heap_lease_key;
 void rn_compute_install(Class k, Class sup) {
     if (!rn_is_ws()) rn_install_argument_encoder_hooks();
     rn_install_icb(k);
+    rn_install_visible_reflection(k);
     {
         const char *classes[] = {"RedNaviMTLBuffer", "RedNaviMTLTexture", "RedNaviMTLSamplerState", "RedNaviMTLComputePipelineState", "RedNaviMTLRenderPipelineState", "RedNaviMTLComputeCommandEncoder",
                                  "RedNaviMTLRenderCommandEncoder", "RedNaviMTLBlitCommandEncoder", "RedNaviMTLCommandBuffer", "RedNaviMTLCommandQueue", "RedNaviMTLFunction", "RedNaviMTLLibrary",
