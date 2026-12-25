@@ -94,6 +94,14 @@ int main() {
     check(!rn_navi33::fb::detailedTiming(&m, sizeof(m), 1920, 1080, &t),
           "a front porch and sync past the blanking is refused");
 
+    const rn_navi33::fb::Mode qm = {1920, 1080, 60, 0};
+    check(rn_navi33::fb::queryPitch(qm, true, 1920, 1080, 2048 * 4, 1920 * 4) == 2048 * 4,
+          "padded GOP stride is kept for active inherited mode");
+    check(rn_navi33::fb::queryPitch(qm, false, 1920, 1080, 2048 * 4, 1920 * 4) == 1920 * 4,
+          "non-current mode uses allocated pitch");
+    check(rn_navi33::fb::queryPitch(qm, true, 1920, 1080, 1920 * 4 - 4, 1920 * 4) == 1920 * 4,
+          "too-narrow stride falls back to allocated pitch");
+
     if (failures) {
         std::printf("%d failures\n", failures);
         return 1;
