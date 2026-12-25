@@ -6,17 +6,24 @@ The code in this repository written by Helemen7 is licensed under the GNU Genera
 
 Until 2026-12-21 RedNavi was licensed under BSD-3-Clause, and outside contributors (among them darrenintr, insideee, Frame121, GGBBZZS, Naessah, arms_dealer and porcelainhorse; see the Credits in README.md) submitted their work under that licence. Their copyright and their licence stay as they were: every file below, and every part of another file that a contributor submitted under BSD-3-Clause, remains available under BSD-3-Clause (text in LICENSES/BSD-3-Clause.txt, original notice "Copyright (c) 2026, RedNavi contributors"). BSD-3-Clause is compatible with GPL-3.0, so RedNavi as a whole is distributed under GPL-3.0-only; the BSD-3-Clause notices must be kept.
 
+GPL-3.0-only files with parts that darrenintr and insideee contributed under BSD-3-Clause with the RX 7600 line (those parts remain available under BSD-3-Clause, as said above):
+
+  RedNavi/asic_navi33.cpp
+  RedNavi/edid.cpp
+  RedNavi/edid.h
+  RedNaviAccel2/kern_accel2.cpp
+  RedNaviFB/kern_fb.cpp
+  compat/include/amd/rn_device.h
+  compat/src/rn_reg.cpp
+
 Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contributions, or written after a contributor's work):
 
   Makefile
   RedNavi/asic.cpp
   RedNavi/asic.h
   RedNavi/asic_navi32.cpp
-  RedNavi/asic_navi33.cpp
   RedNavi/display_policy.h
   RedNavi/display_policy_io.h
-  RedNavi/edid.cpp
-  RedNavi/edid.h
   RedNavi/gfx11.cpp
   RedNavi/gfx11.h
   RedNavi/hdmi_mode.h
@@ -37,9 +44,7 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   RedNavi/smu13.h
   RedNavi/smu13_policy.h
   RedNaviAccel2/accel_abi.h
-  RedNaviAccel2/kern_accel2.cpp
   RedNaviAccel2/scanout_rows.h
-  RedNaviFB/kern_fb.cpp
   RedNaviFB/rn_fb_attr_policy.h
   RedNaviMTL/compute.m
   RedNaviMTL/plugin.m
@@ -63,8 +68,6 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   RedNaviVideo/rn_vk_video_encode.c
   RedNaviVideo/rn_vk_video_encode.h
   RedNaviVideo/rn_vt_decoder.m
-  compat/include/amd/rn_device.h
-  compat/src/rn_reg.cpp
   mesa-bridge/src/ac_apple_iokit.c
   scripts/package_metal_test.sh
   tests/host/accel_abi_test.cpp
