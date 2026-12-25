@@ -51,3 +51,5 @@ Run `sh collect.sh` in the release folder and post the zip on [Discord](https://
 ## Thanks
 
 To darrenintr, Mateusz Bierowiec, insideee, GGBBZZS, Frame121, arms_dealer, porcelainhorse and everyone who sent captures and test results. The full list is in the [README](../README.md#credits--contributors).
+
+insideee was the first to find and fix the causes of the empty Firefox window (OpenGL depth clip control and the pipe for the sandboxed GPU process, #59).
