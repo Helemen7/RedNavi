@@ -83,6 +83,7 @@ That measurement was done on 2026-11-02, see "Build result" below.
 
 ```
 git apply mesa-bridge/patches/0001-radv-darwin-iokit.patch      # in a Mesa checkout at bd830ce
+git apply mesa-bridge/patches/0002-ac-nir-meta-cs-copy-buffer-bounds.patch
 git apply mesa-bridge/patches/0003-radv-cs-grow-oom-return.patch
 PATH=<venv with mako, meson, ninja>:$PATH:/opt/local/bin \
 meson setup build -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled \
