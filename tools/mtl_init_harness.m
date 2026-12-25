@@ -1186,7 +1186,7 @@ int main(int argc, char **argv) {
                 // refused: other texel size (RG32Float is 8 bytes, the texture 4), a level and slice range outside the texture, another texture type
                 id<MTLTexture> bad1 = [base newTextureViewWithPixelFormat:MTLPixelFormatRG32Float];
                 id<MTLTexture> bad2 = [base newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D levels:NSMakeRange(1, 1) slices:NSMakeRange(0, 1)];
-                id<MTLTexture> bad3 = [base newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2DArray levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+                id<MTLTexture> bad3 = [base newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType3D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
                 CHECK(!bad1 && !bad2 && !bad3, "a view that cannot exist was made (%p %p %p)", (__bridge void *)bad1, (__bridge void *)bad2, (__bridge void *)bad3);
                 id<MTLCommandQueue> q = [d newCommandQueue];
                 struct { id<MTLTexture> src; const char *what; int swapRB; } jobs[] = {{viewBGRA, "BGRA8 view", 1}, {viewSwz, "swizzled view", 1}, {viewSame, "RGBA8 view (same format)", 0}, {viewOfView, "view of a BGRA8 view", 0}};
