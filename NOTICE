@@ -4,7 +4,7 @@ RedNavi licence and third-party notices
 
 The code in this repository written by Helemen7 is licensed under the GNU General Public License, version 3 only (GPL-3.0-only); the text is in LICENSE. Those files say so in their first lines (SPDX-License-Identifier: GPL-3.0-only). They also carry an additional permission under section 7 of the GPL, to combine RedNavi with AMD's GPU firmware and with Apple's kernel headers and support libraries: LICENSES/GPL-3.0-exception.txt.
 
-Until 2026-12-21 RedNavi was licensed under BSD-3-Clause, and outside contributors (among them darrenintr, Frame121, GGBBZZS, Naessah, arms_dealer and porcelainhorse; see the Credits in README.md) submitted their work under that licence. Their copyright and their licence stay as they were: every file below, and every part of another file that a contributor submitted under BSD-3-Clause, remains available under BSD-3-Clause (text in LICENSES/BSD-3-Clause.txt, original notice "Copyright (c) 2026, RedNavi contributors"). BSD-3-Clause is compatible with GPL-3.0, so RedNavi as a whole is distributed under GPL-3.0-only; the BSD-3-Clause notices must be kept.
+Until 2026-12-21 RedNavi was licensed under BSD-3-Clause, and outside contributors (among them darrenintr, insideee, Frame121, GGBBZZS, Naessah, arms_dealer and porcelainhorse; see the Credits in README.md) submitted their work under that licence. Their copyright and their licence stay as they were: every file below, and every part of another file that a contributor submitted under BSD-3-Clause, remains available under BSD-3-Clause (text in LICENSES/BSD-3-Clause.txt, original notice "Copyright (c) 2026, RedNavi contributors"). BSD-3-Clause is compatible with GPL-3.0, so RedNavi as a whole is distributed under GPL-3.0-only; the BSD-3-Clause notices must be kept.
 
 Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contributions, or written after a contributor's work):
 
@@ -12,19 +12,40 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   RedNavi/asic.cpp
   RedNavi/asic.h
   RedNavi/asic_navi32.cpp
+  RedNavi/asic_navi33.cpp
+  RedNavi/display_policy.h
+  RedNavi/display_policy_io.h
+  RedNavi/edid.cpp
+  RedNavi/edid.h
   RedNavi/gfx11.cpp
   RedNavi/gfx11.h
   RedNavi/hdmi_mode.h
   RedNavi/kern_probe.cpp
+  RedNavi/navi33_cursor.h
   RedNavi/navi33_dcn321.h
+  RedNavi/navi33_dcn_audio.h
+  RedNavi/navi33_dcn_dpms.h
+  RedNavi/navi33_dcn_gamma.h
+  RedNavi/navi33_dcn_vrr.h
+  RedNavi/navi33_dp_train.h
   RedNavi/navi33_fb.h
+  RedNavi/navi33_modeset.h
+  RedNavi/navi33_multipipe.h
+  RedNavi/navi33_vbios_display.h
   RedNavi/rn_uapi.h
   RedNavi/smu13.cpp
   RedNavi/smu13.h
+  RedNavi/smu13_policy.h
+  RedNaviAccel2/accel_abi.h
+  RedNaviAccel2/kern_accel2.cpp
+  RedNaviAccel2/scanout_rows.h
+  RedNaviFB/kern_fb.cpp
+  RedNaviFB/rn_fb_attr_policy.h
   RedNaviMTL/compute.m
   RedNaviMTL/plugin.m
   RedNaviMTL/rn_air.c
   RedNaviMTL/rn_air.h
+  RedNaviMTL/rn_air_abi.h
   RedNaviMTL/rn_mtl3_argbuf.inc
   RedNaviMTL/rn_mtl3_functable.inc
   RedNaviMTL/rn_mtl3_icb.inc
@@ -42,15 +63,27 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   RedNaviVideo/rn_vk_video_encode.c
   RedNaviVideo/rn_vk_video_encode.h
   RedNaviVideo/rn_vt_decoder.m
+  compat/include/amd/rn_device.h
+  compat/src/rn_reg.cpp
   mesa-bridge/src/ac_apple_iokit.c
   scripts/package_metal_test.sh
+  tests/host/accel_abi_test.cpp
+  tests/host/air_abi_test.c
   tests/host/asic_test.cpp
   tests/host/compare_discovery_test.py
   tests/host/decode_discovery_test.py
+  tests/host/display_policy_test.cpp
   tests/host/hdmi_mode_test.cpp
+  tests/host/mock/IOKit/IOLib.h
   tests/host/navi33_dcn321_test.cpp
+  tests/host/navi33_dcn_display_features_test.cpp
   tests/host/navi33_fb_test.cpp
+  tests/host/navi33_gfx_test.cpp
   tests/host/navi33_profile_test.cpp
+  tests/host/navi33_vbios_display_test.cpp
+  tests/host/rn_fb_attr_policy_test.cpp
+  tests/host/scanout_rows_test.cpp
+  tests/host/smu13_policy_test.cpp
   tools/ci_icon_test.m
   tools/decode_discovery.py
   tools/gen_gc_regs.py
@@ -59,6 +92,7 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   tools/managed_test.m
   tools/mtl_init_harness.m
   tools/residency_test.m
+  tools/rn_air_warm.c
   tools/rn_avplayer_test.m
   tools/rn_test.c
   tools/rn_vt_decode_test.m
@@ -69,10 +103,17 @@ Files without such a header that carry outside contributions (BSD-3-Clause):
   RedNavi/gc_regs.h (generated, see section 1)
   RedNavi/linux_info_navi32.h
   RedNavi/linux_info_navi33.h
+  RedNavi/rn_dcn_scanout.h
+  RedNaviFB/Info.plist.in
   RedNaviVideo/VTDecoder-Info.plist
   RedNaviVideo/ffmpeg-av1-output-opaque.patch
+  mesa-bridge/patches/0002-ac-nir-meta-cs-copy-buffer-bounds.patch
+  mesa-bridge/patches/0003-radv-cs-grow-oom-return.patch
+  mesa-bridge/tools/null_weak_entrypoints.py
   scripts/build_video_ffmpeg.sh
   scripts/rn_tester.sh
+  tests/host/navi33_dcn_scanout_queue_test.cpp
+  tests/host/navi33_modeset_test.cpp
   tools/gc_regs_spec.txt
   docs/ADDING_A_GPU.md
   docs/ASIC_PROFILE_MIGRATION_AUDIT.md
