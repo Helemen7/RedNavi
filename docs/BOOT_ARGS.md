@@ -5,7 +5,7 @@ A normal installation on the RX 7800 XT needs **no `rednavi_*` boot-arg** ([INST
 ## How they work
 
 - What you give wins over the built-in default. `NAME=0` turns a stage off.
-- The defaults apply only on a board verified for writing (the RX 7800 XT and the RX 7700 XT) and in a build with all four firmware headers. Otherwise a boot-arg that is not given is unset, so the RX 7600 and the CI builds stay read-only. The RX 7600 release is built from its own tree, whose table (`RedNavi/rn_boot_args.h`) differs from this one.
+- A build carries the firmware of one die, and its table is that die's. In a Navi 32 build (the default) the defaults apply only on a board verified for writing (the RX 7800 XT and the RX 7700 XT) and with all four firmware headers. In a Navi 33 build they apply only on the RX 7600, with the PSP, SMU and GC headers, from their own table ("On the RX 7600" below). Otherwise a boot-arg that is not given is unset, so another card and the CI builds stay read-only.
 - `ioreg -rn RedNaviProbe -l | grep rednavi-defaults` shows whether they apply, and why not.
 - The kernel keeps only the first **1024 characters** of the boot-args and drops the rest without a word. Check with `sysctl -n kern.bootargs`.
 - The table is `RedNavi/rn_boot_args.h`. `make test` fails when this page and the code disagree.
@@ -95,6 +95,10 @@ These five and the two `fb_` ones above were verified as a set. Changing one alo
 | `rednavi_accel2_pipe_class=1` | Our own display pipe class, which the GPU-composed desktop uses. |
 | `rednavi_accel2_pipe_hand=1` | Our kext makes WindowServer's display pipe client. 0 leaves it to Apple's family code. |
 | `rednavi_accel2_earlyreg=1` | Registers the accelerator at once. 0 waits for the display, for 90 s at most; try it if a boot hangs at the splash screen now and then. |
+
+### On the RX 7600
+
+A build for Navi 33 (`make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33" RN_OUT_SUFFIX=-navi33`, with the PSP, SMU and GC firmware of the RX 7600) has a table of its own, from the RX 7600 release (`release/rx7600`). It holds on the RX 7600 only (PCI 1002:7480, display taken over from the GOP); none of the defaults above apply in such a build. The table: `rednavi_ladder33=4` `rednavi_psp_load=1` `rednavi_psp_ring=1` `rednavi_psp_toc=1` `rednavi_psp_tmr=2` `rednavi_smu_load=1` `rednavi_gc_load=1` `rednavi_smu=1` `rednavi_smu_enable=1` `rednavi_sdma_test=1` `rednavi_gc_init=1` `rednavi_gfx_test=1` `rednavi_compute_test=1` `rednavi_doorbell_test=1` `rednavi_doorbell_s2a=1` `rednavi_gc_awake=1` `rednavi_mes_clean=1` `rednavi_mes_step=5` `rednavi_gfx_queue=1` `rednavi_uc_anyone=1` `rednavi_accel2=3` `rednavi_gop_ordered=1` `rednavi_fb_exp=16` `rednavi_dcn321_edid=1` `rednavi_dcn321_modeset=2`. Left out on purpose: `rednavi_fb` (it forces the legacy bring-up), `rednavi_accel2_exp`, `rednavi_mmhub`, and every fan, voltage, overdrive and power-saving option. **Not booted on hardware in this tree.**
 
 ## Tuning
 

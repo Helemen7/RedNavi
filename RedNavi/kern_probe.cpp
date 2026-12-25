@@ -936,29 +936,38 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
             vramMB = *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + kRNRccConfigMemsize);
         map->release();
     }
-    const bool verified = rn_board_drives_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
-    // The bring-up needs every firmware image: a build without them (the CI artifacts) keeps the read-only behaviour.
+    const uint16_t deviceId = dev->configRead16(kIOPCIConfigDeviceID);
+    const bool verified = rn_board_drives_display(deviceId, vramMB);
+    const enum rn_display_path path = rn_board_display(deviceId, vramMB);
+    // The defaults are those of the build's die (rn_boot_args.h). Navi 32: a board verified for writing, in a build with every firmware image (a build without them, the CI
+    // artifacts, keeps the read-only behaviour). Navi 33: the RX 7600, whose display is the GOP's pipe, in a build with the PSP, SMU and GC firmware (release/rx7600).
+    const bool navi33Build = rn_boot_navi33_build();
+    const bool rx7600 = deviceId == 0x7480 && path == RN_DISPLAY_INHERIT;
 #if defined(RN_HAVE_PSP_FW) && defined(RN_HAVE_SMU_FW) && defined(RN_HAVE_GC_FW) && defined(RN_HAVE_DMUB_FW)
-    const bool complete = !strcmp(RN_FW_ASIC, "Navi 32");      // the only die with a verified board
+    const bool complete = navi33Build || !strcmp(RN_FW_ASIC, "Navi 32");
+#elif defined(RN_HAVE_PSP_FW) && defined(RN_HAVE_SMU_FW) && defined(RN_HAVE_GC_FW)
+    const bool complete = navi33Build;                          // the RX 7600 bring-up takes no DMCUB of ours
 #else
     const bool complete = false;
 #endif
-    bootDefaults = verified && complete && !rn_boot_safe();
-    dev->setProperty(kRNAccel2DelayKey, bootDefaults ? rn_board_accel2_delay(dev->configRead16(kIOPCIConfigDeviceID), vramMB) : 0ull, 32);
-    // RedNaviAccel2 matches the same device and reads this before the bring-up is over; it is false, not missing, when the defaults do not hold.
-    dev->setProperty(kRNDefaultsKey, bootDefaults ? kOSBooleanTrue : kOSBooleanFalse);
+    const bool defaultsBoard = navi33Build ? rx7600 : verified;
+    bootDefaults = defaultsBoard && complete && !rn_boot_safe();
     setProperty(kRNDefaultsKey, bootDefaults ? kOSBooleanTrue : kOSBooleanFalse);
-    setProperty("rednavi-defaults-why", bootDefaults ? "on" : rn_boot_safe() ? "off: rednavi_safe=1" : !verified ? "off: this board is not verified for writing" : "off: built without all the firmware headers");
+    setProperty("rednavi-defaults-why", bootDefaults ? "on" : rn_boot_safe() ? "off: rednavi_safe=1" : !defaultsBoard ? (navi33Build ? "off: not an RX 7600 (Navi 33 build)" : "off: this board is not verified for writing") : "off: built without all the firmware headers");
     // Take the framebuffer slot only when a framebuffer will be published: otherwise (rednavi_safe=1, rednavi_fb=0) the firmware's one must stay, or the machine has no picture.
     uint32_t fb = 0;
     // A board that inherits the GOP's pipe (inherit_gop in its row, the RX 7600) takes the slot too when the boot console is on this card, unless rednavi_fb=0.
-    const enum rn_display_path path = rn_board_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
     uint32_t fbArg = 1;
     const bool fbDisabled = bootArg("rednavi_fb", &fbArg, sizeof(fbArg)) && fbArg == 0;
-    const bool display = (verified && bootArg("rednavi_fb", &fb, sizeof(fb)) && fb == 1) || (path == RN_DISPLAY_INHERIT && !fbDisabled && rnBootConsoleOn(dev));
+    const bool display = (verified && bootArg("rednavi_fb", &fb, sizeof(fb)) && fb == 1) || (path == RN_DISPLAY_INHERIT && !fbDisabled && !rn_boot_safe() && rnBootConsoleOn(dev));   // rednavi_safe=1: the firmware's framebuffer keeps the slot
     OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
     const bool fbSlot = category && category->isEqualTo("IOFramebuffer");
-    return display == fbSlot ? this : nullptr;
+    if (display != fbSlot) return nullptr;
+    // RedNaviAccel2 matches the same device and reads this before the bring-up is over; it is false, not missing, when the defaults do not hold. Only the instance that takes the
+    // card writes it: the other one may be probed after start() has withdrawn the defaults (release/rx7600).
+    dev->setProperty(kRNAccel2DelayKey, bootDefaults ? rn_board_accel2_delay(deviceId, vramMB) : 0ull, 32);
+    dev->setProperty(kRNDefaultsKey, bootDefaults ? kOSBooleanTrue : kOSBooleanFalse);
+    return this;
 }
 
 // PCIe AtomicOps from the GPU to host memory, as Linux's pci_enable_atomic_ops_to_root (amdgpu asks for 32- and 64-bit completion). A shader atomic on a buffer in host memory
@@ -10677,7 +10686,8 @@ bool RedNaviProbe::start(IOService *provider) {
     // first and about 12272 MB on the second. A card whose size matches no board of its ID is not in the table.
     asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(), pciDevice, &board, vramMbytes) : nullptr;
     if (!asic) board = nullptr;
-    if (!board || !board->write_ok) {         // probe() went by the PCI ID and the memory size; the IP versions have the last word
+    // probe() went by the PCI ID and the memory size; the IP versions have the last word. The RX 7600 has no write_ok, and its defaults (a Navi 33 build) run its bring-up ladder.
+    if (!board || (!board->write_ok && !(rn_boot_navi33_build() && asic == &kRNAsicNavi33 && board->inherit_gop))) {
         bootDefaults = false;
         pci->setProperty(kRNDefaultsKey, kOSBooleanFalse);
         setProperty(kRNDefaultsKey, kOSBooleanFalse);
