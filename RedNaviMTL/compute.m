@@ -1206,7 +1206,7 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
     int fresh = 0;
     uint8_t *dst = rn_vk_image_staging_overwrite(img, &fresh);
     // Only what differs is written, and an image that did not change is not uploaded to the card again. The caller's memory is read through the kernel copy (it can vanish under us), a row at a time.
-    BOOL changed = NO;
+    BOOL changed = fresh != 0;
     // One kernel call for the whole image when it fits the scratch (the row loop below cost one mach message per row: Launchpad's folder animation spent most of a frame in vm_read_overwrite, 2026-11-21).
     // The scratch is shared and only used under the host lock taken above.
     static uint8_t *scratch; static size_t scratchCap;
