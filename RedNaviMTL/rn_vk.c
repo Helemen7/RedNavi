@@ -2170,6 +2170,7 @@ static void batch_started(rn_vk *vk, VkCommandBuffer cb) {
 }
 static VkCommandBuffer batch_cb(rn_vk *vk) {
     if (vk->bopen <= 0) return VK_NULL_HANDLE;
+    g_readback_vk = vk;                          // whatever is recorded can be the first work of the process: its results must be readable afterwards
     if (!vk->rcb) {
         VkCommandBufferAllocateInfo cba = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
         if (vk->AllocateCommandBuffers(vk->dev, &cba, &vk->rcb) != VK_SUCCESS) { vk->rcb = VK_NULL_HANDLE; return VK_NULL_HANDLE; }

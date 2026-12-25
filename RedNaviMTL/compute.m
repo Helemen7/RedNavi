@@ -3757,6 +3757,37 @@ static void rn_shadow_store(rn_vk *vk, NSOrderedSet<RedNaviMTLTexture *> *dirty)
     if (nostore) return;
     for (RedNaviMTLTexture *t in dirty) if (t->hbuf ? rn_vk_batch_host_copy(vk, t->img, t->hbuf, t->hoff, t->hpitch, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 0) : rn_vk_batch_copy_open(vk, t->img, t->shadow)) { static unsigned said; if (said++ < 20) rn_log("iosurface %u: the copy back from the card's image failed", (unsigned)IOSurfaceGetID(t->surf)); }
 }
+// Metal textures made over one IOSurface share its memory; here each has an image of its own on the card. What one of them wrote reaches the surface only at the end of the batch, so before a
+// record uses a texture, a write still pending in another texture of the same surface and plane goes to the surface, and every texture that lags behind is loaded again before its next use
+// (Core Image renders a picture in parts this way: Preview showed blank pictures. Found by Mohamed Khairy, 2026-12-25). A surface with one texture costs nothing but the comparison.
+static BOOL rn_same_surface(RedNaviMTLTexture *a, RedNaviMTLTexture *b) { return a->surf && b->surf && a->surfPlane == b->surfPlane && (a->surf == b->surf || IOSurfaceGetID(a->surf) == IOSurfaceGetID(b->surf)); }
+static BOOL rn_shadow_has_siblings(NSOrderedSet<RedNaviMTLTexture *> *used) {
+    const NSUInteger n = used.count;
+    for (NSUInteger i = 1; i < n; i++) if (rn_cardcopy(used[i])) for (NSUInteger j = 0; j < i; j++) if (rn_cardcopy(used[j]) && rn_same_surface(used[i], used[j])) return YES;
+    return NO;
+}
+static void rn_shadow_siblings(rn_vk *vk, RedNaviMTLTexture *t, NSOrderedSet<RedNaviMTLTexture *> *used, NSMutableOrderedSet<RedNaviMTLTexture *> *dirty, NSMutableOrderedSet<RedNaviMTLTexture *> *early) {
+    RedNaviMTLTexture *d = nil;
+    for (RedNaviMTLTexture *x in dirty) if (x != t && rn_same_surface(x, t)) { d = x; break; }
+    if (d) {
+        rn_shadow_store(vk, [NSOrderedSet orderedSetWithObject:d]);
+        [dirty removeObject:d];
+        [early addObject:d];
+        for (RedNaviMTLTexture *x in used) if (x != d && rn_cardcopy(x) && rn_same_surface(x, d)) x->cardValid = NO;
+        static unsigned said; if (said++ < 8) rn_log("iosurface %u: a write is passed on to another texture of the surface", (unsigned)IOSurfaceGetID(d->surf));
+    }
+    if (!t->cardValid) rn_shadow_load(vk, [NSOrderedSet orderedSetWithObject:t]);
+}
+// The surfaces stored early changed too: their seed moves. The image may be older than the surface by now, so it is loaded again in the next command buffer. Before rn_seed_bump, which gives the
+// last writer the final seed.
+static void rn_seed_bump_early(NSMutableOrderedSet<RedNaviMTLTexture *> *early, NSOrderedSet<RedNaviMTLTexture *> *dirty) {
+    for (RedNaviMTLTexture *t in early) {
+        if ([dirty containsObject:t]) continue;
+        if (IOSurfaceLock(t->surf, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(t->surf, 0, NULL);
+        t->cardValid = NO;
+    }
+    [early removeAllObjects];
+}
 // A zero-copy surface the card drew into moves its seed too, as Apple's drivers do after a GPU write: a reader in another process that skips unchanged surfaces by their seed (rn_shadow_load)
 // otherwise keeps the first picture. ScreenCaptureKit's frames are such surfaces, drawn by WindowServer: Discord's screen-share preview and stream stayed on the first frame (2026-12-21).
 // An empty write lock costs about 1.3 us on the desktop.
@@ -4283,6 +4314,16 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
 - (void)eachTexture:(void (^)(RedNaviMTLTexture *, BOOL))note {
     for (id rec in records) [self eachTextureOf:rec note:note];
 }
+// The kernel reads this texture and cannot write it: its usage flags alone would count it as written, and its old pixels would then go back over what another texture wrote to the same surface.
+static BOOL rn_only_sampled(RedNaviMTLComputePipelineState *p, unsigned slot) {
+    BOOL sampled = NO;
+    if (p) for (unsigned i = 0; i < p->nbind; i++) if (p->metalIndex[i] == slot) {
+        const unsigned k = p->kind[i] & 0xff;
+        if (k == RN_VK_STORAGE_IMAGE) return NO;
+        if (k == RN_VK_SAMPLED_IMAGE) sampled = YES;
+    }
+    return sampled;
+}
 - (void)eachTextureOf:(id)rec note:(void (^)(RedNaviMTLTexture *, BOOL))note { [self eachTextureOf:rec draws:YES note:note]; }
 - (void)eachTextureOf:(id)rec draws:(BOOL)draws note:(void (^)(RedNaviMTLTexture *, BOOL))note {      // draws NO: without the textures the draws sample, for callers that look for written ones
         if ([rec isKindOfClass:[RNRenderPass class]]) {
@@ -4302,7 +4343,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             note(bl->dt, YES);
         } else {
             RNDispatch *dp = rec;
-            for (int i = 0; i < RN_MTL_SLOTS; i++) note(dp->texs[i], dp->texs[i] && (dp->texs[i]->usage_ & MTLTextureUsageShaderWrite));
+            for (int i = 0; i < RN_MTL_SLOTS; i++) note(dp->texs[i], dp->texs[i] && (dp->texs[i]->usage_ & MTLTextureUsageShaderWrite) && !rn_only_sampled(dp->pso, (unsigned)i));
         }
 }
 // The buffers the draws of a pass have bound (index: the index buffers too), without the repeats of the draw before in the same slot.
@@ -4420,7 +4461,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
     BOOL blitRec = NO;                          // a blit may still be only recorded: a render pass can read buffers on the CPU
     NSMutableOrderedSet *toSync = [NSMutableOrderedSet new];      // Managed buffers in VRAM named by synchronizeResource: read back once the batch has run
     // The surfaces with a VRAM image go into their VRAM images at the start of a batch, and what was written goes back at its end, in the same submit
-    NSMutableOrderedSet<RedNaviMTLTexture *> *shadowDirty = [NSMutableOrderedSet orderedSet];
+    NSMutableOrderedSet<RedNaviMTLTexture *> *shadowDirty = [NSMutableOrderedSet orderedSet], *shadowEarly = [NSMutableOrderedSet orderedSet];
     if (vk) rn_shadow_load(vk, surfUsed);
     {   // the Managed buffers in VRAM the card may write in this command buffer: their next synchronizeResource reads them back (rn_synchronized)
         void (^mt)(RedNaviMTLBuffer *) = ^(RedNaviMTLBuffer *bf) { if (bf && bf->managedDev_) atomic_store(&bf->cardTouched_, YES); };
@@ -4431,8 +4472,10 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
             [self eachTextureOf:rec draws:NO note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (written && r) mt(r->srcBuf); }];
         }
     }
+    const BOOL siblings = rn_shadow_has_siblings(surfUsed);      // rare: without two textures over one surface the draws need no look at their textures
     for (id rec in records) {
         if (st == MTLCommandBufferStatusError) break;
+        if (vk && siblings) [self eachTextureOf:rec note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (r && rn_cardcopy(r)) rn_shadow_siblings(vk, r, surfUsed, shadowDirty, shadowEarly); }];
         [self eachTextureOf:rec draws:NO note:^(RedNaviMTLTexture *t, BOOL written) { RedNaviMTLTexture *r = t && t->parent ? t->parent : t; if (written && r && rn_cardcopy(r)) [shadowDirty addObject:r]; }];
         if ([rec isKindOfClass:[RNRenderPass class]]) { if (blitRec && vk) { rn_vk_batch_sync(vk); blitRec = NO; } atomic_fetch_add(&g_passes, 1); const uint64_t ph0 = mach_absolute_time(); { static __thread char pkn[56]; RNRenderPass *pr_ = (RNRenderPass *)rec; if (pr_->nt && pr_->tex[0]) { RedNaviMTLTexture *t_ = pr_->tex[0]->parent ? pr_->tex[0]->parent : pr_->tex[0]; RNDraw *d_ = pr_->draws.count ? pr_->draws[0] : nil; snprintf(pkn, sizeof pkn, "%lux%lu%s %.30s", (unsigned long)t_->w, (unsigned long)t_->h, t_->displayScan ? "S" : "", d_ && d_->pso && d_->pso->names[1] ? d_->pso->names[1].UTF8String : "-"); rn_vk_prof_name = pkn; } } [self runRenderPass:rec]; rn_vk_prof_name = NULL; rn_ph(0, ph0); rn_passkind_note((RNRenderPass *)rec, mach_absolute_time() - ph0); continue; }
         if ([rec isKindOfClass:[RNBlit class]] && ((RNBlit *)rec)->kind == 6) { [toSync addObject:((RNBlit *)rec)->db]; continue; }
@@ -4443,7 +4486,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
             // the batch ends first: a signal must not run ahead of the work before it, and a wait must not hold the card lock
             if (vk) rn_shadow_store(vk, shadowDirty);
             { const int br = vk ? rn_vk_batch_end(vk) : 0; if (br) { [self fail:[NSString stringWithFormat:@"render passes failed (%d)", br]]; rn_log_failed_records(records); } [rn_batch_keep() removeAllObjects]; }
-            if (st != MTLCommandBufferStatusError) { rn_seed_bump(surfWritten, shadowDirty); [shadowDirty removeAllObjects]; }
+            if (st != MTLCommandBufferStatusError) { rn_seed_bump_early(shadowEarly, shadowDirty); rn_seed_bump(surfWritten, shadowDirty); [shadowDirty removeAllObjects]; }
             for (RedNaviMTLBuffer *x in toSync) [x rn_synchronized];     // before a signal lets the CPU look
             [toSync removeAllObjects];
             if (!o->wait && st != MTLCommandBufferStatusError) for (RedNaviMTLTexture *t in surfWritten) if (!rn_cardcopy(t)) [t syncToSurface];     // whoever waits for the signal reads the surfaces too
@@ -4597,7 +4640,7 @@ static void rn_pass_buffers(RNRenderPass *rp, BOOL index, void (^note)(RedNaviMT
     }
     const double tl0 = rn_media_time();
     [rn_batch_keep() removeAllObjects];
-    if (st != MTLCommandBufferStatusError) { rn_seed_bump(surfWritten, shadowDirty); for (RedNaviMTLTexture *t in surfWritten) if (!rn_cardcopy(t)) [t syncToSurface]; }
+    if (st != MTLCommandBufferStatusError) { rn_seed_bump_early(shadowEarly, shadowDirty); rn_seed_bump(surfWritten, shadowDirty); for (RedNaviMTLTexture *t in surfWritten) if (!rn_cardcopy(t)) [t syncToSurface]; }
     {   struct stat tst2;
         if (rn_diag && stat("/Users/Shared/rednavi-trace", &tst2) == 0)
             for (id rec in records) if ([rec isKindOfClass:[RNRenderPass class]]) { RNRenderPass *rp = rec; if (rp->nt && rp->tex[0]) rn_trace_dump(rp->tex[0], (unsigned)rp->draws.count); }
