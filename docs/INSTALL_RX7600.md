@@ -2,15 +2,17 @@
 
 **Experimental.** Only for the plain **Radeon RX 7600** (PCI `1002:7480`), on macOS booted with OpenCore. The files of this folder are for that card only: do not mix them with the RX 7800 XT / RX 7700 XT folder.
 
-> This version was built from a tree that darrenintr runs on their own RX 7600, with the two changes of RC4 added; those two changes have not run on any RX 7600. The exact files of this folder have **not been booted by me**. RedNavi writes to the GPU from the kernel and can hang the machine. Do not start without the USB stick of step 1.
+> This version was built from a tree that darrenintr runs on their own RX 7600, with the changes of RC4 and RC5 added; these exact files have not run on any RX 7600. The exact files of this folder have **not been booted by me**. RedNavi writes to the GPU from the kernel and can hang the machine. Do not start without the USB stick of step 1.
 
 No `rednavi_...` boot-arg is needed: the driver turns on what this card needs. Hardware video decoding is not included for this card.
 
 You need the release folder. It contains `RedNavi.kext`, `RedNaviFB.kext`, `RedNaviAccel2.kext`, `RedNaviMTLDriver.bundle` and `install.sh`.
 
-## Release candidate 4 (RC4)
+## Release candidate 5 (RC5)
 
-RC4 contains a fix for a hang at the boot splash that was seen with RC3 on the RX 7800 XT: the accelerator started the display a fixed 1 ms after the display pipe was made, and now waits until the pipe is really in place. On the RX 7600 the driver normally starts the display another way (the ordered bring-up), which this fix does not change. It is not proven that this was the cause of the hang. RC4 also leaves more marks in NVRAM during the boot, so that a boot that stops can be traced. Everything else is the same as in RC3.
+RC5 has one change, in the Metal plug-in: macOS can compose the desktop in 10 bits per colour, and the copy of such a frame to the 8-bit display surface failed without a message, so the frame was never shown. The frame is now converted. insideee found and fixed this on their RX 7600 at 1920x1080 and 144 Hz, in another version of the driver. The conversion was checked on an RX 7800 XT, not with this folder on an RX 7600. If the desktop was smooth before, expect no difference.
+
+The three kexts are the ones of RC4, which added a fix for a hang at the boot splash seen on the RX 7800 XT and marks in NVRAM for a boot that stops.
 
 If a boot still stops at the splash:
 
@@ -65,7 +67,7 @@ It must show the RX 7600 with Metal support and your monitor.
 
 | What you see | What to do |
 |---|---|
-| Black screen, or the boot does not end | Wait two minutes, then follow the steps of [RC4](#release-candidate-4-rc4) (photo, backup EFI, `collect.sh`). Then, still from the USB stick, disable `RedNavi.kext` in the internal `config.plist` or add `rednavi_safe=1` to its `boot-args`, then restart from the internal disk. |
+| Black screen, or the boot does not end | Wait two minutes, then follow the steps of [RC5](#release-candidate-5-rc5) (photo, backup EFI, `collect.sh`). Then, still from the USB stick, disable `RedNavi.kext` in the internal `config.plist` or add `rednavi_safe=1` to its `boot-args`, then restart from the internal disk. |
 | No Metal support | Run `ioreg -rn RedNaviProbe -l \| grep rednavi-defaults`. It must say `Yes`. Send the report below. |
 | Black screen or flicker after changing the resolution | Add `rednavi_dcn321_modeset=0` to `boot-args`: the driver then stays at the resolution the BIOS started. |
 
