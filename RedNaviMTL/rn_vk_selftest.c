@@ -66,11 +66,47 @@ static int copytest(rn_vk *vk, uint32_t w, uint32_t h) {
     return bad ? 1 : 0;
 }
 
+// RN_VK_COPYTEST10=WxH: a 10-bit composite into a BGRA8 surface, on the card and in linear memory (as the display surfaces are), alone and in a batch. Each channel must be the
+// 10-bit value rounded to 8 bits. A pair of formats that is not converted must still be refused.
+static int copytest10(rn_vk *vk, uint32_t w, uint32_t h) {
+    const size_t n = (size_t)w * h, bytes = (n * 4 + 4095) & ~(size_t)4095;
+    uint32_t *in = valloc(bytes), *out = valloc(bytes);
+    if (!in || !out) return 20;
+    for (size_t i = 0; i < n; i++) in[i] = 0xc0000000u | (uint32_t)(i * 2654435761u >> 2);
+    rn_vk_image *hin = rn_vk_image_from_host(vk, RN_VK_BGR10A2, w, h, in, (size_t)w * 4, bytes), *lin = rn_vk_image_from_host(vk, RN_VK_BGRA8, w, h, out, (size_t)w * 4, bytes);
+    rn_vk_image *ten = rn_vk_image_create(vk, RN_VK_BGR10A2, w, h), *eight = rn_vk_image_create(vk, RN_VK_BGRA8, w, h), *srgb = rn_vk_image_create(vk, RN_VK_BGRA8_SRGB, w, h);
+    if (!hin || !lin || !ten || !eight || !srgb) { fprintf(stderr, "copytest10: no image (%s)\n", rn_vk_image_last_error()); return 21; }
+    if (rn_vk_image_copy(vk, hin, ten)) return 22;
+    int failed = 0;
+    for (int way = 0; way < 3; way++) {
+        static const char *const name[3] = {"card to linear", "card to card to linear", "card to linear in a batch"};
+        memset(out, 0x55, bytes);
+        int rc;
+        if (way == 0) rc = rn_vk_image_copy(vk, ten, lin);
+        else if (way == 1) { rc = rn_vk_image_copy(vk, ten, eight); if (!rc) rc = rn_vk_image_copy(vk, eight, lin); }
+        else { rn_vk_batch_begin(vk); rc = rn_vk_batch_copy_open(vk, ten, lin); const int e = rn_vk_batch_end(vk); if (!rc) rc = e; }
+        size_t bad = 0, first = 0;
+        for (size_t i = 0; i < n; i++) {
+            int wrong = (out[i] >> 24) != 0xff;
+            for (int c = 0; c < 3; c++) { const int v = (int)(((in[i] >> (10 * c) & 1023) * 510 + 1023) / 2046), g = (int)(out[i] >> (8 * c) & 255); wrong |= g < v - 1 || g > v + 1; }
+            if (wrong) { if (!bad) first = i; bad++; }
+        }
+        fprintf(stderr, "copytest10 %ux%u, %s -> %d, %zu of %zu texels wrong", w, h, name[way], rc, bad, n);
+        if (bad) fprintf(stderr, " (first %zu: %08x from %08x)", first, out[first], in[first]);
+        fprintf(stderr, "\n");
+        failed |= rc || bad;
+    }
+    const int r1 = rn_vk_image_copy(vk, ten, srgb), r2 = rn_vk_image_copy(vk, eight, ten);
+    fprintf(stderr, "copytest10: pairs that are not converted -> %d %d (6 is right)\n", r1, r2);
+    return failed || r1 != 6 || r2 != 6;
+}
+
 __attribute__((visibility("default"))) int rn_vk_selftest(const char *dir) {
     char err[200] = "";
     rn_vk *vk = rn_vk_open(dir, err, sizeof(err));
     if (!vk) { fprintf(stderr, "rn_vk_open failed: %s\n", err); return 10; }
     fprintf(stderr, "rn_vk: device %s\n", rn_vk_device_name(vk));
+    if (getenv("RN_VK_COPYTEST10")) { unsigned w = 0, h = 0; if (sscanf(getenv("RN_VK_COPYTEST10"), "%ux%u", &w, &h) != 2) { w = 1920; h = 1080; } return copytest10(vk, w, h); }
     if (getenv("RN_VK_COPYTEST")) { unsigned w = 0, h = 0; if (sscanf(getenv("RN_VK_COPYTEST"), "%ux%u", &w, &h) != 2) { w = 1920; h = 1080; } return copytest(vk, w, h); }
     const uint32_t groups = 4, count = groups * 64, add = 7;
     rn_vk_buffer *b = rn_vk_buffer_create(vk, count * 4);

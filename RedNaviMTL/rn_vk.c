@@ -3708,34 +3708,15 @@ void rn_vk_bandwidth_probe(rn_vk *vk, int format, unsigned n, double *up_ms, dou
 // A symbol of the Vulkan driver library (it is loaded RTLD_LOCAL): the bridge's scanout and present helpers.
 void *rn_vk_symbol(rn_vk *vk, const char *name) { return vk && vk->lib ? dlsym(vk->lib, name) : NULL; }
 
-// 0: incompatible, 1: raw vkCmdCopyImage (same format or sRGB/UNORM pair with identical bit layout),
-// 2: hardware vkCmdBlitImage format conversion (e.g. CoreDisplay 10-bit BGR10A2 scanout -> 8-bit BGRA8 display surface).
-static int copy_is_int_fmt(int rnfmt) {
-    switch (rnfmt) {
-    case RN_VK_R32U: case RN_VK_R32I: case RN_VK_RGBA8U: case RN_VK_RGBA8I: case RN_VK_RG16U: case RN_VK_RG16I:
-    case RN_VK_RGBA16U: case RN_VK_RGBA16I: case RN_VK_RGBA32U: case RN_VK_RGBA32I:
-    case RN_VK_R8U: case RN_VK_R8I: case RN_VK_RG8U: case RN_VK_RG8I: case RN_VK_R16U: case RN_VK_R16I:
-    case RN_VK_RG32U: case RN_VK_RG32I: return 1;
-    default: return 0;
-    }
-}
-static int copy_mode(rn_vk *vk, const rn_vk_image *src, const rn_vk_image *dst) {
-    if (!src || !dst || src->w != dst->w || src->h != dst->h || RN_IMG_MS(src) || RN_IMG_MS(dst)) return 0;
+// How rn_vk_image_copy and its batch forms can copy: 0 not at all, 1 raw (the same format), 2 with a blit. The only pair that is converted is a 10-bit UNORM image into a BGRA8 one:
+// CoreDisplay can compose in 10 bits while the display surfaces have 8. Both hold values that are already encoded, so only the depth changes; any other pair would need more than that.
+static int copy_mode(const rn_vk_image *src, const rn_vk_image *dst) {
+    if (!src || !dst || src->w != dst->w || src->h != dst->h || RN_IMG_MS(src) || RN_IMG_MS(dst)) return 0;   // a multisample image is copied only by a resolve
     if (src->fmt == dst->fmt) return 1;
-    if ((src->fmt == VK_FORMAT_B8G8R8A8_UNORM && dst->fmt == VK_FORMAT_B8G8R8A8_SRGB) ||
-        (src->fmt == VK_FORMAT_B8G8R8A8_SRGB && dst->fmt == VK_FORMAT_B8G8R8A8_UNORM) ||
-        (src->fmt == VK_FORMAT_R8G8B8A8_UNORM && dst->fmt == VK_FORMAT_R8G8B8A8_SRGB) ||
-        (src->fmt == VK_FORMAT_R8G8B8A8_SRGB && dst->fmt == VK_FORMAT_R8G8B8A8_UNORM)) return 1;
-    if (!vk || !vk->CmdBlitImage || copy_is_int_fmt(src->rnfmt) || copy_is_int_fmt(dst->rnfmt)) return 0;
-    VkFormatProperties sfp, dfp;
-    vk->GetPhysicalDeviceFormatProperties(vk->pd, src->fmt, &sfp);
-    vk->GetPhysicalDeviceFormatProperties(vk->pd, dst->fmt, &dfp);
-    const VkFormatFeatureFlags sf = src->hostmem ? sfp.linearTilingFeatures : sfp.optimalTilingFeatures;
-    const VkFormatFeatureFlags df = dst->hostmem ? dfp.linearTilingFeatures : dfp.optimalTilingFeatures;
-    return ((sf & VK_FORMAT_FEATURE_BLIT_SRC_BIT) && (df & VK_FORMAT_FEATURE_BLIT_DST_BIT)) ? 2 : 0;
+    return dst->fmt == VK_FORMAT_B8G8R8A8_UNORM && (src->fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || src->fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 2 : 0;
 }
 // Copies the whole of one image to another of the same size on the card (both stay in GENERAL layout), submitted and waited for. For a render result in VRAM into the
-// display's own surface: the copy runs at memory speed, with no PCIe traffic when the destination is VRAM. Different color formats (e.g. BGR10A2 <-> BGRA8) use vkCmdBlitImage. 0 on success.
+// display's own surface: the copy runs at memory speed, with no PCIe traffic when the destination is VRAM. A 10-bit image into a BGRA8 one goes through vkCmdBlitImage. 0 on success.
 static void record_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst, int mode) {
     rn_vk_image *both[2] = {src, dst};
     images_in(vk, cb, both, 2);
@@ -3763,8 +3744,8 @@ static void record_copy(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_i
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &done_, 0, NULL, 0, NULL);
 }
 int rn_vk_image_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
-    const int mode = copy_mode(vk, src, dst);
-    if (!mode) return 6;   // a multisample image is copied only by a resolve
+    const int mode = copy_mode(src, dst);
+    if (!mode) return 6;
     batch_lock();                                // the command pool and the queue are single: also when the caller is not the committing thread
     batch_flush(vk);
     g_readback_vk = vk;                          // a copy can be the first thing a process does on the card: the destination must be readable afterwards
@@ -3803,7 +3784,7 @@ static rn_vk_buffer *host_image_buffer(rn_vk *vk, rn_vk_image *im) {
     return im->over = b;
 }
 int rn_vk_batch_copy_open(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
-    const int mode = copy_mode(vk, src, dst);
+    const int mode = copy_mode(src, dst);
     if (!mode) return 6;
     batch_lock();
     if (mode == 1 && src->hostmem != dst->hostmem) {
@@ -3818,8 +3799,8 @@ int rn_vk_batch_copy_open(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
 }
 // The same copy recorded at the end of the open batch: it runs on the card after the passes, in the same submit.
 int rn_vk_batch_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
-    const int mode = copy_mode(vk, src, dst);
-    if (!mode) return 6;   // a multisample image is copied only by a resolve
+    const int mode = copy_mode(src, dst);
+    if (!mode) return 6;
     if (!vk->brec) return rn_vk_image_copy(vk, src, dst);
     record_copy(vk, vk->rcb, src, dst, mode);
     batch_hold(vk, src); batch_hold(vk, dst);
