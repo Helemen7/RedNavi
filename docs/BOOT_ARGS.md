@@ -69,7 +69,7 @@ The Metal plug-in then offers H.264 and HEVC decoding to every program but Windo
 | Default | What it does |
 |---|---|
 | `rednavi_uc_anyone=1` | Any program may use the GPU, not only an administrator's. WindowServer and apps need it. See the note below. |
-| `rednavi_bo_budget_mb=4096` | Most host memory, in MB, that GPU buffers may wire. 16 to 8192. Lower it on a machine with 8 GB of RAM. |
+| `rednavi_bo_budget_mb=4096` | Most host memory, in MB, that GPU buffers may wire. 16 to 16384. Lower it on a machine with 8 GB of RAM. |
 
 **Security note on `rednavi_uc_anyone`:** every local program can submit GPU work, and video memory is not cleared before it is given to another program, so one program may read what another left there. Do not use RedNavi on a machine shared with people you do not trust.
 
