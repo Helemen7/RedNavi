@@ -15,12 +15,17 @@
 #define PPSMC_MSG_SetAllowedFeaturesMaskLow 0x4
 #define PPSMC_MSG_SetAllowedFeaturesMaskHigh 0x5
 #define PPSMC_MSG_EnableAllSmuFeatures 0x6
+#define PPSMC_MSG_EnableSmuFeaturesLow 0x8
+#define PPSMC_MSG_DisableSmuFeaturesLow 0xA
 #define PPSMC_MSG_SetDriverDramAddrHigh 0xE
 #define PPSMC_MSG_SetDriverDramAddrLow 0xF
 #define PPSMC_MSG_SetToolsDramAddrHigh 0x10
 #define PPSMC_MSG_SetToolsDramAddrLow 0x11
 #define PPSMC_MSG_RunDcBtc 0x36
 #define PPSMC_MSG_TransferTableSmu2Dram 0x12
+#define PPSMC_MSG_TransferTableDram2Smu 0x13
+#define PPSMC_MSG_GetMinDpmFreq 0x1D          // smu_v13_0_7_ppsmc.h
+#define PPSMC_MSG_GetMaxDpmFreq 0x1E
 #define PPSMC_MSG_GetDpmFreqByIndex 0x1F
 #define PPSMC_MSG_NotifyPowerSource 0x35
 #define PPSMC_MSG_SetSoftMinByFreq 0x19      // smu_v13_0_0_ppsmc.h; argument (PPCLK_e << 16) | MHz
@@ -60,7 +65,32 @@
 #define mmMP1_SMN_C2PMSG_90 0x029a
 #define mmMP1_SMN_C2PMSG_90_BASE_IDX 0
 
-#define SMU13_TABLE_SMU_METRICS 5           // smu13_driver_if_v13_0_0.h
+// THM 13.0.x fan duty registers (Linux thm_13_0_2_offset.h / thm_13_0_2_sh_mask.h, dwords, THM base index 0).
+#define regCG_FDO_CTRL0 0x008b
+#define regCG_FDO_CTRL0_BASE_IDX 0
+#define regCG_FDO_CTRL1 0x008c
+#define regCG_FDO_CTRL1_BASE_IDX 0
+#define regCG_FDO_CTRL2 0x008d
+#define regCG_FDO_CTRL2_BASE_IDX 0
+#define CG_FDO_CTRL0__FDO_STATIC_DUTY__SHIFT 0x0
+#define CG_FDO_CTRL0__FDO_STATIC_DUTY_MASK 0x000000FFu
+#define CG_FDO_CTRL1__FMAX_DUTY100__SHIFT 0x0
+#define CG_FDO_CTRL1__FMAX_DUTY100_MASK 0x000000FFu
+#define CG_FDO_CTRL2__TMIN__SHIFT 0x0
+#define CG_FDO_CTRL2__TMIN_MASK 0x000000FFu
+#define CG_FDO_CTRL2__FDO_PWM_MODE__SHIFT 0xb
+#define CG_FDO_CTRL2__FDO_PWM_MODE_MASK 0x00003800u
+#define RN_FDO_PWM_MODE_STATIC 1u
+
+#define SMU13_TABLE_SMU_METRICS 5           // smu13_driver_if_v13_0_0.h and v13_0_7.h
+#define SMU13_TABLE_OVERDRIVE 8             // smu13_driver_if_v13_0_7.h TABLE_OVERDRIVE
+#define SMU13_OD_VF_POINTS 6                // PP_NUM_RTAVFS_PWL_ZONES (5) + 1
+#define SMU13_OD_FAN_POINTS 6               // NUM_OD_FAN_MAX_POINTS
+#define SMU13_OD_FEATURE_FAN_CURVE_BIT 3u   // PP_OD_FEATURE_FAN_CURVE_BIT
+#define SMU13_OD_FEATURE_ZERO_FAN_BIT 9u    // PP_OD_FEATURE_ZERO_FAN_BIT
+#define SMU13_FAN_MODE_AUTO 0u
+#define SMU13_FAN_MODE_MANUAL_LINEAR 1u
+#define RN_SMU_DRIVER_TABLE_OFF 0x0C300000ull  // VRAM reserved between GART and MES
 
 // The head of SmuMetrics_t (smu13_driver_if_v13_0_0.h, SMU 13.0.0 and 13.0.10), up to the fan speed. Clocks in MHz, power in W, temperatures in C, activity in percent.
 // "PostDs" is the clock after deep sleep. Not yet compared with Linux on this card.
@@ -80,6 +110,33 @@ struct rn_smu13_metrics {
 };
 static_assert(sizeof(struct rn_smu13_metrics) == 156, "layout of SmuMetrics_t");
 
+// OverDriveTable_t / OverDriveTableExternal_t from Linux smu13_driver_if_v13_0_7.h (SMU 13.0.7 / Navi 33).
+struct rn_smu13_0_7_od_table {
+    u32 featureCtrlMask;
+    s16 voltageOffsetPerZoneBoundary[SMU13_OD_VF_POINTS];
+    u32 reserved;
+    s16 gfxclkFmin;
+    s16 gfxclkFmax;
+    u16 uclkFmin;
+    u16 uclkFmax;
+    s16 ppt;
+    s16 tdc;
+    u8 fanLinearPwmPoints[SMU13_OD_FAN_POINTS];
+    u8 fanLinearTempPoints[SMU13_OD_FAN_POINTS];
+    u16 fanMinimumPwm;
+    u16 acousticTargetRpmThreshold;
+    u16 acousticLimitRpmThreshold;
+    u16 fanTargetTemperature;
+    u8 fanZeroRpmEnable;
+    u8 fanZeroRpmStopTemp;
+    u8 fanMode;
+    u8 maxOpTemp;
+    u8 padding[4];
+    u32 spare[12];
+    u32 mmHubPadding[8];
+};
+static_assert(sizeof(struct rn_smu13_0_7_od_table) == 140, "layout of OverDriveTable_t (SMU 13.0.7)");
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -97,6 +154,8 @@ int rn_smu13_dal_send(struct rn_device *adev, u32 msg, u32 arg, u32 *out, u32 *r
 // Asks the SMU for its metrics table and reads it from the driver table address (table_vram_offset in VRAM, the one given with SetDriverDramAddr). Not safe against another
 // sender of messages at the same time.
 int rn_smu13_read_metrics(struct rn_device *adev, u64 table_vram_offset, struct rn_smu13_metrics *out);
+int rn_smu13_read_od_table(struct rn_device *adev, u64 table_vram_offset, struct rn_smu13_0_7_od_table *out);
+int rn_smu13_write_od_table(struct rn_device *adev, u64 table_vram_offset, const struct rn_smu13_0_7_od_table *in);
 
 #ifdef __cplusplus
 }

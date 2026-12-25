@@ -27,6 +27,8 @@ uint32_t rn_vk_compute_units(const rn_vk *vk);     // the active ones, as RADV r
 
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
+// Whether the CPU should not read `bytes` of a buffer although it is mapped: a read of VRAM is uncached and crosses the bus at about 16 MB/s, so above a kilobyte a copy on the card is faster.
+int rn_vk_buffer_slow_read(const rn_vk_buffer *b, uint64_t bytes);
 int rn_vk_buffer_is_vram(const rn_vk_buffer *b);   // made by rn_vk_buffer_create_vram (a heap's range: its parent's placement is not known here)
 rn_vk_buffer *rn_vk_buffer_from_host(rn_vk *vk, void *ptr, size_t bytes);   // card-side view of page-aligned host memory (an IOSurface's), for rn_vk_batch_image_buffer; no CPU mapping; NULL: not possible
 rn_vk_buffer *rn_vk_buffer_create_vram(rn_vk *vk, size_t bytes);   // CPU-visible VRAM within a small per-process budget; NULL when it does not fit (take rn_vk_buffer_create)
@@ -65,14 +67,20 @@ int rn_vk_image_gen_mips(rn_vk *vk, rn_vk_image *img);               // generate
 rn_vk_image *rn_vk_image_from_host(rn_vk *vk, int format, uint32_t width, uint32_t height, void *ptr, size_t pitch, size_t bytes);   // linear image over page-aligned host memory (an IOSurface's), zero copy; NULL: keep copying
 int rn_vk_image_is_host(rn_vk_image *img);                          // 1: made by rn_vk_image_from_host, no host copy exists, rn_vk_image_staging is the memory itself
 void *rn_vk_image_staging(rn_vk_image *img);                        // width * height texels, rows rn_vk_image_row_bytes apart
+void *rn_vk_image_staging_overwrite(rn_vk_image *img, int *was_unzeroed);   // full-image overwrite fast path: skips dead-pixel GPU readback and zero-fill
 size_t rn_vk_image_row_bytes(rn_vk_image *img);                     // width * texel bytes, except for a zero-copy image over an IOSurface: the surface's row pitch
 void rn_vk_image_host_wrote(rn_vk_image *img);
 // A view with another format of the same texel size (RN_VK_* as in rn_vk_image_create), components swizzled by VkComponentSwizzle values (NULL: as they are). It shares the image, its
 // memory and its host copy with `base`, which must outlive it; destroy it with rn_vk_image_destroy. NULL: sizes differ or the card cannot sample that format.
 rn_vk_image *rn_vk_image_view(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4]);
-rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count);   // levels first .. first + count - 1; NULL outside the image
+rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count);
+rn_vk_image *rn_vk_image_view_slice(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first_level, uint32_t level_count, uint32_t first_slice, uint32_t slice_count, int as_2d);   // levels first .. first + count - 1; NULL outside the image
 int rn_vk_image_set_swizzle(rn_vk *vk, rn_vk_image *im, const unsigned swizzle[4]);   // a descriptor swizzle: sampling only, attachments keep the identity
 void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *img);
+void rn_vk_image_destroy_direct(rn_vk *vk, rn_vk_image *img);
+void rn_vk_buffer_destroy_direct(rn_vk *vk, rn_vk_buffer *b);
+void rn_vk_set_oom_drain(int (*fn)(rn_vk *));
+void rn_vk_image_discard(rn_vk *vk, rn_vk_image *img);                // the same for an image no command has used yet: does not wait for the batch lock, which a thread that waits for the card can hold
 // Multisampling. rn_vk_sample_counts: the sample counts (VkSampleCountFlags: 1, 2, 4, 8 ...) a multisample image can have here (rendered into with colour and depth, and sampled).
 // A multisample image is a 2D render target and sampled texture (texture2d_ms) that the host never reads or writes: it starts at zero and reaches a plain image only through a resolve (rn_vk_target).
 uint32_t rn_vk_sample_counts(const rn_vk *vk);
@@ -147,7 +155,7 @@ typedef struct {
     unsigned nvlayout; const rn_vk_vlayout *vlayouts;
     int depth_format;                                  // RN_VK_D16, D32 or D32S8 when the pass has a depth (and stencil) attachment, else 0; needs VK_EXT_extended_dynamic_state (else ignored)
     unsigned samples;                                  // samples of the pass's attachments (Metal's rasterSampleCount); 0 or 1: plain images. A multisample pipeline cannot use framebuffer fetch
-    int gl_clip;                                       // the vertex shader writes OpenGL clip space: visible depth is -w..w, not Metal's 0..w (needs VK_EXT_depth_clip_control, else ignored)
+    int opengl_clip;                                   // 1: clip z to [-w, w] (OpenGL's clip space via VK_EXT_depth_clip_control negativeOneToOne)
 } rn_vk_render_desc;
 rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // NULL: RADV refused it
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);
@@ -180,6 +188,7 @@ typedef struct {
 void rn_vk_latency_probe(rn_vk *vk, unsigned n, double *min_us, double *avg_us, double *max_us);   // submit + wait of an empty command buffer, in microseconds
 void rn_vk_bandwidth_probe(rn_vk *vk, int format, unsigned n, double *up_ms, double *down_ms);   // 1080p BGRA copy host to card and back, ms each
 void *rn_vk_symbol(rn_vk *vk, const char *name);   // dlsym in the Vulkan driver library
+int rn_vk_gpu_span(rn_vk *vk, double *start, double *end);   // the card's span of the batch submits since the last call (CACurrentMediaTime seconds); 0 when none
 void rn_vk_batch_begin(rn_vk *vk);      // render passes are recorded and submitted together at rn_vk_batch_end (0, or the failure of the submit); calls that need the card's results submit earlier
 int rn_vk_batch_end(rn_vk *vk);
 void rn_vk_batch_lock(void);          // the (recursive) lock a batch is recorded and run under, for work that has to be ordered against it without opening a batch

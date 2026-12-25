@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 
 #include "rn_air.h"
+#include "rn_air_abi.h"
 #include "rn_vk.h"
 #include <mach-o/loader.h>
 #include <dlfcn.h>
@@ -15,6 +16,7 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <dirent.h>
+#include <stdatomic.h>
 
 typedef void (*free_fn)(void *, size_t);
 
@@ -36,15 +38,39 @@ typedef int (*arg_layout_fn)(const void *, size_t, const char *, uint32_t, void 
 static arg_layout_fn g_arg_layout;
 
 static int g_raster_samples;
-static int load(const char *dir, char *err, size_t errlen) {
+#ifdef RN_AIR_STITCHING_UUID
+static enum rn_air_abi_layout g_abi_layout = RN_AIR_ABI_LEGACY_60;
+#else
+static enum rn_air_abi_layout g_abi_layout = RN_AIR_ABI_NATIVE;
+#endif
+static uint64_t lib_stamp;
+static uint64_t lib_identity(const char *path);
+
+static int load_locked(const char *dir, char *err, size_t errlen) {
     if (g_translate) return 0;
     if (!dir) dir = rn_vk_dir();
     char path[1024];
     snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir);
     // No DYLD_LIBRARY_PATH here: children and relaunched copies of the app inherit it, and DIR's libiconv.2.dylib then takes the place of the system's, so they die at launch with
     // "Symbol not found: _iconv" (DaVinci Resolve, 2026-11-27). The libraries in DIR find each other by @loader_path, and the translator loads LLVM in this process.
-    g_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    g_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     if (!g_lib) { snprintf(err, errlen, "no AIR translator: %s", dlerror()); return 1; }
+    void *translate_sym = dlsym(g_lib, "rn_air_translate_stage");
+    void *abi_ver_sym = dlsym(g_lib, "rn_air_abi_version");
+#ifdef RN_AIR_STITCHING_UUID
+    Dl_info image;
+    if (!translate_sym || abi_ver_sym || !dladdr(translate_sym, &image) ||
+        !rn_air_macho_has_uuid(image.dli_fbase, RN_AIR_STITCHING_UUID)) {
+        snprintf(err, errlen, "AIR ABI mismatch: expected stitching/516064e %s", RN_AIR_STITCHING_UUID);
+        dlclose(g_lib);
+        g_lib = NULL;
+        return 1;
+    }
+    g_abi_layout = RN_AIR_ABI_LEGACY_60;
+#else
+    (void)abi_ver_sym;
+    g_abi_layout = RN_AIR_ABI_NATIVE;
+#endif
     // tools next to the library, if any
     static const char *const tools[][2] = {{"METAL2VULKAN_LLVM_DIS", "llvm-dis"}, {"METAL2VULKAN_SPIRV_VAL", "spirv-val"}};
     for (unsigned i = 0; i < 2; i++) {
@@ -52,7 +78,7 @@ static int load(const char *dir, char *err, size_t errlen) {
         snprintf(tp, sizeof(tp), "%s/%s", dir, tools[i][1]);
         if (!getenv(tools[i][0]) && access(tp, X_OK) == 0) setenv(tools[i][0], tp, 0);
     }
-    g_translate = (translate_stage_fn)dlsym(g_lib, "rn_air_translate_stage");
+    g_translate = (translate_stage_fn)translate_sym;
     g_translate_fc = (translate_fc_fn)dlsym(g_lib, "rn_air_translate_stage_fc");
     g_translate_tg = (translate_tg_fn)dlsym(g_lib, "rn_air_translate_stage_tg");
     g_free = (free_fn)dlsym(g_lib, "rn_air_free");
@@ -62,8 +88,25 @@ static int load(const char *dir, char *err, size_t errlen) {
     g_link_runtime = (link_visible_fn)dlsym(g_lib, "rn_air_link_runtime");
     g_arg_layout = (arg_layout_fn)dlsym(g_lib, "rn_air_argument_layout");
     g_raster_samples = dlsym(g_lib, "rn_air_raster_samples_supported") != NULL;
-    if (!g_translate || !g_free) { snprintf(err, errlen, "%s does not export rn_air_translate_stage and rn_air_free", path); g_translate = NULL; return 1; }
+    if (!g_translate || !g_free) {
+        snprintf(err, errlen, "%s does not export rn_air_translate_stage and rn_air_free", path);
+        g_translate = NULL;
+        g_free = NULL;
+        g_abi_layout = RN_AIR_ABI_NATIVE;
+        dlclose(g_lib);
+        g_lib = NULL;
+        return 1;
+    }
+    lib_stamp = lib_identity(path);
     return 0;
+}
+
+static int load(const char *dir, char *err, size_t errlen) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    int rc = load_locked(dir, err, errlen);
+    pthread_mutex_unlock(&lock);
+    return rc;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- translation cache
@@ -108,10 +151,26 @@ static const char *cache_dir(void) {
             snprintf(dir, sizeof(dir), "/private/var/tmp/rednavi-aircache-%d-", (int)geteuid());
             if (dir_writable(dir)) state = 1;
         }
+        if (state < 0 && !getenv("RN_AIR_NO_CACHE")) {            // ExtensionKit sandboxes (e.g. Wallpaper.appex) block both user cache dir and /private/var/tmp writes, but allow container $TMPDIR
+            const char *td = getenv("TMPDIR");
+            if (td && td[0]) {
+                snprintf(dir, sizeof(dir), "%s%srednavi-aircache-%d-", td, (td[strlen(td) - 1] == '/') ? "" : "/", (int)geteuid());
+                if (dir_writable(dir)) state = 1;
+            }
+        }
     }
     const int ok = state > 0;
     pthread_mutex_unlock(&mu);
     return ok ? dir : NULL;
+}
+static char g_shared_cache_pfx[128];
+static pthread_once_t g_shared_cache_once = PTHREAD_ONCE_INIT;
+static void shared_cache_init(void) {
+    snprintf(g_shared_cache_pfx, sizeof(g_shared_cache_pfx), "/private/var/tmp/rednavi-aircache-%d-", (int)geteuid());
+}
+static const char *shared_cache_prefix(void) {
+    pthread_once(&g_shared_cache_once, shared_cache_init);
+    return g_shared_cache_pfx;
 }
 
 // What identifies this build of the translator: the linker's UUID of the library (the same after the installer copies and signs it again, which changes its time and size on disk).
@@ -135,7 +194,6 @@ static uint64_t lib_identity(const char *path) {
     if (!id) id = stat(path, &st) == 0 ? ((uint64_t)st.st_size << 20) ^ (uint64_t)st.st_mtimespec.tv_sec : 1;
     return id;
 }
-static uint64_t lib_stamp;
 static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts) {
     if (!lib_stamp) {
         char path[1100];
@@ -144,6 +202,8 @@ static uint64_t cache_key(const char *dir, int stage, const void *bitcode, size_
     }
     uint64_t h = 14695981039346656037ull;
     h = fnv(h, &lib_stamp, sizeof(lib_stamp));
+    const char *abi_tag = rn_air_abi_cache_tag(g_abi_layout);
+    if (abi_tag) h = fnv(h, abi_tag, strlen(abi_tag) + 1);
     h = fnv(h, &stage, sizeof(stage));
     h = fnv(h, entry, strlen(entry) + 1);
     h = fnv(h, bitcode, bytes);
@@ -200,8 +260,10 @@ static void cache_store(const char *cdir, uint64_t key, const rn_air_kernel_info
     char path[1200], tmp[1260];
     snprintf(path, sizeof(path), "%s%016llx.spv", cdir, (unsigned long long)key);
     snprintf(tmp, sizeof(tmp), "%s.%d.%p", path, (int)getpid(), (void *)&path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    const mode_t mode = strncmp(cdir, "/private/var/tmp/", 17) == 0 ? 0644 : 0600;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
     if (fd < 0) return;
+    if (mode == 0644) (void)fchmod(fd, 0644);
     rn_cache_head h = {RN_CACHE_MAGIC, (uint32_t)sizeof(*info), spirv_bytes, key};
     int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && write(fd, info, sizeof(*info)) == (ssize_t)sizeof(*info) && write(fd, spirv, spirv_bytes) == (ssize_t)spirv_bytes;
     close(fd);
@@ -367,21 +429,35 @@ int rn_air_translate_stage_fc(const char *dir, int stage, const void *bitcode, s
     return rn_air_translate_stage_tg(dir, stage, bitcode, bytes, entry, consts, nconsts, NULL, 0, info, spirv, spirv_bytes, err, errlen);
 }
 
+static atomic_int g_running;
+int rn_air_translations_running(void) { return atomic_load(&g_running); }
+
 int rn_air_translate_stage_tg(const char *dir, int stage, const void *bitcode, size_t bytes, const char *entry, const rn_air_const *consts, unsigned nconsts, const rn_air_tg_length *tgs, unsigned ntgs, rn_air_kernel_info *info, uint32_t **spirv, size_t *spirv_bytes, char *err, size_t errlen) {
+    const char *cdir = cache_dir();
+    const char *sdir = !getenv("RN_AIR_NO_CACHE") ? shared_cache_prefix() : NULL;
+    uint64_t key = 0;
+    if (cdir || sdir) {
+        key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts);
+        for (unsigned i = 0; i < ntgs; i++) key = fnv(key, &tgs[i], sizeof(tgs[i]));   // each set of lengths is its own module
+        if (cdir && cache_load(cdir, key, info, spirv, spirv_bytes)) { recipe_store(cdir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs); return 0; }   // a cache filled before recipes existed gets them too
+        if (sdir && (!cdir || strcmp(sdir, cdir) != 0) && cache_load(sdir, key, info, spirv, spirv_bytes)) return 0;
+        cache_miss_log(key, stage, bitcode, bytes, entry, consts, nconsts);
+    }
     if (load(dir, err, errlen)) return 1;
     if (nconsts && !g_translate_fc) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_fc (function constants)"); return 1; }
     if (ntgs && !g_translate_tg) { snprintf(err, errlen, "the AIR translator library has no rn_air_translate_stage_tg (threadgroup lengths)"); return 1; }
-    const char *cdir = cache_dir();
-    uint64_t key = 0;
-    if (cdir) {
-        key = cache_key(dir, stage, bitcode, bytes, entry, consts, nconsts);
-        for (unsigned i = 0; i < ntgs; i++) key = fnv(key, &tgs[i], sizeof(tgs[i]));   // each set of lengths is its own module
-        if (cache_load(cdir, key, info, spirv, spirv_bytes)) { recipe_store(cdir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs); return 0; }   // a cache filled before recipes existed gets them too
-        cache_miss_log(key, stage, bitcode, bytes, entry, consts, nconsts);
-    }
+    atomic_fetch_add(&g_running, 1);
     const int rc = ntgs ? g_translate_tg((unsigned)stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs, info, spirv, spirv_bytes, err, errlen)
                  : nconsts ? g_translate_fc((unsigned)stage, bitcode, bytes, entry, consts, nconsts, info, spirv, spirv_bytes, err, errlen)
                            : g_translate((unsigned)stage, bitcode, bytes, entry, info, spirv, spirv_bytes, err, errlen);
+    atomic_fetch_sub(&g_running, 1);
+    if (!rc && g_abi_layout == RN_AIR_ABI_LEGACY_60 && rn_air_expand_legacy60(info)) {
+        g_free(*spirv, *spirv_bytes);
+        *spirv = NULL;
+        *spirv_bytes = 0;
+        snprintf(err, errlen, "invalid legacy AIR binding count");
+        return 1;
+    }
     if (!rc && cdir) { cache_store(cdir, key, info, *spirv, *spirv_bytes); recipe_store(cdir, stage, bitcode, bytes, entry, consts, nconsts, tgs, ntgs); }
     if (!rc && getenv("RN_DUMP_SPV_ALL")) {           // debugging: every module this process translates, as <dir>/<entry>.spv
         char path[1100]; snprintf(path, sizeof(path), "%s/%s.spv", getenv("RN_DUMP_SPV_ALL"), entry);
@@ -412,16 +488,104 @@ int rn_air_stitch(const char *dir, const char *kernel, const rn_air_stitch_fn *f
 
 void rn_air_stitch_free(char *text) { free(text); }
 
+// The LLVM texts of DAG functions and linked kernels are kept on disk as the translations are (cache_dir, same checks), keyed by a hash of the translator build and every input:
+// MetalPerformanceShaders asks for a new specialization of a convolution's DAG for each new tensor shape (Geekbench's Photo Filter about one a second, each stitched and linked
+// in 100 ms or more on the thread that encodes), and the shapes are the same from run to run.
+#define RN_TEXT_MAGIC 0x31544e52u             // "RNT1"
+typedef struct { uint32_t magic; uint32_t pad; uint64_t bytes; uint64_t key; } rn_text_head;
+static uint64_t text_key_start(const char *dir, uint32_t kind) {
+    if (!lib_stamp) {
+        char path[1100];
+        snprintf(path, sizeof(path), "%s/librn_air2spirv.dylib", dir ? dir : rn_vk_dir());
+        lib_stamp = lib_identity(path);
+    }
+    uint64_t h = fnv(14695981039346656037ull, &lib_stamp, sizeof(lib_stamp));
+    return fnv(h, &kind, sizeof(kind));
+}
+static uint64_t fnv_str(uint64_t h, const char *s) { return s ? fnv(h, s, strlen(s) + 1) : fnv(h, "", 1); }
+static uint64_t fnv_nodes(uint64_t h, const rn_air_stitch_node *nodes, unsigned nnodes) {
+    for (unsigned i = 0; i < nnodes; i++) {
+        h = fnv_str(h, nodes[i].name);
+        h = fnv(h, &nodes[i].condition, sizeof(uint32_t));
+        h = fnv(h, &nodes[i].nargs, sizeof(uint32_t));
+        for (uint32_t j = 0; j < nodes[i].nargs; j++) {           // field by field: the struct has padding
+            const rn_air_stitch_arg *a = &nodes[i].args[j];
+            h = fnv(h, &a->kind, 4); h = fnv(h, &a->a, 4); h = fnv(h, &a->b, 8); h = fnv(h, &a->c, 4);
+        }
+        h = fnv(h, &nodes[i].ndeps, sizeof(uint32_t));
+        if (nodes[i].ndeps) h = fnv(h, nodes[i].deps, sizeof(uint32_t) * nodes[i].ndeps);
+    }
+    return h;
+}
+static int text_load(const char *cdir, uint64_t key, char **text, size_t *text_bytes) {
+    char path[1200];
+    snprintf(path, sizeof(path), "%s%016llx.ll", cdir, (unsigned long long)key);
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_uid != geteuid() || (fst.st_mode & 022)) { close(fd); return 0; }
+    rn_text_head h;
+    char *buf = NULL;
+    int ok = 0;
+    if (read(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && h.magic == RN_TEXT_MAGIC && h.key == key && h.bytes && h.bytes < (64u << 20)) {
+        buf = malloc(h.bytes + 1);
+        if (buf && read(fd, buf, h.bytes) == (ssize_t)h.bytes) { buf[h.bytes] = 0; ok = 1; }
+    }
+    close(fd);
+    if (!ok) { free(buf); return 0; }
+    *text = buf; *text_bytes = h.bytes;
+    return 1;
+}
+static void text_store(const char *cdir, uint64_t key, const char *text, size_t text_bytes) {
+    char path[1200], tmp[1260];
+    snprintf(path, sizeof(path), "%s%016llx.ll", cdir, (unsigned long long)key);
+    snprintf(tmp, sizeof(tmp), "%s.%d.%p", path, (int)getpid(), (void *)&path);
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    const rn_text_head h = {RN_TEXT_MAGIC, 0, text_bytes, key};
+    const int ok = write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && write(fd, text, text_bytes) == (ssize_t)text_bytes;
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) unlink(tmp);
+}
+
 int rn_air_stitch_function(const char *dir, const char *function, const rn_air_dag_fn *fns, unsigned nfns, const rn_air_stitch_node *nodes, unsigned nnodes, int output, char **text, size_t *text_bytes, char *err, size_t errlen) {
+    const char *cdir = cache_dir();
+    uint64_t key = 0;
+    if (cdir) {
+        key = fnv_str(text_key_start(dir, 1), function);
+        for (unsigned i = 0; i < nfns; i++) {
+            key = fnv_str(key, fns[i].name); key = fnv_str(key, fns[i].symbol);
+            key = fnv(key, &fns[i].bytes, sizeof(size_t)); key = fnv(key, fns[i].bitcode, fns[i].bytes);
+            key = fnv(key, &fns[i].nconsts, sizeof(uint32_t));
+            for (uint32_t c = 0; c < fns[i].nconsts; c++) {
+                const rn_air_const *k = &fns[i].consts[c];
+                key = fnv(key, &k->index, sizeof(int32_t)); key = fnv_str(key, k->name);
+                key = fnv(key, &k->size, sizeof(uint32_t)); key = fnv(key, k->data, k->size);
+            }
+        }
+        key = fnv(fnv_nodes(key, nodes, nnodes), &output, sizeof(output));
+        if (text_load(cdir, key, text, text_bytes)) return 0;
+    }
     if (load(dir, err, errlen)) return 1;
     if (!g_stitch_function) { snprintf(err, errlen, "the AIR translator library has no rn_air_stitch_function (DAG functions)"); return 1; }
-    return g_stitch_function(function, fns, nfns, nodes, nnodes, output, text, text_bytes, err, errlen);
+    const int rc = g_stitch_function(function, fns, nfns, nodes, nnodes, output, text, text_bytes, err, errlen);
+    if (!rc && cdir) text_store(cdir, key, *text, *text_bytes);
+    return rc;
 }
 
 int rn_air_link_runtime(const char *dir, const void *kernel, size_t bytes, const rn_air_stitch_fn *fns, unsigned nfns, char **text, size_t *text_bytes, char *err, size_t errlen) {
+    const char *cdir = cache_dir();
+    uint64_t key = 0;
+    if (cdir) {
+        key = fnv(fnv(text_key_start(dir, 2), &bytes, sizeof(bytes)), kernel, bytes);
+        for (unsigned i = 0; i < nfns; i++) { key = fnv_str(key, fns[i].name); key = fnv(key, &fns[i].bytes, sizeof(size_t)); key = fnv(key, fns[i].bitcode, fns[i].bytes); }
+        if (text_load(cdir, key, text, text_bytes)) return 0;
+    }
     if (load(dir, err, errlen)) return 1;
     if (!g_link_runtime) return rn_air_link_visible(dir, kernel, bytes, fns, nfns, text, text_bytes, err, errlen);
-    return g_link_runtime(kernel, bytes, fns, nfns, text, text_bytes, err, errlen);
+    const int rc = g_link_runtime(kernel, bytes, fns, nfns, text, text_bytes, err, errlen);
+    if (!rc && cdir) text_store(cdir, key, *text, *text_bytes);
+    return rc;
 }
 
 int rn_air_argument_layout(const char *dir, const void *bitcode, size_t bytes, const char *entry, uint32_t buffer_index, rn_air_arg_layout *out, char *err, size_t errlen) {

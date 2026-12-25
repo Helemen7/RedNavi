@@ -71,7 +71,32 @@ extern "C" int rn_smu13_dal_send(struct rn_device *adev, u32 msg, u32 arg, u32 *
 extern "C" int rn_smu13_read_metrics(struct rn_device *adev, u64 tableVramOff, struct rn_smu13_metrics *out) {
     const int rc = rn_smu13_send(adev, PPSMC_MSG_TransferTableSmu2Dram, SMU13_TABLE_SMU_METRICS, nullptr, nullptr, 100000);
     if (rc) return rc;
-    u32 *w = reinterpret_cast<u32 *>(out);
-    for (u32 i = 0; i < sizeof(*out) / 4; i++) w[i] = rn_vram_rd32(adev, tableVramOff + i * 4);
+    // Copy raw bytes instead of aliasing adjacent 16-bit fields through u32*.
+    for (u32 off = 0; off < sizeof(*out); off += 4) {
+        const u32 word = rn_vram_rd32(adev, tableVramOff + off);
+        __builtin_memcpy(reinterpret_cast<u8 *>(out) + off, &word, sizeof(word));
+    }
     return 0;
+}
+
+extern "C" int rn_smu13_read_od_table(struct rn_device *adev, u64 tableVramOff, struct rn_smu13_0_7_od_table *out) {
+    if (!adev || !out) return -EINVAL;
+    const int rc = rn_smu13_send(adev, PPSMC_MSG_TransferTableSmu2Dram, SMU13_TABLE_OVERDRIVE, nullptr, nullptr, 100000);
+    if (rc) return rc;
+    for (u32 off = 0; off < sizeof(*out); off += 4) {
+        const u32 word = rn_vram_rd32(adev, tableVramOff + off);
+        __builtin_memcpy(reinterpret_cast<u8 *>(out) + off, &word, sizeof(word));
+    }
+    return 0;
+}
+
+extern "C" int rn_smu13_write_od_table(struct rn_device *adev, u64 tableVramOff, const struct rn_smu13_0_7_od_table *in) {
+    if (!adev || !in) return -EINVAL;
+    for (u32 off = 0; off < sizeof(*in); off += 4) {
+        u32 word = 0;
+        __builtin_memcpy(&word, reinterpret_cast<const u8 *>(in) + off, sizeof(word));
+        rn_vram_wr32(adev, tableVramOff + off, word);
+    }
+    (void)rn_vram_rd32(adev, tableVramOff);  // flush posted VRAM writes before SMU DMA read
+    return rn_smu13_send(adev, PPSMC_MSG_TransferTableDram2Smu, SMU13_TABLE_OVERDRIVE, nullptr, nullptr, 100000);
 }

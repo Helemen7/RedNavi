@@ -34,6 +34,20 @@
 				<true/>
 			</dict>
 		</dict>
+		<key>RedNaviFBHead</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.rednavi.RedNaviFB</string>
+			<key>IOClass</key>
+			<string>AMDRedNaviFB</string>
+			<key>IOProviderClass</key>
+			<string>RedNaviDisplayHead</string>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>rednavi-fb-ready</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>

@@ -120,6 +120,18 @@ Not needed. "If absent" is what happens without the boot-arg.
 | `rednavi_ladder33` | RX 7600 only: 1 to 4, how far the bring-up goes. It takes **no defaults**: each stage's boot-arg must be given ([NAVI33_LADDER.md](NAVI33_LADDER.md)). |
 | `rednavi_ladder32` | RX 7700 XT, in builds before its full start was enabled: 1 to 5, the same for that card ([NAVI32_7700XT_LADDER.md](NAVI32_7700XT_LADDER.md)). |
 | `rednavi_psp_tmr_off_mb` | Places the TMR at this VRAM offset instead of the board's own. |
+| `rednavi_gop_noaccel` | RX 7600 only: 1 publishes the pipe the GOP lit as the framebuffer even when the GPU queues did not come up (no acceleration). Without it the boot framebuffer stays in that case. |
+| `rednavi_gop_ordered` | RX 7600 only: 1 starts the framebuffer and the accelerator in a fixed order (insideee's ordered bring-up), only when the probe reports the inherited pipe, a fixed mode, a ready framebuffer and graphics queue. Read by RedNaviFB and RedNaviAccel2. |
+| `rednavi_inherit_flip` | RX 7600 only: 0 keeps one surface on an inherited pipe (no page flips between two), on both heads. |
+| `rednavi_unscale_gop` | RX 7600 only: 0 keeps a GOP picture that is scaled to the panel. By default the pipe is reprogrammed to the native size. |
+| `rednavi_multipipe` | RX 7600 only: 1 lights a second monitor on pipe 1 (HDMI or DisplayPort). 2 also publishes it to macOS as a second framebuffer. Not verified in this tree. |
+| `rednavi_dcn321_edid` | RX 7600 only: 1 reads the EDID of the inherited link over DDC (DCN 3.2.1). |
+| `rednavi_dcn321_modeset` | RX 7600 only: mode changes on the inherited pipe (DCN 3.2.1). |
+| `rednavi_dcn321_dp` | RX 7600 only: looks for a DisplayPort monitor (AUX, sink caps, EDID) next to the inherited pipe, for `rednavi_multipipe`. |
+| `rednavi_smu_monitor` | RX 7600 only: 2 runs the managed SMU loop (metrics, thermal and fan policy) instead of the plain `smu-power` readings. |
+| `rednavi_thermal_mode` | RX 7600 only: 1 computes the clock policy and publishes it without applying it, 2 applies it. Turns on the managed SMU loop. |
+| `rednavi_thermal_allow_unverified` | RX 7600 only: 1 lets `rednavi_thermal_mode=2` act although the SMU's driver interface version is not the verified one. |
+| `rednavi_fan_mode` | RX 7600 only: 1 drives the fan from our own curve. Turns on the managed SMU loop. |
 
 ## The older DisplayPort path
 
@@ -176,8 +188,8 @@ For work on the driver. They publish properties on the `RedNaviProbe` node or ch
 | `rednavi_fb_pmtrace` | Records the power calls in `pm-trace`. |
 | `rednavi_fb_notify` | Sends the power notifications from the power attribute. |
 | `rednavi_fb_accbacked` | Marks the modes as accelerator-backed. |
-| `rednavi_fb_dependent` | No effect any more. |
 | `rednavi_accel2_pipe` | 0: no display pipe bring-up. |
+| `rednavi_accel2_stream` | 0: the CPU copy of a 32-bit surface to the display uses `memcpy` instead of non-temporal stores (`movnti`). On by default on every card since the RX 7600 merge. |
 | `rednavi_accel2_pipe_nores` | 1: no resource for the scanout. |
 | `rednavi_accel2_pipe_retain` | 0: leaves out the extra reference of the hand-made client. WindowServer's exit then panicked the kernel. |
 | `rednavi_accel2_legacy_pipe` | Apple's legacy pipe class. Only with `rednavi_accel2_pipe_class=0`. |
@@ -198,6 +210,7 @@ For work on the driver. They publish properties on the `RedNaviProbe` node or ch
 ## No longer used
 
 - `rednavi_keep_boot_fb`: no kext reads it. Remove it.
+- `rednavi_fb_dependent`: no kext reads it since 2026-12-25 (`IOFBDependentID` and `IOFBDependentIndex` are always set). Remove it.
 - `rednavi_accel_link`, `rednavi_accel_answer`, `rednavi_accel_caps`: the old `RedNaviAccel.kext`, which must not be installed.
 
 ## Boot-args that are not ours

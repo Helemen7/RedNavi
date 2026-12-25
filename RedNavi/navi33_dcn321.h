@@ -202,10 +202,10 @@ inline Error snapshot(const Device &d, const Reader &reader,
     s.pitchPixels = (pitch & 0x3fffu) + 1u;
     s.dccEnabled = (extra & 2u) != 0u;
     s.tmzEnabled = (extra & 1u) != 0u;
-    s.surfaceMcAddress = (uint64_t(hi) << 32u) | lo;
-    s.earliestMcAddress = (uint64_t(earliestHi) << 32u) | earliest;
-    s.inuseMcAddress = (uint64_t(inuseHi) << 32u) | inuse;
-    s.metaMcAddress = (uint64_t(metaHi) << 32u) | meta;
+    s.surfaceMcAddress = (uint64_t(hi & 0xffffu) << 32u) | lo;
+    s.earliestMcAddress = (uint64_t(earliestHi & 0xffffu) << 32u) | earliest;
+    s.inuseMcAddress = (uint64_t(inuseHi & 0xffffu) << 32u) | inuse;
+    s.metaMcAddress = (uint64_t(metaHi & 0xffffu) << 32u) | meta;
     s.flipControl2 = flip2;
     s.tripleBuffer = (flip2 & (1u << 10)) != 0u;
     // The timing of the pipe, worked out from the registers of the timing generator. The total of a line and of a frame

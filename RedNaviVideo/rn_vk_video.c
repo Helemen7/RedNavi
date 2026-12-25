@@ -259,7 +259,7 @@ typedef struct {
 } rn_ff_api_t;
 
 #define RN_VIDEO_HOST_CACHE_MAX    24u
-#define RN_VIDEO_HOST_CACHE_BUDGET (192u * 1024u * 1024u)
+#define RN_VIDEO_HOST_CACHE_BUDGET (512u * 1024u * 1024u)
 
 typedef struct {
     uintptr_t       start;
@@ -354,6 +354,10 @@ struct rn_vk_video_session {
     size_t                xfer_bounce_size;
     bool                  xfer_bounce_coherent;
     bool                  xfer_bounce_failed;
+    VkBuffer              xfer_vram_buf;
+    VkDeviceMemory        xfer_vram_mem;
+    size_t                xfer_vram_size;
+    bool                  xfer_vram_failed;
     bool                  xfer_vk_init;
     bool                  xfer_vk_failed;
     rn_video_host_entry_t host_cache[RN_VIDEO_HOST_CACHE_MAX];
@@ -1234,6 +1238,13 @@ static void rn_video_bounce_free_locked(rn_vk_video_session_t *s) {
     s->xfer_bounce_mem = VK_NULL_HANDLE;
     s->xfer_bounce_size = 0;
     s->xfer_bounce_coherent = false;
+    if (s->xfer_vram_buf != VK_NULL_HANDLE && ctx->vkDestroyBuffer)
+        ctx->vkDestroyBuffer(ctx->vk_dev, s->xfer_vram_buf, NULL);
+    s->xfer_vram_buf = VK_NULL_HANDLE;
+    if (s->xfer_vram_mem != VK_NULL_HANDLE && ctx->vkFreeMemory)
+        ctx->vkFreeMemory(ctx->vk_dev, s->xfer_vram_mem, NULL);
+    s->xfer_vram_mem = VK_NULL_HANDLE;
+    s->xfer_vram_size = 0;
 }
 
 static void rn_video_xfer_cleanup_locked(rn_vk_video_session_t *s) {
@@ -1585,6 +1596,78 @@ static int rn_video_bounce_ensure_locked(rn_vk_video_session_t *s, size_t need_b
     return 0;
 }
 
+static int rn_video_vram_bounce_ensure_locked(rn_vk_video_session_t *s, size_t need_bytes) {
+    if (s->xfer_vram_failed) return -ENOTSUP;
+    if (s->xfer_vram_buf != VK_NULL_HANDLE && s->xfer_vram_size >= need_bytes) return 0;
+    rn_vk_video_ctx_t *ctx = s->ctx;
+    if (!ctx || !ctx->vkCmdCopyBuffer || !ctx->vkCreateBuffer || !ctx->vkAllocateMemory) {
+        s->xfer_vram_failed = true;
+        return -ENOTSUP;
+    }
+    if (s->xfer_vram_buf != VK_NULL_HANDLE && ctx->vkDestroyBuffer)
+        ctx->vkDestroyBuffer(ctx->vk_dev, s->xfer_vram_buf, NULL);
+    s->xfer_vram_buf = VK_NULL_HANDLE;
+    if (s->xfer_vram_mem != VK_NULL_HANDLE && ctx->vkFreeMemory)
+        ctx->vkFreeMemory(ctx->vk_dev, s->xfer_vram_mem, NULL);
+    s->xfer_vram_mem = VK_NULL_HANDLE;
+    s->xfer_vram_size = 0;
+    const size_t alloc_bytes = (need_bytes + 65535u) & ~(size_t)65535u;
+    if (alloc_bytes < need_bytes) return -ENOMEM;
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = (VkDeviceSize)alloc_bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    if (ctx->vkCreateBuffer(ctx->vk_dev, &bci, NULL, &s->xfer_vram_buf) != VK_SUCCESS) {
+        s->xfer_vram_buf = VK_NULL_HANDLE;
+        s->xfer_vram_failed = true;
+        return -ENOMEM;
+    }
+    VkMemoryRequirements mr;
+    ctx->vkGetBufferMemoryRequirements(ctx->vk_dev, s->xfer_vram_buf, &mr);
+    int mem_type = -1;
+    // Prefer pure DEVICE_LOCAL VRAM (non-host-visible) so detiling runs at full GDDR6/MALL bandwidth.
+    for (int pass = 0; pass < 2 && mem_type < 0; pass++) {
+        for (uint32_t i = 0; i < ctx->mem_props.memoryTypeCount; i++) {
+            const VkMemoryPropertyFlags f = ctx->mem_props.memoryTypes[i].propertyFlags;
+            if (!(mr.memoryTypeBits & (1u << i))) continue;
+            if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) continue;
+            if (pass == 0 && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) continue;
+            mem_type = (int)i;
+            break;
+        }
+    }
+    if (mem_type < 0) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, s->xfer_vram_buf, NULL);
+        s->xfer_vram_buf = VK_NULL_HANDLE;
+        s->xfer_vram_failed = true;
+        return -ENOTSUP;
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = (uint32_t)mem_type,
+    };
+    if (ctx->vkAllocateMemory(ctx->vk_dev, &mai, NULL, &s->xfer_vram_mem) != VK_SUCCESS) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, s->xfer_vram_buf, NULL);
+        s->xfer_vram_buf = VK_NULL_HANDLE;
+        s->xfer_vram_mem = VK_NULL_HANDLE;
+        s->xfer_vram_failed = true;
+        return -ENOMEM;
+    }
+    if (ctx->vkBindBufferMemory(ctx->vk_dev, s->xfer_vram_buf, s->xfer_vram_mem, 0) != VK_SUCCESS) {
+        ctx->vkDestroyBuffer(ctx->vk_dev, s->xfer_vram_buf, NULL);
+        ctx->vkFreeMemory(ctx->vk_dev, s->xfer_vram_mem, NULL);
+        s->xfer_vram_buf = VK_NULL_HANDLE;
+        s->xfer_vram_mem = VK_NULL_HANDLE;
+        s->xfer_vram_failed = true;
+        return -EIO;
+    }
+    s->xfer_vram_size = alloc_bytes;
+    return 0;
+}
+
 static int rn_video_copy_hwframe_to_vkbuf_locked(
     rn_vk_video_session_t *s, AVFrame *hw_frame, uint32_t width, uint32_t height, unsigned depth,
     VkBuffer dst_buf, size_t y_off, size_t y_pitch, size_t uv_off, size_t uv_pitch) {
@@ -1695,8 +1778,15 @@ static int rn_video_copy_hwframe_to_vkbuf_locked(
     };
     ctx->vkCmdPipelineBarrier2(s->xfer_cmd, &dep_pre);
 
+    const size_t y_bytes = y_pitch * (size_t)height;
+    const size_t uv_bytes = uv_pitch * (size_t)uv_h;
+    const size_t uv_vram_off = (y_bytes + 255u) & ~(size_t)255u;
+    const bool use_vram = (uv_vram_off >= y_bytes && uv_vram_off + uv_bytes >= uv_vram_off &&
+                           rn_video_vram_bounce_ensure_locked(s, uv_vram_off + uv_bytes) == 0);
+    VkBuffer detile_dst = use_vram ? s->xfer_vram_buf : dst_buf;
+
     VkBufferImageCopy y_copy = {
-        .bufferOffset = (VkDeviceSize)y_off,
+        .bufferOffset = (VkDeviceSize)(use_vram ? 0u : y_off),
         .bufferRowLength = (uint32_t)(y_pitch / bytes),
         .bufferImageHeight = height,
         .imageSubresource = {
@@ -1707,10 +1797,10 @@ static int rn_video_copy_hwframe_to_vkbuf_locked(
         .imageExtent = {width, height, 1},
     };
     ctx->vkCmdCopyImageToBuffer(s->xfer_cmd, vkf->img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                dst_buf, 1, &y_copy);
+                                detile_dst, 1, &y_copy);
 
     VkBufferImageCopy uv_copy = {
-        .bufferOffset = (VkDeviceSize)uv_off,
+        .bufferOffset = (VkDeviceSize)(use_vram ? uv_vram_off : uv_off),
         .bufferRowLength = (uint32_t)(uv_pitch / (2u * bytes)),
         .bufferImageHeight = uv_h,
         .imageSubresource = {
@@ -1723,7 +1813,28 @@ static int rn_video_copy_hwframe_to_vkbuf_locked(
     ctx->vkCmdCopyImageToBuffer(s->xfer_cmd,
                                 (nb_imgs == 1u) ? vkf->img[0] : vkf->img[1],
                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                dst_buf, 1, &uv_copy);
+                                detile_dst, 1, &uv_copy);
+
+    if (use_vram) {
+        VkMemoryBarrier2 mid_barrier = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+        };
+        VkDependencyInfo dep_mid = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mid_barrier,
+        };
+        ctx->vkCmdPipelineBarrier2(s->xfer_cmd, &dep_mid);
+        VkBufferCopy regions[2] = {
+            {.srcOffset = 0, .dstOffset = (VkDeviceSize)y_off, .size = (VkDeviceSize)y_bytes},
+            {.srcOffset = (VkDeviceSize)uv_vram_off, .dstOffset = (VkDeviceSize)uv_off, .size = (VkDeviceSize)uv_bytes},
+        };
+        ctx->vkCmdCopyBuffer(s->xfer_cmd, s->xfer_vram_buf, dst_buf, 2, regions);
+    }
 
     VkMemoryBarrier2 host_barrier = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,

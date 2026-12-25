@@ -13,3 +13,6 @@ rn_test_x86
 mesa-bridge/bridge_test
 __pycache__/
 RedNavi/vcn_fw.h
+
+# Local downloaded AMD firmware blobs (never commit)
+fw/

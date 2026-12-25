@@ -49,6 +49,7 @@ static std::vector<Ip> navi32() {
         {RN_HWID_GC, 0, 11, 0, 3, {0x1260, 0xa000, 0x1c000, 0x2402c00}},
         {RN_HWID_MP0, 0, 13, 0, 10, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
         {RN_HWID_MP1, 0, 13, 0, 10, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
+        {RN_HWID_MMHUB, 0, 3, 0, 0, {0x1a000}},
         {RN_HWID_SDMA0, 0, 6, 0, 3, {0x1260, 0xa000, 0x1c000, 0x2402c00}},
     };
 }
@@ -72,6 +73,19 @@ static void testLookup() {
     const rn_asic_board *board = nullptr;
     const rn_asic *a = rn_asic_lookup(t.data(), len, 0x747E, &board);
     CHECK(a && !strcmp(a->name, "Navi 32") && board && board->vram_mb == 16384 && !strcmp(board->model, "AMD Radeon RX 7800 XT"));
+    CHECK(!rn_asic_uses_halted_rs64(a) && a && !a->ladder_bringup);
+    CHECK(!rn_mmhub_is_302(t.data(), len));
+    {
+        std::vector<Ip> mm302 = navi32();
+        for (Ip &ip : mm302) if (ip.hwId == RN_HWID_MMHUB) ip.rev = 2;
+        std::vector<uint8_t> t302 = build(mm302);
+        CHECK(rn_mmhub_is_302(t302.data(), static_cast<uint32_t>(t302.size())));
+    }
+    CHECK(!rn_mmhub_is_302(nullptr, 0));
+    CHECK(!rn_asic_uses_halted_rs64(nullptr));
+    CHECK(!strcmp(rn_display_mode_name(RN_DISPLAY_NONE), "none"));
+    CHECK(!strcmp(rn_display_mode_name(RN_DISPLAY_OWN), "own"));
+    CHECK(!strcmp(rn_display_mode_name(RN_DISPLAY_INHERIT), "inherit-gop"));
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr));              // right versions, a device ID that is not a Navi 32 board
     CHECK(board && board->write_ok == 1);
     // Boards that share the device ID are told apart by the memory size the register reports (16368 MB on the 7800 XT, about 12272 MB on the 7700 XT).
@@ -126,6 +140,14 @@ static void testDrivesDisplay() {
     CHECK(rn_board_accel2_delay(0x747E, 12272) == 30); // RX 7700 XT
     CHECK(rn_board_accel2_delay(0x747E, 0) == 0);
     CHECK(rn_board_accel2_delay(0x7480, 8176) == 0);
+    CHECK(rn_board_display(0x747E, 16368) == RN_DISPLAY_OWN);       // RX 7800 XT, RCC_CONFIG_MEMSIZE as read on the card
+    CHECK(rn_board_display(0x747E, 12272) == RN_DISPLAY_OWN);       // RX 7700 XT
+    CHECK(rn_board_display(0x7480, 8176) == RN_DISPLAY_INHERIT);    // RX 7600: no replay, inherits the pipe the GOP lit
+    CHECK(rn_board_display(0x7480, 0) == RN_DISPLAY_NONE);          // unread size: keep the boot framebuffer
+    CHECK(rn_board_display(0x744C, 24560) == RN_DISPLAY_NONE);      // Navi 31: not in the table
+    CHECK(rn_board_display(0x747E, 8176) == RN_DISPLAY_NONE);       // a size that is no board of the ID
+    CHECK(rn_board_display(0x747E, 0) == RN_DISPLAY_NONE);          // unread size: not a wildcard
+    CHECK(rn_board_display(0x747E, 0xFFFFFFFF) == RN_DISPLAY_NONE); // a dead read of the register
 }
 
 static void testBad() {
@@ -158,6 +180,8 @@ static void testRealNavi33() {
     const rn_asic_board *board = nullptr;
     const rn_asic *a = rn_asic_lookup(t.data(), len, 0x7480, &board, 8176);
     CHECK(a && !strcmp(a->name, "Navi 33") && board && !strcmp(board->model, "AMD Radeon RX 7600") && board->vram_mb == 8192);
+    CHECK(rn_asic_uses_halted_rs64(a) && a && a->ladder_bringup == 1);
+    CHECK(rn_mmhub_is_302(t.data(), len));
     CHECK(board && board->write_ok == 0 && !board->replay && board->psp_tmr_mb == 8128 && (uint64_t)board->psp_tmr_mb < board->vram_mb);
     CHECK(a && a->drm_info && a->drm_info->dev_info[0] == 0x80 && a->drm_info->dev_info[1] == 0x74 && a->drm_info->fw_count == 16);
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 16368));       // right ID, the memory of another card
@@ -193,6 +217,7 @@ int main(int argc, char **argv) {
     CHECK(rn_gc_select({11, 0, 2}) == 1 && regGCMC_VM_FB_LOCATION_BASE == 0x1678 && regGCVM_L2_CNTL == 0x15bc);
     CHECK(rn_gc_select({11, 0, 3}) == 1 && regGCMC_VM_FB_LOCATION_BASE == 0x1688 && regGCVM_L2_CNTL == 0x15c0);
     CHECK(rn_gc_select({11, 5, 0}) == 0 && regGCMC_VM_FB_LOCATION_BASE == 0x1688);   // no table: the selection stays
+    CHECK(rn_gb_addr_config_fallback({11, 0, 3}) == 0x444 && rn_gb_addr_config_fallback({11, 0, 2}) == 0x343 && rn_gb_addr_config_fallback({11, 0, 0}) == 0);
     testVersions();
     testLookup();
     testBad();

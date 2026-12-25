@@ -108,6 +108,15 @@ static void seal(uint8_t *block) {                                        // the
     block[127] = static_cast<uint8_t>(-sum);
 }
 
+// The checksum of a DisplayID section (bytes 1 to 4 + its length, then the checksum byte), as Linux validate_displayid checks it, then that of the block.
+static void sealDisplayId(uint8_t *x) {
+    const unsigned end = 5u + x[2];
+    uint8_t sum = 0;
+    for (unsigned i = 1; i < end; i++) sum = static_cast<uint8_t>(sum + x[i]);
+    x[end] = static_cast<uint8_t>(-sum);
+    seal(x);
+}
+
 static void put16(uint8_t *d, unsigned v) { d[0] = static_cast<uint8_t>(v); d[1] = static_cast<uint8_t>(v >> 8); }
 
 // A DisplayID detailed timing, every field stored less one. The clock is in the unit of the data block.
@@ -135,7 +144,7 @@ static void testDisplayId() {
     b += 43;
     b[0] = 0x03; b[1] = 0; b[2] = 20;                                     // type I, 10 kHz
     putDisplayIdTiming(b + 3, 49775, 2560, 160, 48, 32, 1440, 85, 3, 5);
-    seal(x);
+    sealDisplayId(x);
     rn_edid_info info;
     CHECK(rn_edid_parse(e, sizeof(e), &info) == 0);
     const rn_mode *m = find(info, 3440, 1440, 100);
@@ -147,7 +156,7 @@ static void testDisplayId() {
     CHECK(info.modes[0].preferred && info.modes[0].hactive == 1920);
     CHECK(rn_edid_parse(e, 256, &info) == 0 && !find(info, 3440, 1440, 100));   // the third block not read
     b[2] = 200;                                                           // a data block that runs past the section
-    seal(x);
+    sealDisplayId(x);
     CHECK(rn_edid_parse(e, sizeof(e), &info) == 0 && find(info, 3440, 1440, 100) && !find(info, 2560, 1440, 120));
     x[2] = 250;
     seal(x);

@@ -1,6 +1,6 @@
 # RX 7600 (Navi 33): the bring-up ladder
 
-State (2026-11-22): the staged RX 7600 runs recorded below have progressed through PSP/SMU, GC, SDMA, graphics and compute queues, MES, a user-client shader dispatch, RADV Vulkan compute/graphics tests, and the 14-test Metal suite (four consecutive boots after the late-attach accelerator change). These are meaningful Navi 33 compute/graphics results, but **they do not establish native display support**: the test machine's display was on another GPU, and presentation, WindowServer composition and RX 7600 framebuffer output were not tested. The production ASIC row on `main` remains fail-closed (`write_ok = 0`, `replay = nullptr`); the staged test results must not be read as permission to enable the generic write path.
+State (2026-11-22): the staged RX 7600 runs recorded below have progressed through PSP/SMU, GC, SDMA, graphics and compute queues, MES, a user-client shader dispatch, RADV Vulkan compute/graphics tests, and the 14-test Metal suite (four consecutive boots after the late-attach accelerator change). These are meaningful Navi 33 compute/graphics results, but **they do not establish native display support**: the test machine's display was on another GPU, and presentation, WindowServer composition and RX 7600 framebuffer output were not tested. The production ASIC row on `main` keeps `write_ok = 0` and `replay = nullptr`; the staged test results must not be read as permission to enable the generic write path. The display is handled without writes: see [Display: the GOP's pipe](#display-the-gops-pipe).
 
 ## Why a ladder
 
@@ -101,6 +101,10 @@ Run it in steps, one boot each, adding to the rung 3 boot-args (keep `rednavi_mm
 - 4b: 4a plus `rednavi_compute_test=1 rednavi_gc_awake=1`. Property `compute-test` (`ok` 1).
 - 4c: 4b plus `rednavi_mes_clean=1 rednavi_mes_step=5`. Properties `mes-progress`, `mes-state` and the MES result properties (the compute queue is mapped by the MES, `ok` set when the queue is active).
 
+On Navi 33 with both `rednavi_gc_init=1` and `rednavi_gfx_test=1`, the ring test now holds PFP, ME and MEC halted until the RS64 entries and the direct queue are ready. `gfx-init-rs64` records the halt, entry mask, MEC resume and idle checks. Inspect `gfx-init-error` before interpreting a missing downstream result. Step 4 in `gfx-test` alone does not prove success: check `ok`, scratch and the pointer shadow. The optional MES graphics queue has its own step counter.
+
+On an RX 7600 (GC 11.0.2, macOS Tahoe 25G429), the previous sequence stalled with scratch `0xcafedead`, shadow read pointer 0 and write pointer 8. With the revised sequence in a local build, the entry mask was `0xff`, pre-submit status was zero, scratch was `0xdeadbeef` and both shadow and write pointer were 8. The raw read pointer still read zero. MES reached step 5 and its graphics queue reached step 7 with fence `0x77` and no recorded fault. The local build also had separate display changes. These observations do not establish the sole cause of the intermittent stall or test the RX 7800 XT on hardware.
+
 After a hang: `nvram rednavi-trace` and the last lines of the verbose log. Not verified: every register of these stages on Navi 33.
 
 **4a and 4b on the RX 7600:** `gfx-test` `ok` 1 (`scratch` 0xdeadbeef, `rptr_shadow` = `wptr` = 8, no fault) and `compute-test` `ok` 1 (`scratch` 0xdeadbeef, queue active, `rptr` = `wptr` = 8, no fault). The first 4c run did nothing: `rn_mes_start` returns at once without a doorbell map, so 4c also needs `rednavi_doorbell_test=1 rednavi_doorbell_s2a=1` (as on the 7800 XT; this writes the NBIO doorbell aperture and S2A entries, an unverified block on NBIF 4.3.1). The kext now publishes `mes-skip` when the map is missing.
@@ -132,3 +136,16 @@ With the accelerator kext installed, the probe's graphics ring stopped working o
 Commit 192f9dd: on a card with no display (no `rednavi_fb=1`), the accelerator's `probe()` refuses until the `RedNaviProbe` service is registered, and a thread call re-runs the PCI device's matching once it is. With that kext and the HEAD plug-in (package `mtlpkg5`), four boots in a row on the tester's RX 7600 each gave `gfx-test` ok 1, the graphics queue at step 7, and **all 14 Metal tests of `run_all_metal_tests.sh` passed**: COMPUTE (0 of 256 wrong), AIR, TRI, QUAD, DEPTH, BLIT (including texture to IOSurface, 0 bytes wrong), RASTER, LOADSTORE, FORMAT, VIEW, FC, TEX, IOSURFACE and EVENT (also across two processes). The device name is "AMD Radeon RX 7600 (RADV NAVI33)".
 
 Before the change the same setup failed on every boot reported (three); after it, four of four passed. The mechanism is not seen directly: the accelerator log shows its first accepted probe 18.7 to 20.6 s after boot, and a refused probe leaves no trace, so the logs cannot show whether a refusal and a re-match happened. Not run on this card: presentation, WindowServer, the display.
+
+## Display: the GOP's pipe
+
+The RX 7600 row has `inherit_gop = 1` (`RedNavi/asic_navi33.cpp`). On such a board the kext does not program the display: it takes over the pipe the GOP lit at boot, read-only, and publishes the surface that pipe scans out as the framebuffer. The design and the DCN 3.2.1 snapshot (`RedNavi/navi33_dcn321.h`) are darrenintr's, from the fork in which this already drives a GPU-composed desktop on an RX 7600.
+
+- `RedNaviProbe::probe()` takes the IOFramebuffer slot for an `inherit_gop` board only when the boot console (`IOPlatformExpert::getConsoleInfo`, the GOP framebuffer macOS was handed) lies inside this card's BAR0. On a machine whose monitor is on another GPU the card keeps the read-only personality, and no display register is read.
+- `inheritGopPipe()` (in `start()`, before any stage writes to the card) reads `OTG_CLOCK_CONTROL` (bit 8) and `OTG_CONTROL` (bit 0) of pipe 0 first, then the snapshot of pipe 0. It needs a decoding timing, a linear ARGB8888 surface without DCC, TMZ or rotation, the whole picture in the viewport, and a surface below 0x02000000 in VRAM (below everything the kext allocates) and inside BAR0. The pixel clock is worked out from the frame period, timed over four frames of the frame counter.
+- Before publishing it requires that the surface is the boot console (`bar0 + offset == v_baseAddr`) and that pipe 0 is scanning it out (no flip pending, earliest address equal to the programmed one).
+- It publishes `fb-width`, `fb-height`, `fb-pitch`, `fb-refresh`, `fb-timing`, a one-entry `fb-modes`, `fb-current-mode` 0, `fb-scanout-phys` (BAR0 plus the surface offset), then `rednavi-fb-ready`. `gop-pipe` holds the raw snapshot and `fb-inherit` the outcome (or why it failed). No `cursor-hw`: the cursor stays in software. Mode changes return unsupported, and the pipe has one surface, never flipped.
+- When any check fails, `start()` returns false and IOKit starts the boot framebuffer instead. `rednavi_fb=0` forces that.
+
+Status: built and host-tested; not yet run on an RX 7600 in this form (2026-12-12).
+

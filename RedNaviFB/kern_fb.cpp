@@ -22,11 +22,14 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include "../RedNavi/edid.h"
 #include "../RedNavi/rn_boot_args.h"
+#include "../RedNavi/display_policy_io.h"
+#include "rn_fb_attr_policy.h"
 
-#define kRNFbMaxModes 32
+#define kRNFbMaxModes 64
 
 static bool gDefaults;       // the probe's kRNDefaultsKey, read at the top of start()
 static bool bootArg(const char *name, void *value, int size) { return rn_boot_arg(gDefaults, name, value, size); }
@@ -46,13 +49,19 @@ class AMDRedNaviFB : public IOFramebuffer {
     OSDeclareDefaultStructors(AMDRedNaviFB)
 
     uint64_t scanoutPhys {0};          // CPU physical address of the surface (BAR0 + offset)
+    uint32_t headIndex {0};
+    uint32_t notifyTicks {0};
     uint32_t fbWidth {1920}, fbHeight {1080}, fbPitch {7680}, fbRefresh {60};   // the mode on the wire
 
     struct ModeEntry { uint32_t w, h, refresh, probeIndex; };
+    rn_mode fixedTiming {};            // validated wire timing of an inherited fixed-mode pipe
+    bool fixedModeQueryAlias {false};  // true only on a verified single-mode inherited display
+    bool hasModeTimings {false};       // true when the probe published per-mode fb-mode-timings
     ModeEntry modes[kRNFbMaxModes] {};
     uint32_t modeCount {0};
     uint32_t ghostTries {0};
     uint32_t pmTries {0};
+    rn_fb_attr::State attrState {};
     bool ghostGone {false};
     uint32_t curMode {0};              // index into modes[]; the mode id WindowServer sees is index + 1
 
@@ -62,12 +71,17 @@ class AMDRedNaviFB : public IOFramebuffer {
     IOTimerEventSource *diagTimer {nullptr};
     IOTimerEventSource *vblTimer {nullptr};                          // at the mode's refresh rate while a vertical blank procedure is registered (bit 4)
     uint64_t vblNext {0};                                            // absolute time of its next tick
+    uint64_t vblPeriodNs {0};
+    uint32_t vblTicks {0};
+    // Seqlock-protected (vblLast, vblPeriod) pair read by getVBLTime() without blocking or tearing.
+    volatile uint32_t vblSeq {0};
     volatile uint64_t vblLast {0}, vblPeriod {0};                    // the last tick and the period, as getVBLTime reports them (WindowServer's display link paces on them)
     // The family registers the vertical blank type more than once (its own handler, which keeps the shared-memory vblTime/vblDelta/vblCount that WindowServer paces on, and others):
     // every registration is kept, each with its own handle, and the timer calls all of them that are enabled.
     struct VblReg { IOFBInterruptProc proc; OSObject *target; void *ref; bool enabled; } vblRegs[4] {};
     IOFBInterruptProc connProc {nullptr}; OSObject *connTarget {nullptr}; void *connRef {nullptr};
     IOMemoryMap *diagMap {nullptr};
+    volatile bool diagDirty {false};
     uint32_t calls[8] {};              // 0 aperture, 1 setAttr, 2 getAttr, 3 setConnAttr, 4 getConnAttr, 5 setMode, 6 cursor, 7 other
     uint32_t attrLog[16] {};           // ring of "kind << 28 | low 28 bits of selector"; selectors are fourcc, see attrRaw
     uint32_t attrRaw[16] {};
@@ -78,7 +92,8 @@ class AMDRedNaviFB : public IOFramebuffer {
         attrLog[attrPos & 15] = kind;
         attrRaw[attrPos & 15] = sel;
         attrPos++;
-        publishDiag();
+        // Defer BAR0 reads and IORegistry writes to the 1 Hz diagTimer so high-rate setCursorState() calls never stall vblTimer.
+        diagDirty = true;
     }
 
     void publishDiag() {
@@ -136,7 +151,7 @@ class AMDRedNaviFB : public IOFramebuffer {
             OSObject *o;
             while ((o = it->getNextObject())) {
                 IOService *fb = OSDynamicCast(IOService, o);
-                if (!fb || fb == this || fb->getProvider() != pci) continue;
+                if (!fb || fb == this || fb->metaCast("AMDRedNaviFB") || fb->getProvider() != pci) continue;
                 fbs++;
                 OSIterator *kids = fb->getChildIterator(gIOServicePlane);
                 if (!kids) continue;
@@ -239,7 +254,78 @@ class AMDRedNaviFB : public IOFramebuffer {
         return asked;
     }
 
+    thread_call_t deferCall {nullptr};
+    static rn_display::MatchGate matchGate;
+    static volatile uint32_t head0Started;
+    static void matchAfterAccelerator(thread_call_param_t instance, thread_call_param_t arg) {
+        auto *self = static_cast<AMDRedNaviFB *>(instance);
+        auto *provider = static_cast<IOService *>(arg);
+        const uint64_t provId = provider->getRegistryEntryID();
+        uint64_t provHead = 0;
+        if (OSNumber *hn = OSDynamicCast(OSNumber, provider->getProperty("head-index")))
+            provHead = hn->unsigned64BitValue();
+        IOService *pci = provider->getProvider();
+        IOService *accel = nullptr;
+        uint64_t deadline = 0, now = 0;
+        clock_interval_to_deadline(3000, NSEC_PER_MSEC, &deadline);
+        do {
+            if (pci) accel = rn_display::findSiblingService(pci, "RedNaviAccel2");
+            if (accel) break;
+            OSDictionary *match = IOService::serviceMatching("RedNaviAccel2");
+            IOService *any = match ? IOService::waitForMatchingService(match, 200000000ULL) : nullptr;
+            if (match) match->release();
+            if (any) {
+                if (pci && any->getProvider() == pci) { accel = any; break; }
+                any->release();
+            }
+            IOSleep(20);
+            clock_get_uptime(&now);
+        } while (now < deadline);
+        const bool paired = accel && pci && accel->getProvider() == pci &&
+                            rn_display::propStringEq(accel, "display-bringup-mode", "ordered-inherit");
+        if (accel) accel->release();
+        // Ensure Head 0 (RedNaviProbe) always matches AMDRedNaviFB and claims pipe 0 before Head 1 registers,
+        // preventing IOKit race swaps between pipe 0/1 and AAPL,DisplayPipe / IOFBDependentIndex.
+        if (provHead > 0) {
+            uint64_t h0Deadline = 0, h0Now = 0;
+            clock_interval_to_deadline(1500, NSEC_PER_MSEC, &h0Deadline);
+            while (!__atomic_load_n(&head0Started, __ATOMIC_ACQUIRE)) {
+                clock_get_uptime(&h0Now);
+                if (h0Now >= h0Deadline) break;
+                IOSleep(10);
+            }
+            if (__atomic_load_n(&head0Started, __ATOMIC_ACQUIRE)) IOSleep(20);
+        }
+        provider->setProperty("rednavi-fb-match", paired ? "accelerator registered" : (pci ? "fallback" : "no pci parent"));
+        matchGate.release(provId);
+        if (!(provider->getState() & kIOServiceInactiveState)) provider->registerService();
+        thread_call_free(self->deferCall);
+        provider->release();
+        self->release();
+    }
+
 public:
+    IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE {
+        if (rn_boot_safe()) return nullptr;   // rednavi_safe=1: the firmware's framebuffer stays
+        // Defer only when ordered inherited-display bring-up is explicitly enabled
+        // and the provider reports a verified fixed-mode pipe and ready queue.
+        const bool ordered = rn_display::orderedInheritStartFromBootArgs(provider);
+        const uint64_t provId = provider ? provider->getRegistryEntryID() : 0;
+        const auto action = matchGate.claim(provId, ordered);
+        if (action == rn_display::MatchAction::Start) return IOFramebuffer::probe(provider, score);
+        if (action == rn_display::MatchAction::Wait) return nullptr;
+        deferCall = thread_call_allocate(matchAfterAccelerator, this);
+        if (!deferCall) {
+            matchGate.release(provId);
+            if (provider) provider->setProperty("rednavi-fb-match", "no worker");
+            return IOFramebuffer::probe(provider, score);
+        }
+        retain();
+        provider->retain();
+        thread_call_enter1(deferCall, provider);
+        return nullptr;
+    }
+
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
         gDefaults = provider->getProperty(kRNDefaultsKey) == kOSBooleanTrue;
         if (!readNumber(provider, "fb-scanout-phys", &scanoutPhys)) {
@@ -247,6 +333,7 @@ public:
             return false;
         }
         uint64_t v;
+        if (readNumber(provider, "head-index", &v)) headIndex = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-width", &v)) fbWidth = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-height", &v)) fbHeight = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-pitch", &v)) fbPitch = static_cast<uint32_t>(v);
@@ -264,23 +351,45 @@ public:
             modes[0] = {fbWidth, fbHeight, fbRefresh, 0};
             modeCount = 1;
         }
-        removeBootFramebuffer(provider);
-        {   // CoreDisplay maps a framebuffer to a GPU pipe by this property (a real AppleIntelFramebuffer has 0 here for its first display; 0xffff for an offline one): without it WindowServer logs
-            // "Unable to find display pipe for IOFB service" and its Metal compositor has no destination for the display ("Unsupported sw composite destination").
-            const uint32_t pipe = 0;
+        fixedTiming = {};
+        const rn_navi33::fb::Mode firstMode = {modes[0].w, modes[0].h, modes[0].refresh, modes[0].probeIndex};
+        fixedModeQueryAlias = rn_display::propBool(provider, "display-fixed-mode") &&
+                              rn_display::propBool(provider, "rednavi-fb-ready") &&
+                              modeCount == 1 && curMode == 0 &&
+                              rn_display::validFixedMode(firstMode, fbWidth, fbHeight, fbRefresh, fbPitch);
+        if (fixedModeQueryAlias) {
+            OSObject *property = provider->copyProperty("fb-timing");
+            if (OSData *wire = OSDynamicCast(OSData, property))
+                rn_display::wireTiming(wire->getBytesNoCopy(), wire->getLength(), firstMode, fixedTiming);
+            if (property) property->release();
+        }
+        OSObject *mtProp = provider->copyProperty("fb-mode-timings");
+        if (OSData *mt = OSDynamicCast(OSData, mtProp))
+            hasModeTimings = (mt->getLength() >= sizeof(rn_mode));
+        if (mtProp) mtProp->release();
+        if (headIndex == 0) removeBootFramebuffer(provider);
+        else ghostGone = true;
+        {   // CoreDisplay maps each framebuffer to its GPU display pipe index (0 for primary, 1 for secondary).
+            const uint32_t pipe = headIndex;
             OSData *pd = OSData::withBytes(&pipe, sizeof(pipe));
             if (pd) { setProperty("AAPL,DisplayPipe", pd); pd->release(); }
         }
         {   // A real framebuffer names the controller it depends on and its head: AppleIntelFramebuffer@0..2 all have the registry ID of one AppleIntelFramebufferController as IOFBDependentID and
-            // 0, 1, 2 as IOFBDependentIndex (dev Mac, 2026-11-07). Here the object above is the probe. Boot-arg rednavi_fb_dependent=1.
-            uint32_t dep = 0;
-            bootArg("rednavi_fb_dependent", &dep, sizeof(dep));
-            if (provider) {    // always, like the reference driver (rednavi_fb_dependent and bit 2 are no longer needed)
-                OSNumber *di = OSNumber::withNumber(static_cast<uint64_t>(0), 32);
-                OSNumber *dn = OSNumber::withNumber(provider->getRegistryEntryID(), 64);
+            // 0, 1, 2 as IOFBDependentIndex (dev Mac, 2026-11-07). All heads here share the controller's registry ID, told apart by IOFBDependentIndex = headIndex.
+            if (provider) {
+                uint64_t depId = provider->getRegistryEntryID();
+                readNumber(provider, "controller-registry-id", &depId);
+                OSNumber *di = OSNumber::withNumber(static_cast<uint64_t>(headIndex), 32);
+                OSNumber *dn = OSNumber::withNumber(depId, 64);
                 if (di) { setProperty("IOFBDependentIndex", di); di->release(); }
                 if (dn) { setProperty("IOFBDependentID", dn); dn->release(); }
             }
+        }
+        {   // Publish EDID directly on the framebuffer node too when present.
+            OSObject *eo = provider ? provider->copyProperty("fb-edid") : nullptr;
+            if (!eo && provider) eo = provider->copyProperty("edid");
+            if (OSData *ed = OSDynamicCast(OSData, eo)) setProperty("IODisplayEDID", ed);
+            if (eo) eo->release();
         }
         if (!IOFramebuffer::start(provider)) return false;
         if (pmregOn()) {
@@ -296,10 +405,34 @@ public:
         }
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
         if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
+        if (headIndex > 0 && provider) {
+            thread_call_t pc = thread_call_allocate([](thread_call_param_t inst, thread_call_param_t tok) {
+                AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(inst);
+                if (!self->getProperty("IOAccelTypes")) {
+                    IOService *prov = self->getProvider();
+                    IOService *pci = prov ? prov->getProvider() : nullptr;
+                    if (IOService *accel = pci ? rn_display::findSiblingService(pci, "RedNaviAccel2") : nullptr) {
+                        IOLog("RedNaviFB[head %u]: requesting RedNaviAccel2 probe for secondary display pipe\n", self->headIndex);
+                        accel->requestProbe(1);
+                        accel->release();
+                    }
+                }
+                thread_call_free(static_cast<thread_call_t>(tok));
+                self->release();
+            }, this);
+            if (pc) {
+                retain();
+                uint64_t dl = 0;
+                clock_interval_to_deadline(50, NSEC_PER_MSEC, &dl);
+                thread_call_enter1_delayed(pc, pc, dl);
+            }
+        }
+        if (headIndex == 0) __atomic_store_n(&head0Started, 1u, __ATOMIC_RELEASE);
         return true;
     }
 
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
+        if (headIndex == 0) __atomic_store_n(&head0Started, 0u, __ATOMIC_RELEASE);
         if (diagTimer) { diagTimer->cancelTimeout(); getWorkLoop()->removeEventSource(diagTimer); diagTimer->release(); diagTimer = nullptr; }
         if (vblTimer) { vblTimer->cancelTimeout(); getWorkLoop()->removeEventSource(vblTimer); vblTimer->release(); vblTimer = nullptr; }
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
@@ -411,8 +544,9 @@ public:
         const AttrRec *ov = overrideFor(1, attr);
         IOReturn r;
         if (ov) r = static_cast<IOReturn>(ov->result);
-        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) r = kIOReturnSuccess;            // swallowed, as the reference driver does
+        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) r = attrState.setWindowServerActive(value) ? kIOReturnSuccess : kIOReturnBadArgument;
         else if ((fbExp() & 8) && attr == kIOPowerAttribute) {                                             // power: the base first, then the event, and the base's "unsupported" is success
+            attrState.setPower(value != 0);
             if (value != 0) { r = IOFramebuffer::setAttribute(attr, value); notePower("DidPowerOn (powr, rednavi_fb_exp 8)", handleEvent(kIOFBNotifyDidPowerOn)); }
             else { notePower("WillPowerOff (powr 0, rednavi_fb_exp 8)", handleEvent(kIOFBNotifyWillPowerOff)); r = IOFramebuffer::setAttribute(attr, value); }
             if (r == kIOReturnUnsupported) r = kIOReturnSuccess;
@@ -424,6 +558,7 @@ public:
     }
     // Hardware cursor: the probe publishes cursor-hw when it mapped the cursor image; boot-arg rednavi_hwcursor=0 turns it off.
     bool hwCursor() {
+        if (headIndex >= 2) return false;
         static uint32_t on = 1, read;
         if (!read) { read = 1; uint32_t v; if (bootArg("rednavi_hwcursor", &v, sizeof(v))) on = v != 0; }
         IOService *probe = getProvider();
@@ -471,7 +606,7 @@ public:
         IOReturn r;
         if (!ov && attr == kIOHardwareCursorAttribute) { if (value) *value = hwCursor() ? 1 : 0; r = kIOReturnSuccess; }
         else if (ov) { if (value) *value = static_cast<uintptr_t>(ov->value); r = static_cast<IOReturn>(ov->result); }
-        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) { if (value) *value = 1; r = kIOReturnSuccess; }     // as the reference driver does
+        else if ((fbExp() & 8) && attr == kIOWindowServerActiveAttribute) { if (value) *value = attrState.wsActiveSet ? attrState.windowServerActiveValue() : 1u; r = kIOReturnSuccess; }     // as the reference driver does
         else r = IOFramebuffer::getAttribute(attr, value);
         record(2, attr, r, value ? *value : 0);
         return r;
@@ -521,13 +656,21 @@ public:
     }
 
     // The EDID the probe read through AUX is a property of the probe node ("edid", 128-byte blocks).
+    OSData *providerEdid() const {
+        IOService *p = getProvider();
+        if (!p) return nullptr;
+        OSData *e = OSDynamicCast(OSData, p->getProperty("fb-edid"));
+        if (!e) e = OSDynamicCast(OSData, p->getProperty("edid"));
+        return e;
+    }
+
     bool hasDDCConnect(IOIndex) APPLE_KEXT_OVERRIDE {
-        OSData *e = OSDynamicCast(OSData, getProvider() ? getProvider()->getProperty("edid") : nullptr);
+        OSData *e = providerEdid();
         return e && e->getLength() >= 128;
     }
 
     IOReturn getDDCBlock(IOIndex, UInt32 block, IOSelect type, IOOptionBits, UInt8 *data, IOByteCount *length) APPLE_KEXT_OVERRIDE {
-        OSData *e = OSDynamicCast(OSData, getProvider() ? getProvider()->getProperty("edid") : nullptr);
+        OSData *e = providerEdid();
         if (!e || !data || !length || type != kIODDCBlockTypeEDID || block == 0 || e->getLength() < block * 128u) return kIOReturnUnsupported;
         if (*length > 128) *length = 128;
         memcpy(data, static_cast<const uint8_t *>(e->getBytesNoCopy()) + (block - 1) * 128, *length);
@@ -544,7 +687,13 @@ public:
                     self->ghostTries++;
                     if (self->removeBootFramebuffer(self->getProvider())) self->ghostGone = true;
                 }
+                self->diagDirty = false;
                 self->publishDiag();
+                if (self->vblTicks) {
+                    self->setProperty("vbl-ticks", self->vblTicks, 32);
+                    self->setProperty("vbl-period-ns", self->vblPeriodNs, 64);
+                    self->setProperty("fb-refresh", self->fbRefresh, 32);
+                }
                 // Power: a framebuffer at power state 0 never tells the accelerator's display machine it is on ("isFramebufferActive" false: the display pipe is inactive and
                 // WindowServer's request for it, client type 4, is refused). A real framebuffer sits at its top state (2). The state is published and, while it is not 2, raised
                 // (rednavi_fb_pm=0 leaves it alone).
@@ -554,9 +703,8 @@ public:
                     self->notePower(st > 0 ? "DidPowerOn (setPowerState, timer)" : "WillPowerOff (setPowerState, timer)", self->handleEvent(st > 0 ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff));
                 }
                 if (notifyOn()) {
-                    static uint32_t ticks = 0;
-                    ticks++;
-                    if (ticks == 45 || ticks == 130) {     // after the accelerator's display machine has started (about 20 s after boot); the second one after its registration (90 s later)
+                    self->notifyTicks++;
+                    if (self->notifyTicks == 45 || self->notifyTicks == 130) {     // after the accelerator's display machine has started (about 20 s after boot); the second one after its registration (90 s later)
                         self->notePower("WillPowerOn (timer)", self->handleEvent(kIOFBNotifyWillPowerOn));
                         self->notePower("DidPowerOn (timer)", self->handleEvent(kIOFBNotifyDidPowerOn));
                     }
@@ -577,16 +725,24 @@ public:
             if (fbExp() & 16) {
                 vblTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *t) {
                     AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(o);
-                    static uint32_t ticks;
                     // The period is the active mode's refresh rate and the next tick is an absolute time (the previous one plus a period), so the callback's own latency does not add up
                     // (found by the code review of 2026-11-08: a fixed 16667 us timer made WindowServer pace a 120 Hz mode at 60).
                     uint64_t per = 0, now = 0;
-                    nanoseconds_to_absolutetime(1000000000ull / (self->fbRefresh ? self->fbRefresh : 60), &per);
+                    const uint64_t periodNs = 1000000000ull / (self->fbRefresh ? self->fbRefresh : 60);
+                    nanoseconds_to_absolutetime(periodNs, &per);
                     clock_get_uptime(&now);
                     VblReg regs[4]; memcpy(regs, self->vblRegs, sizeof(regs));
-                    self->vblPeriod = per; self->vblLast = self->vblNext ? self->vblNext : now;
+                    const uint64_t last = self->vblNext ? self->vblNext : now;
+                    __atomic_fetch_add(&self->vblSeq, 1u, __ATOMIC_ACQ_REL);
+                    self->vblPeriod = per;
+                    self->vblLast = last;
+                    __atomic_fetch_add(&self->vblSeq, 1u, __ATOMIC_RELEASE);
+                    self->vblPeriodNs = periodNs;
                     bool any = false; for (const VblReg &r : regs) if (r.proc && r.enabled) { any = true; r.proc(r.target, r.ref); }
-                    if (any) { ticks++; if (ticks == 1 || ticks % 3600 == 0) IOLog("RedNaviFB: vertical blank tick %u\n", ticks); }
+                    if (any) {
+                        const uint32_t ticks = ++self->vblTicks;
+                        if (ticks == 1 || ticks % 3600 == 0) IOLog("RedNaviFB: vertical blank tick %u\n", ticks);
+                    }
                     self->vblNext += per;
                     if (self->vblNext <= now) self->vblNext = now + per;     // fell behind (or the rate changed): start again from now
                     t->wakeAtTime(self->vblNext);
@@ -621,9 +777,21 @@ public:
     }
     // The family's own answer comes from state its vertical blank handler keeps; this driver calls the registered procedure from a timer, so report the timer's own tick and period.
     void getVBLTime(AbsoluteTime *time, AbsoluteTime *delta) APPLE_KEXT_OVERRIDE {
-        if (!(fbExp() & 16) || !vblLast) { IOFramebuffer::getVBLTime(time, delta); return; }
-        if (time) AbsoluteTime_to_scalar(time) = vblLast;
-        if (delta) AbsoluteTime_to_scalar(delta) = vblPeriod;
+        if (!(fbExp() & 16)) { IOFramebuffer::getVBLTime(time, delta); return; }
+        uint64_t last = 0, period = 0;
+        bool ok = false;
+        for (int tries = 0; tries < 8; tries++) {
+            const uint32_t s1 = __atomic_load_n(&vblSeq, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            last = vblLast;
+            period = vblPeriod;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s2 = __atomic_load_n(&vblSeq, __ATOMIC_RELAXED);
+            if (s1 == s2) { ok = true; break; }
+        }
+        if (!ok || !last) { IOFramebuffer::getVBLTime(time, delta); return; }
+        if (time) AbsoluteTime_to_scalar(time) = last;
+        if (delta) AbsoluteTime_to_scalar(delta) = period;
     }
     IOReturn unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 16)) return IOFramebuffer::unregisterInterrupt(interruptRef);
@@ -645,7 +813,7 @@ public:
 
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) APPLE_KEXT_OVERRIDE {
         calls[0]++;
-        publishDiag();
+        diagDirty = true;
         if (aperture != kIOFBSystemAperture) return nullptr;
         IODeviceMemory *m = IODeviceMemory::withRange(scanoutPhys, static_cast<IOPhysicalLength>(fbPitch) * fbHeight);
         if (m) m->setTag(kIOMapWriteCombineCache);    // VRAM through the BAR: write-combined, never plain cached
@@ -671,6 +839,11 @@ public:
     }
 
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE {
+        if (!info) return kIOReturnBadArgument;
+        if (mode == 0) {
+            if (fixedModeQueryAlias) mode = static_cast<IODisplayModeID>(rn_display::fixedModeQueryAlias(0, true, modeCount, curMode));
+            else if (hasModeTimings) mode = static_cast<IODisplayModeID>(curMode + 1);
+        }
         if (mode < 1 || static_cast<uint32_t>(mode) > modeCount) return kIOReturnUnsupportedMode;
         const ModeEntry &m = modes[mode - 1];
         bzero(info, sizeof(*info));
@@ -685,6 +858,24 @@ public:
             rn_picture_mm(m.w, m.h, static_cast<unsigned>(panelW), static_cast<unsigned>(panelH), &mmW, &mmH);
         info->imageWidth = static_cast<UInt16>(mmW);
         info->imageHeight = static_cast<UInt16>(mmH);
+        if (fixedTiming.pclk_khz && static_cast<uint32_t>(mode - 1) == curMode) {
+            info->refreshRate = rn_navi33::fb::refreshFixed1616(fixedTiming);
+        } else if (hasModeTimings) {
+            if (IOService *probe = getProvider()) {
+                OSObject *property = probe->copyProperty("fb-mode-timings");
+                if (OSData *mt = OSDynamicCast(OSData, property)) {
+                    const size_t nTimings = mt->getLength() / sizeof(rn_mode);
+                    if (m.probeIndex < nTimings) {
+                        rn_mode rm;
+                        memcpy(&rm, static_cast<const uint8_t *>(mt->getBytesNoCopy()) +
+                                    static_cast<size_t>(m.probeIndex) * sizeof(rn_mode), sizeof(rm));
+                        if (rm.hactive == m.w && rm.vactive == m.h)
+                            info->refreshRate = rn_navi33::fb::refreshFixed1616(rm);
+                    }
+                }
+                if (property) property->release();
+            }
+        }
         info->maxDepthIndex = 0;
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
         // Experiment (boot-arg rednavi_fb_accbacked=1): a mode the accelerator scans out carries kDisplayModeAcceleratorBackedFlag (IOGraphicsTypes.h); the accelerator's display machine
@@ -699,23 +890,79 @@ public:
     // answer is a zeroed structure with kIOTimingIDInvalid and no flags (the timing itself is in the EDID and the mode list, not here); connectFlags gives the same flags as
     // getInformationForDisplayMode. Unverified on hardware until the log shows what WindowServer does next.
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) APPLE_KEXT_OVERRIDE {
-        if (!(fbExp() & 1)) return IOFramebuffer::getTimingInfoForDisplayMode(mode, info);
+        if (!fixedModeQueryAlias && !hasModeTimings && !(fbExp() & 1)) return IOFramebuffer::getTimingInfoForDisplayMode(mode, info);
+        if (mode == 0) {
+            if (fixedModeQueryAlias) mode = static_cast<IODisplayModeID>(rn_display::fixedModeQueryAlias(0, true, modeCount, curMode));
+            else if (hasModeTimings) mode = static_cast<IODisplayModeID>(curMode + 1);
+        }
         if (!info || mode < 1 || static_cast<uint32_t>(mode) > modeCount) return kIOReturnUnsupportedMode;
+        const uint32_t index = static_cast<uint32_t>(mode - 1);
+        const ModeEntry &m = modes[index];
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
-        info->flags = 0;
+        rn_navi33::fb::DetailedTiming dt;
+        bool have = fixedTiming.pclk_khz && index == curMode &&
+            rn_navi33::fb::detailedTimingFromMode(fixedTiming, m.w, m.h, &dt);
+        if (!have && hasModeTimings) {
+            if (IOService *probe = getProvider()) {
+                OSObject *property = probe->copyProperty("fb-mode-timings");
+                if (OSData *mt = OSDynamicCast(OSData, property))
+                    have = rn_navi33::fb::detailedTimingAt(mt->getBytesNoCopy(), mt->getLength(),
+                                                           m.probeIndex, m.w, m.h, &dt);
+                if (property) property->release();
+            }
+        }
+        if (have) {
+            info->flags = kIODetailedTimingValid;
+            IODetailedTimingInformationV2 &v = info->detailedInfo.v2;
+            v.pixelClock = v.minPixelClock = v.maxPixelClock = dt.pixelClockHz;
+            v.horizontalActive = dt.hActive;
+            v.horizontalBlanking = dt.hBlanking;
+            v.horizontalSyncOffset = dt.hSyncOffset;
+            v.horizontalSyncPulseWidth = dt.hSyncWidth;
+            v.verticalActive = dt.vActive;
+            v.verticalBlanking = dt.vBlanking;
+            v.verticalSyncOffset = dt.vSyncOffset;
+            v.verticalSyncPulseWidth = dt.vSyncWidth;
+            v.horizontalSyncConfig = dt.hSyncPositive ? kIOSyncPositivePolarity : 0;
+            v.verticalSyncConfig = dt.vSyncPositive ? kIOSyncPositivePolarity : 0;
+            v.numLinks = 1;
+            v.pixelEncoding = kIOPixelEncodingRGB444;
+            v.bitsPerColorComponent = kIOBitsPerColorComponent8;
+            v.colorimetry = kIOColorimetryNativeRGB;
+            v.dynamicRange = 1;
+        }
         return kIOReturnSuccess;
     }
     IOReturn connectFlags(IOIndex index, IODisplayModeID mode, IOOptionBits *flags) APPLE_KEXT_OVERRIDE {
-        if (!(fbExp() & 2)) return IOFramebuffer::connectFlags(index, mode, flags);
+        if (fixedModeQueryAlias) {
+            if (index != 0) return kIOReturnBadArgument;
+            if (rn_display::fixedModeQueryAlias(static_cast<uint32_t>(mode), true, modeCount, curMode) != 1)
+                return kIOReturnUnsupportedMode;
+        } else if (hasModeTimings) {
+            if (index != 0) return kIOReturnBadArgument;
+            const uint32_t idx = mode ? static_cast<uint32_t>(mode) - 1 : curMode;
+            if (mode > static_cast<IODisplayModeID>(modeCount) || idx >= modeCount)
+                return kIOReturnUnsupportedMode;
+            if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (idx == 0 ? kDisplayModeDefaultFlag : 0);
+            return kIOReturnSuccess;
+        } else if (!(fbExp() & 2)) {
+            return IOFramebuffer::connectFlags(index, mode, flags);
+        }
         if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
         return kIOReturnSuccess;
     }
 
-    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) APPLE_KEXT_OVERRIDE { return 0; }
+    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex depth) APPLE_KEXT_OVERRIDE {
+        return (hasModeTimings && depth == 0) ? 1ULL : 0ULL;
+    }
 
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *pi) APPLE_KEXT_OVERRIDE {
+        if (mode == 0) {
+            if (fixedModeQueryAlias) mode = static_cast<IODisplayModeID>(rn_display::fixedModeQueryAlias(0, true, modeCount, curMode));
+            else if (hasModeTimings) mode = static_cast<IODisplayModeID>(curMode + 1);
+        }
         if (mode < 1 || static_cast<uint32_t>(mode) > modeCount || depth != 0 || aperture != kIOFBSystemAperture) return kIOReturnUnsupportedMode;
         const ModeEntry &m = modes[mode - 1];
         bzero(pi, sizeof(*pi));
@@ -725,7 +972,7 @@ public:
         pi->componentCount = 3;
         pi->bitsPerComponent = 8;
         pi->bitsPerPixel = 32;
-        pi->bytesPerRow = pitchBytes(m.w);
+        pi->bytesPerRow = static_cast<uint32_t>(mode - 1) == curMode ? fbPitch : pitchBytes(m.w);   // the current mode's pitch is the probe's (fb-pitch): an inherited GOP surface keeps its own
         pi->activeWidth = m.w;
         pi->activeHeight = m.h;
         pi->componentMasks[0] = 0x00ff0000;
@@ -759,12 +1006,19 @@ public:
             return r;
         }
         curMode = static_cast<uint32_t>(mode - 1);
-        fbWidth = m.w; fbHeight = m.h; fbRefresh = m.refresh; fbPitch = pitchBytes(m.w);
+        fbWidth = m.w; fbHeight = m.h;
+        uint64_t v = 0;
+        if (readNumber(probe, "fb-scanout-phys", &v)) scanoutPhys = v;
+        fbPitch = readNumber(probe, "fb-pitch", &v) ? static_cast<uint32_t>(v) : pitchBytes(m.w);
+        fbRefresh = readNumber(probe, "fb-refresh", &v) ? static_cast<uint32_t>(v) : m.refresh;
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(scanoutPhys, fbPitch * fbHeight, kIODirectionInOut);
         if (md) { diagMap = md->map(kIOMapInhibitCache); md->release(); }
         return kIOReturnSuccess;
     }
 };
+
+rn_display::MatchGate AMDRedNaviFB::matchGate;
+volatile uint32_t AMDRedNaviFB::head0Started {0};
 
 OSDefineMetaClassAndStructors(AMDRedNaviFB, IOFramebuffer)

@@ -100,6 +100,16 @@ static void dcnTests() {
     const unsigned readsBefore = bar.reads;
     assert(dc::readFrameCounter(d,rd,pipe,&frame) == dc::Error::Ok);
     assert(bar.reads == readsBefore + 1u && frame == 0x00fffffdu);
+    // Upper 16 bits [31:16] of DCN *_HIGH registers are not address bits and must be masked in snapshot().
+    assign(bar, d, dc::kHubpreqHigh, pipe, static_cast<uint32_t>(mc >> 32u) | 0xdead0000u);
+    assign(bar, d, dc::kHubpreqEarliestHigh, pipe, static_cast<uint32_t>(mc >> 32u) | 0xbeef0000u);
+    {
+        dc::Snapshot masked{};
+        assert(dc::snapshot(d,rd,pipe,masked) == dc::Error::Ok);
+        assert(masked.surfaceMcAddress == mc && masked.earliestMcAddress == mc);
+    }
+    assign(bar, d, dc::kHubpreqHigh, pipe, static_cast<uint32_t>(mc >> 32u));
+    assign(bar, d, dc::kHubpreqEarliestHigh, pipe, static_cast<uint32_t>(mc >> 32u));
     dc::Surface s{};
     s.mcAddress=mc+0x100000ull;
     s.ownedVramBegin=0x8000000000ull;

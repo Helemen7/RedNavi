@@ -16,6 +16,7 @@
  */
 #include "ac_apple_iokit.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -74,14 +75,15 @@ struct ac_drm_device {
    struct { uint32_t handle; uint64_t va, offset, size, when; struct rn_trace by; } maps[4096];   /* what is mapped where, for RN_BRIDGE_DUMP and the fault report */
    uint32_t nmaps;
    int refs;                                                  /* the device and every clone of its sync provider (vk_device keeps one past the winsys) */
-   void *scan_cpu[3];                                         /* the display surfaces, once rn_bridge_scanout mapped them: a host-pointer import of such a range gets the surface itself */
-   size_t scan_len[3];
-   int scan_index[3];
+   void *scan_cpu[6];                                         /* the display surfaces (0..2 = Pipe 0, 3..5 = Pipe 1), once rn_bridge_scanout mapped them */
+   size_t scan_len[6];
+   int scan_index[6];
+   uint32_t scan1_width, scan1_height, scan1_pitch;
    struct util_sync_provider sync;
    struct { uint32_t handle; uint64_t va, size, mapped, when; struct rn_trace map_by, unmap_by; } unmapped[256];  /* the last ranges unmapped, for the hang report */
    uint32_t nunmapped;
-   uint32_t last_seq[2];                                      /* the last sequence this device submitted to the compute (0) and graphics (1) queue, for the hang check */
-   uint64_t submitted_at[2][64];                              /* when sequence n of a queue was submitted, at n % 64 */
+   uint32_t last_seq[3];                                      /* the last sequence this device submitted to the compute (0) and graphics (1) queue, for the hang check */
+   uint64_t submitted_at[3][64];                              /* when sequence n of a queue was submitted, at n % 64 */
    int trace;                                                 /* RN_BRIDGE_TRACE */
 };
 
@@ -277,6 +279,8 @@ static void fault_report(struct ac_drm_device *dev)
       fprintf(stderr, "rn bridge:   nothing of this process is mapped near that page (%u mappings, %u unmaps)\n", dev->nmaps, dev->nunmapped);
    pthread_mutex_unlock(&dev->lock);
 }
+
+static inline uint32_t seq_ring(uint32_t seq) { return seq >> 31 ? ((seq >> 30) & 1 ? 2u : 1u) : 0u; }
 
 struct hang_watch { uint32_t word[2]; uint64_t since[2]; int seen[2], reset[2]; };
 static void hang_check(struct ac_drm_device *dev, struct hang_watch *w)
@@ -700,8 +704,10 @@ int ac_drm_query_sensor_info(ac_drm_device *dev, unsigned sensor_type, unsigned 
 
 int ac_drm_query_video_caps_info(ac_drm_device *dev, unsigned cap_type, unsigned size, void *value)
 {
-   (void)dev; (void)cap_type; (void)size; (void)value;
-   return -EOPNOTSUPP;
+   struct drm_amdgpu_info req;
+   memset(&req, 0, sizeof(req));
+   req.video_cap.type = cap_type;
+   return info_query(dev, AMDGPU_INFO_VIDEO_CAPS, size, value, &req);
 }
 
 int ac_drm_query_gpuvm_fault_info(ac_drm_device *dev, unsigned size, void *value)
@@ -875,10 +881,60 @@ static int scanout_bo_new(struct ac_drm_device *dev, uint32_t surface, struct am
 __attribute__((visibility("default")))
 int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len);
 __attribute__((visibility("default")))
+static int query_head1_geometry(uint32_t *w, uint32_t *h, uint32_t *pitch)
+{
+   io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("RedNaviDisplayHead"));
+   if (!svc)
+      return -ENODEV;
+   uint32_t vals[3] = {0, 0, 0};
+   CFStringRef keys[3] = {CFSTR("fb-width"), CFSTR("fb-height"), CFSTR("fb-pitch")};
+   for (int i = 0; i < 3; i++) {
+      CFTypeRef ref = IORegistryEntryCreateCFProperty(svc, keys[i], kCFAllocatorDefault, 0);
+      if (ref) {
+         if (CFGetTypeID(ref) == CFNumberGetTypeID())
+            CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt32Type, &vals[i]);
+         CFRelease(ref);
+      }
+   }
+   IOObjectRelease(svc);
+   if (!vals[0] || !vals[1] || !vals[2])
+      return -ENODEV;
+   *w = vals[0];
+   *h = vals[1];
+   *pitch = vals[2];
+   return 0;
+}
+
 int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len)
 {
    struct ac_drm_device *dev = last_dev;
-   if (!dev || !dev->info.fb_pitch || surface >= dev->info.fb_surfaces)
+   if (!dev)
+      return -ENODEV;
+   if (surface >= 3 && surface <= 5) {
+      if (!dev->scan1_pitch && query_head1_geometry(&dev->scan1_width, &dev->scan1_height, &dev->scan1_pitch) != 0)
+         return -ENODEV;
+      if (!dev->scan_cpu[surface]) {
+         struct amdgpu_bo *b;
+         int r = scanout_bo_new(dev, surface, &b);
+         if (r)
+            return r;
+         ac_drm_bo bo = {.abo = b};
+         void *p;
+         r = ac_drm_bo_cpu_map(dev, bo, &p);
+         if (r)
+            return r;
+         dev->scan_cpu[surface] = p;
+         dev->scan_len[surface] = b->size;
+         dev->scan_index[surface] = (int)surface;
+      }
+      *width = dev->scan1_width;
+      *height = dev->scan1_height;
+      *pitch_bytes = dev->scan1_pitch;
+      *cpu = dev->scan_cpu[surface];
+      *len = dev->scan_len[surface];
+      return 0;
+   }
+   if (!dev->info.fb_pitch || surface >= dev->info.fb_surfaces)
       return -ENODEV;
    if (!dev->scan_cpu[surface]) {
       struct amdgpu_bo *b;
@@ -947,7 +1003,7 @@ int rn_bridge_present(uint32_t surface, int wait)
 int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
 {
    /* The display surfaces the program got from rn_bridge_scanout are the kext's own memory and keep their special buffer; any other range goes through RN_UC_BO_USERPTR below. */
-   for (uint32_t i = 0; i < 3; i++) {
+   for (uint32_t i = 0; i < 6; i++) {
       if (dev->scan_cpu[i] && cpu == dev->scan_cpu[i] && size != 0 && size <= dev->scan_len[i]) {
          struct amdgpu_bo *b;
          int r = scanout_bo_new(dev, i, &b);
@@ -1234,7 +1290,7 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
                                  uint64_t timeout_ns, uint64_t flags, uint32_t *expired)
 {
    (void)ctx_id; (void)ip_instance; (void)ring;
-   if ((ip_type != AMDGPU_HW_IP_COMPUTE && ip_type != AMDGPU_HW_IP_GFX) || fence_seq_no == 0 || fence_seq_no > 0xffffffffull)   /* the queue is in bit 31 of the number */
+   if ((ip_type != AMDGPU_HW_IP_COMPUTE && ip_type != AMDGPU_HW_IP_GFX && ip_type != AMDGPU_HW_IP_VCN_ENC && ip_type != AMDGPU_HW_IP_VCN_DEC) || fence_seq_no == 0 || fence_seq_no > 0xffffffffull)   /* the queue is in bit 31 of the number */
       return -EINVAL;
    uint64_t deadline;                                          /* libdrm: relative unless AMDGPU_QUERY_FENCE_TIMEOUT_IS_ABSOLUTE, AMDGPU_TIMEOUT_INFINITE for ever */
    if (timeout_ns == AMDGPU_TIMEOUT_INFINITE)
@@ -1268,8 +1324,9 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
             last_progress = now_ns();
          }
       }
-      if (!out.reached && !reset_done && have_signaled && out.signaled == last_signaled && now_ns() - last_progress >= (uint64_t)RN_HANG_RESET_MS * 1000000) {
-         uint32_t which = (uint32_t)(fence_seq_no >> 31);      /* 1 graphics queue, 0 compute */
+      if (!out.reached && !reset_done && have_signaled && out.signaled == last_signaled && now_ns() - last_progress >= (uint64_t)RN_HANG_RESET_MS * 1000000 &&
+          seq_ring((uint32_t)fence_seq_no) != 2) {
+         uint32_t which = seq_ring((uint32_t)fence_seq_no);    /* 1 graphics queue, 0 compute */
          struct rn_uc_reset_result rr;
          memset(&rr, 0, sizeof(rr));
          int rc = call(dev, RN_UC_QUEUE_RESET, &which, sizeof(which), &rr, sizeof(rr));
@@ -1327,7 +1384,8 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
    (void)ctx_id; (void)bo_list_handle;
    const struct drm_amdgpu_cs_chunk_ib *ibs[8];
    unsigned n_ibs = 0, n_in = 0, n_out = 0;
-   rn_uc_sync_ref in[RN_UC_SUBMIT_SYNC_MAX], out[RN_UC_SUBMIT_SYNC_MAX];
+   enum { SYNC_MAX = 4 * RN_UC_SUBMIT_SYNC_MAX };
+   rn_uc_sync_ref in[SYNC_MAX], out[SYNC_MAX];
 
    for (int i = 0; i < num_chunks; i++) {
       const struct drm_amdgpu_cs_chunk *c = &chunks[i];
@@ -1359,7 +1417,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
          unsigned *n = c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_IN ? &n_in : &n_out;
          rn_uc_sync_ref *a = c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_IN ? in : out;
          for (uint32_t k = 0; k < c->length_dw * 4 / sizeof(*sem); k++) {
-            if (*n == RN_UC_SUBMIT_SYNC_MAX)
+            if (*n == SYNC_MAX)
                return -EINVAL;
             a[(*n)++] = (rn_uc_sync_ref){sem[k].handle, 0, 0};
          }
@@ -1371,7 +1429,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
          unsigned *n = c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT ? &n_in : &n_out;
          rn_uc_sync_ref *a = c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT ? in : out;
          for (uint32_t k = 0; k < c->length_dw * 4 / sizeof(*so); k++) {
-            if (*n == RN_UC_SUBMIT_SYNC_MAX)
+            if (*n == SYNC_MAX)
                return -EINVAL;
             a[(*n)++] = (rn_uc_sync_ref){so[k].handle, 0, so[k].point};
          }
@@ -1425,25 +1483,33 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       }
    }
    for (unsigned i = 0; i < n_ibs; i++) {
-      if ((ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX) || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
+      const int vcn = ibs[i]->ip_type == AMDGPU_HW_IP_VCN_ENC || ibs[i]->ip_type == AMDGPU_HW_IP_VCN_DEC;
+      if ((ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX && !vcn) || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
          return -EINVAL;
-      /* The kext holds at most RN_UC_SUBMIT_SYNC_MAX = 8 of each per submit; more than that is split nowhere, it is refused. */
       struct rn_uc_submit sub;
       memset(&sub, 0, sizeof(sub));
       sub.ib_va = ibs[i]->va_start;
       sub.ib_dwords = ibs[i]->ib_bytes / 4;
-      sub.flags = ibs[i]->ip_type == AMDGPU_HW_IP_GFX ? RN_SUBMIT_GFX : 0;
+      sub.flags = vcn ? RN_SUBMIT_VCN : ibs[i]->ip_type == AMDGPU_HW_IP_GFX ? RN_SUBMIT_GFX : 0;
       if (i == 0) {
-         if (n_in > RN_UC_SUBMIT_SYNC_MAX)
-            return -EINVAL;
-         sub.in_count = n_in;
-         memcpy(sub.in, in, n_in * sizeof(in[0]));
+         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_in; k += RN_UC_SYNC_MAX) {
+            uint32_t h[RN_UC_SYNC_MAX];
+            uint64_t pt[RN_UC_SYNC_MAX];
+            unsigned m = n_in - k < RN_UC_SYNC_MAX ? n_in - k : RN_UC_SYNC_MAX;
+            for (unsigned j = 0; j < m; j++) {
+               h[j] = in[k + j].handle;
+               pt[j] = in[k + j].point;
+            }
+            int r = syncobj_wait_points(dev, h, pt, m, INT64_MAX, RN_UC_SYNCOBJ_WAIT_ALL | RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, NULL);
+            if (r)
+               return r;
+         }
+         sub.in_count = MIN2(n_in, RN_UC_SUBMIT_SYNC_MAX);
+         memcpy(sub.in, in, sub.in_count * sizeof(in[0]));
       }
       if (i == n_ibs - 1) {
-         if (n_out > RN_UC_SUBMIT_SYNC_MAX)
-            return -EINVAL;
-         sub.out_count = n_out;
-         memcpy(sub.out, out, n_out * sizeof(out[0]));
+         sub.out_count = MIN2(n_out, RN_UC_SUBMIT_SYNC_MAX);
+         memcpy(sub.out, out, sub.out_count * sizeof(out[0]));
       }
       struct rn_uc_submit_result res;
       if (getenv("RN_BRIDGE_DEBUG"))
@@ -1452,8 +1518,14 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       if (r)
          return r;
       last_seq = res.seq;
-      __atomic_store_n(&dev->submitted_at[res.seq >> 31][res.seq % 64], now_ns(), __ATOMIC_RELAXED);
-      __atomic_store_n(&dev->last_seq[res.seq >> 31], res.seq, __ATOMIC_RELAXED);
+      __atomic_store_n(&dev->submitted_at[seq_ring(res.seq)][res.seq % 64], now_ns(), __ATOMIC_RELAXED);
+      __atomic_store_n(&dev->last_seq[seq_ring(res.seq)], res.seq, __ATOMIC_RELAXED);
+      if (i == n_ibs - 1)
+         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_out; k++) {
+            r = sp_transfer(&dev->sync, out[k].handle, out[k].point, out[0].handle, out[0].point, 0);
+            if (r)
+               return r;
+         }
    }
    *seq_no = last_seq;
    return 0;

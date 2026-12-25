@@ -55,4 +55,50 @@ void rn_vram_wr32(struct rn_device *adev, u64 off, u32 v) {
     spin_unlock(&adev->mmio_idx_lock);
 }
 
+// Batched PTE / zero writes into VRAM via MM_INDEX/MM_DATA. Holds mmio_idx_lock for at most 64 PTEs (128 dwords)
+// per chunk so concurrent MMIO/DMCUB callers are never starved, and only writes MM_INDEX_HI when the 2 GB bank changes.
+void rn_vram_wr_ptes(struct rn_device *adev, u64 off, const u64 *ptes, u32 count) {
+    u32 i = 0;
+    while (i < count) {
+        const u32 n = (count - i > 64u) ? 64u : (count - i);
+        u64 cur = off + (u64)i * 8u;
+        u32 hi = (u32)(cur >> 31);
+        spin_lock(&adev->mmio_idx_lock);
+        writel(hi, adev->rmmio + RN_MM_INDEX_HI);
+        for (u32 j = 0; j < n; j++, cur += 8u) {
+            const u64 pte = ptes[i + j];
+            const u32 hiLo = (u32)(cur >> 31);
+            if (hiLo != hi) { hi = hiLo; writel(hi, adev->rmmio + RN_MM_INDEX_HI); }
+            writel((u32)cur | 0x80000000u, adev->rmmio + RN_MM_INDEX);
+            writel((u32)pte, adev->rmmio + RN_MM_DATA);
+            const u64 curHi = cur + 4u;
+            const u32 hiHi = (u32)(curHi >> 31);
+            if (hiHi != hi) { hi = hiHi; writel(hi, adev->rmmio + RN_MM_INDEX_HI); }
+            writel((u32)curHi | 0x80000000u, adev->rmmio + RN_MM_INDEX);
+            writel((u32)(pte >> 32), adev->rmmio + RN_MM_DATA);
+        }
+        spin_unlock(&adev->mmio_idx_lock);
+        i += n;
+    }
+}
+
+void rn_vram_zero_dwords(struct rn_device *adev, u64 off, u32 dwords) {
+    u32 i = 0;
+    while (i < dwords) {
+        const u32 n = (dwords - i > 128u) ? 128u : (dwords - i);
+        u64 cur = off + (u64)i * 4u;
+        u32 hi = (u32)(cur >> 31);
+        spin_lock(&adev->mmio_idx_lock);
+        writel(hi, adev->rmmio + RN_MM_INDEX_HI);
+        for (u32 j = 0; j < n; j++, cur += 4u) {
+            const u32 hiCur = (u32)(cur >> 31);
+            if (hiCur != hi) { hi = hiCur; writel(hi, adev->rmmio + RN_MM_INDEX_HI); }
+            writel((u32)cur | 0x80000000u, adev->rmmio + RN_MM_INDEX);
+            writel(0u, adev->rmmio + RN_MM_DATA);
+        }
+        spin_unlock(&adev->mmio_idx_lock);
+        i += n;
+    }
+}
+
 }

@@ -89,11 +89,47 @@ uint32_t rn_board_accel2_delay(uint16_t pci_device, uint32_t vram_mb) {
     return bd ? bd->accel2_delay_s : 0;
 }
 
+enum rn_display_path rn_board_display(uint16_t pci_device, uint32_t vram_mb) {
+    if (!vram_mb) return RN_DISPLAY_NONE;
+    for (const struct rn_asic *profile : kRNAsics)
+        for (const struct rn_asic_board *bd = profile->boards; bd->pci_device; bd++) {
+            if (bd->pci_device != pci_device) continue;
+            if (vram_mb + 64 < bd->vram_mb || vram_mb > bd->vram_mb + 64) continue;
+            if (bd->write_ok && bd->replay) return RN_DISPLAY_OWN;
+            return bd->inherit_gop ? RN_DISPLAY_INHERIT : RN_DISPLAY_NONE;
+        }
+    return RN_DISPLAY_NONE;
+}
+
+const char *rn_display_mode_name(enum rn_display_path path) {
+    switch (path) {
+    case RN_DISPLAY_OWN: return "own";
+    case RN_DISPLAY_INHERIT: return "inherit-gop";
+    default: return "none";
+    }
+}
+
+bool rn_mmhub_is_302(const uint8_t *table, uint32_t len) {
+    struct rn_ip_version v = {};
+    return rn_disc_ip_version(table, len, RN_HWID_MMHUB, &v) && v.major == 3 && v.minor == 0 && v.rev == 2;
+}
+
+bool rn_asic_uses_halted_rs64(const struct rn_asic *asic) {
+    return asic && asic->cp_init == RN_CP_INIT_HALTED_RS64;
+}
+
 const struct rn_gc_offsets *rn_gc = &kRNGcOffsets_primary;
 
 int rn_gc_select(struct rn_ip_version gc) {
     if (gc.major != 11 || gc.minor != 0) return 0;
     if (gc.rev == 3) { rn_gc = &kRNGcOffsets_primary; return 1; }
     if (gc.rev <= 2) { rn_gc = &kRNGcOffsets_alt; return 1; }
+    return 0;
+}
+
+uint32_t rn_gb_addr_config_fallback(struct rn_ip_version gc) {
+    if (gc.major != 11 || gc.minor != 0) return 0;
+    if (gc.rev == 3) return 0x444;
+    if (gc.rev == 2) return 0x343;
     return 0;
 }

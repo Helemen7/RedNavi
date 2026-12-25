@@ -22,6 +22,7 @@ enum rn_hw_ip {
     RN_MMHUB_HWIP,
     RN_SMUIO_HWIP,
     RN_OSSSYS_HWIP,
+    RN_THM_HWIP,
     RN_HWIP_MAX,
 };
 
@@ -44,6 +45,7 @@ struct rn_device {
     volatile u8 *rmmio;             // mapped register BAR
     size_t rmmio_size;
     u32 reg_offset[RN_HWIP_MAX][RN_MAX_INST][RN_MAX_SEG];   // dword base of each IP segment (IP discovery)
+    s32 mmhub_reg_delta;                                    // MMHUB 3.0.2 (Navi 33) registers sit 0x80 dwords below MMHUB 3.0.0
     spinlock_t mmio_idx_lock;
 };
 
@@ -57,6 +59,8 @@ u32 rn_rreg32(struct rn_device *adev, u32 reg);               // reg in dwords, 
 // VRAM through MM_INDEX / MM_DATA / MM_INDEX_HI, by offset from the start of VRAM (works whatever size BAR0 has).
 u32 rn_vram_rd32(struct rn_device *adev, u64 vram_offset);
 void rn_vram_wr32(struct rn_device *adev, u64 vram_offset, u32 v);
+void rn_vram_wr_ptes(struct rn_device *adev, u64 vram_offset, const u64 *ptes, u32 count);
+void rn_vram_zero_dwords(struct rn_device *adev, u64 vram_offset, u32 dwords);
 void rn_wreg32(struct rn_device *adev, u32 reg, u32 v);
 
 #ifdef __cplusplus
