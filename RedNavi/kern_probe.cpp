@@ -8472,6 +8472,11 @@ public:
                         IOLog("RedNavi: queue hung while waiting for sequence %u, reset: %d (step %u)\n", in->seq, rr, info[0]);
                     }
                 }
+                if (fenceIdx < 0) {                                            // closed meanwhile: the fence page is gone, nothing to read
+                    if (timeout && ring != 2) rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                    rc = kIOReturnNotAttached;
+                    break;
+                }
                 rn_uc_wait_seq_result *o = static_cast<rn_uc_wait_seq_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 IOLockLock(gpuOwner->queueLock);
