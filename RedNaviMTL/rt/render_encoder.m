@@ -217,8 +217,9 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
     REFUSE(rn_rt_render_barrier(e));
 }
 - (void)textureBarrier { REFUSE(rn_rt_render_barrier(e)); }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { UNSUPPORTED("indirect command buffers are not written yet"); }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)o { UNSUPPORTED("indirect command buffers are not written yet"); }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { rn_indirect_execute(b, r, self); }
+- (void)memoryBarrierForIndirectCommands {}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)o { rn_indirect_execute_range(b, range, o, self); }
 @end
 
 // ------------------------------------------------------------------------------------------------------------------------------------------------ the parallel one

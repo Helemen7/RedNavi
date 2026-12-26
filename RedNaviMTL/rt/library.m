@@ -267,6 +267,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
     NSString *label;
     uint32_t max, width, memory;
     RedNaviMTLFunction *function;       // for the reflection
+    BOOL indirect;
 }
 + (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error {
     if (error) *error = nil;
@@ -290,7 +291,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
         return nil;
     }
     RedNaviMTLComputePipelineState *s = [self new];
-    s->p = p; s->dev = d; s->function = f; s->label = [desc.label copy];
+    s->p = p; s->dev = d; s->function = f; s->indirect = desc.supportIndirectCommandBuffers; s->label = [desc.label copy];
     rn_rt_compute_pipeline_limits(p, &s->max, &s->width, &s->memory);
     return s;
 }
@@ -300,7 +301,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return max; }
 - (NSUInteger)threadExecutionWidth { return width; }
 - (NSUInteger)staticThreadgroupMemoryLength { return memory; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return indirect; }
 - (MTLComputePipelineReflection *)reflection {
     NSMutableData *store = [NSMutableData new];
     const uint32_t n = rn_constants(function, store);

@@ -33,6 +33,11 @@ void rn_heap_install(Class k, Class sup);
 void rn_render_install(Class k, Class sup);
 void rn_argument_install(Class k, Class sup);
 void rn_stitch_install(Class k, Class sup);
+void rn_indirect_install(Class k, Class sup);
+// The calls of an indirect command buffer's commands, made on `encoder` (icb.m).
+void rn_indirect_execute(id<MTLIndirectCommandBuffer> buffer, NSRange range, id encoder);
+void rn_indirect_execute_range(id<MTLIndirectCommandBuffer> buffer, id<MTLBuffer> ranges, NSUInteger offset, id encoder);
+void rn_indirect_copy(id<MTLIndirectCommandBuffer> from, NSRange range, id<MTLIndirectCommandBuffer> to, NSUInteger at);
 
 @interface RedNaviMTLBuffer : NSObject <MTLBuffer> {
 @public

@@ -71,6 +71,9 @@
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])x lodMinClamps:(const float [])lo lodMaxClamps:(const float [])hi withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setSamplerState:x[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i];
 }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { rn_indirect_execute(b, r, self); }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)o { rn_indirect_execute_range(b, range, o, self); }
+- (void)memoryBarrierForIndirectCommands { rn_rt_compute_barrier(e); }
 - (void)updateFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_update_fence(e, ((RedNaviMTLFence *)f)->f)); }
 - (void)waitForFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_wait_fence(e, ((RedNaviMTLFence *)f)->f)); }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) [self useResource:r[i] usage:u]; }
@@ -131,6 +134,9 @@
     [self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:n toBuffer:d destinationOffset:o destinationBytesPerRow:bpr destinationBytesPerImage:bpi options:MTLBlitOptionNone];
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)x { REFUSE(rn_rt_blit_generate_mipmaps(e, TEX(x))); }
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { [b resetWithRange:r]; }
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)from sourceRange:(NSRange)r destination:(id<MTLIndirectCommandBuffer>)to destinationIndex:(NSUInteger)i { rn_indirect_copy(from, r, to, i); }
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r {}
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)x { REFUSE(rn_rt_blit_optimize_contents(e, TEX(x), 0)); }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)x slice:(NSUInteger)s level:(NSUInteger)l { REFUSE(rn_rt_blit_optimize_contents_level(e, TEX(x), 0, rn_u32(s), rn_u32(l))); }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)x { REFUSE(rn_rt_blit_optimize_contents(e, TEX(x), 1)); }

@@ -23,8 +23,8 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | MetalPerformanceShaders | works | works for the kernels tried |
 | Dynamic libraries | missing | missing |
 | Binary archives | refused | refused |
-| Indirect command buffers, compute | works | missing |
-| Indirect command buffers, render | missing | missing |
+| Indirect command buffers, compute | works | works for commands the CPU encodes (`icb_test`) |
+| Indirect command buffers, render | missing | works for commands the CPU encodes; a shader cannot encode them |
 | Depth bounds | missing | refused |
 | Vertex amplification above 1 | missing | refused |
 | Mesh and object shaders | refused at pipeline creation | device lost: the kernel rejects the submission with -22 |
@@ -48,4 +48,5 @@ Selectors the runtime plug-in logged as not implemented during these runs: `prot
 - A texture that a shader reaches only through an argument buffer, without `useResource:`, is not tracked.
 - Function constants of a function that Metal compiled from source are not carried over by `rn_own_function` (`library.m`).
 - `newArgumentEncoderWithBufferBinding:` and the encoder reflection of `newArgumentEncoderWithBufferIndex:reflection:` are not there (the latter answers nil).
+- An indirect command buffer is replayed by the CPU as it is executed (`rt/icb.m`): a range or a command that the GPU writes earlier in the same command buffer is not seen.
 - Parts upstream's runtime does not have (`docs/METAL-COVERAGE.md` at the pin): argument encoders, stitching, sparse resources, depth bounds, vertex amplification, Metal 4, IO queues, ray tracing, tile shaders. Binary archives are the consumer's job.

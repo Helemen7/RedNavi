@@ -11,6 +11,7 @@
     rn_rt_vertex_attribute attributes[31];
     rn_rt_vertex_layout layouts[31];
     NSMutableArray *held;
+    BOOL indirect;      // supportIndirectCommandBuffers
 }
 @end
 @implementation RNRenderDescription
@@ -86,6 +87,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
         r->d.tess_winding = rn_u32(x.tessellationOutputWindingOrder); r->d.tess_index_type = rn_u32(x.tessellationControlPointIndexType);
         r->d.tess_factor_scale = x.tessellationFactorScaleEnabled;
     }
+    r->indirect = [desc respondsToSelector:@selector(supportIndirectCommandBuffers)] && [[desc valueForKey:@"supportIndirectCommandBuffers"] boolValue];
     if (own) return r;
     if (error) *error = rn_pipeline_error(@"no vertex or mesh function, or a function that is not from this device's libraries");
     return nil;
@@ -108,7 +110,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
 - (BOOL)threadgroupSizeMatchesTileSize { return NO; }
 - (NSUInteger)imageblockSampleLength { return 0; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)s { return 0; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return description_->indirect; }
 - (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return 1024; }
 - (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return 1024; }
 - (NSUInteger)objectThreadExecutionWidth { return 64; }
