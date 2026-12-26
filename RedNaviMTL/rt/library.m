@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
+
+#import "rt.h"
+#import <objc/message.h>
+
+// MTLFunctionConstantValues has no public way to read back what was set: its class answers newIndexedConstantArray and newNamedConstantArray, whose elements have index or name, dataType and
+// data. Where a macOS lacks them a specialization fails with a message, instead of ignoring the values.
+static size_t rn_data_type_size(MTLDataType t) {
+    static const struct { uint8_t first, bytes; } scalars[] = {        // each has its vectors of 2, 3 and 4 after it
+        {MTLDataTypeFloat, 4}, {MTLDataTypeHalf, 2}, {MTLDataTypeInt, 4}, {MTLDataTypeUInt, 4}, {MTLDataTypeShort, 2}, {MTLDataTypeUShort, 2}, {MTLDataTypeChar, 1}, {MTLDataTypeUChar, 1},
+        {MTLDataTypeBool, 1}, {81, 8}, {85, 8}};                       // long and ulong, by number: the SDK's names are newer than the deployment target
+    for (size_t i = 0; i < sizeof scalars / sizeof scalars[0]; i++) if (t >= scalars[i].first && t < scalars[i].first + 4u) return scalars[i].bytes * (t - scalars[i].first + 1);
+    return 0;
+}
+static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *values, NSString **why) {
+    SEL indexed = sel_registerName("newIndexedConstantArray"), named = sel_registerName("newNamedConstantArray");
+    if (![values respondsToSelector:indexed] || ![values respondsToSelector:named]) { *why = @"this macOS does not let function constant values be read back"; return nil; }
+    NSMutableArray *out = [NSMutableArray array];
+    for (int k = 0; k < 2; k++) {
+        id list = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(values, k ? named : indexed));      // "new": the array comes retained
+        for (id v in list) {
+            const MTLDataType t = ((MTLDataType (*)(id, SEL))objc_msgSend)(v, sel_registerName("dataType"));
+            const void *p = ((const void *(*)(id, SEL))objc_msgSend)(v, sel_registerName("data"));
+            const size_t n = rn_data_type_size(t);
+            if (!n || !p) { *why = [NSString stringWithFormat:@"a function constant of data type %lu", (unsigned long)t]; return nil; }
+            NSData *data = [NSData dataWithBytes:p length:n];
+            if (k) [out addObject:@{@"name": ((NSString *(*)(id, SEL))objc_msgSend)(v, sel_registerName("name")), @"type": @(t), @"data": data}];
+            else [out addObject:@{@"index": @(((NSUInteger (*)(id, SEL))objc_msgSend)(v, sel_registerName("index"))), @"type": @(t), @"data": data}];
+        }
+    }
+    return out;
+}
+
+@implementation RedNaviMTLFunction {
+@public
+    uint32_t at;
+    MTLFunctionType type;
+    NSString *specialized;
+    uint8_t hash[32];
+    dispatch_once_t hashed;
+}
+@synthesize label;
+- (id<MTLDevice>)device { return lib.device; }
+- (NSString *)name { return specialized ?: symbol; }
+- (MTLFunctionType)functionType { return type; }
+- (const void *)bitCodeHash {             // CoreImage keys its kernel cache on these 32 bytes and reads them without a NULL check
+    dispatch_once(&hashed, ^{ rn_rt_library_hash(self->lib->l, self->at, self->hash); });
+    return hash;
+}
+- (MTLPatchType)patchType { return MTLPatchTypeNone; }
+- (NSInteger)patchControlPointCount { return -1; }
+- (NSArray<MTLVertexAttribute *> *)vertexAttributes { return nil; }
+- (NSArray<MTLAttribute *> *)stageInputAttributes { return nil; }
+- (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary { return @{}; }
+- (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
+@end
+
+@implementation RedNaviMTLLibrary {
+    id<MTLDevice> dev;
+    NSArray<NSString *> *names;
+    NSDictionary<NSString *, NSNumber *> *places;
+}
+@synthesize label;
+- (instancetype)initWithDevice:(id<MTLDevice>)d data:(NSData *)data error:(NSError **)error {
+    if (error) *error = nil;              // CoreDisplay leaves it uninitialised and reads it after a success
+    if (!(self = [super init])) return nil;
+    dev = d;
+    l = rn_rt_library_new(data.bytes, data.length);
+    if (!l) { if (error) *error = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"unreadable library"); return nil; }
+    const uint32_t n = rn_rt_library_count(l);
+    NSMutableArray *list = [NSMutableArray arrayWithCapacity:n];
+    NSMutableDictionary *at = [NSMutableDictionary dictionaryWithCapacity:n];
+    for (uint32_t i = 0; i < n; i++) {
+        const size_t bytes = rn_rt_library_name(l, i, NULL, 0);
+        if (!bytes) continue;
+        NSMutableData *text = [NSMutableData dataWithLength:bytes];
+        rn_rt_library_name(l, i, text.mutableBytes, bytes);
+        NSString *name = [NSString stringWithUTF8String:text.bytes];
+        if (!name || at[name]) continue;
+        at[name] = @(i);
+        [list addObject:name];
+    }
+    names = list; places = at;
+    return self;
+}
+- (void)dealloc { rn_rt_library_free(l); }
+- (id<MTLDevice>)device { return dev; }
+- (NSArray<NSString *> *)functionNames { return names; }
+- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
+- (NSString *)installName { return nil; }
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name {
+    NSNumber *i = name ? places[name] : nil;
+    if (!i) { rn_log("function %s: not in the library", name.UTF8String); return nil; }
+    RedNaviMTLFunction *f = [RedNaviMTLFunction new];
+    f->lib = self; f->symbol = name; f->at = i.unsignedIntValue;
+    f->type = (MTLFunctionType)rn_rt_library_type(l, f->at);
+    return f;
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
+    if (error) *error = nil;
+    RedNaviMTLFunction *f = (RedNaviMTLFunction *)[self newFunctionWithName:name];
+    NSString *why = f ? nil : [NSString stringWithFormat:@"Function %@ was not found in the library", name];
+    if (f) f->constants = values ? rn_read_constants(values, &why) : @[];
+    if (!why) return f;
+    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:f ? MTLLibraryErrorCompileFailure : MTLLibraryErrorFunctionNotFound userInfo:@{NSLocalizedDescriptionKey: why}];
+    return nil;
+}
+- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
+    NSError *e = nil;
+    id<MTLFunction> f = [self newFunctionWithName:name constantValues:values error:&e];
+    handler(f, e);
+}
+- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)error {
+    RedNaviMTLFunction *f = (RedNaviMTLFunction *)(d.constantValues ? [self newFunctionWithName:d.name constantValues:d.constantValues error:error] : [self newFunctionWithName:d.name]);
+    if (f && d.specializedName.length) f->specialized = [d.specializedName copy];
+    if (!d.constantValues && error) *error = f ? nil : [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFunctionNotFound
+                                                                       userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Function %@ was not found in the library", d.name]}];
+    return f;
+}
+- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
+    NSError *e = nil;
+    id<MTLFunction> f = [self newFunctionWithDescriptor:d error:&e];
+    handler(f, e);
+}
+@end
+
+// A function as one of ours. Those of a library that Metal compiled from source (newLibraryWithSource:) are Metal's own objects, whose bitcodeData is AIR.
+// TODO: the constant values such a function was specialized with are not in its bitcode, and are not carried over.
+static RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
+    if ([(id)f isKindOfClass:[RedNaviMTLFunction class]]) return (RedNaviMTLFunction *)f;
+    if (![(id)f respondsToSelector:sel_registerName("bitcodeData")]) return nil;
+    id held = ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeData"));
+    const void *p = NULL;
+    size_t n = 0;
+    dispatch_data_t whole = held && ![held isKindOfClass:[NSData class]] ? dispatch_data_create_map(held, &p, &n) : nil;
+    NSData *air = whole ? [NSData dataWithBytesNoCopy:(void *)p length:n freeWhenDone:NO] : held;
+    RedNaviMTLFunction *own = air.length ? (RedNaviMTLFunction *)[[[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:NULL] newFunctionWithName:f.name] : nil;
+    if (own && f.functionConstantsDictionary.count) rn_log("function %s from source: its constant values are not carried over", f.name.UTF8String);
+    return own;
+}
+
+@implementation RedNaviMTLComputePipelineState {
+    id<MTLDevice> dev;
+    NSString *label;
+    uint32_t max, width, memory;
+}
++ (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error {
+    if (error) *error = nil;
+    RedNaviMTLFunction *f = rn_own_function(desc.computeFunction, d);
+    if (!f) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"the function is not from this device's libraries"}];
+        return nil;
+    }
+    const NSUInteger n = f->constants.count;
+    NSMutableData *store = [NSMutableData dataWithLength:sizeof(rn_rt_constant) * MAX(n, 1u)];
+    rn_rt_constant *k = store.mutableBytes;
+    for (NSUInteger i = 0; i < n; i++) {
+        NSDictionary *v = f->constants[i];
+        NSData *data = v[@"data"];
+        k[i] = (rn_rt_constant){v[@"index"] ? [v[@"index"] intValue] : -1, [v[@"name"] UTF8String], [v[@"type"] unsignedIntValue], data.bytes, data.length};
+    }
+    const rn_rt_compute_options o = {rn_u32(desc.maxTotalThreadsPerThreadgroup), desc.threadGroupSizeIsMultipleOfThreadExecutionWidth};
+    rn_rt_compute_pipeline *p = rn_rt_compute_pipeline_new(rn_rt(), f->lib->l, f->symbol.UTF8String, k, (uint32_t)n, &o);
+    if (!p) {
+        NSError *e = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, [NSString stringWithFormat:@"compute pipeline %@", f->symbol]);
+        rn_log("%s", e.localizedDescription.UTF8String);
+        if (error) *error = e;
+        return nil;
+    }
+    RedNaviMTLComputePipelineState *s = [self new];
+    s->p = p; s->dev = d; s->label = [desc.label copy];
+    rn_rt_compute_pipeline_limits(p, &s->max, &s->width, &s->memory);
+    return s;
+}
+- (void)dealloc { rn_rt_compute_pipeline_free(p); }
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return label; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return max; }
+- (NSUInteger)threadExecutionWidth { return width; }
+- (NSUInteger)staticThreadgroupMemoryLength { return memory; }
+- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (MTLComputePipelineReflection *)reflection { return nil; }
+- (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
+- (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (NSUInteger)allocatedSize { return 0; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){0}; }
+@end

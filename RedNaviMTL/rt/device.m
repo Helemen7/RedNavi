@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
+
+#import "rt.h"
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// Which processes get the plug-in: all by default. /Users/Shared/rednavi-off keeps it from every process, rednavi-deny from the ones it names (one per line), and rednavi-on, with names in it,
+// from every other. RN_METAL_COMPUTE in the environment lets a process in whatever the last two say.
+static BOOL rn_listed(NSString *path, BOOL absent, BOOL empty) {
+    NSString *names = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!names) return absent;
+    NSArray *lines = [[names componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
+    return lines.count ? [lines containsObject:@(getprogname())] : empty;
+}
+BOOL rn_gate(void) {
+    static BOOL on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (access("/Users/Shared/rednavi-off", F_OK) == 0) return;
+        on = getenv("RN_METAL_COMPUTE") || (!rn_listed(@"/Users/Shared/rednavi-deny", NO, NO) && rn_listed(@"/Users/Shared/rednavi-on", YES, YES));
+    });
+    return on;
+}
+
+rn_rt_device *rn_rt(void) {
+    static rn_rt_device *d;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // The loader and the driver are the bundle's own, next to rn_m2rt; RN_RT_VK names another folder that has them, and RN_RT_VK="" takes the system's Vulkan (lavapipe, in tests).
+        Dl_info info;
+        NSString *folder = nil;
+        if (getenv("RN_RT_VK")) folder = @(getenv("RN_RT_VK"));
+        else if (dladdr((const void *)rn_rt, &info)) folder = [@(info.dli_fname).stringByDeletingLastPathComponent.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Resources/vk"];
+        NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        cache = [cache stringByAppendingPathComponent:@"org.rednavi.m2rt"];      // inside its container for a sandboxed process
+        if (cache && ![NSFileManager.defaultManager createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:nil]) cache = nil;
+        const BOOL own = folder.length != 0;
+        d = rn_rt_abi() != RN_RT_ABI ? NULL : rn_rt_device_new(own ? [folder stringByAppendingPathComponent:@"libvulkan.1.dylib"].UTF8String : NULL,
+                                                              own ? [folder stringByAppendingPathComponent:@"libvulkan_radeon.dylib"].UTF8String : NULL, cache.fileSystemRepresentation);
+        rn_log("runtime: %s", d ? rn_rt_device_name(d) : rn_rt_error());
+    });
+    return d;
+}
+BOOL rn_compute_usable(void) { return rn_gate() && rn_rt() != NULL; }      // plugin.m: no device at all for a process where it is not
+
+NSError *rn_rt_nserror(NSErrorDomain domain, NSInteger code, NSString *what) {
+    return [NSError errorWithDomain:domain code:code userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%@: %s", what, rn_rt_error()]}];
+}
+uint32_t rn_u32(NSUInteger v) { return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v; }
+void rn_refused(const char *what) {
+    static NSMutableSet *told;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ told = [NSMutableSet new]; });
+    NSString *line = [NSString stringWithFormat:@"%s refused: %s", what, rn_rt_error()];
+    @synchronized (told) {
+        if (told.count >= 200 || [told containsObject:line]) return;
+        [told addObject:line];
+    }
+    rn_log("%s", line.UTF8String);
+}
+
+// Installs a method on the device class. Each block returns what its selector's "new" says, retained, as an integer: ARC would not give it away.
+static void rn_make(Class k, Class sup, const char *name, const char *enc, id block) {
+    SEL s = sel_registerName(name);
+    Method m = class_getInstanceMethod(sup, s);
+    class_addMethod(k, s, imp_implementationWithBlock(block), m ? method_getTypeEncoding(m) : enc);
+}
+#define GIVE(object) ((uintptr_t)CFBridgingRetain(object))
+
+static MTLComputePipelineDescriptor *rn_descriptor(id<MTLFunction> f) {
+    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = f;
+    return d;
+}
+static id rn_library_file(id self, NSString *path, NSError **error) {
+    NSData *data = path ? [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error] : nil;
+    if (data) return [[RedNaviMTLLibrary alloc] initWithDevice:self data:data error:error];
+    if (error && !path) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"no default library"}];
+    return nil;
+}
+
+// Everything the device makes. What is not here yet is Metal's base class's, which has no driver below it.
+void rn_compute_install(Class k, Class sup) {
+    rn_caps_install(k, sup);
+    rn_make(k, sup, "newCommandQueue", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:0]); });
+    rn_make(k, sup, "newCommandQueueWithMaxCommandBufferCount:", "@24@0:8Q16", ^uintptr_t(id self, NSUInteger n) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:n]); });
+    rn_make(k, sup, "newCommandQueueWithDescriptor:", "@24@0:8@16", ^uintptr_t(id self, id d) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:[[d valueForKey:@"maxCommandBufferCount"] unsignedIntegerValue]]); });
+
+    rn_make(k, sup, "newBufferWithLength:options:", "@32@0:8Q16Q24", ^uintptr_t(id self, NSUInteger n, NSUInteger o) { return GIVE([[RedNaviMTLBuffer alloc] initWithDevice:self length:n options:o bytes:NULL]); });
+    rn_make(k, sup, "newBufferWithBytes:length:options:", "@40@0:8r^v16Q24Q32", ^uintptr_t(id self, const void *p, NSUInteger n, NSUInteger o) {
+        return GIVE([[RedNaviMTLBuffer alloc] initWithDevice:self length:n options:o bytes:p]);
+    });
+    rn_make(k, sup, "newBufferWithBytesNoCopy:length:options:deallocator:", "@48@0:8^v16Q24Q32@?40", ^uintptr_t(id self, void *p, NSUInteger n, NSUInteger o, void (^dealloc)(void *, NSUInteger)) {
+        return GIVE([[RedNaviMTLBuffer alloc] initWithDevice:self noCopy:p length:n options:o deallocator:dealloc]);
+    });
+
+    rn_make(k, sup, "newLibraryWithData:error:", "@32@0:8@16^@24", ^uintptr_t(id self, dispatch_data_t data, NSError **error) {
+        const void *p = NULL;
+        size_t n = 0;
+        dispatch_data_t whole = data ? dispatch_data_create_map(data, &p, &n) : nil;
+        id l = [[RedNaviMTLLibrary alloc] initWithDevice:self data:[NSData dataWithBytesNoCopy:(void *)p length:n freeWhenDone:NO] error:error];
+        (void)whole;       // holds the bytes until the library has its own copy
+        return GIVE(l);
+    });
+    rn_make(k, sup, "newLibraryWithURL:error:", "@32@0:8@16^@24", ^uintptr_t(id self, NSURL *u, NSError **error) { return GIVE(rn_library_file(self, u.path, error)); });
+    rn_make(k, sup, "newLibraryWithFile:error:", "@32@0:8@16^@24", ^uintptr_t(id self, NSString *p, NSError **error) { return GIVE(rn_library_file(self, p, error)); });
+    rn_make(k, sup, "newDefaultLibraryWithBundle:error:", "@32@0:8@16^@24", ^uintptr_t(id self, NSBundle *b, NSError **error) { return GIVE(rn_library_file(self, [b pathForResource:@"default" ofType:@"metallib"], error)); });
+    rn_make(k, sup, "newDefaultLibrary", "@16@0:8", ^uintptr_t(id self) { return GIVE(rn_library_file(self, [NSBundle.mainBundle pathForResource:@"default" ofType:@"metallib"], NULL)); });
+
+    // Compute pipelines. TODO: reflection is answered nil.
+    typedef void (^made)(id<MTLComputePipelineState>, NSError *);
+    typedef void (^reflected)(id<MTLComputePipelineState>, MTLComputePipelineReflection *, NSError *);
+    static id (^build)(id, id, NSError **) = ^id(id self, id desc, NSError **error) { return [RedNaviMTLComputePipelineState pipelineWithDevice:self descriptor:desc error:error]; };
+    static void (^later)(id, id, void (^)(id, NSError *)) = ^(id self, MTLComputePipelineDescriptor *desc, void (^then)(id, NSError *)) {
+        desc = [desc copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ NSError *e = nil; id p = build(self, desc, &e); then(p, e); });
+    };
+    rn_make(k, sup, "newComputePipelineStateWithFunction:error:", "@32@0:8@16^@24", ^uintptr_t(id self, id f, NSError **e) { return GIVE(build(self, rn_descriptor(f), e)); });
+    rn_make(k, sup, "newComputePipelineStateWithFunction:options:reflection:error:", "@48@0:8@16Q24^@32^@40", ^uintptr_t(id self, id f, NSUInteger o, void **r, NSError **e) {
+        if (r) *r = NULL;
+        return GIVE(build(self, rn_descriptor(f), e));
+    });
+    rn_make(k, sup, "newComputePipelineStateWithFunction:completionHandler:", "v32@0:8@16@?24", ^(id self, id f, made h) { later(self, rn_descriptor(f), h); });
+    rn_make(k, sup, "newComputePipelineStateWithFunction:options:completionHandler:", "v40@0:8@16Q24@?32", ^(id self, id f, NSUInteger o, reflected h) {
+        later(self, rn_descriptor(f), ^(id p, NSError *e) { h(p, nil, e); });
+    });
+    rn_make(k, sup, "newComputePipelineStateWithDescriptor:error:", "@32@0:8@16^@24", ^uintptr_t(id self, id d, NSError **e) { return GIVE(build(self, d, e)); });
+    rn_make(k, sup, "newComputePipelineStateWithDescriptor:options:reflection:error:", "@48@0:8@16Q24^@32^@40", ^uintptr_t(id self, id d, NSUInteger o, void **r, NSError **e) {
+        if (r) *r = NULL;
+        return GIVE(build(self, d, e));
+    });
+    rn_make(k, sup, "newComputePipelineStateWithDescriptor:completionHandler:", "v32@0:8@16@?24", ^(id self, id d, made h) { later(self, d, h); });
+    rn_make(k, sup, "newComputePipelineStateWithDescriptor:options:completionHandler:", "v40@0:8@16Q24@?32", ^(id self, id d, NSUInteger o, reflected h) {
+        later(self, d, ^(id p, NSError *e) { h(p, nil, e); });
+    });
+
+    rn_make(k, sup, "newSharedEvent", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLSharedEvent alloc] initWithDevice:self]); });
+    rn_make(k, sup, "newEvent", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLSharedEvent alloc] initWithDevice:self]); });
+}

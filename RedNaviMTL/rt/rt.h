@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
+
+// The plug-in's Metal objects over steelbrain's metal2vulkan-runtime, which does Metal's work on Vulkan: hazards, encoders, pipelines, the translation of AIR. Its C interface, rn_m2rt.h,
+// is in the translator's repository (rn-m2rt/); the library is loaded from the bundle's vk folder. This folder replaces compute.m, rn_vk.c and rn_air.c: plugin.m is the same for both.
+#pragma once
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"   // protocol methods newer than the deployment target are answered when Metal asks
+#pragma clang diagnostic ignored "-Wprotocol"
+#pragma clang diagnostic ignored "-Wincomplete-implementation"
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <objc/runtime.h>
+#include "rn_m2rt.h"
+
+extern void rn_log(const char *fmt, ...);
+extern int rn_diag;
+
+BOOL rn_gate(void);                       // whether this process gets the plug-in
+rn_rt_device *rn_rt(void);                // the process's one runtime device, or null
+void rn_caps_install(Class k, Class sup);
+NSError *rn_rt_nserror(NSErrorDomain domain, NSInteger code, NSString *what);     // `what` and the reason of this thread's last failure
+uint32_t rn_u32(NSUInteger v);            // saturates: the runtime then refuses the value, where a cut one would pass
+void rn_refused(const char *what);        // an encoder call the runtime refused: Metal has no error to answer, so it is logged, once per place and reason
+
+@interface RedNaviMTLBuffer : NSObject <MTLBuffer> {
+@public
+    rn_rt_buffer *b;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(MTLResourceOptions)o bytes:(const void *)bytes;
+- (instancetype)initWithDevice:(id<MTLDevice>)d noCopy:(void *)bytes length:(NSUInteger)l options:(MTLResourceOptions)o deallocator:(void (^)(void *, NSUInteger))dealloc;
+@end
+
+@interface RedNaviMTLLibrary : NSObject <MTLLibrary> {
+@public
+    rn_rt_library *l;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d data:(NSData *)data error:(NSError **)error;
+@end
+
+@interface RedNaviMTLFunction : NSObject <MTLFunction> {
+@public
+    RedNaviMTLLibrary *lib;
+    NSString *symbol;                     // the name in the library; -name answers the specialized one where there is one
+    NSArray<NSDictionary *> *constants;   // @"index" or @"name", @"type", @"data"
+}
+@end
+
+@interface RedNaviMTLComputePipelineState : NSObject <MTLComputePipelineState> {
+@public
+    rn_rt_compute_pipeline *p;
+}
++ (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error;
+@end
+
+@interface RedNaviMTLSharedEvent : NSObject <MTLSharedEvent> {
+@public
+    rn_rt_event *e;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d;
+@end
+
+@interface RedNaviMTLCommandQueue : NSObject <MTLCommandQueue> {
+@public
+    rn_rt_queue *q;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d max:(NSUInteger)max;
+@end
+
+@interface RedNaviMTLCommandBuffer : NSObject <MTLCommandBuffer> {
+@public
+    rn_rt_command_buffer *c;
+}
+- (instancetype)initWithQueue:(RedNaviMTLCommandQueue *)q;
+@end

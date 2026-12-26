@@ -199,6 +199,22 @@ $(VTDECBUNDLE): RedNaviVideo/rn_vt_decoder.m RedNaviVideo/VTDecoder-Info.plist R
 
 mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_air_warm
 
+# The same plug-in over metal2vulkan-runtime (RedNaviMTL/rt), under construction: compute, blits and events so far. RN_M2RT is rn-m2rt/ of the translator's checkout, built with
+# cargo build --release. The bundle has no Vulkan driver of its own: put the loader and RADV in its vk folder, or name one with RN_RT_VK.
+RN_M2RT ?= build/rn-m2rt
+RTBUNDLE := $(OUT)/rt/RedNaviMTLDriver.bundle
+$(RTBUNDLE): RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m RedNaviMTL/rt/*.h) RedNaviMTL/Info.plist $(RN_M2RT)/target/release/librn_m2rt.dylib $(RN_M2RT)/include/rn_m2rt.h
+	@mkdir -p $(RTBUNDLE)/Contents/MacOS $(RTBUNDLE)/Contents/Resources/vk
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall -fobjc-arc -I$(RN_M2RT)/include -framework Foundation -framework Metal -framework IOKit \
+		-Wl,-rpath,@loader_path/../Resources/vk RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m) $(RN_M2RT)/target/release/librn_m2rt.dylib -o $(RTBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	cp RedNaviMTL/Info.plist $(RTBUNDLE)/Contents/Info.plist
+	cp $(RN_M2RT)/target/release/librn_m2rt.dylib $(RTBUNDLE)/Contents/Resources/vk/
+	xattr -cr $(RTBUNDLE)
+	codesign -f -s - $(RTBUNDLE)/Contents/Resources/vk/librn_m2rt.dylib
+	$(call SIGN,$(RTBUNDLE))
+	@echo "built $(RTBUNDLE)"
+mtl-rt: $(RTBUNDLE)
+
 clean:
 	rm -rf build
 
@@ -258,4 +274,4 @@ test:
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
 
-.PHONY: all clean test mtl
+.PHONY: all clean test mtl mtl-rt
