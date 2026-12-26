@@ -44,7 +44,7 @@ new file mode 100644
 index 0000000..90cb84e
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1498 @@
+@@ -0,0 +1,1527 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -61,6 +61,7 @@ index 0000000..90cb84e
 +#include "ac_apple_iokit.h"
 +#include "ac_gpu_info.h"
 +
++#include <CoreFoundation/CoreFoundation.h>
 +#include <IOKit/IOKitLib.h>
 +#include <dlfcn.h>
 +#include <errno.h>
@@ -119,9 +120,10 @@ index 0000000..90cb84e
 +   struct { uint32_t handle; uint64_t va, offset, size, when; struct rn_trace by; } maps[4096];   /* what is mapped where, for RN_BRIDGE_DUMP and the fault report */
 +   uint32_t nmaps;
 +   int refs;                                                  /* the device and every clone of its sync provider (vk_device keeps one past the winsys) */
-+   void *scan_cpu[3];                                         /* the display surfaces, once rn_bridge_scanout mapped them: a host-pointer import of such a range gets the surface itself */
-+   size_t scan_len[3];
-+   int scan_index[3];
++   void *scan_cpu[6];                                         /* the display surfaces (0..2 = Pipe 0, 3..5 = Pipe 1), once rn_bridge_scanout mapped them */
++   size_t scan_len[6];
++   int scan_index[6];
++   uint32_t scan1_width, scan1_height, scan1_pitch;
 +   struct util_sync_provider sync;
 +   struct { uint32_t handle; uint64_t va, size, mapped, when; struct rn_trace map_by, unmap_by; } unmapped[256];  /* the last ranges unmapped, for the hang report */
 +   uint32_t nunmapped;
@@ -931,11 +933,38 @@ index 0000000..90cb84e
 +__attribute__((visibility("default")))
 +int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len);
 +__attribute__((visibility("default")))
++static int query_head1_geometry(uint32_t *w, uint32_t *h, uint32_t *pitch)
++{
++   CFMutableDictionaryRef match = IOServiceMatching("RedNaviDisplayHead");
++   if (!match) return -ENODEV;
++   io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
++   if (!svc) return -ENODEV;
++   uint64_t vw = 0, vh = 0, vp = 0;
++   CFTypeRef cw = IORegistryEntryCreateCFProperty(svc, CFSTR("fb-width"), kCFAllocatorDefault, 0);
++   CFTypeRef ch = IORegistryEntryCreateCFProperty(svc, CFSTR("fb-height"), kCFAllocatorDefault, 0);
++   CFTypeRef cp = IORegistryEntryCreateCFProperty(svc, CFSTR("fb-pitch"), kCFAllocatorDefault, 0);
++   if (cw) { CFNumberGetValue((CFNumberRef)cw, kCFNumberSInt64Type, &vw); CFRelease(cw); }
++   if (ch) { CFNumberGetValue((CFNumberRef)ch, kCFNumberSInt64Type, &vh); CFRelease(ch); }
++   if (cp) { CFNumberGetValue((CFNumberRef)cp, kCFNumberSInt64Type, &vp); CFRelease(cp); }
++   IOObjectRelease(svc);
++   if (!vw || !vh || !vp) return -ENODEV;
++   *w = (uint32_t)vw; *h = (uint32_t)vh; *pitch = (uint32_t)vp;
++   return 0;
++}
++
 +int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len)
 +{
 +   struct ac_drm_device *dev = last_dev;
-+   if (!dev || !dev->info.fb_pitch || surface >= dev->info.fb_surfaces)
++   if (!dev || !dev->info.fb_pitch)
 +      return -ENODEV;
++   if (surface < 3u) {
++      if (surface >= dev->info.fb_surfaces) return -ENODEV;
++   } else if (surface < 6u) {
++      if (!dev->scan1_pitch && query_head1_geometry(&dev->scan1_width, &dev->scan1_height, &dev->scan1_pitch) != 0)
++         return -ENODEV;
++   } else {
++      return -ENODEV;
++   }
 +   if (!dev->scan_cpu[surface]) {
 +      struct amdgpu_bo *b;
 +      int r = scanout_bo_new(dev, surface, &b);
@@ -950,9 +979,9 @@ index 0000000..90cb84e
 +      dev->scan_len[surface] = b->size;
 +      dev->scan_index[surface] = (int)surface;
 +   }
-+   *width = dev->info.fb_width;
-+   *height = dev->info.fb_height;
-+   *pitch_bytes = dev->info.fb_pitch;
++   *width = surface < 3u ? dev->info.fb_width : dev->scan1_width;
++   *height = surface < 3u ? dev->info.fb_height : dev->scan1_height;
++   *pitch_bytes = surface < 3u ? dev->info.fb_pitch : dev->scan1_pitch;
 +   *cpu = dev->scan_cpu[surface];
 +   *len = dev->scan_len[surface];
 +   return 0;
@@ -1003,7 +1032,7 @@ index 0000000..90cb84e
 +int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
 +{
 +   /* The display surfaces the program got from rn_bridge_scanout are the kext's own memory and keep their special buffer; any other range goes through RN_UC_BO_USERPTR below. */
-+   for (uint32_t i = 0; i < 3; i++) {
++   for (uint32_t i = 0; i < 6; i++) {
 +      if (dev->scan_cpu[i] && cpu == dev->scan_cpu[i] && size != 0 && size <= dev->scan_len[i]) {
 +         struct amdgpu_bo *b;
 +         int r = scanout_bo_new(dev, i, &b);
@@ -1790,7 +1819,7 @@ new file mode 100644
 index 0000000..1e8f613
 --- /dev/null
 +++ b/src/amd/common/apple/rn_uapi.h
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,288 @@
 +// The user client interface of RedNaviProbe, shared by the kext and user space programs (tools/rn_test.c, later the Mesa backend).
 +// Every method takes and returns one struct through IOConnectCallStructMethod; the sizes are checked exactly, so a layout change
 +// means a new RN_UAPI_VERSION. Plain C, fixed-width types only. The method set mirrors the DRM_AMDGPU_* commands RADV uses
@@ -1876,6 +1905,13 @@ index 0000000..1e8f613
 +// makes the display scan out one of them; when the connection that did so closes, the display goes back to surface 0.
 +
 +#define RN_PRESENT_FRAME_DONE 0xFFFF0001u   // rn_uc_present.surface: not a flip. The caller rendered the desktop into display surface 0 itself; the accelerator's next display transaction does not copy its surface
++#define RN_PRESENT_ID_LO 0xFFFD0000u
++#define RN_PRESENT_ID_HI 0xFFFC0000u
++#define RN_PRESENT_LEASE 0xFFFF0200u
++#define RN_PRESENT_COMMIT 0xFFFF0100u       // | surface number (0 to 2)
++#define RN_PRESENT_LEASE_P1 0xFFFF0210u     // Pipe 1 triple-buffered staged lease (slot 0..2 -> scanout surfaces 3..5)
++#define RN_PRESENT_COMMIT_P1 0xFFFF0110u    // | Pipe 1 slot number (0 to 2)
++#define RN_PRESENT_QUERY_HEAD 0xFFFF0300u   // returns display head index (0 or 1) that owns the staged IOSurface ID, or error if not yet seen
 +#define RN_PRESENT_WAIT 1u     // return when the display uses the new surface (the next vertical blank), not before
 +
 +struct rn_uc_present {
