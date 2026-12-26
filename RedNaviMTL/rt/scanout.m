@@ -10,10 +10,14 @@
 // that head's first display surface (it may tear; the alternative is a picture that stops). A frame spread over several command buffers is flipped at the first one's completion, and the
 // copies of the others go to the surfaces leased next: there is no hold of the kind compute.m's copy into the live scanout needed.
 #import "rt.h"
+#import <CoreGraphics/CoreGraphics.h>
 #import <IOSurface/IOSurface.h>
+#import <ImageIO/ImageIO.h>
 #include "rn_uapi.h"
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 // ---- the display, through the bridge inside our Vulkan driver
@@ -106,4 +110,31 @@ void rn_display_commit(const RNFrame *f) {
     }
     if (done && rn_scan_present(RN_PRESENT_FRAME_DONE, 0) >= 0) rn_direct = YES;
     pthread_mutex_unlock(&rn_present_mutex);
+}
+
+// ---- the picture, for diagnosis
+BOOL rn_picture_due(void) {      // by one thread at a time (the commit lock)
+    static uint64_t last;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - last < 2000000000ull) return NO;
+    last = now;
+    return access("/Users/Shared/rednavi-scandump", F_OK) == 0;
+}
+void rn_picture_write(RedNaviMTLBuffer *pixels, size_t w, size_t h) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        static _Atomic unsigned n;
+        NSString *path = [NSString stringWithFormat:@"/private/var/tmp/rednavi-scan-%u.png", n++ % 8];
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef cg = CGBitmapContextCreate(pixels.contents, w, h, 8, w * 4, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+        CGImageRef image = cg ? CGBitmapContextCreateImage(cg) : NULL;
+        CGImageDestinationRef to = image ? CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.png"), 1, NULL) : NULL;
+        if (to) {
+            CGImageDestinationAddImage(to, image, NULL);
+            if (!CGImageDestinationFinalize(to) || chmod(path.fileSystemRepresentation, 0600)) rn_log("picture: %s not written", path.UTF8String);
+            CFRelease(to);
+        }
+        CGImageRelease(image);
+        CGContextRelease(cg);
+        CGColorSpaceRelease(cs);
+    });
 }

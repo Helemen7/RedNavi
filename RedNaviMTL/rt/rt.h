@@ -89,6 +89,9 @@ BOOL rn_scanout_presents(void);                                    // whether th
 // The display surface a frame of `io` goes into, with its pitch, or nil: into the surface's pages.
 RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, size_t h, uint32_t *misses, uint32_t *pitch, RNFrame *frame);
 void rn_display_commit(const RNFrame *frame);
+// Diagnosis: while /Users/Shared/rednavi-scandump exists, a frame every two seconds is also written to /private/var/tmp/rednavi-scan-<0 to 7>.png, readable by WindowServer's user and root.
+BOOL rn_picture_due(void);
+void rn_picture_write(RedNaviMTLBuffer *pixels, size_t w, size_t h);
 
 // ---- shared events and textures (shared.m)
 void rn_shared_install(Class k, Class sup);

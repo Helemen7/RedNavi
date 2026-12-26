@@ -208,7 +208,7 @@ RN_VKLIBS ?= /opt/local/lib/libvulkan.1.dylib /opt/local/lib/libelf.0.dylib /opt
 RTBUNDLE := $(OUT)/rt/RedNaviMTLDriver.bundle
 $(RTBUNDLE): $(RN_RADV) scripts/vk_relocate.sh RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m RedNaviMTL/rt/*.h) RedNaviMTL/Info.plist RedNavi/rn_uapi.h $(RN_M2RT)/target/release/librn_m2rt.dylib $(RN_M2RT)/include/rn_m2rt.h
 	@mkdir -p $(RTBUNDLE)/Contents/MacOS $(RTBUNDLE)/Contents/Resources/vk
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall -fobjc-arc -I$(RN_M2RT)/include -IRedNavi -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall -fobjc-arc -I$(RN_M2RT)/include -IRedNavi -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO \
 		-Wl,-rpath,@loader_path/../Resources/vk RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m) $(RN_M2RT)/target/release/librn_m2rt.dylib -o $(RTBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(RTBUNDLE)/Contents/Info.plist
 	rm -f $(RTBUNDLE)/Contents/Resources/vk/*.dylib

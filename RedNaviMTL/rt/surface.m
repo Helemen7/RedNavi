@@ -227,6 +227,8 @@ static void rn_bump(IOSurfaceRef io) {
     rn_rt_queue *queue;
     id keep;                                        // the command buffer, from its commit to its completion
     NSMutableArray<RNSurface *> *loads;             // loaded by the preamble
+    RedNaviMTLBuffer *picture;                      // a copy of a shown frame, for diagnosis
+    size_t pictureW, pictureH;
     BOOL enqueued, committed, finished, failed;
 }
 - (instancetype)init {
@@ -303,6 +305,10 @@ static void rn_bump(IOSurfaceRef io) {
             }
         }
         if (s->root && ((!e && !(e = rn_rt_blit_begin(buffer))) || !rn_copy(e, s, NO, to, offset, row))) continue;
+        if (shown && s->root && !picture && rn_picture_due()) {
+            RedNaviMTLBuffer *b = [[RedNaviMTLBuffer alloc] initWithDevice:d length:s->w * s->h * 4 options:MTLResourceStorageModeShared bytes:NULL];
+            if (b && rn_copy(e, s, NO, b, 0, s->w * 4)) { picture = b; pictureW = s->w; pictureH = s->h; }
+        }
         pthread_mutex_lock(&rn_state_mutex);
         if (s->root) s->pagesStale = shown;
         pthread_mutex_unlock(&rn_state_mutex);
@@ -337,8 +343,19 @@ static void rn_bump(IOSurfaceRef io) {
     if (!ok) keep = nil;
     return ok;
 }
+// A lost device stays lost for the process. WindowServer would go on without a picture for ever, so it ends here and launchd starts it again (loader.c counts these starts).
+static void rn_failed(rn_rt_command_buffer *c) {
+    if (!rn_rt_command_buffer_error(c)) return;
+    static _Atomic unsigned said;
+    if (said++ < 20) rn_log("command buffer failed: %s", rn_rt_error());
+    if (!rn_rt_device_lost(rn_rt()) || strcmp(getprogname(), "WindowServer") != 0) return;
+    rn_log("the device is lost: WindowServer starts again");
+    abort();
+}
 static void rn_record_completed(void *context) {
     RNRecord *r = CFBridgingRelease(context);
+    rn_failed(r->c);
+    if (r->preamble) rn_failed(r->preamble);
     [r finish];
     NSArray<dispatch_block_t> *told;
     @synchronized (r) { r->finished = YES; told = r->handlers; r->handlers = [NSMutableArray new]; }      // the command buffer may be gone once `keep` is
@@ -377,6 +394,7 @@ static void rn_record_completed(void *context) {
         pthread_mutex_unlock(&rn_state_mutex);
         // A lease of a failed command buffer is not committed: the kext gives the same display surface at the next lease of this surface, or takes it back for another.
         if (!bad) for (unsigned i = 0; i < nframes; i++) rn_display_commit(&frames[i]);
+        if (picture) { rn_picture_write(picture, pictureW, pictureH); picture = nil; }
         pthread_mutex_lock(&rn_state_mutex);
         for (RNSurface *s in used) { if (s->holder == self) s->holder = nil; if (s->last == self) s->last = nil; }
         pthread_mutex_unlock(&rn_state_mutex);

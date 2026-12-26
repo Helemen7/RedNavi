@@ -208,12 +208,31 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
 }
 @end
 
+// Memory of QuartzCore's holds the first level alone, whatever the descriptor says.
+static MTLTextureDescriptor *rn_first_level(MTLTextureDescriptor *x) {
+    if (x.mipmapLevelCount <= 1) return x;
+    x = [x copy];
+    x.mipmapLevelCount = 1;
+    return x;
+}
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"   // the class adopts MTLBuffer, and this is its one method that makes a texture
 @implementation RedNaviMTLBuffer (RedNaviTexture)
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)x offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
     return [RedNaviMTLTexture textureOver:self descriptor:x storage:self.storageMode offset:offset bytesPerRow:bpr];
 }
+- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)x offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {      // QuartzCore's, for client storage
+    return [self newTextureWithDescriptor:rn_first_level(x) offset:offset bytesPerRow:bpr];
+}
 @end
+
+// QuartzCore's texture over memory of its own that need not start or end on a page.
+static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> d, uint8_t *bytes, NSUInteger length, void (^dealloc)(void *, NSUInteger), MTLTextureDescriptor *x, NSUInteger offset, NSUInteger bpr) {
+    if (!bytes || !length) return nil;
+    const uintptr_t page = getpagesize(), start = (uintptr_t)bytes & ~(page - 1), end = ((uintptr_t)bytes + length + page - 1) & ~(page - 1);
+    void (^gone)(void *, NSUInteger) = dealloc ? ^(void *p, NSUInteger n) { dealloc(bytes, length); } : nil;
+    RedNaviMTLBuffer *b = [[RedNaviMTLBuffer alloc] initWithDevice:d noCopy:(void *)start length:end - start options:MTLResourceStorageModeShared deallocator:gone];
+    return b ? [RedNaviMTLTexture textureOver:b descriptor:rn_first_level(x) storage:MTLStorageModeShared offset:(uintptr_t)bytes - start + offset bytesPerRow:bpr] : nil;
+}
 
 void rn_texture_install(Class k, Class sup) {
     rn_make(k, sup, "newTextureWithDescriptor:", "@24@0:8@16", ^uintptr_t(id self, MTLTextureDescriptor *x) {
@@ -226,6 +245,12 @@ void rn_texture_install(Class k, Class sup) {
     rn_make(k, sup, "newTextureWithDescriptor:iosurface:plane:", "@40@0:8@16^{__IOSurface=}24Q32", ^uintptr_t(id self, MTLTextureDescriptor *x, IOSurfaceRef io, NSUInteger p) {
         return io ? GIVE([[RedNaviMTLTexture alloc] initWithDevice:self descriptor:x surface:io plane:p]) : 0;
     });
+    rn_make(k, sup, "newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:", "@56@0:8^v16Q24@32Q40Q48",
+            ^uintptr_t(id self, void *p, NSUInteger n, MTLTextureDescriptor *x, NSUInteger offset, NSUInteger bpr) { return GIVE(rn_texture_over_bytes(self, p, n, nil, x, offset, bpr)); });
+    rn_make(k, sup, "newTiledTextureWithBytesNoCopy:length:deallocator:descriptor:offset:bytesPerRow:", "@64@0:8^v16Q24@?32@40Q48Q56",
+            ^uintptr_t(id self, void *p, NSUInteger n, void (^dealloc)(void *, NSUInteger), MTLTextureDescriptor *x, NSUInteger offset, NSUInteger bpr) {
+                return GIVE(rn_texture_over_bytes(self, p, n, dealloc, x, offset, bpr));
+            });
     rn_make(k, sup, "minimumLinearTextureAlignmentForPixelFormat:", "Q24@0:8Q16", ^NSUInteger(id self, NSUInteger f) { return rn_rt_linear_texture_alignment(rn_rt(), rn_u32(f)); });
     rn_make(k, sup, "minimumTextureBufferAlignmentForPixelFormat:", "Q24@0:8Q16", ^NSUInteger(id self, NSUInteger f) { return rn_rt_texture_buffer_alignment(rn_rt(), rn_u32(f)); });
     rn_make(k, sup, "supportsTextureSampleCount:", "B24@0:8Q16", ^BOOL(id self, NSUInteger n) { return n == 1 || n == 2 || n == 4 || n == 8; });

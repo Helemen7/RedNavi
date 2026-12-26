@@ -615,6 +615,43 @@ static void heaps(void) {
     }
 }
 
+// QuartzCore's textures over its own memory: neither the first texel nor the rows need be aligned, the mip levels the descriptor names are not there, and the memory changes between uses.
+@protocol RNTiled
+- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)x offset:(NSUInteger)o bytesPerRow:(NSUInteger)r;
+- (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)p length:(NSUInteger)n descriptor:(MTLTextureDescriptor *)x offset:(NSUInteger)o bytesPerRow:(NSUInteger)r;
+- (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)p length:(NSUInteger)n deallocator:(void (^)(void *, NSUInteger))gone descriptor:(MTLTextureDescriptor *)x offset:(NSUInteger)o bytesPerRow:(NSUInteger)r;
+@end
+static void client_storage(void) {
+    const NSUInteger w = 37, h = 19, row = w * 4 + 12, offset = 52, n = offset + row * h;
+    uint8_t *raw = valloc(65536);
+    uint8_t *bytes = raw + 1236;
+    __block int gone = 0;
+    id<MTLBuffer> b = [d newBufferWithLength:n options:MTLResourceStorageModeShared], back = [d newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *x = describe(MTLTextureType2D, MTLPixelFormatBGRA8Unorm, w, h);
+    x.mipmapLevelCount = 6; x.usage = MTLTextureUsageShaderRead; x.storageMode = MTLStorageModeShared;
+    @autoreleasepool {
+        id<MTLTexture> t[3] = {[(id<RNTiled>)b newTiledTextureWithDescriptor:x offset:offset bytesPerRow:row],
+                               [(id<RNTiled>)d newTiledTextureWithBytesNoCopy:bytes length:n descriptor:x offset:offset bytesPerRow:row],
+                               [(id<RNTiled>)d newTiledTextureWithBytesNoCopy:bytes length:n deallocator:^(void *p, NSUInteger l) { gone += p == bytes && l == n; } descriptor:x offset:offset bytesPerRow:row]};
+        for (int i = 0; i < 3; i++) for (unsigned seed = 1; seed < 3; seed++) {
+            CHECK(t[i], "client storage %d", i);
+            if (!t[i]) break;
+            id<MTLTexture> one = t[i];
+            uint8_t *from = i ? bytes : b.contents;
+            fill(from, n, seed);
+            blit(^(id<MTLBlitCommandEncoder> e) {
+                [e copyFromTexture:one sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:back destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:0];
+            });
+            NSUInteger wrong = 0;
+            for (NSUInteger y = 0; y < h; y++) wrong += memcmp((uint8_t *)back.contents + y * w * 4, from + offset + y * row, w * 4) != 0;
+            CHECK(!wrong, "client storage %d, use %u: %lu rows differ", i, seed, wrong);
+        }
+    }
+    for (int i = 0; i < 200 && !gone; i++) usleep(10000);
+    CHECK(gone == 1, "the caller's memory given back %d times", gone);
+    free(raw);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc >= 5 && !strcmp(argv[1], "child")) return child(argv[2], argv[3], argv[4]);
@@ -628,7 +665,7 @@ int main(int argc, char **argv) {
         lib = [d newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&e];
         CHECK(lib, "library: %s", e.localizedDescription.UTF8String);
         const struct { const char *name; void (*f)(void); } parts[] = {{"properties", properties}, {"cpu access", access_}, {"shaders", shaders}, {"samplers", samplers},
-            {"types", types}, {"views", views}, {"of buffers", of_buffers}, {"blits", blits}, {"heaps", heaps}};
+            {"types", types}, {"views", views}, {"of buffers", of_buffers}, {"blits", blits}, {"heaps", heaps}, {"client storage", client_storage}};
         for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) @autoreleasepool { printf("-- %s\n", parts[i].name); parts[i].f(); }
         printf("-- IOSurface\n");
         surfaces(argv[0]);
