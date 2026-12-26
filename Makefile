@@ -200,17 +200,25 @@ $(VTDECBUNDLE): RedNaviVideo/rn_vt_decoder.m RedNaviVideo/VTDecoder-Info.plist R
 mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_air_warm
 
 # The same plug-in over metal2vulkan-runtime (RedNaviMTL/rt), under construction: compute, rendering, blits, events, textures, samplers and heaps so far. RN_M2RT is rn-m2rt/ of the translator's checkout, built with
-# cargo build --release. The bundle has no Vulkan driver of its own: put the loader and RADV in its vk folder, or name one with RN_RT_VK.
+# cargo build --release. With RN_RADV=path/to/libvulkan_radeon.dylib (our Mesa build) the bundle is complete: the Vulkan loader, the driver
+# and what they need go into its vk folder; without it, name a folder that has them with RN_RT_VK.
 RN_M2RT ?= build/rn-m2rt
+RN_RADV ?=
+RN_VKLIBS ?= /opt/local/lib/libvulkan.1.dylib /opt/local/lib/libelf.0.dylib /opt/local/lib/libzstd.1.dylib /opt/local/lib/libSPIRV-Tools.dylib
 RTBUNDLE := $(OUT)/rt/RedNaviMTLDriver.bundle
-$(RTBUNDLE): RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m RedNaviMTL/rt/*.h) RedNaviMTL/Info.plist mesa-bridge/include/rn_pages.h RedNavi/rn_uapi.h $(RN_M2RT)/target/release/librn_m2rt.dylib $(RN_M2RT)/include/rn_m2rt.h
+$(RTBUNDLE): $(RN_RADV) scripts/vk_relocate.sh RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m RedNaviMTL/rt/*.h) RedNaviMTL/Info.plist RedNavi/rn_uapi.h $(RN_M2RT)/target/release/librn_m2rt.dylib $(RN_M2RT)/include/rn_m2rt.h
 	@mkdir -p $(RTBUNDLE)/Contents/MacOS $(RTBUNDLE)/Contents/Resources/vk
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall -fobjc-arc -I$(RN_M2RT)/include -Imesa-bridge/include -IRedNavi -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall -fobjc-arc -I$(RN_M2RT)/include -IRedNavi -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
 		-Wl,-rpath,@loader_path/../Resources/vk RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m) $(RN_M2RT)/target/release/librn_m2rt.dylib -o $(RTBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(RTBUNDLE)/Contents/Info.plist
+	rm -f $(RTBUNDLE)/Contents/Resources/vk/*.dylib
 	cp $(RN_M2RT)/target/release/librn_m2rt.dylib $(RTBUNDLE)/Contents/Resources/vk/
+ifneq ($(RN_RADV),)
+	cp $(RN_VKLIBS) $(RTBUNDLE)/Contents/Resources/vk/
+	cp $(RN_RADV) $(RTBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib
+endif
 	xattr -cr $(RTBUNDLE)
-	codesign -f -s - $(RTBUNDLE)/Contents/Resources/vk/librn_m2rt.dylib
+	sh scripts/vk_relocate.sh $(RTBUNDLE)/Contents/Resources/vk
 	$(call SIGN,$(RTBUNDLE))
 	@echo "built $(RTBUNDLE)"
 mtl-rt: $(RTBUNDLE)

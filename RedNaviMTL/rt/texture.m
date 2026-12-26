@@ -27,12 +27,8 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
         NSNumber *key = @(IOSurfaceGetID(io));
         RedNaviMTLBuffer *pages = [made objectForKey:key];
         if (pages && pages.length == length && rn_rt_buffer_contents(pages->b) == base) return pages;
-        // Over the pages as host memory the runtime copies the bytes in before each use and back after a write. Over the same pages as a dma-buf's import the texture lies in
-        // place and the GPU reads system memory across PCIe, which on the RX 7800 XT is no faster (tools/rt_surface_bench.m): off unless asked for, to measure it.
         CFRetain(io);
-        void (^release)(void) = ^{ CFRelease(io); };
-        pages = getenv("RN_RT_SURFACE_IN_PLACE") ? [[RedNaviMTLBuffer alloc] initWithDevice:d pages:base length:length release:release] : nil;
-        if (!pages) pages = [[RedNaviMTLBuffer alloc] initWithDevice:d noCopy:base length:length options:MTLResourceStorageModeShared deallocator:^(void *bytes, NSUInteger n) { release(); }];
+        pages = [[RedNaviMTLBuffer alloc] initWithDevice:d noCopy:base length:length options:MTLResourceStorageModeShared deallocator:^(void *bytes, NSUInteger n) { CFRelease(io); }];
         if (!pages) { CFRelease(io); return nil; }
         [made setObject:pages forKey:key];
         return pages;
@@ -72,6 +68,7 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
 }
 - (void)dealloc {
     rn_rt_texture_free(t);
+    if (surf) rn_surface_texture_gone(surf);
     if (surface) CFRelease(surface);
 }
 - (id<MTLDevice>)device { return dev; }
@@ -93,7 +90,7 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
 }
 - (BOOL)allowGPUOptimizedContents { return optimized; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
-- (BOOL)isShareable { return NO; }
+- (BOOL)isShareable { return shareable; }
 - (BOOL)isFramebufferOnly { return NO; }
 - (BOOL)isSparse { return NO; }
 - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
@@ -126,7 +123,7 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
 - (NSUInteger)iosurfacePlane { return parent ? parent.iosurfacePlane : plane; }
 - (id<MTLTexture>)remoteStorageTexture { return nil; }
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)d { rn_log("newRemoteTextureViewForDevice: not supported"); return nil; }
-- (MTLSharedTextureHandle *)newSharedTextureHandle { rn_log("newSharedTextureHandle: not written yet"); return nil; }
+- (MTLSharedTextureHandle *)newSharedTextureHandle { return rn_shared_texture_handle(self); }
 
 // ---- views
 - (id<MTLTexture>)view:(MTLPixelFormat)pf type:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(const MTLTextureSwizzleChannels *)w {
@@ -134,6 +131,7 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
     rn_rt_texture *v = rn_rt_texture_new_view(t, rn_u32(pf), (uint32_t)type, rn_u32(levels.location), rn_u32(levels.length), rn_u32(slices.location), rn_u32(slices.length), w ? channels : NULL);
     if (!v) { rn_log("texture view, format %lu as %lu, type %lu: %s", (unsigned long)desc.pixel_format, (unsigned long)pf, (unsigned long)type, rn_rt_error()); return nil; }
     RedNaviMTLTexture *view = [[RedNaviMTLTexture alloc] initWithDevice:dev texture:v descriptor:nil];
+    if (surf) { view->surf = surf; rn_surface_texture_added(surf); }
     view->parent = self; view->parentLevel = levels.location; view->parentSlice = slices.location;
     view->mode = mode; view->cache = cache; view->tracking = tracking; view->optimized = optimized;
     return view;
@@ -151,12 +149,18 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
 // ---- the CPU's access
 #define ORIGIN_SIZE(r) (const uint32_t[3]){rn_u32((r).origin.x), rn_u32((r).origin.y), rn_u32((r).origin.z)}, (const uint32_t[3]){rn_u32((r).size.width), rn_u32((r).size.height), rn_u32((r).size.depth)}
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi {
+    if (surf && rn_surface_cached(surf)) {      // into the surface's memory, which the textures load from
+        if (level || slice || !rn_surface_access(surf, YES, r, (void *)bytes, bpr)) rn_refused("replaceRegion");
+        return;
+    }
     if (!rn_rt_texture_replace_region(t, ORIGIN_SIZE(r), rn_u32(level), rn_u32(slice), bytes, bpr, bpi)) rn_refused("replaceRegion");
+    else if (surf) rn_surface_wrote_by_cpu(surf);
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr {
     [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:bpr bytesPerImage:0];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+    if (surf && rn_surface_cached(surf)) { if (level || slice || !rn_surface_access(surf, NO, r, bytes, bpr)) rn_refused("getBytes"); return; }
     if (!rn_rt_texture_get_bytes(t, bytes, bpr, bpi, ORIGIN_SIZE(r), rn_u32(level), rn_u32(slice))) rn_refused("getBytes");
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level {
@@ -174,30 +178,30 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
     return made;
 }
 
-// ---- over an IOSurface: the surface's pages imported as a buffer, and a linear texture over it, so that the CPU and other processes read what the GPU wrote.
+// ---- over an IOSurface: a view of the surface's private texture (surface.m), or, for a format or shape that has none, a linear texture over the surface's pages.
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)x surface:(IOSurfaceRef)io plane:(NSUInteger)p {
-    RedNaviScanout *shown = p == 0 ? rn_scanout(d, x, io) : nil;
-    if (shown) {
-        rn_rt_texture *v = rn_rt_texture_new_view(shown.texture->t, rn_u32(x.pixelFormat), MTLTextureType2D, 0, 1, 0, 1, NULL);
-        if (!v) rn_log("scanout surface as format %lu: %s", (unsigned long)x.pixelFormat, rn_rt_error());
-        if (!(self = [self initWithDevice:d texture:v descriptor:x])) return nil;
-        scan = shown; surface = (IOSurfaceRef)CFRetain(io);
-        return self;
-    }
     const size_t planes = IOSurfaceGetPlaneCount(io);
     if (p >= (planes ? planes : 1)) { rn_log("IOSurface texture: no plane %lu", (unsigned long)p); return nil; }
-    uint8_t *base = IOSurfaceGetBaseAddress(io);
-    const size_t offset = planes ? (uint8_t *)IOSurfaceGetBaseAddressOfPlane(io, p) - base : 0;
-    const size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(io, p) : IOSurfaceGetBytesPerRow(io);
-    const size_t page = getpagesize(), length = (IOSurfaceGetAllocSize(io) + page - 1) & ~(page - 1);
-    RedNaviMTLBuffer *pages = rn_surface_pages(d, io, base, length);
-    if (!pages) return nil;
-    rn_rt_texture_desc c = rn_texture_desc(x);
-    c.storage = RN_RT_SHARED;
-    rn_rt_texture *made = rn_rt_texture_new_buffer(rn_rt(), pages->b, &c, offset, bpr);
-    if (!made) { rn_log("IOSurface texture %ux%u, format %u, %zu bytes a row: %s", c.width, c.height, c.pixel_format, bpr, rn_rt_error()); return nil; }
-    if (!(self = [self initWithDevice:d texture:made descriptor:x])) return nil;
-    over = pages;
+    rn_rt_texture *view = NULL;
+    RNSurface *s = rn_surface(d, x, io, p, &view);
+    if (view) {
+        if (!(self = [self initWithDevice:d texture:view descriptor:x])) { rn_surface_texture_gone(s); return nil; }
+        desc.usage = rn_u32(x.usage); desc.storage = (uint32_t)x.storageMode;      // as asked for, not as the private texture's
+    } else {
+        uint8_t *base = IOSurfaceGetBaseAddress(io);
+        const size_t offset = planes ? (uint8_t *)IOSurfaceGetBaseAddressOfPlane(io, p) - base : 0;
+        const size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(io, p) : IOSurfaceGetBytesPerRow(io);
+        const size_t page = getpagesize(), length = (IOSurfaceGetAllocSize(io) + page - 1) & ~(page - 1);
+        RedNaviMTLBuffer *pages = rn_surface_pages(d, io, base, length);
+        if (!pages) return nil;
+        rn_rt_texture_desc c = rn_texture_desc(x);
+        c.storage = RN_RT_SHARED;
+        rn_rt_texture *made = rn_rt_texture_new_buffer(rn_rt(), pages->b, &c, offset, bpr);
+        if (!made) { rn_log("IOSurface texture %ux%u, format %u, %zu bytes a row: %s", c.width, c.height, c.pixel_format, bpr, rn_rt_error()); return nil; }
+        if (!(self = [self initWithDevice:d texture:made descriptor:x])) return nil;
+        over = pages;
+    }
+    surf = s;
     surface = (IOSurfaceRef)CFRetain(io);
     plane = p;
     return self;

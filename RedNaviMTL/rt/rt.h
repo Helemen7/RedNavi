@@ -38,18 +38,18 @@ void rn_render_install(Class k, Class sup);
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(MTLResourceOptions)o bytes:(const void *)bytes;
 - (instancetype)initWithDevice:(id<MTLDevice>)d noCopy:(void *)bytes length:(NSUInteger)l options:(MTLResourceOptions)o deallocator:(void (^)(void *, NSUInteger))dealloc;
-// Shared pages of the caller (page-aligned) that textures lie in place over; nil where the runtime or the driver refuses them.
-- (instancetype)initWithDevice:(id<MTLDevice>)d pages:(void *)bytes length:(NSUInteger)l release:(void (^)(void))release;
 - (instancetype)initWithHeap:(id<MTLHeap>)heap buffer:(rn_rt_buffer *)buffer length:(NSUInteger)l options:(MTLResourceOptions)o;     // takes the buffer over
 @end
 
-@class RedNaviScanout;
+@class RNSurface, RNRecord;
 @interface RedNaviMTLTexture : NSObject <MTLTexture> {
 @public
-    RedNaviScanout *scan;          // of a view over one of CoreDisplay's scanout surfaces (scanout.m)
+    RNSurface *surf;               // of a texture over an IOSurface, and of its views (surface.m)
+    BOOL shareable;                // made by newSharedTexture (shared.m)
     rn_rt_texture *t;
     rn_rt_texture_desc desc;      // what the runtime holds of it
 }
+- (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)requested surface:(IOSurfaceRef)io plane:(NSUInteger)p;
 // Takes the texture over; nil (and nothing to free) where it is null.
 - (instancetype)initWithDevice:(id<MTLDevice>)d texture:(rn_rt_texture *)texture descriptor:(MTLTextureDescriptor *)requested;
 - (instancetype)initWithHeap:(id<MTLHeap>)heap texture:(rn_rt_texture *)texture descriptor:(MTLTextureDescriptor *)requested;
@@ -58,17 +58,41 @@ rn_rt_texture_desc rn_texture_desc(MTLTextureDescriptor *d);
 // The runtime's buffer over a surface's pages, one a surface (texture.m).
 RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base, size_t length);
 
-// ---- CoreDisplay's scanout surfaces (scanout.m)
-@interface RedNaviScanout : NSObject
-- (RedNaviMTLTexture *)texture;         // the surface's pixels
-@end
-RedNaviScanout *rn_scanout(id<MTLDevice> d, MTLTextureDescriptor *x, IOSurfaceRef io);      // nil: not such a surface
-@interface RedNaviStage : NSObject      // what a command buffer has to commit to the display, and the drawables to present, once it has completed
+// ---- textures over IOSurfaces: one private texture a surface and plane (surface.m)
+// The cache's entry for the surface's plane, with `view` the runtime's texture to use; `view` null where the texture has to lie over the surface's pages.
+RNSurface *rn_surface(id<MTLDevice> d, MTLTextureDescriptor *x, IOSurfaceRef io, NSUInteger plane, rn_rt_texture **view);
+BOOL rn_surface_cached(RNSurface *s);
+void rn_surface_texture_added(RNSurface *s);
+void rn_surface_texture_gone(RNSurface *s);
+BOOL rn_surface_access(RNSurface *s, BOOL write, MTLRegion r, void *bytes, NSUInteger bytesPerRow);      // the CPU's, level 0
+void rn_surface_wrote_by_cpu(RNSurface *s);
+
+// What a command buffer does with surfaces, and everything that follows its completion.
+@interface RNRecord : NSObject
+- (void)use:(RNSurface *)s write:(BOOL)write;
+- (void)after:(dispatch_block_t)block;        // after the surfaces' seeds have moved
 - (void)present:(dispatch_block_t)block;
-- (void)completed;
+- (void)handler:(dispatch_block_t)block;      // the application's completion handlers
+- (void)enqueueOn:(rn_rt_queue *)q;
+- (void)storeIn:(rn_rt_command_buffer *)c;    // what was written so far goes to the pages here
+- (int)commit:(rn_rt_command_buffer *)c queue:(rn_rt_queue *)q device:(id<MTLDevice>)d owner:(id)owner failForTest:(BOOL)fail;
+- (void)finish;                               // does what follows completion, if the command buffer has completed
 @end
-BOOL rn_scanout_presents(void);         // whether this process owns the display (WindowServer)
-void rn_scanout_encode(id<MTLCommandBuffer> c, NSSet<RedNaviScanout *> *written, RedNaviStage *stage);
+
+// ---- the display (scanout.m)
+typedef struct {
+    uint32_t id, slot, head;
+    BOOL lease;                              // NO: copied into the head's first display surface, nothing to commit
+} RNFrame;
+BOOL rn_scanout_is(MTLTextureDescriptor *x, IOSurfaceRef io);      // one of CoreDisplay's scanout surfaces
+BOOL rn_scanout_presents(void);                                    // whether this process owns the display (WindowServer)
+// The display surface a frame of `io` goes into, with its pitch, or nil: into the surface's pages.
+RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, size_t h, uint32_t *misses, uint32_t *pitch, RNFrame *frame);
+void rn_display_commit(const RNFrame *frame);
+
+// ---- shared events and textures (shared.m)
+void rn_shared_install(Class k, Class sup);
+MTLSharedTextureHandle *rn_shared_texture_handle(RedNaviMTLTexture *t);
 
 @interface RedNaviMTLSamplerState : NSObject <MTLSamplerState> {
 @public
@@ -138,6 +162,9 @@ MTLComputePipelineReflection *rn_compute_reflection(char *json);
     rn_rt_event *e;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d;
++ (RedNaviMTLSharedEvent *)eventWithDevice:(id<MTLDevice>)d handle:(id)handle;
+- (void)mirror:(uint64_t)value;                              // a signal has happened: tell other processes
+- (void)pump:(uint64_t)value seconds:(unsigned)seconds;      // a wait: listen to other processes
 @end
 
 @interface RedNaviMTLCommandQueue : NSObject <MTLCommandQueue> {
@@ -152,7 +179,7 @@ MTLComputePipelineReflection *rn_compute_reflection(char *json);
     rn_rt_command_buffer *c;
 }
 - (instancetype)initWithQueue:(RedNaviMTLCommandQueue *)q;
-- (void)wrote:(id<MTLTexture>)t;       // a texture the command buffer may write, for the scanout surfaces
+- (void)use:(id<MTLTexture>)t write:(BOOL)write;       // a texture the command buffer reads or writes, for the surfaces
 @end
 
 @interface RedNaviMTLCommandEncoder : NSObject <MTLCommandEncoder> {

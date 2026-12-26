@@ -41,10 +41,10 @@ index 9741b41..8e830c8 100644
     info->scratch_wavesize_granularity_shift = info->gfx_level >= GFX11 ? 8 : 10;
 diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_apple_iokit.c
 new file mode 100644
-index 0000000..5190d77
+index 0000000..90cb84e
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1520 @@
+@@ -0,0 +1,1500 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -61,8 +61,6 @@ index 0000000..5190d77
 +#include "ac_apple_iokit.h"
 +#include "ac_gpu_info.h"
 +
-+#include "rn_pages.h"
-+
 +#include <IOKit/IOKitLib.h>
 +#include <dlfcn.h>
 +#include <errno.h>
@@ -73,7 +71,6 @@ index 0000000..5190d77
 +#include <stdlib.h>
 +#include <string.h>
 +#include <time.h>
-+#include <unistd.h>
 +
 +#define RN_HANG_RESET_MS 7000u                                /* no progress of a queue for this long inside one wait: reset it (the kext's own hang time is 8 s) */
 +#define RN_HANG_SLICE_MS 1000u
@@ -86,7 +83,6 @@ index 0000000..5190d77
 +   uint64_t size;
 +   void *cpu;
 +   mach_vm_size_t cpu_len;
-+   int own;                                                   /* cpu is the caller's memory (a dma-buf import, rn_pages.h): nothing to unmap */
 +};
 +
 +struct vamgr_seg {
@@ -880,7 +876,7 @@ index 0000000..5190d77
 +int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
 +{
 +   struct amdgpu_bo *b = bo.abo;
-+   if (!b->cpu || b->own)
++   if (!b->cpu)
 +      return 0;
 +   kern_return_t kr = IOConnectUnmapMemory64(dev->conn, b->handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)b->cpu);
 +   b->cpu = NULL;
@@ -898,22 +894,6 @@ index 0000000..5190d77
 +
 +int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32_t shared_handle, struct ac_drm_bo_import_result *output)
 +{
-+   if (type == amdgpu_bo_handle_type_dma_buf_fd) {             /* rn_pages.h: the file names a range of this process's memory */
-+      struct rn_pages_file f;
-+      if (pread((int)shared_handle, &f, sizeof(f), 0) != sizeof(f) || f.magic != RN_PAGES_MAGIC)
-+         return -EOPNOTSUPP;
-+      ac_drm_bo bo;
-+      int r = ac_drm_create_bo_from_user_mem(dev, (void *)(uintptr_t)f.addr, f.size, &bo);
-+      if (r)
-+         return r;
-+      if (!bo.abo->cpu) {                                      /* a display surface has the kext's mapping already, and is not the caller's to keep */
-+         bo.abo->cpu = (void *)(uintptr_t)f.addr;
-+         bo.abo->own = 1;
-+      }
-+      output->bo = bo;
-+      output->alloc_size = bo.abo->size;
-+      return 0;
-+   }
 +   if (type != amdgpu_bo_handle_type_kms || shared_handle >= dev->nbos || !dev->bos[shared_handle])
 +      return -EOPNOTSUPP;
 +   output->bo.abo = dev->bos[shared_handle];
@@ -2091,29 +2071,6 @@ index 0000000..1e8f613
 +    uint32_t flush_failures, flush_last_ack;  // TLB flushes (engine 17) whose acknowledge never came, and the last acknowledge register read
 +    uint32_t queue_resets, gfx_queue_resets;  // resets of the compute and of the graphics queue since boot (all connections)
 +    uint32_t gfx_rptr, gfx_wptr;              // the graphics ring's read pointer word and the dwords written to it (modulo 2^32)
-+};
-+
-+#endif
-diff --git a/src/amd/common/apple/rn_pages.h b/src/amd/common/apple/rn_pages.h
-new file mode 100644
-index 0000000..6aedac5
---- /dev/null
-+++ b/src/amd/common/apple/rn_pages.h
-@@ -0,0 +1,17 @@
-+// SPDX-License-Identifier: GPL-3.0-only
-+// Copyright (c) 2026 Helemen7
-+
-+/* macOS has no dma-buf. To the bridge a "dma-buf" is a file that names a range of this process's own memory: it holds one struct rn_pages_file, and importing its descriptor as a
-+ * dma-buf is a host-pointer import of that range (the kext wires the pages; nothing is copied). The range is page-aligned and stays the caller's. A program that wants an image
-+ * to lie in place in memory it already has (an IOSurface's pages, a display surface) takes this road: metal2vulkan-runtime keeps a texture in place over a dma-buf's import on a
-+ * discrete GPU, and copies over a host pointer's import there. */
-+#ifndef RN_PAGES_H
-+#define RN_PAGES_H
-+#include <stdint.h>
-+
-+#define RN_PAGES_MAGIC 0x31736567615052ull      /* "RPages1" */
-+struct rn_pages_file {
-+   uint64_t magic, addr, size;
 +};
 +
 +#endif

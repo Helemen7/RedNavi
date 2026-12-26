@@ -21,8 +21,7 @@ Device open and interface check, the queries (`DEV_INFO` as the Linux kernel ans
 - **Memory placement**: buffers the CPU never maps go to device-local VRAM; VRAM-only requests to the CPU-visible part; mappable VRAM|GTT buffers (command buffers, shaders, descriptors) to host memory unless `RN_BRIDGE_VRAM_FIRST=1`. `RN_BRIDGE_NO_VRAM=1` serves everything from host memory.
 - **Queues**: one compute queue and one graphics queue, shared by all contexts of a connection; no SDMA.
 - **Sparse resources** are off (`radv_sparse_enabled` is false on macOS).
-- **dma-buf import** takes only the bridge's own kind: a file descriptor that names a page range of the program's own memory (`include/rn_pages.h`), made into a buffer as user memory.
-- **Not supported**: dma-buf export and other dma-buf imports, sync-file export and import, user queues, sensors, video caps, the timestamp. They return `-EOPNOTSUPP` or `-ENOSYS`.
+- **Not supported**: dma-buf and sync-file export and import, user queues, sensors, video caps, the timestamp. They return `-EOPNOTSUPP` or `-ENOSYS`.
 
 ## Debugging
 

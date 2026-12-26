@@ -87,6 +87,7 @@ void rn_compute_install(Class k, Class sup) {
     rn_resolver_install();
     rn_caps_install(k, sup);
     rn_texture_install(k, sup);
+    rn_shared_install(k, sup);
     rn_sampler_install(k, sup);
     rn_heap_install(k, sup);
     rn_render_install(k, sup);

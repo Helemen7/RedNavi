@@ -208,6 +208,190 @@ static void planar(uint32_t fourcc, size_t w, size_t h, size_t element, MTLPixel
     CFRelease(s);
 }
 
+// Additive blending: what a pass adds stays only if it started from what the passes before it left.
+static id<MTLRenderPipelineState> adding(void) {
+    static id<MTLRenderPipelineState> made;
+    if (made) return made;
+    NSError *e = nil;
+    id<MTLLibrary> lib = [d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 full(uint i [[vertex_id]]) { return float4(float2(i & 1, i >> 1) * 2 - 1, 0, 1); }\n"
+        "fragment float4 solid(constant float4 &c [[buffer(0)]]) { return c; }\n" options:nil error:&e];
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = [lib newFunctionWithName:@"full"];
+    p.fragmentFunction = [lib newFunctionWithName:@"solid"];
+    p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    p.colorAttachments[0].blendingEnabled = YES;
+    p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+    p.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    made = [d newRenderPipelineStateWithDescriptor:p error:&e];
+    CHECK(made, "no blending pipeline: %s", e.localizedDescription.UTF8String);
+    return made;
+}
+static void add_one(id<MTLCommandBuffer> c, id<MTLTexture> t) {
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture = t;
+    p.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [c renderCommandEncoderWithDescriptor:p];
+    const float one[4] = {0, 0, 1 / 255.f, 0};      // blue: the low byte
+    [e setRenderPipelineState:adding()];
+    [e setFragmentBytes:one length:sizeof(one) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e endEncoding];
+}
+
+// Ten command buffers in flight, each adding one to the surface: on one queue, on two, enqueued and committed backwards, and with another process's write before them.
+static void in_flight(const char *self) {
+    IOSurfaceRef s = surface(640, 480);
+    id<MTLCommandQueue> other_queue = [d newCommandQueue];
+    const char *const names[] = {"one queue", "two queues", "enqueued, committed backwards", "a new texture each"};
+    for (int kind = 0; kind < 4; kind++) for (int round = 0; round < 5; round++) {
+        cpu_fill(s, 0xff000000);
+        id<MTLTexture> t = over(s, 0, MTLPixelFormatBGRA8Unorm);
+        id<MTLCommandBuffer> c[10];
+        for (int i = 0; i < 10; i++) {
+            c[i] = [(kind == 1 && (i & 1) ? other_queue : q) commandBuffer];
+            if (kind == 2) [c[i] enqueue];
+            add_one(c[i], kind == 3 ? over(s, 0, MTLPixelFormatBGRA8Unorm) : t);
+            if (kind != 2) [c[i] commit];
+        }
+        if (kind == 2) for (int i = 9; i >= 0; i--) [c[i] commit];
+        for (int i = 0; i < 10; i++) { [c[i] waitUntilCompleted]; CHECK(c[i].status == MTLCommandBufferStatusCompleted, "in flight, %s: %s", names[kind], c[i].error.localizedDescription.UTF8String); }
+        const uint32_t v = cpu_read(s, 639, 479);
+        CHECK(v == 0xff00000a, "ten in flight, %s, round %d: %08x, not ff00000a", names[kind], round, v);
+        CHECK(gpu_read(t, 0, 0) == 0xff00000a, "ten in flight, %s, round %d: the texture does not have them", names[kind], round);
+    }
+    // Writes of another process between uses, with the surface cached.
+    id<MTLTexture> t = over(s, 0, MTLPixelFormatBGRA8Unorm);
+    for (int i = 0; i < 4; i++) {
+        CHECK(other(self, i & 1 ? "gpu" : "cpu", s, 0xff000040 + i) == 0, "the other process");
+        id<MTLCommandBuffer> c = [(i & 2 ? other_queue : q) commandBuffer];
+        add_one(c, t);
+        finish(c);
+        CHECK(cpu_read(s, 5, 5) == 0xff000041u + i, "over another process's write %d: %08x", i, cpu_read(s, 5, 5));
+    }
+    CFRelease(s);
+}
+
+// Textures of other formats over the surface see and write the same bytes.
+static void siblings(void) {
+    IOSurfaceRef s = surface(128, 64);
+    cpu_fill(s, 0xff102030);
+    id<MTLTexture> bgra = over(s, 0, MTLPixelFormatBGRA8Unorm), rgba = over(s, 0, MTLPixelFormatRGBA8Unorm), srgb = over(s, 0, MTLPixelFormatBGRA8Unorm_sRGB),
+                   word = over(s, 0, MTLPixelFormatR32Float);
+    for (id<MTLTexture> t in @[bgra, rgba, srgb, word]) CHECK(gpu_read(t, 1, 1) == 0xff102030, "format %lu reads %08x", (unsigned long)t.pixelFormat, gpu_read(t, 1, 1));
+    const uint32_t pixel = 0x80405060;
+    [rgba replaceRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0 withBytes:&pixel bytesPerRow:4];
+    CHECK(gpu_read(bgra, 1, 1) == pixel && cpu_read(s, 1, 1) == pixel, "replaceRegion through RGBA: %08x %08x", gpu_read(bgra, 1, 1), cpu_read(s, 1, 1));
+    // Drawn through RGBA, red lands in the low byte.
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture = rgba;
+    p.colorAttachments[0].loadAction = MTLLoadActionClear;
+    p.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
+    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> c = [q commandBuffer];
+    [[c renderCommandEncoderWithDescriptor:p] endEncoding];
+    finish(c);
+    CHECK(gpu_read(bgra, 7, 7) == 0xff0000ff, "cleared red through RGBA, read through BGRA: %08x", gpu_read(bgra, 7, 7));
+    CHECK(gpu_read(word, 7, 7) == 0xff0000ff, "and as a word: %08x", gpu_read(word, 7, 7));
+    id<MTLTexture> view = [srgb newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+    CHECK(view && view.iosurface == s && gpu_read(view, 7, 7) == 0xff0000ff, "a view of a sibling");
+    CFRelease(s);
+}
+
+// getBytes and replaceRegion, also right after a commit that nobody waited for.
+static void cpu_access(void) {
+    IOSurfaceRef s = surface(300, 200);
+    cpu_fill(s, 0xff000001);
+    id<MTLTexture> t = over(s, 0, MTLPixelFormatBGRA8Unorm);
+    uint32_t row[300] = {0};
+    [t getBytes:row bytesPerRow:sizeof(row) fromRegion:MTLRegionMake2D(0, 199, 300, 1) mipmapLevel:0];
+    CHECK(row[299] == 0xff000001, "getBytes before any use: %08x", row[299]);
+    id<MTLCommandBuffer> c = [q commandBuffer];
+    draw(c, t, 0xff000002, (MTLScissorRect){0, 0, 300, 200});
+    [c commit];
+    [c waitUntilCompleted];
+    [t getBytes:row bytesPerRow:sizeof(row) fromRegion:MTLRegionMake2D(0, 199, 300, 1) mipmapLevel:0];
+    CHECK(row[299] == 0xff000002, "getBytes after a draw: %08x", row[299]);
+    for (int i = 0; i < 300; i++) row[i] = 0xff000003;
+    [t replaceRegion:MTLRegionMake2D(0, 0, 300, 1) mipmapLevel:0 withBytes:row bytesPerRow:sizeof(row)];
+    CHECK(cpu_read(s, 299, 0) == 0xff000003, "replaceRegion in the surface: %08x", cpu_read(s, 299, 0));
+    CHECK(gpu_read(t, 299, 0) == 0xff000003, "replaceRegion in the texture: %08x", gpu_read(t, 299, 0));
+    CHECK(gpu_read(t, 299, 1) == 0xff000002, "replaceRegion keeps the rest: %08x", gpu_read(t, 299, 1));
+    CFRelease(s);
+}
+
+// Surfaces made and let go, more than the cache parks: a new one never shows an old one's picture.
+static void churn(void) {
+    for (int i = 0; i < 200; i++) @autoreleasepool {
+        IOSurfaceRef s = surface(64 + i % 3, 64);
+        cpu_fill(s, 0xff000100 + i);
+        id<MTLTexture> t = over(s, 0, MTLPixelFormatBGRA8Unorm);
+        const uint32_t v = gpu_read(t, 3, 3);
+        CHECK(v == 0xff000100u + i, "surface %d (id %u): %08x", i, IOSurfaceGetID(s), v);
+        CFRelease(s);
+    }
+}
+
+// The plug-in's own rule, with RN_RT_TEST_FAIL: a command buffer treated as failed moves no seed and leaves its surfaces to be loaded again.
+static void failed(void) {
+    if (!getenv("RN_RT_TEST_FAIL")) return;
+    IOSurfaceRef s = surface(64, 64);
+    cpu_fill(s, 0xff000001);
+    id<MTLTexture> t = over(s, 0, MTLPixelFormatBGRA8Unorm);
+    CHECK(gpu_read(t, 0, 0) == 0xff000001, "before");
+    IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+    *(uint32_t *)IOSurfaceGetBaseAddress(s) = 0xff000002;      // a write no seed tells of
+    IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+    CHECK(gpu_read(t, 0, 0) == 0xff000001, "the cache was not warm: %08x", gpu_read(t, 0, 0));
+    // One that reads: the surface is loaded again, and the unseen write shows.
+    id<MTLCommandBuffer> c = [q commandBuffer];
+    c.label = @"rn-test-fail";
+    id<MTLBuffer> to = [d newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+    [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:to destinationOffset:0
+        destinationBytesPerRow:256 destinationBytesPerImage:256];
+    [e endEncoding];
+    finish(c);
+    CHECK(gpu_read(t, 0, 0) == 0xff000002, "after a failed command buffer: %08x, not loaded again", gpu_read(t, 0, 0));
+    // One that writes: no seed moves.
+    const uint32_t seed = IOSurfaceGetSeed(s);
+    c = [q commandBuffer];
+    c.label = @"rn-test-fail";
+    draw(c, t, 0xff000003, (MTLScissorRect){10, 10, 1, 1});
+    finish(c);
+    CHECK(IOSurfaceGetSeed(s) == seed, "a failed command buffer moved the seed");
+    CFRelease(s);
+}
+
+// Shared textures and events through their handles, in this process (a handle crosses processes by XPC only).
+static void handles(void) {
+    MTLTextureDescriptor *x = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:32 height:32 mipmapped:NO];
+    x.storageMode = MTLStorageModePrivate;
+    x.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> a = [d newSharedTextureWithDescriptor:x];
+    MTLSharedTextureHandle *h = [a newSharedTextureHandle];
+    id<MTLTexture> b = h ? [d newSharedTextureWithHandle:h] : nil;
+    CHECK(a && h && b, "shared texture %d, handle %d, opened %d", a != nil, h != nil, b != nil);
+    if (a && b) {
+        gpu_draw(a, 0xff0000aa, (MTLScissorRect){0, 0, 32, 32});
+        CHECK(gpu_read(b, 31, 31) == 0xff0000aa, "shared texture read through the handle's: %08x", gpu_read(b, 31, 31));
+    }
+    id<MTLSharedEvent> e = [d newSharedEvent];
+    MTLSharedEventHandle *eh = [e newSharedEventHandle];
+    id<MTLSharedEvent> f = eh ? [d newSharedEventWithHandle:eh] : nil;
+    CHECK(f, "no event from its handle");
+    id<MTLCommandBuffer> waiting = [q commandBuffer];
+    [waiting encodeWaitForEvent:f value:2];
+    [waiting encodeSignalEvent:f value:3];
+    [waiting commit];
+    id<MTLCommandBuffer> first = [[d newCommandQueue] commandBuffer];
+    [first encodeSignalEvent:e value:2];
+    [first commit];
+    CHECK([e waitUntilSignaledValue:3 timeoutMS:2000], "the event stayed at %llu", e.signaledValue);
+    [waiting waitUntilCompleted];
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 4) return child(argv);
@@ -217,6 +401,9 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 5; i++) { shared(argv[0], sizes[i][0], sizes[i][1]); printf("surface %zux%zu done, %d failures so far\n", sizes[i][0], sizes[i][1], bad); fflush(stdout); }
         planar('420v', 1366, 769, 1, MTLPixelFormatR8Unorm, MTLPixelFormatRG8Unorm);
         planar('x420', 1001, 601, 2, MTLPixelFormatR16Unorm, MTLPixelFormatRG16Unorm);
+        void (^const more[])(void) = {^{ in_flight(argv[0]); }, ^{ siblings(); }, ^{ cpu_access(); }, ^{ churn(); }, ^{ failed(); }, ^{ handles(); }};
+        const char *const names[] = {"in flight", "sibling formats", "CPU access", "surfaces let go", "failed command buffer", "handles"};
+        for (int i = 0; i < 6; i++) { @autoreleasepool { more[i](); } printf("%s done, %d failures so far\n", names[i], bad); fflush(stdout); }
         printf("%s: %d failures\n", bad ? "FAILED" : "PASS", bad);
     }
     return bad != 0;

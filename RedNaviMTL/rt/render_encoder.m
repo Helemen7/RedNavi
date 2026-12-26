@@ -87,7 +87,7 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 - (void)set##Name##Buffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r { \
     for (NSUInteger i = 0; i < r.length; i++) [self set##Name##Buffer:b[i] offset:o[i] atIndex:r.location + i]; } \
 - (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_bytes(e, stage, p, n, rn_u32(i))); } \
-- (void)set##Name##Texture:(id<MTLTexture>)x atIndex:(NSUInteger)i { [self keep:x]; REFUSE(rn_rt_render_set_texture(e, stage, TEX(x), rn_u32(i))); } \
+- (void)set##Name##Texture:(id<MTLTexture>)x atIndex:(NSUInteger)i { [self keep:x]; [cb use:x write:(x.usage & MTLTextureUsageShaderWrite) != 0]; REFUSE(rn_rt_render_set_texture(e, stage, TEX(x), rn_u32(i))); } \
 - (void)set##Name##Textures:(const id<MTLTexture> __unsafe_unretained [])x withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self set##Name##Texture:x[i] atIndex:r.location + i]; } \
 - (void)set##Name##SamplerState:(id<MTLSamplerState>)x atIndex:(NSUInteger)i { [self keep:x]; REFUSE(rn_rt_render_set_sampler(e, stage, SMP(x), rn_u32(i))); } \
 - (void)set##Name##SamplerState:(id<MTLSamplerState>)x lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i { \
@@ -193,6 +193,7 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 // The runtime tracks every resource whatever the stages; it takes no stage mask.
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
     [self keep:r];
+    if ([r isKindOfClass:[RedNaviMTLTexture class]]) [cb use:(id<MTLTexture>)r write:(u & MTLResourceUsageWrite) != 0];
     if ([r isKindOfClass:[RedNaviMTLBuffer class]]) REFUSE(rn_rt_render_use_buffer(e, BUF((id<MTLBuffer>)r), (uint32_t)u));
     else if ([r isKindOfClass:[RedNaviMTLTexture class]]) REFUSE(rn_rt_render_use_texture(e, TEX((id<MTLTexture>)r), (uint32_t)u));
 }
@@ -273,8 +274,8 @@ id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BO
     if (!e) { rn_refused(parallel ? "parallelRenderCommandEncoder" : "renderCommandEncoder"); return nil; }
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *color = d.colorAttachments[i];
-        [cb wrote:color.texture];
-        [cb wrote:color.resolveTexture];
+        [cb use:color.texture write:YES];
+        [cb use:color.resolveTexture write:YES];
     }
     if (parallel) {
         RedNaviMTLParallelRenderCommandEncoder *x = [RedNaviMTLParallelRenderCommandEncoder new];

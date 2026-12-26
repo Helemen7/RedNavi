@@ -6,31 +6,6 @@
 #define REFUSE(call) do { if (!(call)) rn_refused(sel_getName(_cmd)); } while (0)
 #define SIZE3(s) ((const uint32_t[3]){rn_u32((s).width), rn_u32((s).height), rn_u32((s).depth)})
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------------------- events
-@implementation RedNaviMTLSharedEvent { id<MTLDevice> dev; }
-@synthesize label;
-- (instancetype)initWithDevice:(id<MTLDevice>)d {
-    if (!(self = [super init])) return nil;
-    dev = d;
-    e = rn_rt_event_new(rn_rt());
-    if (!e) rn_log("shared event: %s", rn_rt_error());
-    return e ? self : nil;
-}
-- (void)dealloc { rn_rt_event_free(e); }
-- (id<MTLDevice>)device { return dev; }
-- (uint64_t)signaledValue { return rn_rt_event_value(e); }
-- (void)setSignaledValue:(uint64_t)v { rn_rt_event_set(e, v); }
-- (BOOL)waitUntilSignaledValue:(uint64_t)v timeoutMS:(uint64_t)ms { return rn_rt_event_wait(e, v, ms) == 1; }
-static void rn_notified(void *context, uint64_t value) { ((void (^)(uint64_t))CFBridgingRelease(context))(value); }
-- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
-    // The block has the event, and so keeps it: a listener stays registered however its owner drops the event.
-    void (^told)(uint64_t) = ^(uint64_t v) { dispatch_async(listener.dispatchQueue, ^{ block(self, v); }); };
-    void *context = (void *)CFBridgingRetain([told copy]);
-    if (!rn_rt_event_notify(e, value, rn_notified, context)) { CFRelease(context); rn_refused("notifyListener"); }
-}
-- (MTLSharedEventHandle *)newSharedEventHandle { rn_log("newSharedEventHandle: not written yet"); return nil; }
-@end
-
 @implementation RedNaviMTLFence { id<MTLDevice> dev; }
 @synthesize label;
 - (instancetype)initWithDevice:(id<MTLDevice>)d {
@@ -77,13 +52,14 @@ static void rn_notified(void *context, uint64_t value) { ((void (^)(uint64_t))CF
 - (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_bytes(e, p, n, rn_u32(i))); }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_threadgroup_memory(e, rn_u32(n), rn_u32(i))); }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
+    if ([r isKindOfClass:[RedNaviMTLTexture class]]) [cb use:(id<MTLTexture>)r write:(u & MTLResourceUsageWrite) != 0];
     if ([r isKindOfClass:[RedNaviMTLBuffer class]]) REFUSE(rn_rt_compute_use_buffer(e, BUF(r), (uint32_t)u));
     else if ([r isKindOfClass:[RedNaviMTLTexture class]]) REFUSE(rn_rt_compute_use_texture(e, TEX(r), (uint32_t)u));
 }
 - (void)useHeap:(id<MTLHeap>)h { REFUSE(rn_rt_compute_use_heap(e, ((RedNaviMTLHeap *)h)->h)); }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useHeap:h[i]]; }
 - (void)setTexture:(id<MTLTexture>)x atIndex:(NSUInteger)i {
-    if (x.usage & MTLTextureUsageShaderWrite) [cb wrote:x];
+    [cb use:x write:(x.usage & MTLTextureUsageShaderWrite) != 0];
     REFUSE(rn_rt_compute_set_texture(e, TEX(x), rn_u32(i)));
 }
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])x withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setTexture:x[i] atIndex:r.location + i]; }
@@ -125,18 +101,18 @@ static void rn_notified(void *context, uint64_t value) { ((void (^)(uint64_t))CF
 #define PLACE(slice, level, o) (&(rn_rt_texture_place){rn_u32(slice), rn_u32(level), {rn_u32((o).x), rn_u32((o).y), rn_u32((o).z)}})
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)d
         destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)o {
-    [cb wrote:d];
+    [cb use:s write:NO]; [cb use:d write:YES];
     REFUSE(rn_rt_blit_copy_texture(e, TEX(s), PLACE(ss, sl, so), SIZE3(n), TEX(d), PLACE(ds, dl, o)));
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds
         destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)slices levelCount:(NSUInteger)levels {
-    [cb wrote:d];
+    [cb use:s write:NO]; [cb use:d write:YES];
     REFUSE(rn_rt_blit_copy_texture_levels(e, TEX(s), rn_u32(ss), rn_u32(sl), TEX(d), rn_u32(ds), rn_u32(dl), rn_u32(slices), rn_u32(levels)));
 }
-- (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d { [cb wrote:d]; REFUSE(rn_rt_blit_copy_texture_whole(e, TEX(s), TEX(d))); }
+- (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d { [cb use:s write:NO]; [cb use:d write:YES]; REFUSE(rn_rt_blit_copy_texture_whole(e, TEX(s), TEX(d))); }
 - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi sourceSize:(MTLSize)n
         toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)o options:(MTLBlitOption)options {
-    [cb wrote:d];
+    [cb use:d write:YES];
     REFUSE(rn_rt_blit_copy_buffer_to_texture(e, BUF(s), &(rn_rt_buffer_layout){so, bpr, bpi}, SIZE3(n), TEX(d), PLACE(ds, dl, o), rn_u32(options)));
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi sourceSize:(MTLSize)n
@@ -145,6 +121,7 @@ static void rn_notified(void *context, uint64_t value) { ((void (^)(uint64_t))CF
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)n toBuffer:(id<MTLBuffer>)d
         destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi options:(MTLBlitOption)options {
+    [cb use:s write:NO];
     REFUSE(rn_rt_blit_copy_texture_to_buffer(e, TEX(s), PLACE(ss, sl, so), SIZE3(n), BUF(d), &(rn_rt_buffer_layout){o, bpr, bpi}, rn_u32(options)));
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)n toBuffer:(id<MTLBuffer>)d
@@ -161,14 +138,12 @@ static void rn_notified(void *context, uint64_t value) { ((void (^)(uint64_t))CF
 @end
 
 // ------------------------------------------------------------------------------------------------------------------------------------------ command buffer and queue
-static void rn_present_stage(void *context) { [(RedNaviStage *)CFBridgingRelease(context) completed]; }
 @implementation RedNaviMTLCommandBuffer {
     RedNaviMTLCommandQueue *queue;
     NSError *error;
     BOOL retained;
     NSMutableDictionary *user;
-    NSMutableSet<RedNaviScanout *> *scanned;      // the scanout surfaces written
-    RedNaviStage *stage;
+    RNRecord *record;      // surfaces, handlers, presents and signals; made at the first of them
 }
 @synthesize label;
 - (instancetype)initWithQueue:(RedNaviMTLCommandQueue *)q {
@@ -176,35 +151,22 @@ static void rn_present_stage(void *context) { [(RedNaviStage *)CFBridgingRelease
     queue = q; retained = YES;
     c = rn_rt_command_buffer_new(q->q);
     if (!c) rn_log("command buffer: %s", rn_rt_error());
-    // Before any handler of the application's: the frame is committed to the display before the application is told the buffer is done.
-    if (c && rn_scanout_presents()) [self makeStage];
     return c ? self : nil;
 }
 - (void)dealloc { rn_rt_command_buffer_free(c); }
-- (void)makeStage {
-    if (stage) return;
-    stage = [RedNaviStage new];
-    void *context = (void *)CFBridgingRetain(stage);
-    if (!rn_rt_command_buffer_on_completed(c, rn_present_stage, context)) { CFRelease(context); stage = nil; }
-}
+- (RNRecord *)record { @synchronized (self) { return record ?: (record = [RNRecord new]); } }
 // A drawable is presented when the work is done, not when it is scheduled: nothing but the plug-in orders the window server's reading of its surface after the card's writing.
 - (void)present:(id<MTLDrawable>)drawable with:(void (^)(id<MTLDrawable>))how {
-    if (!drawable) return;
-    [self makeStage];
-    if (!stage) { rn_refused("presentDrawable"); return; }
-    [stage present:^{ how(drawable); }];
+    if (drawable) [[self record] present:^{ how(drawable); }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable { [self present:drawable with:^(id<MTLDrawable> d) { [d present]; }]; }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time { [self present:drawable with:^(id<MTLDrawable> d) { [d presentAtTime:time]; }]; }
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
     [self present:drawable with:^(id<MTLDrawable> d) { [d presentAfterMinimumDuration:duration]; }];
 }
-- (void)wrote:(id<MTLTexture>)t {
-    RedNaviMTLTexture *x = (RedNaviMTLTexture *)t;
-    if (!x) return;
-    while (x.parentTexture) x = (RedNaviMTLTexture *)x.parentTexture;
-    if (!x->scan) return;
-    @synchronized (self) { if (!scanned) scanned = [NSMutableSet new]; [scanned addObject:x->scan]; }
+- (void)use:(id<MTLTexture>)t write:(BOOL)write {
+    RNSurface *s = t ? ((RedNaviMTLTexture *)t)->surf : nil;
+    if (s) [[self record] use:s write:write];
 }
 - (id<MTLDevice>)device { return queue.device; }
 - (id<MTLCommandQueue>)commandQueue { return queue; }
@@ -226,15 +188,22 @@ static void rn_present_stage(void *context) { [(RedNaviStage *)CFBridgingRelease
 - (CFTimeInterval)kernelEndTime { uint64_t t[4]; [self times:t]; return t[1] * 1e-9; }
 - (CFTimeInterval)GPUStartTime { uint64_t t[4]; [self times:t]; return t[2] * 1e-9; }
 - (CFTimeInterval)GPUEndTime { uint64_t t[4]; [self times:t]; return t[3] * 1e-9; }
-- (void)enqueue { REFUSE(rn_rt_command_buffer_enqueue(c)); }
+- (void)enqueue {
+    [[self record] enqueueOn:queue->q];
+    REFUSE(rn_rt_command_buffer_enqueue(c));
+}
 - (void)commit {
-    NSSet *written = scanned;
-    scanned = nil;
-    if (written) rn_scanout_encode(self, written, stage);
-    REFUSE(rn_rt_command_buffer_commit(c));
+    if (!record) { REFUSE(rn_rt_command_buffer_commit(c)); return; }
+    // RN_RT_TEST_FAIL (tools/rt_surface_test.m): a command buffer so labelled is treated as failed once it has run, which nothing but a broken card does otherwise.
+    static int test = -1;
+    if (test < 0) test = getenv("RN_RT_TEST_FAIL") != NULL;
+    REFUSE([record commit:c queue:queue->q device:queue.device owner:self failForTest:test && [label isEqualToString:@"rn-test-fail"]]);
 }
 - (void)waitUntilScheduled { REFUSE(rn_rt_command_buffer_wait_scheduled(c)); }
-- (void)waitUntilCompleted { REFUSE(rn_rt_command_buffer_wait_completed(c)); }
+- (void)waitUntilCompleted {
+    REFUSE(rn_rt_command_buffer_wait_completed(c));
+    [record finish];
+}
 // Private, and the compositor's: an answer of zero from the resolver would leave the buffer uncommitted.
 - (void)commitAndWaitUntilSubmitted { [self commit]; [self waitUntilScheduled]; }
 - (void)commitAndWaitUntilScheduled { [self commit]; [self waitUntilScheduled]; }
@@ -247,9 +216,18 @@ static void rn_handle(void *context) { ((void (^)(void))CFBridgingRelease(contex
     if (!add(c, rn_handle, context)) { CFRelease(context); rn_refused("adding a handler"); }
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block { [self addHandler:block to:rn_rt_command_buffer_on_scheduled]; }
-- (void)addCompletedHandler:(MTLCommandBufferHandler)block { [self addHandler:block to:rn_rt_command_buffer_on_completed]; }
-- (void)encodeSignalEvent:(id<MTLEvent>)ev value:(uint64_t)v { REFUSE(rn_rt_command_buffer_signal(c, ((RedNaviMTLSharedEvent *)ev)->e, v)); }
-- (void)encodeWaitForEvent:(id<MTLEvent>)ev value:(uint64_t)v { REFUSE(rn_rt_command_buffer_wait_event(c, ((RedNaviMTLSharedEvent *)ev)->e, v)); }
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block { [[self record] handler:^{ @autoreleasepool { block(self); } }]; }
+- (void)encodeSignalEvent:(id<MTLEvent>)ev value:(uint64_t)v {
+    RedNaviMTLSharedEvent *x = (RedNaviMTLSharedEvent *)ev;
+    [record storeIn:c];      // whoever waits for the event may read the surfaces
+    REFUSE(rn_rt_command_buffer_signal(c, x->e, v));
+    [[self record] after:^{ [x mirror:v]; }];
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)ev value:(uint64_t)v {
+    RedNaviMTLSharedEvent *x = (RedNaviMTLSharedEvent *)ev;
+    REFUSE(rn_rt_command_buffer_wait_event(c, x->e, v));
+    [x pump:v seconds:10];
+}
 - (void)pushDebugGroup:(NSString *)s {}
 - (void)popDebugGroup {}
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
@@ -278,7 +256,8 @@ static void rn_handle(void *context) { ((void (^)(void))CFBridgingRelease(contex
 - (instancetype)initWithDevice:(id<MTLDevice>)d max:(NSUInteger)max {
     if (!(self = [super init])) return nil;
     dev = d;
-    q = rn_rt_queue_new(rn_rt(), rn_u32(max));
+    // Room for the command buffers that load surfaces ahead of the application's own (surface.m), so that they never wait for one another.
+    q = rn_rt_queue_new(rn_rt(), rn_u32((max ? max : 64) * 2 + 8));
     if (!q) rn_log("command queue: %s", rn_rt_error());
     return q ? self : nil;
 }

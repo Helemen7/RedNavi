@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Helemen7
 
-// CoreDisplay's scanout surfaces (IOSurfaceName "CoreDisplay Scanout"). Their pixels live in one private texture a surface, in device memory, which every MTLTexture over the surface
-// is a view of: CoreDisplay makes a new texture for each frame and draws only what changed. At the commit of a command buffer that wrote one, the finished frame is copied by the GPU,
-// in that command buffer:
-//  - in WindowServer, for a surface the kext knows display head 0 shows: into a display surface leased from the kext (rn_uapi.h RN_PRESENT_LEASE), which the kext flips to once the
-//    copy is done and committed;
-//  - else into the surface's own pages, from which the accelerator's display transaction takes it to the screen. So every frame reaches the screen, a test process never owns a
-//    display surface, and a second head is served by that road too.
-// Only the head 0 lease is used, and no frame is held back for a second command buffer that draws into the same surface (compute.m's deferred copy).
+// The display's side of CoreDisplay's scanout surfaces (IOSurfaceName "CoreDisplay Scanout"), whose pixels the cache of surface.m holds: CoreDisplay makes a new texture for each frame
+// and draws only what changed. In WindowServer, the copy of a finished frame goes, instead of into the surface's pages, into a display surface leased from the kext (rn_uapi.h
+// RN_PRESENT_LEASE, RN_PRESENT_LEASE_P1 for the second head), which the kext flips to once the command buffer has completed and the lease is committed. A surface is leased for the head
+// whose mode has its size; with two heads of one size, for the head the kext has seen show it. A surface the kext has seen on no head gets two frames leased so that a new ring is shown
+// at once, then goes to its pages only (an intermediate surface of the same name is never shown).
+// Once a frame has been shown this way the accelerator's display transaction no longer copies surface pages, so where a lease fails for a surface of a head, the frame is copied into
+// that head's first display surface (it may tear; the alternative is a picture that stops). A frame spread over several command buffers is flipped at the first one's completion, and the
+// copies of the others go to the surfaces leased next: there is no hold of the kind compute.m's copy into the live scanout needed.
 #import "rt.h"
 #import <IOSurface/IOSurface.h>
 #include "rn_uapi.h"
@@ -43,7 +43,7 @@ static void rn_name_surface(uint32_t id) {      // rn_present_mutex held
     rn_scan_present(RN_PRESENT_ID_HI | id >> 16, 0);
 }
 
-// A display surface of the mode as a buffer of the runtime's, or nil: mapped once for each pointer the bridge gives.
+// A display surface of a head's mode as a buffer of the runtime's, or nil: mapped once for each pointer the bridge gives.
 static RedNaviMTLBuffer *rn_slot_buffer(id<MTLDevice> d, uint32_t slot, size_t w, size_t h, uint32_t *pitch) {
     static NSMutableDictionary<NSValue *, RedNaviMTLBuffer *> *made;
     uint32_t sw = 0, sh = 0;
@@ -58,106 +58,52 @@ static RedNaviMTLBuffer *rn_slot_buffer(id<MTLDevice> d, uint32_t slot, size_t w
     }
 }
 
-// ---- the surfaces
-@implementation RedNaviScanout {
-@public
-    RedNaviMTLTexture *shadow;
-    RedNaviMTLBuffer *pages;
-    IOSurfaceRef surface;
-}
-- (void)dealloc { if (surface) CFRelease(surface); }
-- (RedNaviMTLTexture *)texture { return shadow; }
-@end
-
-static BOOL rn_scanout_format(MTLPixelFormat f) { return f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB; }      // what the display scans: XRGB8888
-
-RedNaviScanout *rn_scanout(id<MTLDevice> d, MTLTextureDescriptor *x, IOSurfaceRef io) {
-    if (!rn_scanout_format(x.pixelFormat) || x.textureType != MTLTextureType2D || x.width != IOSurfaceGetWidth(io) || x.height != IOSurfaceGetHeight(io) || IOSurfaceGetPlaneCount(io)) return nil;
+// ---- which surfaces, and where their frames go
+BOOL rn_scanout_is(MTLTextureDescriptor *x, IOSurfaceRef io) {
+    if ((x.pixelFormat != MTLPixelFormatBGRA8Unorm && x.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB) || IOSurfaceGetPlaneCount(io)) return NO;      // what the display scans
     NSString *name = CFBridgingRelease(IOSurfaceCopyValue(io, CFSTR("IOSurfaceName")));
-    if (![name isKindOfClass:[NSString class]] || ![name isEqualToString:@"CoreDisplay Scanout"]) return nil;
-    static NSMutableDictionary<NSNumber *, RedNaviScanout *> *all;
-    static NSMutableArray<NSNumber *> *order;      // least recently used first
-    static RedNaviScanout *last;                  // the newest: what a new surface of the ring starts from
-    static id<MTLCommandQueue> queue;
-    @synchronized ([RedNaviScanout class]) {
-        if (!all) { all = [NSMutableDictionary new]; order = [NSMutableArray new]; }
-        NSNumber *key = @(IOSurfaceGetID(io));
-        RedNaviScanout *s = all[key];
-        if (s && s->surface == io) { [order removeObject:key]; [order addObject:key]; return s; }
-        s = [RedNaviScanout new];
-        MTLTextureDescriptor *own = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:x.width height:x.height mipmapped:NO];
-        own.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
-        own.storageMode = MTLStorageModePrivate;
-        s->shadow = (RedNaviMTLTexture *)[d newTextureWithDescriptor:own];
-        const size_t page = getpagesize(), length = (IOSurfaceGetAllocSize(io) + page - 1) & ~(page - 1);
-        s->pages = rn_surface_pages(d, io, IOSurfaceGetBaseAddress(io), length);
-        if (!s->shadow || !s->pages) return nil;
-        s->surface = (IOSurfaceRef)CFRetain(io);
-        // CoreDisplay draws only what changed: a new surface of the ring starts from the newest frame, else from what its pages hold.
-        if (!queue) queue = [d newCommandQueue];
-        id<MTLCommandBuffer> c = [queue commandBuffer];
-        id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
-        if (last && last->shadow.width == x.width && last->shadow.height == x.height) [e copyFromTexture:last->shadow toTexture:s->shadow];
-        else [e copyFromBuffer:s->pages sourceOffset:0 sourceBytesPerRow:IOSurfaceGetBytesPerRow(io) sourceBytesPerImage:0 sourceSize:MTLSizeMake(x.width, x.height, 1)
-                     toTexture:s->shadow destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [e endEncoding];
-        [c commit];
-        if (order.count >= 16) { [all removeObjectForKey:order[0]]; [order removeObjectAtIndex:0]; }
-        all[key] = s; [order removeObject:key]; [order addObject:key];
-        last = s;
-        return s;
-    }
+    return [name isKindOfClass:[NSString class]] && [name isEqualToString:@"CoreDisplay Scanout"];
 }
-
-// ---- presentation
-@implementation RedNaviStage {
-@public
-    uint32_t id_[2], slot[2], n;      // the display surfaces this command buffer's copies went into
-    NSMutableArray<dispatch_block_t> *presents;
-}
-- (void)present:(dispatch_block_t)block { if (!presents) presents = [NSMutableArray new]; [presents addObject:block]; }
-- (void)completed {
-    [self commit];
-    for (dispatch_block_t present in presents) present();      // the drawable's surface is finished
-    presents = nil;
-}
-- (void)commit {
-    if (!n) return;
-    pthread_mutex_lock(&rn_present_mutex);
-    for (uint32_t i = 0; i < n; i++) {
-        rn_name_surface(id_[i]);
-        if (rn_scan_present(RN_PRESENT_COMMIT | slot[i], 0) == 0) rn_scan_present(RN_PRESENT_FRAME_DONE, 0);
-    }
-    pthread_mutex_unlock(&rn_present_mutex);
-    n = 0;
-}
-@end
-
 BOOL rn_scanout_presents(void) { return rn_display_usable(); }
 
-// A leased display surface for `s`, or nil: the kext has to have seen head 0 show the surface (an intermediate surface of the same name is never shown).
-static RedNaviMTLBuffer *rn_lease(id<MTLDevice> d, RedNaviScanout *s, RedNaviStage *stage, uint32_t *pitch) {
-    uint32_t w = 0, h = 0, p = 0, surfaces = 0;
-    const uint32_t id = IOSurfaceGetID(s->surface);
-    if (!stage || stage->n >= 2 || rn_scan_info(&w, &h, &p, &surfaces) || surfaces < 3 || w != s->shadow.width || h != s->shadow.height) return nil;
+static _Atomic BOOL rn_direct;      // a frame was shown through a lease: the accelerator copies no surface pages from then on
+
+RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, size_t h, uint32_t *misses, uint32_t *pitch, RNFrame *frame) {
+    if (!rn_display_usable()) return nil;
+    uint32_t w0 = 0, h0 = 0, p0 = 0, surfaces = 0, w1 = 0, h1 = 0, p1 = 0;
+    void *cpu = NULL;
+    size_t length = 0;
+    const BOOL first = !rn_scan_info(&w0, &h0, &p0, &surfaces) && surfaces >= 3 && w0 == w && h0 == h;
+    const BOOL second = !rn_scan_map(3, &w1, &h1, &p1, &cpu, &length) && cpu && w1 == w && h1 == h;
+    if (!first && !second) return nil;
+    const uint32_t id = IOSurfaceGetID(io);
     pthread_mutex_lock(&rn_present_mutex);
     rn_name_surface(id);
-    const int slot = rn_scan_present(RN_PRESENT_QUERY_HEAD, 0) == 0 ? rn_scan_present(RN_PRESENT_LEASE, 0) : -1;
+    const int known = rn_scan_present(RN_PRESENT_QUERY_HEAD, 0);
+    int head = first && !second ? 0 : second && !first ? 1 : known;
+    int slot = -1;
+    if (head == 0 || head == 1) {
+        if (known == head) *misses = 0;
+        else if (*misses < 8) ++*misses;
+        if (*misses <= 2) slot = rn_scan_present(head ? RN_PRESENT_LEASE_P1 : RN_PRESENT_LEASE, 0);
+        else head = -1;
+    }
     pthread_mutex_unlock(&rn_present_mutex);
-    if (slot < 0 || slot > 2) return nil;
-    RedNaviMTLBuffer *b = rn_slot_buffer(d, (uint32_t)slot, w, h, pitch);
-    if (b) { stage->id_[stage->n] = id; stage->slot[stage->n] = (uint32_t)slot; stage->n++; }
+    if (head != 0 && head != 1) return nil;
+    const BOOL leased = slot >= 0 && slot <= 2;
+    if (!leased && !rn_direct) return nil;
+    RedNaviMTLBuffer *b = rn_slot_buffer(d, (uint32_t)head * 3 + (leased ? (uint32_t)slot : 0), w, h, pitch);
+    if (b) *frame = (RNFrame){id, leased ? (uint32_t)slot : 0, (uint32_t)head, leased};
     return b;
 }
 
-void rn_scanout_encode(id<MTLCommandBuffer> c, NSSet<RedNaviScanout *> *written, RedNaviStage *stage) {
-    for (RedNaviScanout *s in written) {
-        uint32_t pitch = 0;
-        RedNaviMTLBuffer *to = rn_display_usable() ? rn_lease(c.device, s, stage, &pitch) : nil;
-        if (!to) { to = s->pages; pitch = (uint32_t)IOSurfaceGetBytesPerRow(s->surface); }
-        id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
-        [e copyFromTexture:s->shadow sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(s->shadow.width, s->shadow.height, 1) toBuffer:to
-            destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:(NSUInteger)pitch * s->shadow.height];
-        [e endEncoding];
+void rn_display_commit(const RNFrame *f) {
+    pthread_mutex_lock(&rn_present_mutex);
+    BOOL done = !f->lease;
+    if (f->lease) {
+        rn_name_surface(f->id);
+        done = rn_scan_present((f->head ? RN_PRESENT_COMMIT_P1 : RN_PRESENT_COMMIT) | f->slot, 0) == 0;
     }
+    if (done && rn_scan_present(RN_PRESENT_FRAME_DONE, 0) >= 0) rn_direct = YES;
+    pthread_mutex_unlock(&rn_present_mutex);
 }

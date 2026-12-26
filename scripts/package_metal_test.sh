@@ -38,25 +38,8 @@ cp -P "$VKDIR"/*.dylib "$VKDIR"/rn_icd.json "$V"/ 2>/dev/null || true
 [ -f "$V/libvulkan_radeon.dylib" ] || { echo "no libvulkan_radeon.dylib (give RADV=...)"; exit 1; }
 [ -f "$V/rn_icd.json" ] || printf '%s\n' '{"file_format_version":"1.0.1","ICD":{"library_path":"./libvulkan_radeon.dylib","api_version":"1.4.0"}}' > "$V/rn_icd.json"
 
-# Every reference to a MacPorts path becomes a reference next to the library (or to the system's copy); a reference that has neither is an error.
-for f in "$V"/*.dylib; do
-  [ -L "$f" ] && continue
-  chmod u+w "$f"
-  otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -E '^/opt/local|^/Users/' | while read -r dep; do
-    base=$(basename "$dep")
-    if [ -f "$V/$base" ]; then new="@loader_path/$base"
-    elif [ -f "/usr/lib/$base" ] || [ "$base" = libz.1.dylib ]; then new="/usr/lib/$base"      # libz is in the dyld shared cache, not a file
-    else echo "$f needs $dep, which is neither in $VKDIR nor in /usr/lib"; exit 1; fi
-    install_name_tool -change "$dep" "$new" "$f"
-  done
-  id=$(otool -D "$f" | tail -n 1)
-  case "$id" in /opt/local/*|/Users/*) install_name_tool -id "@rpath/$(basename "$f")" "$f" ;; esac
-  # a library that carries an rpath into MacPorts loses it
-  otool -l "$f" | awk '/LC_RPATH/{r=1} r&&/path /{print $2; r=0}' | grep -E '^/opt/local|^/Users/' | while read -r rp; do install_name_tool -delete_rpath "$rp" "$f"; done
-done
-bad=$(for f in "$V"/*.dylib; do [ -L "$f" ] && continue; otool -L "$f" | tail -n +2 | awk -v f="$(basename "$f")" '$1 ~ /^\/opt\/local|^\/Users\// {print f": "$1}'; done)
-[ -z "$bad" ] || { echo "references to the build machine remain:"; echo "$bad"; exit 1; }
-for f in "$V"/*.dylib; do [ -L "$f" ] || codesign -f -s - "$f" >/dev/null 2>&1; done
+# Every library refers to its neighbours, and is signed.
+sh "$ROOT/scripts/vk_relocate.sh" "$V"
 # The Metal test program (tools/mtl_init_harness.m, built by hand: clang -fobjc-arc -framework Foundation -framework Metal -framework IOKit -framework IOSurface); given with HARNESS=.
 if [ -n "$HARNESS" ]; then
   cp "$HARNESS" "$OUT/mtl_init_harness"; codesign -f -s - "$OUT/mtl_init_harness" >/dev/null 2>&1

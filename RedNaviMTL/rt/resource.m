@@ -2,24 +2,7 @@
 // Copyright (c) 2026 Helemen7
 
 #import "rt.h"
-#include "rn_pages.h"
 #include <mach/mach.h>
-#include <limits.h>
-#include <unistd.h>
-
-// The descriptor our Vulkan driver imports as a dma-buf of these pages (mesa-bridge/include/rn_pages.h), or -1. The runtime closes it.
-static int rn_pages_fd(const void *bytes, size_t length) {
-    char path[PATH_MAX];
-    const size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));      // the process's own, inside a sandbox too
-    if (!n || n + 16 > sizeof(path) || strlcat(path, "rn-pages.XXXXXX", sizeof(path)) >= sizeof(path)) return -1;
-    const int fd = mkstemp(path);
-    if (fd < 0) return -1;
-    unlink(path);
-    const struct rn_pages_file f = {RN_PAGES_MAGIC, (uint64_t)(uintptr_t)bytes, length};
-    if (write(fd, &f, sizeof(f)) == sizeof(f)) return fd;
-    close(fd);
-    return -1;
-}
 
 @implementation RedNaviMTLBuffer {
     id<MTLDevice> dev;
@@ -43,18 +26,6 @@ static int rn_pages_fd(const void *bytes, size_t length) {
     return b ? self : nil;
 }
 static void rn_release_pages(void *context) { ((void (^)(void))CFBridgingRelease(context))(); }
-- (instancetype)initWithDevice:(id<MTLDevice>)d pages:(void *)bytes length:(NSUInteger)l release:(void (^)(void))release {
-    if (!(self = [super init])) return nil;
-    dev = d; len = l; options = MTLResourceStorageModeShared;
-    const int fd = rn_pages_fd(bytes, l);
-    if (fd < 0) { rn_log("no descriptor for %lu bytes of pages: errno %d", (unsigned long)l, errno); return nil; }
-    void *context = (void *)CFBridgingRetain([release copy]);
-    b = rn_rt_buffer_new_dma_buf(rn_rt(), fd, bytes, l, rn_release_pages, context);
-    if (b) return self;
-    rn_log("%lu bytes of pages at %p as a dma-buf: %s", (unsigned long)l, bytes, rn_rt_error());
-    CFRelease(context);
-    return nil;
-}
 - (instancetype)initWithDevice:(id<MTLDevice>)d noCopy:(void *)bytes length:(NSUInteger)l options:(MTLResourceOptions)o deallocator:(void (^)(void *, NSUInteger))dealloc {
     if (!(self = [super init])) return nil;
     dev = d; len = l; options = o;
