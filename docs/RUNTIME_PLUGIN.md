@@ -39,7 +39,7 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | MSAA | works | works |
 | Pixel formats | lacks 11, 31, 40 to 43, 93, 130 to 135, 140 to 143, 150 to 153, 240, 241, 261 | lacks only 255 (Depth24Unorm_Stencil8, which this hardware does not have) |
 | OpenGL (AppleMetalOpenGLRenderer over the plug-in) | works, see `OPENGL_PLAN.md`; `tools/gl_probe.m` shows logic operations ignored and a uniform block beside a texture not bound | works as far as `tools/gl_probe.m` asks (all of it, on the RX 7800 XT, private run of one process; no application was run); gaps below |
-| VCN video decoding | works | not tried |
+| VCN video decoding | works | the VideoToolbox decoder is registered and decodes (H.264 2560x1440, 120 frames, 611 fps against 615 with the installed plug-in, `tools/rn_vt_decode_test.m`, 2026-12-26); HEVC and playback in an application not tried; the opt-in hooks of `RN_VT_BRIDGE` are not armed. The build needs FFmpeg (`scripts/build_video_ffmpeg.sh`) |
 
 Selectors the runtime plug-in logged as not implemented during these runs: `protectionOptions` (command buffer, heap), `setGPUPriority:` and `setBackgroundGPUPriority:` (queue), `globalTraceObjectID` (compute encoder), `bitCodeFileSize`, `bitCodeOffset` and `libraryData` (function), `externFunctionNames` (library), `isDrawable` and `length` (texture).
 

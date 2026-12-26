@@ -206,13 +206,20 @@ RN_M2RT ?= build/rn-m2rt
 RN_RADV ?=
 RN_VKLIBS ?= /opt/local/lib/libvulkan.1.dylib /opt/local/lib/libelf.0.dylib /opt/local/lib/libzstd.1.dylib /opt/local/lib/libSPIRV-Tools.dylib
 RTBUNDLE := $(OUT)/rt/RedNaviMTLDriver.bundle
-$(RTBUNDLE): $(RN_RADV) scripts/vk_relocate.sh RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m RedNaviMTL/rt/*.h) RedNaviMTL/Info.plist RedNavi/rn_uapi.h $(RN_M2RT)/target/release/librn_m2rt.dylib $(RN_M2RT)/include/rn_m2rt.h
+# The VideoToolbox decoder on the VCN, which the plug-in registers in every Metal client (RedNaviVideo, BSD-3-Clause).
+RT_VIDEO := RedNaviVideo/rn_vt_decoder.m RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c
+RT_FFMPEG ?= $(wildcard $(RN_FFMPEG_DIR)/lib/libavcodec.??.dylib $(RN_FFMPEG_DIR)/lib/libavutil.??.dylib)
+$(RTBUNDLE): $(RN_RADV) scripts/vk_relocate.sh RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m RedNaviMTL/rt/*.h) RedNaviMTL/Info.plist RedNavi/rn_uapi.h $(RN_M2RT)/target/release/librn_m2rt.dylib $(RN_M2RT)/include/rn_m2rt.h $(RT_VIDEO) $(wildcard RedNaviVideo/*.h) RedNaviMTL/rn_vt_bridge.h
 	@mkdir -p $(RTBUNDLE)/Contents/MacOS $(RTBUNDLE)/Contents/Resources/vk
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall -fobjc-arc -I$(RN_M2RT)/include -IRedNavi -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO \
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall -fobjc-arc -I$(RN_M2RT)/include -IRedNavi -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework CoreGraphics -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+		$(MTL_VIDEO_CFLAGS) -I$(RN_VULKAN_HEADERS) -I/opt/local/include -IRedNaviVideo -IRedNaviMTL -DRN_IN_MTL_RUNTIME $(RT_VIDEO) \
 		-Wl,-rpath,@loader_path/../Resources/vk RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m) $(RN_M2RT)/target/release/librn_m2rt.dylib -o $(RTBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(RTBUNDLE)/Contents/Info.plist
 	rm -f $(RTBUNDLE)/Contents/Resources/vk/*.dylib
 	cp $(RN_M2RT)/target/release/librn_m2rt.dylib $(RTBUNDLE)/Contents/Resources/vk/
+ifneq ($(RT_FFMPEG),)
+	cp $(RT_FFMPEG) $(RTBUNDLE)/Contents/Resources/vk/
+endif
 ifneq ($(RN_RADV),)
 	cp $(RN_VKLIBS) $(RTBUNDLE)/Contents/Resources/vk/
 	cp $(RN_RADV) $(RTBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib
