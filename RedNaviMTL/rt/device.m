@@ -39,6 +39,9 @@ rn_rt_device *rn_rt(void) {
         cache = [cache stringByAppendingPathComponent:@"org.rednavi.m2rt"];      // inside its container for a sandboxed process
         if (cache && ![NSFileManager.defaultManager createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:nil]) cache = nil;
         const BOOL own = folder.length != 0;
+        // RADV's settings of rn_vk.c, for the same reasons: its disk cache returned wrong code for a pipeline seen before, and DCC and fast clears stay off until somebody clears them.
+        setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
+        if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
         if (own) rn_driver = [folder stringByAppendingPathComponent:@"libvulkan_radeon.dylib"];
         d = rn_rt_abi() != RN_RT_ABI ? NULL : rn_rt_device_new(own ? [folder stringByAppendingPathComponent:@"libvulkan.1.dylib"].UTF8String : NULL,
                                                               rn_driver.UTF8String, cache.fileSystemRepresentation);

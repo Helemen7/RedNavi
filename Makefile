@@ -223,6 +223,20 @@ endif
 	@echo "built $(RTBUNDLE)"
 mtl-rt: $(RTBUNDLE)
 
+# Both plug-ins in one bundle, chosen for each process by RedNaviMTL/rt/loader.c. RN_OLDBUNDLE: a complete bundle of the plug-in of compute.m.
+RN_OLDBUNDLE ?= $(MTLBUNDLE)
+BOTHBUNDLE := $(OUT)/both/RedNaviMTLDriver.bundle
+mtl-both: $(RTBUNDLE) RedNaviMTL/rt/loader.c
+	rm -rf $(BOTHBUNDLE)
+	@mkdir -p $(OUT)/both
+	cp -R $(RN_OLDBUNDLE) $(BOTHBUNDLE)
+	mv $(BOTHBUNDLE)/Contents/MacOS/RedNaviMTLDriver $(BOTHBUNDLE)/Contents/MacOS/RedNaviMTLDriver.old
+	cp -R $(RTBUNDLE) $(BOTHBUNDLE)/Contents/Resources/rt.bundle
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall RedNaviMTL/rt/loader.c -o $(BOTHBUNDLE)/Contents/MacOS/RedNaviMTLDriver
+	$(call SIGN,$(BOTHBUNDLE)/Contents/MacOS/RedNaviMTLDriver.old)
+	$(call SIGN,$(BOTHBUNDLE))
+	@echo "built $(BOTHBUNDLE)"
+
 clean:
 	rm -rf build
 
