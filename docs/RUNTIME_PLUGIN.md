@@ -18,8 +18,8 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Visible function tables, compute and render | compute only | works (also `function_table_test`) |
 | Linked functions | works | works (also `linked_function_test`); `MTLLinkedFunctions.groups` is not passed on |
 | Intersection function tables | not offered | not offered: no ray tracing |
-| Stitched functions | fails in this test | fails: no function comes out |
-| CoreImage | works | crashes in `MTLCompilerStitchingRequest::serializedRequest` |
+| Stitched functions | fails in this test | works: Metal's own compiler service writes them, from its twins of the functions |
+| CoreImage | works | works: 17 filter chains give the old plug-in's pixel (`ci_test`) |
 | MetalPerformanceShaders | works | works for the kernels tried |
 | Dynamic libraries | missing | missing |
 | Binary archives | refused | refused |
