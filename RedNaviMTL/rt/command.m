@@ -49,11 +49,6 @@ static void rn_notified(void *context, uint64_t value) { ((void (^)(uint64_t))CF
 #define BUF(x) (((RedNaviMTLBuffer *)(x))->b)
 
 // -------------------------------------------------------------------------------------------------------------------------------------------------------- encoders
-@interface RedNaviMTLCommandEncoder : NSObject <MTLCommandEncoder> {
-@public
-    RedNaviMTLCommandBuffer *cb;
-}
-@end
 @implementation RedNaviMTLCommandEncoder
 @synthesize label;
 - (id<MTLDevice>)device { return cb.device; }
@@ -229,6 +224,8 @@ static void rn_handle(void *context) { ((void (^)(void))CFBridgingRelease(contex
     return x;
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d { return [self blitCommandEncoder]; }
+- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d { return rn_render_encoder(self, d, NO); }
+- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d { return rn_render_encoder(self, d, YES); }
 @end
 
 @implementation RedNaviMTLCommandQueue { id<MTLDevice> dev; }

@@ -127,7 +127,7 @@ static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *val
 
 // A function as one of ours. Those of a library that Metal compiled from source (newLibraryWithSource:) are Metal's own objects, whose bitcodeData is AIR.
 // TODO: the constant values such a function was specialized with are not in its bitcode, and are not carried over.
-static RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
+RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     if ([(id)f isKindOfClass:[RedNaviMTLFunction class]]) return (RedNaviMTLFunction *)f;
     if (![(id)f respondsToSelector:sel_registerName("bitcodeData")]) return nil;
     id held = ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeData"));
@@ -140,10 +140,23 @@ static RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     return own;
 }
 
+uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store) {
+    const NSUInteger n = f->constants.count;
+    store.length = sizeof(rn_rt_constant) * MAX(n, 1u);
+    rn_rt_constant *k = store.mutableBytes;
+    for (NSUInteger i = 0; i < n; i++) {
+        NSDictionary *v = f->constants[i];       // the names and bytes are the function's, which outlives the call
+        NSData *data = v[@"data"];
+        k[i] = (rn_rt_constant){v[@"index"] ? [v[@"index"] intValue] : -1, [v[@"name"] UTF8String], [v[@"type"] unsignedIntValue], data.bytes, data.length};
+    }
+    return (uint32_t)n;
+}
+
 @implementation RedNaviMTLComputePipelineState {
     id<MTLDevice> dev;
     NSString *label;
     uint32_t max, width, memory;
+    RedNaviMTLFunction *function;       // for the reflection
 }
 + (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error {
     if (error) *error = nil;
@@ -152,16 +165,11 @@ static RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"the function is not from this device's libraries"}];
         return nil;
     }
-    const NSUInteger n = f->constants.count;
-    NSMutableData *store = [NSMutableData dataWithLength:sizeof(rn_rt_constant) * MAX(n, 1u)];
-    rn_rt_constant *k = store.mutableBytes;
-    for (NSUInteger i = 0; i < n; i++) {
-        NSDictionary *v = f->constants[i];
-        NSData *data = v[@"data"];
-        k[i] = (rn_rt_constant){v[@"index"] ? [v[@"index"] intValue] : -1, [v[@"name"] UTF8String], [v[@"type"] unsignedIntValue], data.bytes, data.length};
-    }
+    NSMutableData *store = [NSMutableData new];
+    const uint32_t n = rn_constants(f, store);
+    const rn_rt_constant *k = store.bytes;
     const rn_rt_compute_options o = {rn_u32(desc.maxTotalThreadsPerThreadgroup), desc.threadGroupSizeIsMultipleOfThreadExecutionWidth};
-    rn_rt_compute_pipeline *p = rn_rt_compute_pipeline_new(rn_rt(), f->lib->l, f->symbol.UTF8String, k, (uint32_t)n, &o);
+    rn_rt_compute_pipeline *p = rn_rt_compute_pipeline_new(rn_rt(), f->lib->l, f->symbol.UTF8String, k, n, &o);
     if (!p) {
         NSError *e = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, [NSString stringWithFormat:@"compute pipeline %@", f->symbol]);
         rn_log("%s", e.localizedDescription.UTF8String);
@@ -169,7 +177,7 @@ static RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
         return nil;
     }
     RedNaviMTLComputePipelineState *s = [self new];
-    s->p = p; s->dev = d; s->label = [desc.label copy];
+    s->p = p; s->dev = d; s->function = f; s->label = [desc.label copy];
     rn_rt_compute_pipeline_limits(p, &s->max, &s->width, &s->memory);
     return s;
 }
@@ -180,7 +188,11 @@ static RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
 - (NSUInteger)threadExecutionWidth { return width; }
 - (NSUInteger)staticThreadgroupMemoryLength { return memory; }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
-- (MTLComputePipelineReflection *)reflection { return nil; }
+- (MTLComputePipelineReflection *)reflection {
+    NSMutableData *store = [NSMutableData new];
+    const uint32_t n = rn_constants(function, store);
+    return rn_compute_reflection(rn_rt_compute_reflection(function->lib->l, function->symbol.UTF8String, store.bytes, n));
+}
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (NSUInteger)allocatedSize { return 0; }

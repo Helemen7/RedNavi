@@ -85,6 +85,7 @@ void rn_compute_install(Class k, Class sup) {
     rn_texture_install(k, sup);
     rn_sampler_install(k, sup);
     rn_heap_install(k, sup);
+    rn_render_install(k, sup);
     rn_make(k, sup, "newCommandQueue", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:0]); });
     rn_make(k, sup, "newCommandQueueWithMaxCommandBufferCount:", "@24@0:8Q16", ^uintptr_t(id self, NSUInteger n) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:n]); });
     rn_make(k, sup, "newCommandQueueWithDescriptor:", "@24@0:8@16", ^uintptr_t(id self, id d) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:[[d valueForKey:@"maxCommandBufferCount"] unsignedIntegerValue]]); });
@@ -110,7 +111,7 @@ void rn_compute_install(Class k, Class sup) {
     rn_make(k, sup, "newDefaultLibraryWithBundle:error:", "@32@0:8@16^@24", ^uintptr_t(id self, NSBundle *b, NSError **error) { return GIVE(rn_library_file(self, [b pathForResource:@"default" ofType:@"metallib"], error)); });
     rn_make(k, sup, "newDefaultLibrary", "@16@0:8", ^uintptr_t(id self) { return GIVE(rn_library_file(self, [NSBundle.mainBundle pathForResource:@"default" ofType:@"metallib"], NULL)); });
 
-    // Compute pipelines. TODO: reflection is answered nil.
+    // Compute pipelines.
     typedef void (^made)(id<MTLComputePipelineState>, NSError *);
     typedef void (^reflected)(id<MTLComputePipelineState>, MTLComputePipelineReflection *, NSError *);
     static id (^build)(id, id, NSError **) = ^id(id self, id desc, NSError **error) { return [RedNaviMTLComputePipelineState pipelineWithDevice:self descriptor:desc error:error]; };
@@ -120,21 +121,23 @@ void rn_compute_install(Class k, Class sup) {
     };
     rn_make(k, sup, "newComputePipelineStateWithFunction:error:", "@32@0:8@16^@24", ^uintptr_t(id self, id f, NSError **e) { return GIVE(build(self, rn_descriptor(f), e)); });
     rn_make(k, sup, "newComputePipelineStateWithFunction:options:reflection:error:", "@48@0:8@16Q24^@32^@40", ^uintptr_t(id self, id f, NSUInteger o, void **r, NSError **e) {
-        if (r) *r = NULL;
-        return GIVE(build(self, rn_descriptor(f), e));
+        id p = build(self, rn_descriptor(f), e);
+        if (r) { MTLComputePipelineReflection *x = [p reflection]; *r = x ? (__bridge void *)(__bridge id)CFAutorelease(CFBridgingRetain(x)) : NULL; }
+        return GIVE(p);
     });
     rn_make(k, sup, "newComputePipelineStateWithFunction:completionHandler:", "v32@0:8@16@?24", ^(id self, id f, made h) { later(self, rn_descriptor(f), h); });
     rn_make(k, sup, "newComputePipelineStateWithFunction:options:completionHandler:", "v40@0:8@16Q24@?32", ^(id self, id f, NSUInteger o, reflected h) {
-        later(self, rn_descriptor(f), ^(id p, NSError *e) { h(p, nil, e); });
+        later(self, rn_descriptor(f), ^(id p, NSError *e) { h(p, [p reflection], e); });
     });
     rn_make(k, sup, "newComputePipelineStateWithDescriptor:error:", "@32@0:8@16^@24", ^uintptr_t(id self, id d, NSError **e) { return GIVE(build(self, d, e)); });
     rn_make(k, sup, "newComputePipelineStateWithDescriptor:options:reflection:error:", "@48@0:8@16Q24^@32^@40", ^uintptr_t(id self, id d, NSUInteger o, void **r, NSError **e) {
-        if (r) *r = NULL;
-        return GIVE(build(self, d, e));
+        id p = build(self, d, e);
+        if (r) { MTLComputePipelineReflection *x = [p reflection]; *r = x ? (__bridge void *)(__bridge id)CFAutorelease(CFBridgingRetain(x)) : NULL; }
+        return GIVE(p);
     });
     rn_make(k, sup, "newComputePipelineStateWithDescriptor:completionHandler:", "v32@0:8@16@?24", ^(id self, id d, made h) { later(self, d, h); });
     rn_make(k, sup, "newComputePipelineStateWithDescriptor:options:completionHandler:", "v40@0:8@16Q24@?32", ^(id self, id d, NSUInteger o, reflected h) {
-        later(self, d, ^(id p, NSError *e) { h(p, nil, e); });
+        later(self, d, ^(id p, NSError *e) { h(p, [p reflection], e); });
     });
 
     rn_make(k, sup, "newFence", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLFence alloc] initWithDevice:self]); });

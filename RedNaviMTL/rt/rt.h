@@ -27,6 +27,7 @@ void rn_make(Class k, Class sup, const char *name, const char *enc, id block);
 void rn_texture_install(Class k, Class sup);
 void rn_sampler_install(Class k, Class sup);
 void rn_heap_install(Class k, Class sup);
+void rn_render_install(Class k, Class sup);
 
 @interface RedNaviMTLBuffer : NSObject <MTLBuffer> {
 @public
@@ -83,6 +84,27 @@ rn_rt_texture_desc rn_texture_desc(MTLTextureDescriptor *d);
 }
 @end
 
+// A function as one of the plug-in's: `f` itself, or one made of the AIR of a function Metal compiled from source; nil for another's.
+RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d);
+// The function's constant values as the runtime takes them, in `store`; answers their number.
+uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store);
+
+// The reflection objects of a pipeline, from the runtime's JSON (reflect.m); nil where `json` is null. The string is freed.
+MTLRenderPipelineReflection *rn_render_reflection(char *json);
+MTLComputePipelineReflection *rn_compute_reflection(char *json);
+
+@interface RedNaviMTLRenderPipelineState : NSObject <MTLRenderPipelineState> {
+@public
+    rn_rt_render_pipeline *p;
+}
+@end
+
+@interface RedNaviMTLDepthStencilState : NSObject <MTLDepthStencilState> {
+@public
+    rn_rt_depth_stencil *s;
+}
+@end
+
 @interface RedNaviMTLComputePipelineState : NSObject <MTLComputePipelineState> {
 @public
     rn_rt_compute_pipeline *p;
@@ -110,3 +132,11 @@ rn_rt_texture_desc rn_texture_desc(MTLTextureDescriptor *d);
 }
 - (instancetype)initWithQueue:(RedNaviMTLCommandQueue *)q;
 @end
+
+@interface RedNaviMTLCommandEncoder : NSObject <MTLCommandEncoder> {
+@public
+    RedNaviMTLCommandBuffer *cb;
+}
+@end
+// The encoder of a render pass (parallel: the one whose children make its draws), or nil.
+id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BOOL parallel);

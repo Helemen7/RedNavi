@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Helemen7
+
+// The render command encoder, the parallel one, and the pass they are made from.
+#import "rt.h"
+
+#define REFUSE(call) do { if (!(call)) rn_refused(sel_getName(_cmd)); } while (0)
+#define UNSUPPORTED(why) do { rn_log("-[MTLRenderCommandEncoder %s]: %s", sel_getName(_cmd), why); } while (0)
+#define TEX(x) ((x) ? ((RedNaviMTLTexture *)(x))->t : NULL)
+#define SMP(x) ((x) ? ((RedNaviMTLSamplerState *)(x))->s : NULL)
+#define BUF(x) ((x) ? ((RedNaviMTLBuffer *)(x))->b : NULL)
+#define SIZE3(s) ((const uint32_t[3]){rn_u32((s).width), rn_u32((s).height), rn_u32((s).depth)})
+
+static void rn_attachment(rn_rt_attachment *a, MTLRenderPassAttachmentDescriptor *x) {
+    if (!x.texture) return;
+    a->texture = TEX(x.texture); a->resolve = TEX(x.resolveTexture);
+    a->level = rn_u32(x.level); a->slice = rn_u32(x.slice); a->depth_plane = rn_u32(x.depthPlane);
+    a->resolve_level = rn_u32(x.resolveLevel); a->resolve_slice = rn_u32(x.resolveSlice); a->resolve_depth_plane = rn_u32(x.resolveDepthPlane);
+    a->load_action = rn_u32(x.loadAction); a->store_action = rn_u32(x.storeAction);
+}
+
+// The runtime's encoder for a pass. size: the render target's, which a viewport and a scissor start as.
+static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDescriptor *d, NSUInteger size[2]) {
+    rn_rt_pass pass = {0};
+    id<MTLTexture> any = nil;
+    NSUInteger level = 0;
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPassColorAttachmentDescriptor *x = d.colorAttachments[i];
+        if (!x.texture) continue;
+        rn_attachment(&pass.color[i], x);
+        const MTLClearColor k = x.clearColor;
+        pass.color[i].clear[0] = k.red; pass.color[i].clear[1] = k.green; pass.color[i].clear[2] = k.blue; pass.color[i].clear[3] = k.alpha;
+        if (!any) { any = x.texture; level = x.level; }
+    }
+    if (d.depthAttachment.texture) {
+        rn_attachment(&pass.depth, d.depthAttachment);
+        pass.depth.clear[0] = d.depthAttachment.clearDepth; pass.depth.resolve_filter = rn_u32(d.depthAttachment.depthResolveFilter);
+        if (!any) { any = d.depthAttachment.texture; level = d.depthAttachment.level; }
+    }
+    if (d.stencilAttachment.texture) {
+        rn_attachment(&pass.stencil, d.stencilAttachment);
+        pass.stencil.clear[0] = d.stencilAttachment.clearStencil; pass.stencil.resolve_filter = rn_u32(d.stencilAttachment.stencilResolveFilter);
+        if (!any) { any = d.stencilAttachment.texture; level = d.stencilAttachment.level; }
+    }
+    pass.width = rn_u32(d.renderTargetWidth); pass.height = rn_u32(d.renderTargetHeight);
+    pass.sample_count = rn_u32(d.defaultRasterSampleCount); pass.array_length = rn_u32(d.renderTargetArrayLength);
+    pass.visibility = BUF(d.visibilityResultBuffer);
+    if ([d respondsToSelector:sel_registerName("visibilityResultType")]) pass.visibility_type = rn_u32([[(id)d valueForKey:@"visibilityResultType"] unsignedIntegerValue]);
+    MTLSamplePosition positions[64];
+    const NSUInteger n = [d getSamplePositions:NULL count:0];
+    float held[64][2];
+    if (n && n <= 64) {
+        [d getSamplePositions:positions count:n];
+        for (NSUInteger i = 0; i < n; i++) { held[i][0] = positions[i].x; held[i][1] = positions[i].y; }
+        pass.sample_positions = held; pass.nsample_positions = (uint32_t)n;
+    }
+    size[0] = d.renderTargetWidth ?: MAX(any.width >> level, 1u);
+    size[1] = d.renderTargetHeight ?: MAX(any.height >> level, 1u);
+    return rn_rt_render_begin(c, &pass);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------- the encoder
+@interface RedNaviMTLRenderCommandEncoder : RedNaviMTLCommandEncoder <MTLRenderCommandEncoder> {
+@public
+    rn_rt_render_encoder *e;
+    NSMutableArray *held;       // of a parallel encoder's child: what its recorded calls name, until they are made
+}
+@end
+@implementation RedNaviMTLRenderCommandEncoder
+// A child's calls are made when its parent ends: its end marks it done alone.
+- (void)endEncoding { if (e && !held) { rn_rt_render_end(e); e = NULL; } }
+- (void)dealloc {
+    [self endEncoding];
+    if (e) rn_rt_render_end(e);
+}
+- (NSUInteger)tileWidth { return 0; }
+- (NSUInteger)tileHeight { return 0; }
+// The runtime's recorded calls hold its own objects; this holds the Metal ones, whose pages and surfaces must stay.
+- (void)keep:(id)x { if (x) [held addObject:x]; }
+
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)s { [self keep:s]; REFUSE(rn_rt_render_set_pipeline(e, ((RedNaviMTLRenderPipelineState *)s)->p)); }
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)s { REFUSE(rn_rt_render_set_depth_stencil(e, s ? ((RedNaviMTLDepthStencilState *)s)->s : NULL)); }
+
+#define STAGE_CALLS(Name, stage) \
+- (void)set##Name##Buffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self keep:b]; REFUSE(rn_rt_render_set_buffer(e, stage, BUF(b), b ? o : 0, rn_u32(i))); } \
+- (void)set##Name##BufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_buffer_offset(e, stage, o, rn_u32(i))); } \
+- (void)set##Name##Buffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) [self set##Name##Buffer:b[i] offset:o[i] atIndex:r.location + i]; } \
+- (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_bytes(e, stage, p, n, rn_u32(i))); } \
+- (void)set##Name##Texture:(id<MTLTexture>)x atIndex:(NSUInteger)i { [self keep:x]; REFUSE(rn_rt_render_set_texture(e, stage, TEX(x), rn_u32(i))); } \
+- (void)set##Name##Textures:(const id<MTLTexture> __unsafe_unretained [])x withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self set##Name##Texture:x[i] atIndex:r.location + i]; } \
+- (void)set##Name##SamplerState:(id<MTLSamplerState>)x atIndex:(NSUInteger)i { [self keep:x]; REFUSE(rn_rt_render_set_sampler(e, stage, SMP(x), rn_u32(i))); } \
+- (void)set##Name##SamplerState:(id<MTLSamplerState>)x lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i { \
+    [self keep:x]; REFUSE(rn_rt_render_set_sampler_lod(e, stage, SMP(x), lo, hi, rn_u32(i))); } \
+- (void)set##Name##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])x withRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) [self set##Name##SamplerState:x[i] atIndex:r.location + i]; } \
+- (void)set##Name##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])x lodMinClamps:(const float [])lo lodMaxClamps:(const float [])hi withRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) [self set##Name##SamplerState:x[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i]; }
+STAGE_CALLS(Vertex, RN_RT_VERTEX)
+STAGE_CALLS(Fragment, RN_RT_FRAGMENT)
+STAGE_CALLS(Object, RN_RT_OBJECT)
+STAGE_CALLS(Mesh, RN_RT_MESH)
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_object_threadgroup_memory(e, rn_u32(n), rn_u32(i))); }
+
+- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i {
+    [self keep:b];
+    REFUSE(rn_rt_render_set_vertex_buffer_stride(e, BUF(b), b ? o : 0, stride, rn_u32(i)));
+}
+- (void)setVertexBuffers:(id<MTLBuffer> const __unsafe_unretained [])b offsets:(const NSUInteger [])o attributeStrides:(const NSUInteger [])strides withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self setVertexBuffer:b[i] offset:o[i] attributeStride:strides[i] atIndex:r.location + i];
+}
+- (void)setVertexBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_vertex_buffer_offset_stride(e, o, stride, rn_u32(i))); }
+- (void)setVertexBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_vertex_bytes_stride(e, p, n, stride, rn_u32(i))); }
+
+- (void)setViewport:(MTLViewport)v { REFUSE(rn_rt_render_set_viewports(e, (const double (*)[6])&v, 1)); }
+- (void)setViewports:(const MTLViewport [])v count:(NSUInteger)n { REFUSE(rn_rt_render_set_viewports(e, (const double (*)[6])v, rn_u32(n))); }
+- (void)setScissorRect:(MTLScissorRect)r { REFUSE(rn_rt_render_set_scissors(e, (const uint64_t (*)[4])&r, 1)); }
+- (void)setScissorRects:(const MTLScissorRect [])r count:(NSUInteger)n { REFUSE(rn_rt_render_set_scissors(e, (const uint64_t (*)[4])r, rn_u32(n))); }
+- (void)setFrontFacingWinding:(MTLWinding)w { REFUSE(rn_rt_render_set_winding(e, rn_u32(w))); }
+- (void)setCullMode:(MTLCullMode)m { REFUSE(rn_rt_render_set_cull_mode(e, rn_u32(m))); }
+- (void)setTriangleFillMode:(MTLTriangleFillMode)m { REFUSE(rn_rt_render_set_fill_mode(e, rn_u32(m))); }
+- (void)setDepthClipMode:(MTLDepthClipMode)m { REFUSE(rn_rt_render_set_depth_clip(e, rn_u32(m))); }
+- (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp { REFUSE(rn_rt_render_set_depth_bias(e, bias, slope, clamp)); }
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a { REFUSE(rn_rt_render_set_blend_color(e, r, g, b, a)); }
+- (void)setStencilReferenceValue:(uint32_t)v { REFUSE(rn_rt_render_set_stencil_reference(e, v, v)); }
+- (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back { REFUSE(rn_rt_render_set_stencil_reference(e, front, back)); }
+- (void)setLineWidth:(float)w { REFUSE(rn_rt_render_set_line_width(e, w)); }
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o { REFUSE(rn_rt_render_set_visibility(e, rn_u32(m), o)); }
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_store_action(e, rn_u32(MIN(i, 7u)), rn_u32(a))); }
+- (void)setDepthStoreAction:(MTLStoreAction)a { REFUSE(rn_rt_render_set_store_action(e, 8, rn_u32(a))); }
+- (void)setStencilStoreAction:(MTLStoreAction)a { REFUSE(rn_rt_render_set_store_action(e, 9, rn_u32(a))); }
+// Options say how custom sample positions are resolved on a store: the runtime keeps them with the pass.
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)o atIndex:(NSUInteger)i {}
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)o {}
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)o {}
+- (void)setVertexAmplificationCount:(NSUInteger)n viewMappings:(const MTLVertexAmplificationViewMapping *)m { if (n > 1) UNSUPPORTED("the runtime has no vertex amplification"); }
+- (void)setDepthTestMinBound:(float)lo maxBound:(float)hi { if (lo != 0 || hi != 1) UNSUPPORTED("the runtime has no depth bounds test"); }
+- (void)setColorAttachmentMap:(id)m { if (m) UNSUPPORTED("the runtime has no attachment map"); }
+
+#define PRIM(p) rn_u32(p)
+- (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)base {
+    REFUSE(rn_rt_render_draw(e, PRIM(p), rn_u32(s), rn_u32(n), rn_u32(i), rn_u32(base)));
+}
+- (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i { [self drawPrimitives:p vertexStart:s vertexCount:n instanceCount:i baseInstance:0]; }
+- (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n { [self drawPrimitives:p vertexStart:s vertexCount:n instanceCount:1 baseInstance:0]; }
+- (void)drawPrimitives:(MTLPrimitiveType)p indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o { [self keep:b]; REFUSE(rn_rt_render_draw_indirect(e, PRIM(p), BUF(b), o)); }
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o instanceCount:(NSUInteger)i
+                   baseVertex:(NSInteger)vertex baseInstance:(NSUInteger)base {
+    [self keep:b];
+    REFUSE(rn_rt_render_draw_indexed(e, PRIM(p), rn_u32(n), rn_u32(t), BUF(b), o, rn_u32(i), (int32_t)vertex, rn_u32(base)));
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o instanceCount:(NSUInteger)i {
+    [self drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:b indexBufferOffset:o instanceCount:i baseVertex:0 baseInstance:0];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o {
+    [self drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:b indexBufferOffset:o instanceCount:1 baseVertex:0 baseInstance:0];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o indirectBuffer:(id<MTLBuffer>)args
+         indirectBufferOffset:(NSUInteger)ao {
+    [self keep:b]; [self keep:args];
+    REFUSE(rn_rt_render_draw_indexed_indirect(e, PRIM(p), rn_u32(t), BUF(b), o, BUF(args), ao));
+}
+
+- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { REFUSE(rn_rt_render_draw_mesh_threadgroups(e, SIZE3(g), SIZE3(o), SIZE3(m))); }
+- (void)drawMeshThreads:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { REFUSE(rn_rt_render_draw_mesh_threads(e, SIZE3(g), SIZE3(o), SIZE3(m))); }
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)off threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    [self keep:b];
+    REFUSE(rn_rt_render_draw_mesh_indirect(e, BUF(b), off, SIZE3(o), SIZE3(m)));
+}
+
+- (void)setTessellationFactorBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o instanceStride:(NSUInteger)s { [self keep:b]; REFUSE(rn_rt_render_set_tess_factor_buffer(e, BUF(b), o, s)); }
+- (void)setTessellationFactorScale:(float)s { REFUSE(rn_rt_render_set_tess_factor_scale(e, s)); }
+- (void)drawPatches:(NSUInteger)k patchStart:(NSUInteger)s patchCount:(NSUInteger)n patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po instanceCount:(NSUInteger)i
+       baseInstance:(NSUInteger)base {
+    [self keep:pi];
+    REFUSE(rn_rt_render_draw_patches(e, rn_u32(k), rn_u32(s), rn_u32(n), BUF(pi), po, NULL, 0, rn_u32(i), rn_u32(base)));
+}
+- (void)drawIndexedPatches:(NSUInteger)k patchStart:(NSUInteger)s patchCount:(NSUInteger)n patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po
+    controlPointIndexBuffer:(id<MTLBuffer>)ci controlPointIndexBufferOffset:(NSUInteger)co instanceCount:(NSUInteger)i baseInstance:(NSUInteger)base {
+    [self keep:pi]; [self keep:ci];
+    REFUSE(rn_rt_render_draw_patches(e, rn_u32(k), rn_u32(s), rn_u32(n), BUF(pi), po, BUF(ci), co, rn_u32(i), rn_u32(base)));
+}
+- (void)drawPatches:(NSUInteger)k patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po indirectBuffer:(id<MTLBuffer>)args indirectBufferOffset:(NSUInteger)ao {
+    [self keep:pi]; [self keep:args];
+    REFUSE(rn_rt_render_draw_patches_indirect(e, rn_u32(k), BUF(pi), po, NULL, 0, BUF(args), ao));
+}
+- (void)drawIndexedPatches:(NSUInteger)k patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po controlPointIndexBuffer:(id<MTLBuffer>)ci
+    controlPointIndexBufferOffset:(NSUInteger)co indirectBuffer:(id<MTLBuffer>)args indirectBufferOffset:(NSUInteger)ao {
+    [self keep:pi]; [self keep:ci]; [self keep:args];
+    REFUSE(rn_rt_render_draw_patches_indirect(e, rn_u32(k), BUF(pi), po, BUF(ci), co, BUF(args), ao));
+}
+
+// The runtime tracks every resource whatever the stages; it takes no stage mask.
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
+    [self keep:r];
+    if ([r isKindOfClass:[RedNaviMTLBuffer class]]) REFUSE(rn_rt_render_use_buffer(e, BUF((id<MTLBuffer>)r), (uint32_t)u));
+    else if ([r isKindOfClass:[RedNaviMTLTexture class]]) REFUSE(rn_rt_render_use_texture(e, TEX((id<MTLTexture>)r), (uint32_t)u));
+}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s { [self useResource:r usage:u]; }
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) [self useResource:r[i] usage:u]; }
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)s { [self useResources:r count:n usage:u]; }
+- (void)useHeap:(id<MTLHeap>)h { [self keep:h]; REFUSE(rn_rt_render_use_heap(e, ((RedNaviMTLHeap *)h)->h)); }
+- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s { [self useHeap:h]; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useHeap:h[i]]; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)s { [self useHeaps:h count:n]; }
+- (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s { REFUSE(rn_rt_render_update_fence(e, ((RedNaviMTLFence *)f)->f)); }
+- (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)s { REFUSE(rn_rt_render_wait_fence(e, ((RedNaviMTLFence *)f)->f)); }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before { REFUSE(rn_rt_render_barrier(e)); }
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+    REFUSE(rn_rt_render_barrier(e));
+}
+- (void)textureBarrier { REFUSE(rn_rt_render_barrier(e)); }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { UNSUPPORTED("indirect command buffers are not written yet"); }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)o { UNSUPPORTED("indirect command buffers are not written yet"); }
+@end
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ the parallel one
+// The runtime has none: each child records its calls, and this one's end makes them on one encoder in the children's order, each from an encoder's default state.
+@interface RedNaviMTLParallelRenderCommandEncoder : RedNaviMTLCommandEncoder <MTLParallelRenderCommandEncoder> {
+@public
+    rn_rt_render_encoder *e;
+    NSMutableArray<RedNaviMTLRenderCommandEncoder *> *children;
+    NSUInteger size[2];
+}
+@end
+@implementation RedNaviMTLParallelRenderCommandEncoder
+- (id<MTLRenderCommandEncoder>)renderCommandEncoder {
+    RedNaviMTLRenderCommandEncoder *x = [RedNaviMTLRenderCommandEncoder new];
+    x->cb = cb; x->e = rn_rt_render_recorder(); x->held = [NSMutableArray new];
+    @synchronized (self) { [children addObject:x]; }
+    return x;
+}
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_store_action(e, rn_u32(MIN(i, 7u)), rn_u32(a))); }
+- (void)setDepthStoreAction:(MTLStoreAction)a { REFUSE(rn_rt_render_set_store_action(e, 8, rn_u32(a))); }
+- (void)setStencilStoreAction:(MTLStoreAction)a { REFUSE(rn_rt_render_set_store_action(e, 9, rn_u32(a))); }
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)o atIndex:(NSUInteger)i {}
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)o {}
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)o {}
+- (void)defaults {
+    const double viewport[6] = {0, 0, size[0], size[1], 0, 1};
+    const uint64_t scissor[4] = {0, 0, size[0], size[1]};
+    rn_rt_render_set_viewports(e, &viewport, 1);
+    rn_rt_render_set_scissors(e, &scissor, 1);
+    rn_rt_render_set_cull_mode(e, MTLCullModeNone);
+    rn_rt_render_set_winding(e, MTLWindingClockwise);
+    rn_rt_render_set_fill_mode(e, MTLTriangleFillModeFill);
+    rn_rt_render_set_depth_clip(e, MTLDepthClipModeClip);
+    rn_rt_render_set_depth_stencil(e, NULL);
+    rn_rt_render_set_depth_bias(e, 0, 0, 0);
+    rn_rt_render_set_stencil_reference(e, 0, 0);
+    rn_rt_render_set_blend_color(e, 0, 0, 0, 0);
+    rn_rt_render_set_line_width(e, 1);
+    rn_rt_render_set_visibility(e, MTLVisibilityResultModeDisabled, 0);
+}
+- (void)endEncoding {
+    if (!e) return;
+    for (RedNaviMTLRenderCommandEncoder *x in children) {
+        [self defaults];
+        if (x->e && !rn_rt_render_replay(e, x->e)) rn_refused("a call of a parallel encoder's child");      // the replay frees the recorder
+        x->e = NULL;
+        x->held = nil;
+    }
+    children = nil;
+    rn_rt_render_end(e);
+    e = NULL;
+}
+- (void)dealloc { [self endEncoding]; }
+@end
+
+id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BOOL parallel) {
+    NSUInteger size[2] = {0, 0};
+    rn_rt_render_encoder *e = rn_begin(cb->c, d, size);
+    if (!e) { rn_refused(parallel ? "parallelRenderCommandEncoder" : "renderCommandEncoder"); return nil; }
+    if (parallel) {
+        RedNaviMTLParallelRenderCommandEncoder *x = [RedNaviMTLParallelRenderCommandEncoder new];
+        x->cb = cb; x->e = e; x->size[0] = size[0]; x->size[1] = size[1]; x->children = [NSMutableArray new];
+        return x;
+    }
+    RedNaviMTLRenderCommandEncoder *x = [RedNaviMTLRenderCommandEncoder new];
+    x->cb = cb; x->e = e;
+    return x;
+}

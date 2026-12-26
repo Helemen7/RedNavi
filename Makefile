@@ -199,7 +199,7 @@ $(VTDECBUNDLE): RedNaviVideo/rn_vt_decoder.m RedNaviVideo/VTDecoder-Info.plist R
 
 mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_air_warm
 
-# The same plug-in over metal2vulkan-runtime (RedNaviMTL/rt), under construction: compute, blits, events, textures, samplers and heaps so far. RN_M2RT is rn-m2rt/ of the translator's checkout, built with
+# The same plug-in over metal2vulkan-runtime (RedNaviMTL/rt), under construction: compute, rendering, blits, events, textures, samplers and heaps so far. RN_M2RT is rn-m2rt/ of the translator's checkout, built with
 # cargo build --release. The bundle has no Vulkan driver of its own: put the loader and RADV in its vk folder, or name one with RN_RT_VK.
 RN_M2RT ?= build/rn-m2rt
 RTBUNDLE := $(OUT)/rt/RedNaviMTLDriver.bundle
