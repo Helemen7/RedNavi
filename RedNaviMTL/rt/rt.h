@@ -34,6 +34,12 @@ void rn_render_install(Class k, Class sup);
 void rn_argument_install(Class k, Class sup);
 void rn_stitch_install(Class k, Class sup);
 void rn_indirect_install(Class k, Class sup);
+// What an encoder has bound, which executing an indirect command buffer leaves as it was. The buffers are the application's to keep.
+typedef struct { __unsafe_unretained id<MTLBuffer> buffer; NSUInteger offset; } RNBound;
+#define RN_BOUND 31
+static inline void rn_bind(RNBound *slots, NSUInteger i, id<MTLBuffer> b, NSUInteger o) { if (i < RN_BOUND) slots[i] = (RNBound){b, o}; }
+static inline void rn_bind_offset(RNBound *slots, NSUInteger i, NSUInteger o) { if (i < RN_BOUND) slots[i].offset = o; }
+
 // The calls of an indirect command buffer's commands, made on `encoder` (icb.m).
 void rn_indirect_execute(id<MTLIndirectCommandBuffer> buffer, NSRange range, id encoder);
 void rn_indirect_execute_range(id<MTLIndirectCommandBuffer> buffer, id<MTLBuffer> ranges, NSUInteger offset, id encoder);

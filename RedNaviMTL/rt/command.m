@@ -37,19 +37,21 @@
 @public
     rn_rt_compute_encoder *e;
     MTLDispatchType kind;
+    __unsafe_unretained id<MTLComputePipelineState> pipeline;
+    RNBound bound[RN_BOUND];
 }
 @end
 @implementation RedNaviMTLComputeCommandEncoder
 - (void)endEncoding { if (e) rn_rt_compute_end(e); e = NULL; }
 - (void)dealloc { [self endEncoding]; }
 - (MTLDispatchType)dispatchType { return kind; }
-- (void)setComputePipelineState:(id<MTLComputePipelineState>)s { REFUSE(rn_rt_compute_set_pipeline(e, ((RedNaviMTLComputePipelineState *)s)->p)); }
-- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_buffer(e, b ? ((RedNaviMTLBuffer *)b)->b : NULL, b ? o : 0, rn_u32(i))); }
-- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_buffer_offset(e, o, rn_u32(i))); }
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)s { pipeline = s; REFUSE(rn_rt_compute_set_pipeline(e, ((RedNaviMTLComputePipelineState *)s)->p)); }
+- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { rn_bind(bound, i, b, o); REFUSE(rn_rt_compute_set_buffer(e, b ? ((RedNaviMTLBuffer *)b)->b : NULL, b ? o : 0, rn_u32(i))); }
+- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { rn_bind_offset(bound, i, o); REFUSE(rn_rt_compute_set_buffer_offset(e, o, rn_u32(i))); }
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setBuffer:b[i] offset:o[i] atIndex:r.location + i];
 }
-- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_bytes(e, p, n, rn_u32(i))); }
+- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { rn_bind(bound, i, nil, 0); REFUSE(rn_rt_compute_set_bytes(e, p, n, rn_u32(i))); }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_threadgroup_memory(e, rn_u32(n), rn_u32(i))); }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
     if ([r isKindOfClass:[RedNaviMTLTexture class]]) [cb use:(id<MTLTexture>)r write:(u & MTLResourceUsageWrite) != 0];
@@ -71,8 +73,17 @@
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])x lodMinClamps:(const float [])lo lodMaxClamps:(const float [])hi withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setSamplerState:x[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i];
 }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { rn_indirect_execute(b, r, self); }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)o { rn_indirect_execute_range(b, range, o, self); }
+// The commands' pipelines and buffers are theirs: what the encoder had is bound again. (A slot that held setBytes: is not.)
+- (void)restoreAfter:(void (NS_NOESCAPE ^)(void))execute {
+    id<MTLComputePipelineState> was = pipeline;
+    RNBound saved[RN_BOUND];
+    memcpy(saved, bound, sizeof saved);
+    execute();
+    if (was) [self setComputePipelineState:was];
+    for (NSUInteger i = 0; i < RN_BOUND; i++) if (saved[i].buffer) [self setBuffer:saved[i].buffer offset:saved[i].offset atIndex:i];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { [self restoreAfter:^{ rn_indirect_execute(b, r, self); }]; }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)o { [self restoreAfter:^{ rn_indirect_execute_range(b, range, o, self); }]; }
 - (void)memoryBarrierForIndirectCommands { rn_rt_compute_barrier(e); }
 - (void)updateFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_update_fence(e, ((RedNaviMTLFence *)f)->f)); }
 - (void)waitForFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_wait_fence(e, ((RedNaviMTLFence *)f)->f)); }

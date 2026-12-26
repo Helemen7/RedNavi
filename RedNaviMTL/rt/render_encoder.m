@@ -64,6 +64,8 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 @public
     rn_rt_render_encoder *e;
     NSMutableArray *held;       // of a parallel encoder's child: what its recorded calls name, until they are made
+    __unsafe_unretained id<MTLRenderPipelineState> pipeline;
+    RNBound VertexBound[RN_BOUND], FragmentBound[RN_BOUND], ObjectBound[RN_BOUND], MeshBound[RN_BOUND];
 }
 @end
 @implementation RedNaviMTLRenderCommandEncoder
@@ -78,15 +80,15 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 // The runtime's recorded calls hold its own objects; this holds the Metal ones, whose pages and surfaces must stay.
 - (void)keep:(id)x { if (x) [held addObject:x]; }
 
-- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)s { [self keep:s]; REFUSE(rn_rt_render_set_pipeline(e, ((RedNaviMTLRenderPipelineState *)s)->p)); }
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)s { pipeline = s; [self keep:s]; REFUSE(rn_rt_render_set_pipeline(e, ((RedNaviMTLRenderPipelineState *)s)->p)); }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)s { REFUSE(rn_rt_render_set_depth_stencil(e, s ? ((RedNaviMTLDepthStencilState *)s)->s : NULL)); }
 
 #define STAGE_CALLS(Name, stage) \
-- (void)set##Name##Buffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self keep:b]; REFUSE(rn_rt_render_set_buffer(e, stage, BUF(b), b ? o : 0, rn_u32(i))); } \
-- (void)set##Name##BufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_buffer_offset(e, stage, o, rn_u32(i))); } \
+- (void)set##Name##Buffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self keep:b]; rn_bind(Name##Bound, i, b, o); REFUSE(rn_rt_render_set_buffer(e, stage, BUF(b), b ? o : 0, rn_u32(i))); } \
+- (void)set##Name##BufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { rn_bind_offset(Name##Bound, i, o); REFUSE(rn_rt_render_set_buffer_offset(e, stage, o, rn_u32(i))); } \
 - (void)set##Name##Buffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r { \
     for (NSUInteger i = 0; i < r.length; i++) [self set##Name##Buffer:b[i] offset:o[i] atIndex:r.location + i]; } \
-- (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_bytes(e, stage, p, n, rn_u32(i))); } \
+- (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { rn_bind(Name##Bound, i, nil, 0); REFUSE(rn_rt_render_set_bytes(e, stage, p, n, rn_u32(i))); } \
 - (void)set##Name##Texture:(id<MTLTexture>)x atIndex:(NSUInteger)i { [self keep:x]; [cb use:x write:(x.usage & MTLTextureUsageShaderWrite) != 0]; REFUSE(rn_rt_render_set_texture(e, stage, TEX(x), rn_u32(i))); } \
 - (void)set##Name##Textures:(const id<MTLTexture> __unsafe_unretained [])x withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self set##Name##Texture:x[i] atIndex:r.location + i]; } \
 - (void)set##Name##SamplerState:(id<MTLSamplerState>)x atIndex:(NSUInteger)i { [self keep:x]; REFUSE(rn_rt_render_set_sampler(e, stage, SMP(x), rn_u32(i))); } \
@@ -217,9 +219,21 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
     REFUSE(rn_rt_render_barrier(e));
 }
 - (void)textureBarrier { REFUSE(rn_rt_render_barrier(e)); }
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { rn_indirect_execute(b, r, self); }
+- (void)restoreAfter:(void (NS_NOESCAPE ^)(void))execute {
+    id<MTLRenderPipelineState> was = pipeline;
+    RNBound vertex[RN_BOUND], fragment[RN_BOUND];
+    memcpy(vertex, VertexBound, sizeof vertex);
+    memcpy(fragment, FragmentBound, sizeof fragment);
+    execute();
+    if (was) [self setRenderPipelineState:was];
+    for (NSUInteger i = 0; i < RN_BOUND; i++) {
+        if (vertex[i].buffer) [self setVertexBuffer:vertex[i].buffer offset:vertex[i].offset atIndex:i];
+        if (fragment[i].buffer) [self setFragmentBuffer:fragment[i].buffer offset:fragment[i].offset atIndex:i];
+    }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { [self restoreAfter:^{ rn_indirect_execute(b, r, self); }]; }
 - (void)memoryBarrierForIndirectCommands {}
-- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)o { rn_indirect_execute_range(b, range, o, self); }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)o { [self restoreAfter:^{ rn_indirect_execute_range(b, range, o, self); }]; }
 @end
 
 // ------------------------------------------------------------------------------------------------------------------------------------------------ the parallel one
