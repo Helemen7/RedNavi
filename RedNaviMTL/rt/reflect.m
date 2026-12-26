@@ -61,10 +61,11 @@ static id rn_texture_reference(NSDictionary *d);
 - (MTLTextureReferenceType *)textureReferenceType { return rn_texture_reference(d[@"texture"]); }
 @end
 
-@interface RNStruct : MTLStructType { @public NSArray<MTLStructMember *> *list; }
+@interface RNStruct : MTLStructType { @public NSArray<MTLStructMember *> *list; NSString *called; }
 @end
 @implementation RNStruct
 - (MTLDataType)dataType { return MTLDataTypeStruct; }
+- (NSString *)typeName { return called; }          // private, of a stitchable function's types only: Core Image knows its samplers by it
 - (NSArray<MTLStructMember *> *)members { return list; }
 - (MTLStructMember *)memberByName:(NSString *)name {
     for (MTLStructMember *m in list) if ([m.name isEqual:name]) return m;
@@ -172,4 +173,111 @@ MTLComputePipelineReflection *rn_compute_reflection(char *json) {
     RNComputeReflection *r = [RNComputeReflection new];
     r->stages = stages;
     return r;
+}
+
+// ---- the result and arguments of a [[stitchable]] function (private; Core Image makes its kernels of them), from the air.stitching_info node of its AIR (rn_rt_function_stitching).
+// Apple's own functions ask the vendor's backend compiler for them. The numbers are what an Intel driver reports for Core Image's own libraries (tools/ci_kernel_test.m compares them).
+
+@interface RNPlainType : MTLType { @public MTLDataType type; }
+@end
+@implementation RNPlainType
+- (MTLDataType)dataType { return type; }
+@end
+
+@interface RNParameter : RNBinding { @public MTLType *is; }
+@end
+@implementation RNParameter
+- (MTLType *)dataTypeDescription { return self.type == MTLBindingTypeSampler ? nil : is; }
+@end
+
+static id rn_at(NSArray *node, NSUInteger i, Class c) { return i < node.count && [node[i] isKindOfClass:c] ? node[i] : nil; }
+#define TEXT(node, i) ((NSString *)rn_at(node, i, NSString.class))
+#define NODE(node, i) ((NSArray *)rn_at(node, i, NSArray.class))
+#define NUMBER(node, i) [(NSNumber *)rn_at(node, i, NSNumber.class) unsignedIntegerValue]
+
+// A type node (kind, size, alignment, address space, then what the kind needs) as reflection states types: "type", with "struct" and "structName", "pointer" or "texture". nil if not known.
+static NSDictionary *rn_air_type(NSArray *n) {
+    static NSDictionary<NSString *, NSNumber *> *plain, *shapes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        plain = @{@"air.float_type": @(MTLDataTypeFloat), @"air.half_type": @(MTLDataTypeHalf), @"air.int_type": @(MTLDataTypeInt), @"air.uint_type": @(MTLDataTypeUInt),
+                  @"air.short_type": @(MTLDataTypeShort), @"air.ushort_type": @(MTLDataTypeUShort), @"air.char_type": @(MTLDataTypeChar), @"air.uchar_type": @(MTLDataTypeUChar),
+                  @"air.bool_type": @(MTLDataTypeBool), @"air.long_type": @(MTLDataTypeLong), @"air.ulong_type": @(MTLDataTypeULong), @"air.sampler_type": @(MTLDataTypeSampler)};
+        shapes = @{@"1d_type": @(MTLTextureType1D), @"1d_array_type": @(MTLTextureType1DArray), @"2d_type": @(MTLTextureType2D), @"2d_array_type": @(MTLTextureType2DArray),
+                   @"2d_ms_type": @(MTLTextureType2DMultisample), @"cube_type": @(MTLTextureTypeCube), @"cube_array_type": @(MTLTextureTypeCubeArray), @"3d_type": @(MTLTextureType3D)};
+    });
+    NSString *kind = TEXT(n, 0);
+    if (!kind) return nil;
+    NSNumber *size = @(NUMBER(n, 1)), *alignment = @(NUMBER(n, 2));
+    if (plain[kind]) return @{@"type": plain[kind], @"size": size, @"alignment": alignment};
+    if ([kind isEqual:@"air.struct_type"]) {                   // ..., name, node of air.record_field (offset, alignment, type, name)
+        NSMutableArray *members = [NSMutableArray array];
+        for (NSArray *field in NODE(n, 5)) {
+            NSMutableDictionary *m = [field isKindOfClass:NSArray.class] ? [rn_air_type(NODE(field, 3)) mutableCopy] : nil;
+            if (!m) return nil;
+            m[@"name"] = TEXT(field, 4) ?: @"";
+            m[@"offset"] = @(NUMBER(field, 1));
+            [members addObject:m];
+        }
+        return @{@"type": @(MTLDataTypeStruct), @"struct": members, @"structName": TEXT(n, 4) ?: @"", @"size": size, @"alignment": alignment};
+    }
+    NSDictionary *of = rn_air_type(NODE(n, 4));                // the element type of all the others
+    const NSUInteger element = [of[@"type"] unsignedIntegerValue], columns = NUMBER(n, 5), rows = NUMBER(n, 6);
+    if (!of) return nil;
+    if ([kind isEqual:@"air.vector_type"])                     // the vectors follow their scalar: Float, Float2, Float3, Float4
+        return columns >= 2 && columns <= 4 ? @{@"type": @(element + columns - 1), @"size": size, @"alignment": alignment} : nil;
+    if ([kind isEqual:@"air.matrix_type"]) {                   // Float2x2, 2x3, 2x4, 3x2, ...
+        if (columns < 2 || columns > 4 || rows < 2 || rows > 4 || (element != MTLDataTypeFloat && element != MTLDataTypeHalf)) return nil;
+        return @{@"type": @((element == MTLDataTypeFloat ? MTLDataTypeFloat2x2 : MTLDataTypeHalf2x2) + (columns - 2) * 3 + rows - 2), @"size": size, @"alignment": alignment};
+    }
+    if ([kind isEqual:@"air.lvalue_reference_type"] || [kind isEqual:@"air.pointer_type"]) {
+        NSMutableDictionary *to = [of mutableCopy];
+        to[@"access"] = @(MTLBindingAccessReadOnly);
+        return @{@"type": @(MTLDataTypePointer), @"pointer": to};
+    }
+    const BOOL depth = [kind hasPrefix:@"air.depth_"];
+    if (!depth && ![kind hasPrefix:@"air.texture_"]) return nil;
+    NSNumber *shape = shapes[[kind substringFromIndex:depth ? 10 : 12]];
+    NSString *access = TEXT(n, 5);
+    const MTLBindingAccess how = [access isEqual:@"write"] ? MTLBindingAccessWriteOnly : [access isEqual:@"read_write"] ? MTLBindingAccessReadWrite : MTLBindingAccessReadOnly;
+    return shape ? @{@"type": @(MTLDataTypeTexture), @"texture": @{@"type": @(element), @"textureType": shape, @"depth": @(depth), @"access": @(how)}} : nil;
+}
+
+static id rn_type(NSDictionary *d) {
+    id t = rn_pointer(d[@"pointer"]) ?: rn_texture_reference(d[@"texture"]) ?: rn_struct(d[@"struct"]);
+    if (d[@"struct"]) ((RNStruct *)t)->called = d[@"structName"];
+    if (t) return t;
+    RNPlainType *p = [RNPlainType new];
+    p->type = (MTLDataType)U("type");
+    return p;
+}
+
+BOOL rn_stitching_signature(const rn_rt_library *l, uint32_t i, id __strong *result, NSArray *__strong *arguments) {
+    char *json = rn_rt_function_stitching(l, i);
+    if (!json) { rn_refused("stitchable function's signature"); return NO; }
+    NSArray *info = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:json length:strlen(json) freeWhenDone:NO] options:0 error:nil];
+    rn_rt_string_free(json);
+    if (![info isKindOfClass:NSArray.class] || info.count < 2) return NO;
+    // The result (null: void, 61, which has no name in the headers), then an air.stitching_argument for each parameter: its air.stitching_type and its name, if it has one.
+    NSArray *type = NODE(info, 1);
+    NSDictionary *returned = type ? rn_air_type(NODE(type, 1)) : @{@"type": @61};
+    NSMutableArray *list = [NSMutableArray array];
+    for (NSUInteger k = 2; returned && k < info.count; k++) {
+        NSArray *a = NODE(info, k);
+        NSDictionary *t = rn_air_type(NODE(NODE(a, 1), 1));
+        if (!t) { rn_log("stitchable function: the type of argument %lu is not known", (unsigned long)k - 2); return NO; }
+        const NSUInteger what = [t[@"type"] unsignedIntegerValue];
+        // 18 a value, 28 a pointer or reference, 29 a struct: private values of MTLArgumentType, as measured
+        const NSUInteger binding = what == MTLDataTypeTexture ? MTLBindingTypeTexture : what == MTLDataTypeSampler ? MTLBindingTypeSampler : what == MTLDataTypePointer ? 28 : what == MTLDataTypeStruct ? 29 : 18;
+        NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:t[@"texture"] ?: @{}];
+        d[@"name"] = TEXT(a, 2) ?: @"";
+        d[@"binding"] = @(binding);
+        RNParameter *p = [RNParameter new];
+        p->d = d; p->is = rn_type(t);
+        [list addObject:p];
+    }
+    if (!returned) { rn_log("stitchable function: the type of its result is not known"); return NO; }
+    *result = rn_type(returned);
+    *arguments = list;
+    return YES;
 }

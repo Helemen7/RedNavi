@@ -37,6 +37,7 @@ static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *val
 - (void)setMetalTwin:(id<MTLLibrary>)x;
 @end
 static id<MTLLibrary> rn_metal_library(id<MTLDevice> d, dispatch_data_t data, NSError **error);
+static id<MTLFunction> rn_metal_function(id<MTLFunction> f);
 
 @implementation RedNaviMTLFunction {
 @public
@@ -46,6 +47,11 @@ static id<MTLLibrary> rn_metal_library(id<MTLDevice> d, dispatch_data_t data, NS
     MTLFunctionConstantValues *values;      // as given, for Metal's twin of the function
     uint8_t hash[32];
     dispatch_once_t hashed;
+    id<MTLFunction> twin;
+    dispatch_once_t twinned;
+    id returned;
+    NSArray *parameters;
+    dispatch_once_t signed_;
 }
 @synthesize label;
 - (id<MTLDevice>)device { return lib.device; }
@@ -55,11 +61,23 @@ static id<MTLLibrary> rn_metal_library(id<MTLDevice> d, dispatch_data_t data, NS
     dispatch_once(&hashed, ^{ rn_rt_library_hash(self->lib->l, self->at, self->hash); });
     return hash;
 }
-- (MTLPatchType)patchType { return MTLPatchTypeNone; }
-- (NSInteger)patchControlPointCount { return -1; }
-- (NSArray<MTLVertexAttribute *> *)vertexAttributes { return nil; }
-- (NSArray<MTLAttribute *> *)stageInputAttributes { return nil; }
-- (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary { return @{}; }
+// What the function's metadata says is Metal's twin's to answer.
+- (id<MTLFunction>)metalTwin {
+    dispatch_once(&twinned, ^{ self->twin = rn_metal_function(self); });
+    return twin;
+}
+- (id)ask:(SEL)s { return [(id)[self metalTwin] respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(twin, s) : nil; }
+- (MTLPatchType)patchType { return [self metalTwin].patchType; }
+- (NSInteger)patchControlPointCount { return [self metalTwin] ? twin.patchControlPointCount : -1; }
+- (NSArray<MTLVertexAttribute *> *)vertexAttributes { return [self ask:_cmd]; }
+- (NSArray<MTLAttribute *> *)stageInputAttributes { return [self ask:_cmd]; }
+- (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary { return [self ask:_cmd] ?: @{}; }
+// CoreImage makes a kernel's parameters of these two, which are private, and reads them without a check for nil. The twin would ask the device's compiler for them.
+- (void)readSignature { dispatch_once(&signed_, ^{ if (self->type == MTLFunctionTypeVisible) rn_stitching_signature(self->lib->l, self->at, &self->returned, &self->parameters); }); }
+- (id)returnType { [self readSignature]; return returned; }
+- (NSArray *)arguments { [self readSignature]; return parameters; }
+- (NSArray *)functionConstants { return [self ask:_cmd]; }
+- (BOOL)needsFunctionConstantValues { return [(id)[self metalTwin] respondsToSelector:_cmd] && ((BOOL (*)(id, SEL))objc_msgSend)(twin, _cmd); }
 - (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
 @end
 

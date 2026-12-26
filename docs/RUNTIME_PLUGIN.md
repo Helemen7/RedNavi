@@ -72,7 +72,7 @@ The last two are not fixed: the runtime keeps a Shared buffer in host memory, wh
 ## Known from reading the code, not yet tried
 
 - A texture over an IOSurface that a shader reaches only through an argument buffer, without `useResource:`, is neither loaded from nor written back to the surface. Residency sets do not change that.
-- A library that stays Metal's own (a dynamic one) has its functions converted one by one, and their constant values are lost (`rn_own_function`). `functionConstantsDictionary` of the plug-in's functions is empty.
+- A library that stays Metal's own (a dynamic one) has its functions converted one by one, and their constant values are lost (`rn_own_function`).
 - `newArgumentEncoderWithBufferBinding:` and the encoder reflection of `newArgumentEncoderWithBufferIndex:reflection:` are not there (the latter answers nil).
 - An indirect command buffer is replayed by the CPU as it is executed (`rt/icb.m`): a range or a command that the GPU writes earlier in the same command buffer is not seen.
 - Parts upstream's runtime does not have (`docs/METAL-COVERAGE.md` at the pin): argument encoders, stitching, sparse resources, depth bounds, vertex amplification, Metal 4, IO queues, ray tracing, tile shaders. Binary archives are the consumer's job.

@@ -37,6 +37,7 @@ void rn_stitch_install(Class k, Class sup);
 void rn_indirect_install(Class k, Class sup);
 void rn_residency_install(Class k, Class sup);
 NSData *rn_gl_bitcode(NSData *request);      // gl.m
+BOOL rn_stitching_signature(const rn_rt_library *l, uint32_t i, id __strong *result, NSArray *__strong *arguments);      // reflect.m: a [[stitchable]] function's private returnType and arguments
 void rn_gl_committed(id<MTLCommandBuffer> c);
 BOOL rn_gl_idle(void);                 // none of the command buffers committed since is still running
 void rn_gl_wait(void);
