@@ -256,8 +256,11 @@ RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     // bitcodeType 1: an OpenGL function, whose data is the request for its AIR (gl.m). Its module names the entry.
     const BOOL gl = [(id)f respondsToSelector:sel_registerName("bitcodeType")] && ((NSUInteger (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeType")) == 1;
     if (gl) air = rn_gl_bitcode([air copy]);
-    RedNaviMTLLibrary *library = air.length ? [[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:NULL] : nil;
+    NSError *why = nil;
+    RedNaviMTLLibrary *library = air.length ? [[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:&why] : nil;
     RedNaviMTLFunction *own = (RedNaviMTLFunction *)[library newFunctionWithName:gl ? library.functionNames.firstObject : f.name];
+    if (!own) rn_log("function %s%s is not usable, %lu bytes of AIR: %s", gl ? "of OpenGL, " : "", f.name.UTF8String ?: "-", (unsigned long)air.length,
+                     why ? why.localizedDescription.UTF8String : library ? "its library lacks it" : "no library");
     if (own && f.functionConstantsDictionary.count) rn_log("function %s from source: its constant values are not carried over", f.name.UTF8String);
     if (own) objc_setAssociatedObject(f, &own_key, own, OBJC_ASSOCIATION_RETAIN);
     return own;

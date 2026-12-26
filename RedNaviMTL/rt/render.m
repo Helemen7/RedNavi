@@ -161,7 +161,7 @@ static RedNaviMTLRenderPipelineState *rn_pipeline(id<MTLDevice> dev, id desc, MT
     if (error) *error = nil;
     if (reflection) *reflection = nil;
     RNRenderDescription *r = rn_describe(dev, desc, error);
-    if (!r) return nil;
+    if (!r) { rn_log("render pipeline %s: it cannot be described", [[desc label] UTF8String] ?: "-"); return nil; }
     rn_rt_render_pipeline *p = rn_rt_render_pipeline_new(rn_rt(), &r->d);
     if (!p) {
         NSError *e = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported,

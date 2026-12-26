@@ -83,7 +83,25 @@ static NSString *rn_argument(NSString *line, NSString *stage) {
     return [body stringByAppendingFormat:@", metadata !\"air.arg_name\", metadata !\"%@%@\"}", stage, name];
 }
 
-// The module with its language stated as Metal (`!{!"OpenGL GLSL", ...}` becomes Metal 2.4) and its arguments named; the module itself if its text does not parse again.
+// The assembly programs and the fixed functions come with fast_math_disable and fast_math_enable together, which the translator refuses as a contradiction. The generator
+// adds the first one only to them, and none of their instructions has a fast flag: it stays, the other one leaves the list.
+static NSString *rn_options(NSString *list, NSArray<NSString *> *lines) {
+    NSString *enable = nil;
+    BOOL disable = NO;
+    for (NSString *l in lines) {
+        if (![l hasPrefix:@"!"]) continue;
+        if ([l hasSuffix:@"!\"air.compile.fast_math_disable\"}"]) disable = YES;
+        else if ([l hasSuffix:@"!\"air.compile.fast_math_enable\"}"]) enable = [l componentsSeparatedByString:@" "][0];
+    }
+    if (!disable || !enable) return list;
+    NSRange open = [list rangeOfString:@"!{"];
+    NSString *inside = [list substringWithRange:NSMakeRange(NSMaxRange(open), list.length - NSMaxRange(open) - 1)];
+    NSMutableArray<NSString *> *nodes = [[inside componentsSeparatedByString:@", "] mutableCopy];
+    [nodes removeObject:enable];
+    return [NSString stringWithFormat:@"!air.compile_options = !{%@}", [nodes componentsJoinedByString:@", "]];
+}
+
+// The module with its language stated as Metal (`!{!"OpenGL GLSL", ...}` or `"OpenGL Program"` becomes Metal 2.4) and its arguments named; the module itself if its text does not parse again.
 static NSData *rn_as_metal(void *module) {
     char *text = rn_llvm.print(module);
     if (!text) return nil;
@@ -95,8 +113,9 @@ static NSData *rn_as_metal(void *module) {
     NSMutableArray<NSString *> *lines = [[ir componentsSeparatedByString:@"\n"] mutableCopy];
     for (NSUInteger i = 0; i < lines.count; i++) {
         if (![lines[i] hasPrefix:@"!"]) continue;
-        if ([lines[i] containsString:@"\"OpenGL GLSL\""])
-            lines[i] = [lines[i] stringByReplacingOccurrencesOfString:@"\"OpenGL GLSL\", i32 [0-9]+, i32 [0-9]+, i32 [0-9]+" withString:@"\"Metal\", i32 2, i32 4, i32 0"
+        if ([lines[i] hasPrefix:@"!air.compile_options = "]) lines[i] = rn_options(lines[i], lines);
+        else if ([lines[i] containsString:@"\"OpenGL "])      // GLSL, or Program for the assembly programs and the fixed functions
+            lines[i] = [lines[i] stringByReplacingOccurrencesOfString:@"\"OpenGL [A-Za-z]+\", i32 [0-9]+, i32 [0-9]+, i32 [0-9]+" withString:@"\"Metal\", i32 2, i32 4, i32 0"
                                                              options:NSRegularExpressionSearch range:NSMakeRange(0, lines[i].length)];
         else if (stage.length) lines[i] = rn_argument(lines[i], stage);
     }
