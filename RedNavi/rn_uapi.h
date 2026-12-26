@@ -94,6 +94,9 @@ struct rn_uc_info {
 #define RN_PRESENT_ID_HI 0xFFFC0000u
 #define RN_PRESENT_LEASE 0xFFFF0200u
 #define RN_PRESENT_COMMIT 0xFFFF0100u       // | surface number (0 to 2)
+#define RN_PRESENT_LEASE_P1 0xFFFF0210u     // Pipe 1 triple-buffered staged lease (slot 0..2 -> scanout surfaces 3..5)
+#define RN_PRESENT_COMMIT_P1 0xFFFF0110u    // | Pipe 1 slot number (0 to 2)
+#define RN_PRESENT_QUERY_HEAD 0xFFFF0300u   // returns display head index (0 or 1) that owns the staged IOSurface ID, or error if not yet seen
 #define RN_PRESENT_WAIT 1u     // return when the display uses the new surface (the next vertical blank), not before
 
 struct rn_uc_present {

@@ -537,6 +537,28 @@ private:
     IOReturn leaseStaged(uint32_t id, uint32_t *surface);
     IOReturn commitStaged(uint32_t surface, uint32_t id);
     IOReturn presentStaged(uint32_t id);
+    // Secondary display head (Pipe 1) generic scanout, staged flip ring (surfaces 3..5), and IOSurface -> head ownership table.
+    // Hardware backends (DCN 3.2 / DCN 3.2.1) populate pipe1Ready, pipe1ScanoutOff[0..2], pipe1ScanoutBytes, and pipe1SurfaceRegs(),
+    // and publish a child RedNaviDisplayHead nub so RedNaviFB + RedNaviAccel2 attach a second display pipe.
+    bool pipe1Ready {false};
+    uint64_t pipe1ScanoutOff[3] {};
+    uint32_t pipe1ScanoutBytes {0};
+    uint32_t pipe1Width {0}, pipe1Height {0}, pipe1Pitch {0}, pipe1Refresh {60};
+    StagedFrame pipe1Staged[3] {};
+    uint64_t pipe1StagedClock {0};
+    uint32_t pipe1FrontSurface {0}, pipe1PrevFront {0}, pipe1ShowPending {0}, pipe1FrontId {0};
+    uint32_t pipe1SurfaceLoReg {0}, pipe1SurfaceHiReg {0}, pipe1UpdateReg {0}, pipe1EarliestLoReg {0}, pipe1EarliestHiReg {0};
+    struct SurfHeadEntry { uint32_t id; uint32_t head; uint64_t stamp; };
+    static constexpr uint32_t kSurfHeadCap = 32;
+    SurfHeadEntry surfHeads[kSurfHeadCap] {};
+    uint64_t surfHeadClock {0};
+    void recordSurfaceHead(uint32_t id, uint32_t head);
+    IOReturn querySurfaceHead(uint32_t id, uint32_t *headOut);
+    int scannedSurfacePipe1();
+    int presentPipe1(uint32_t slot);
+    IOReturn leaseStagedPipe1(uint32_t id, uint32_t *slot);
+    IOReturn commitStagedPipe1(uint32_t slot, uint32_t id);
+    IOReturn presentStagedPipe1(uint32_t id);
     volatile uint32_t gpuDirect {0};   // 1 while the Metal plug-in puts the desktop into the scanout itself (RN_PRESENT_FRAME_DONE), cleared when its connection closes; the display pipe of RedNaviAccel2 reads it ("rednavi-gpu-frames")
     IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
     void applyMode(const rn_mode &m);
@@ -3034,11 +3056,118 @@ IOReturn RedNaviProbe::presentStaged(uint32_t id) {
     return kIOReturnSuccess;
 }
 
+void RedNaviProbe::recordSurfaceHead(uint32_t id, uint32_t head) {
+    if (!modeLock || !id || head > 1) return;
+    StageLock guard(modeLock);
+    int slot = -1;
+    uint64_t oldest = ~0ull;
+    for (uint32_t i = 0; i < kSurfHeadCap; i++) {
+        if (surfHeads[i].id == id) { slot = static_cast<int>(i); break; }
+        if (surfHeads[i].id == 0 && oldest != 0) { slot = static_cast<int>(i); oldest = 0; }
+        else if (surfHeads[i].stamp < oldest) { slot = static_cast<int>(i); oldest = surfHeads[i].stamp; }
+    }
+    if (slot >= 0) surfHeads[slot] = {id, head, ++surfHeadClock};
+}
+
+IOReturn RedNaviProbe::querySurfaceHead(uint32_t id, uint32_t *headOut) {
+    if (!modeLock || !id || !headOut) return kIOReturnBadArgument;
+    StageLock guard(modeLock);
+    for (uint32_t i = 0; i < kSurfHeadCap; i++) {
+        if (surfHeads[i].id == id) { *headOut = surfHeads[i].head; return kIOReturnSuccess; }
+    }
+    return kIOReturnNotFound;
+}
+
+int RedNaviProbe::scannedSurfacePipe1() {
+    if (!pipe1Ready || !pipe1EarliestLoReg || !pipe1EarliestHiReg) return -1;
+    const uint64_t inUse = static_cast<uint64_t>(rd(pipe1EarliestLoReg)) | (static_cast<uint64_t>(rd(pipe1EarliestHiReg)) << 32);
+    for (uint32_t i = 0; i < 3; i++)
+        if (pipe1ScanoutOff[i] && inUse == kRNVramMcBase + pipe1ScanoutOff[i]) return static_cast<int>(i);
+    return -1;
+}
+
+int RedNaviProbe::presentPipe1(uint32_t slot) {
+    if (!pipe1Ready || slot >= 3 || !pipe1ScanoutOff[slot] || !pipe1SurfaceLoReg || !pipe1SurfaceHiReg) return -1;
+    const uint64_t mc = kRNVramMcBase + pipe1ScanoutOff[slot];
+    if (pipe1UpdateReg) wr(pipe1UpdateReg, 1u);
+    wr(pipe1SurfaceHiReg, static_cast<uint32_t>(mc >> 32));
+    wr(pipe1SurfaceLoReg, static_cast<uint32_t>(mc));
+    if (pipe1UpdateReg) wr(pipe1UpdateReg, 0u);
+    pipe1PrevFront = pipe1FrontSurface;
+    pipe1FrontSurface = slot;
+    return 0;
+}
+
+IOReturn RedNaviProbe::leaseStagedPipe1(uint32_t id, uint32_t *slotOut) {
+    if (!modeLock || !pipe1Ready || !id || !slotOut) return kIOReturnNotReady;
+    StageLock guard(modeLock);
+    const int scanned = scannedSurfacePipe1();
+    int best = -1;
+    for (uint32_t i = 0; i < 3; i++) {
+        if (i == pipe1FrontSurface || static_cast<int>(i) == scanned || (scanned < 0 && i == pipe1PrevFront)) continue;
+        if (pipe1Staged[i].id == id) { best = static_cast<int>(i); break; }
+        if (best < 0 || (pipe1Staged[i].id == 0 && pipe1Staged[best].id != 0) ||
+            (pipe1Staged[i].id != 0 && pipe1Staged[best].id != 0 && pipe1Staged[i].stamp < pipe1Staged[best].stamp))
+            best = static_cast<int>(i);
+    }
+    if (best < 0) return kIOReturnNoResources;
+    for (uint32_t i = 0; i < 3; i++) if (i != static_cast<uint32_t>(best) && pipe1Staged[i].id == id) pipe1Staged[i] = {};
+    pipe1Staged[best] = {id, 0, ++pipe1StagedClock};
+    *slotOut = static_cast<uint32_t>(best);
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::commitStagedPipe1(uint32_t slot, uint32_t id) {
+    if (!modeLock || !pipe1Ready || slot >= 3) return kIOReturnBadArgument;
+    StageLock guard(modeLock);
+    if (pipe1Staged[slot].id != id) return kIOReturnNotFound;
+    pipe1Staged[slot].committed = 1;
+    pipe1Staged[slot].stamp = ++pipe1StagedClock;
+    const bool pending = pipe1ShowPending == id, rest = !pending && pipe1FrontId == id;
+    if (pending || rest) {
+        pipe1ShowPending = 0;
+        if (slot != pipe1FrontSurface && presentPipe1(slot) < 0) return kIOReturnIOError;
+        pipe1Staged[slot] = {};
+        pipe1FrontId = id;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::presentStagedPipe1(uint32_t id) {
+    if (!modeLock || !pipe1Ready || !id) return kIOReturnNotReady;
+    StageLock guard(modeLock);
+    int best = -1;
+    for (uint32_t i = 0; i < 3; i++)
+        if (pipe1Staged[i].id == id && pipe1Staged[i].committed && (best < 0 || pipe1Staged[i].stamp > pipe1Staged[best].stamp))
+            best = static_cast<int>(i);
+    if (best < 0) {
+        bool leased = false;
+        for (uint32_t i = 0; i < 3; i++) if (pipe1Staged[i].id == id) leased = true;
+        pipe1ShowPending = leased ? id : 0;
+        if (!leased) pipe1FrontId = id;
+    } else {
+        pipe1ShowPending = 0;
+        if (static_cast<uint32_t>(best) != pipe1FrontSurface && presentPipe1(static_cast<uint32_t>(best)) < 0) return kIOReturnIOError;
+        pipe1Staged[best] = {};
+        pipe1FrontId = id;
+    }
+    return kIOReturnSuccess;
+}
+
 IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
     if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF);
     if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
     if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
-    if (name && name->isEqualTo("rednavi-gpu-present")) return presentStaged(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
+    if (name && name->isEqualTo("rednavi-record-surface-head")) {
+        recordSurfaceHead(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)));
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("rednavi-gpu-present")) {
+        const uint32_t sid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1));
+        const uint32_t head = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2));
+        if (head == 1) return presentStagedPipe1(sid);
+        return presentStaged(sid);
+    }
     if (name && name->isEqualTo("rednavi-gpu-frames")) { if (p1) *static_cast<uint32_t *>(p1) = gpuDirect; return kIOReturnSuccess; }
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
 }
@@ -4430,16 +4559,28 @@ public:
                     rc = kIOReturnSuccess;
                     break;
                 }
-                if ((in->surface & 0xFFFE0000u) == 0xFFFC0000u || in->surface == RN_PRESENT_LEASE || (in->surface & ~0xFFu) == RN_PRESENT_COMMIT) {
+                if ((in->surface & 0xFFFE0000u) == 0xFFFC0000u || in->surface == RN_PRESENT_LEASE || (in->surface & ~0xFFu) == RN_PRESENT_COMMIT ||
+                    in->surface == RN_PRESENT_LEASE_P1 || (in->surface & ~0x0Fu) == RN_PRESENT_COMMIT_P1 || in->surface == RN_PRESENT_QUERY_HEAD) {
                     rn_uc_present_result *o = static_cast<rn_uc_present_result *>(args->structureOutput);
                     memset(o, 0, sizeof(*o));
+                    const uint32_t sid = (stageIdHi << 16) | stageIdLo;
                     if ((in->surface & 0xFFFF0000u) == RN_PRESENT_ID_LO) { stageIdLo = in->surface & 0xFFFFu; rc = kIOReturnSuccess; }
                     else if ((in->surface & 0xFFFF0000u) == RN_PRESENT_ID_HI) { stageIdHi = in->surface & 0xFFFFu; rc = kIOReturnSuccess; }
-                    else if (in->surface == RN_PRESENT_LEASE) {
+                    else if (in->surface == RN_PRESENT_QUERY_HEAD) {
+                        uint32_t head = 0;
+                        rc = gpuOwner->querySurfaceHead(sid, &head);
+                        if (rc == kIOReturnSuccess) o->status = head;
+                    } else if (in->surface == RN_PRESENT_LEASE_P1) {
+                        uint32_t sl = 0;
+                        rc = gpuOwner->leaseStagedPipe1(sid, &sl);
+                        if (rc == kIOReturnSuccess) o->status = sl;
+                    } else if ((in->surface & ~0x0Fu) == RN_PRESENT_COMMIT_P1) {
+                        rc = gpuOwner->commitStagedPipe1(in->surface & 0x0Fu, sid);
+                    } else if (in->surface == RN_PRESENT_LEASE) {
                         uint32_t sf = 0;
-                        rc = gpuOwner->leaseStaged((stageIdHi << 16) | stageIdLo, &sf);
+                        rc = gpuOwner->leaseStaged(sid, &sf);
                         if (rc == kIOReturnSuccess) o->status = sf;
-                    } else rc = gpuOwner->commitStaged(in->surface & 0xFFu, (stageIdHi << 16) | stageIdLo);
+                    } else rc = gpuOwner->commitStaged(in->surface & 0xFFu, sid);
                     break;
                 }
                 if ((in->flags & ~RN_PRESENT_WAIT) != 0) break;
@@ -5079,11 +5220,22 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
     for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
     if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
     const uint64_t bytes = (static_cast<uint64_t>(selPitch) * 4 * selMode.vactive + 4095) & ~4095ull;
-    if (!gpuLive || !bos || slot < 0 || !bar0Mem || !fbReady || bytes == 0 || surface >= scanoutSurfaces() || scanoutOff(surface) + bytes > bar0Mem->getLength()) return -1;
-    IOMemoryDescriptor *vmd = IODeviceMemory::withSubRange(bar0Mem, scanoutOff(surface), bytes);
+    uint64_t off = 0;
+    uint32_t mapBytes = static_cast<uint32_t>(bytes);
+    if (surface >= 3u && surface < 6u) {
+        const uint32_t p1Slot = surface - 3u;
+        if (!gpuLive || !bos || slot < 0 || !bar0Mem || !pipe1Ready || !pipe1ScanoutBytes || !pipe1ScanoutOff[p1Slot]) return -1;
+        off = pipe1ScanoutOff[p1Slot];
+        mapBytes = pipe1ScanoutBytes;
+        if (off + mapBytes > bar0Mem->getLength()) return -1;
+    } else {
+        if (!gpuLive || !bos || slot < 0 || !bar0Mem || !fbReady || bytes == 0 || surface >= scanoutSurfaces() || scanoutOff(surface) + bytes > bar0Mem->getLength()) return -1;
+        off = scanoutOff(surface);
+    }
+    IOMemoryDescriptor *vmd = IODeviceMemory::withSubRange(bar0Mem, off, mapBytes);
     if (!vmd) return -1;
     if (static_cast<uint32_t>(slot) == boCount) boCount++;
-    bos[slot] = {nullptr, nullptr, 0, static_cast<uint32_t>(bytes), nullptr, false, vmd, scanoutOff(surface), RN_BO_VRAM_VISIBLE, true};
+    bos[slot] = {nullptr, nullptr, 0, mapBytes, nullptr, false, vmd, off, RN_BO_VRAM_VISIBLE, true};
     return slot;
 }
 
@@ -6378,3 +6530,27 @@ void RedNaviProbe::stop(IOService *provider) {
     if (regs) { regs->release(); regs = nullptr; }
     IOService::stop(provider);
 }
+
+// Child nub published by RedNaviProbe for secondary display heads (headIndex >= 1).
+// RedNaviFB matches RedNaviDisplayHead via Info.plist (personality RedNaviFBHead) and forwards
+// cursor / present / mode platform functions to the owning RedNaviProbe with headIndex attached.
+class RedNaviDisplayHead : public IOService {
+    OSDeclareDefaultStructors(RedNaviDisplayHead)
+    uint32_t headIndex {1};
+public:
+    bool initHead(uint32_t index) {
+        if (!IOService::init()) return false;
+        headIndex = index;
+        return true;
+    }
+    IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE {
+        IOService *parent = getProvider();
+        if (!parent) return kIOReturnNotReady;
+        if (name && name->isEqualTo("rednavi-gpu-present"))
+            return parent->callPlatformFunction(name, waitForFunction, p1, reinterpret_cast<void *>(static_cast<uintptr_t>(headIndex)), p3, p4);
+        if (name && (name->isEqualTo("rednavi-cursor-image") || name->isEqualTo("rednavi-cursor-state")))
+            return parent->callPlatformFunction(name, waitForFunction, p1, p2, p3, reinterpret_cast<void *>(static_cast<uintptr_t>(headIndex)));
+        return parent->callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
+    }
+};
+OSDefineMetaClassAndStructors(RedNaviDisplayHead, IOService)
