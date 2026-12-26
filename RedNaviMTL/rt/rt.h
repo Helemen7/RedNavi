@@ -42,9 +42,14 @@ void rn_render_install(Class k, Class sup);
 @end
 
 @class RNSurface, RNRecord;
+// Memory of the caller's that the card cannot be given (WindowServer has its clients' images mapped for reading only): a buffer of ours, filled again for each command buffer.
+@interface RNClientCopy : NSObject
+- (void)refresh:(uint64_t)commandBuffer;     // at most once for a number
+@end
 @interface RedNaviMTLTexture : NSObject <MTLTexture> {
 @public
     RNSurface *surf;               // of a texture over an IOSurface, and of its views (surface.m)
+    RNClientCopy *client;          // of a texture over a copy of the caller's memory, and of its views (texture.m)
     BOOL shareable;                // made by newSharedTexture (shared.m)
     rn_rt_texture *t;
     rn_rt_texture_desc desc;      // what the runtime holds of it

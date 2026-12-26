@@ -33,7 +33,8 @@ static void rn_release_pages(void *context) { ((void (^)(void))CFBridgingRelease
     void *context = (void *)CFBridgingRetain([release copy]);
     b = rn_rt_buffer_new_no_copy(rn_rt(), bytes, l, rn_release_pages, context);
     if (b) return self;
-    rn_log("buffer over %lu bytes of the caller at %p: %s", (unsigned long)l, bytes, rn_rt_error());
+    static _Atomic int told;       // the compositor meets read-only memory at every image of a client's
+    if (told++ < 4) rn_log("buffer over %lu bytes of the caller at %p: %s", (unsigned long)l, bytes, rn_rt_error());
     CFRelease(context);
     return nil;
 }

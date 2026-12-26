@@ -143,12 +143,14 @@
     NSError *error;
     BOOL retained;
     NSMutableDictionary *user;
+    uint64_t number;
     RNRecord *record;      // surfaces, handlers, presents and signals; made at the first of them
 }
 @synthesize label;
 - (instancetype)initWithQueue:(RedNaviMTLCommandQueue *)q {
     if (!(self = [super init])) return nil;
-    queue = q; retained = YES;
+    static _Atomic uint64_t numbers;
+    queue = q; retained = YES; number = ++numbers;
     c = rn_rt_command_buffer_new(q->q);
     if (!c) rn_log("command buffer: %s", rn_rt_error());
     return c ? self : nil;
@@ -167,6 +169,7 @@
 - (void)use:(id<MTLTexture>)t write:(BOOL)write {
     RNSurface *s = t ? ((RedNaviMTLTexture *)t)->surf : nil;
     if (s) [[self record] use:s write:write];
+    if (t) [((RedNaviMTLTexture *)t)->client refresh:number];
 }
 - (id<MTLDevice>)device { return queue.device; }
 - (id<MTLCommandQueue>)commandQueue { return queue; }

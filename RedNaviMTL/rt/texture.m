@@ -3,6 +3,8 @@
 
 // MTLTexture: the device's, a buffer's, a heap's, a view, and one over an IOSurface's pages.
 #import "rt.h"
+#include <mach/mach.h>
+#include <stdatomic.h>
 #import <IOSurface/IOSurface.h>
 #include <unistd.h>
 
@@ -34,6 +36,24 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
         return pages;
     }
 }
+
+@implementation RNClientCopy {
+@public
+    RedNaviMTLBuffer *copy;
+    const void *from;
+    void (^gone)(void);
+    _Atomic uint64_t last;
+}
+// By the kernel, not memcpy: a client can shorten the memory it shares, and the compositor must not die of it.
+- (BOOL)read {
+    vm_size_t n = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)from, copy.length, (vm_address_t)copy.contents, &n) == KERN_SUCCESS;
+}
+- (void)refresh:(uint64_t)commandBuffer {
+    if (atomic_exchange(&last, commandBuffer) != commandBuffer) [self read];      // what cannot be read any more keeps its last contents
+}
+- (void)dealloc { if (gone) gone(); }
+@end
 
 @implementation RedNaviMTLTexture {
     id<MTLDevice> dev;
@@ -132,6 +152,7 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
     if (!v) { rn_log("texture view, format %lu as %lu, type %lu: %s", (unsigned long)desc.pixel_format, (unsigned long)pf, (unsigned long)type, rn_rt_error()); return nil; }
     RedNaviMTLTexture *view = [[RedNaviMTLTexture alloc] initWithDevice:dev texture:v descriptor:nil];
     if (surf) { view->surf = surf; rn_surface_texture_added(surf); }
+    view->client = client;
     view->parent = self; view->parentLevel = levels.location; view->parentSlice = slices.location;
     view->mode = mode; view->cache = cache; view->tracking = tracking; view->optimized = optimized;
     return view;
@@ -231,7 +252,17 @@ static RedNaviMTLTexture *rn_texture_over_bytes(id<MTLDevice> d, uint8_t *bytes,
     const uintptr_t page = getpagesize(), start = (uintptr_t)bytes & ~(page - 1), end = ((uintptr_t)bytes + length + page - 1) & ~(page - 1);
     void (^gone)(void *, NSUInteger) = dealloc ? ^(void *p, NSUInteger n) { dealloc(bytes, length); } : nil;
     RedNaviMTLBuffer *b = [[RedNaviMTLBuffer alloc] initWithDevice:d noCopy:(void *)start length:end - start options:MTLResourceStorageModeShared deallocator:gone];
-    return b ? [RedNaviMTLTexture textureOver:b descriptor:rn_first_level(x) storage:MTLStorageModeShared offset:(uintptr_t)bytes - start + offset bytesPerRow:bpr] : nil;
+    if (b) return [RedNaviMTLTexture textureOver:b descriptor:rn_first_level(x) storage:MTLStorageModeShared offset:(uintptr_t)bytes - start + offset bytesPerRow:bpr];
+    RNClientCopy *c = [RNClientCopy new];
+    c->from = bytes;
+    c->copy = [[RedNaviMTLBuffer alloc] initWithDevice:d length:length options:MTLResourceStorageModeShared bytes:NULL];
+    if (!c->copy) return nil;
+    if (![c read]) { rn_log("texture over %lu bytes of the caller at %p: they cannot be read", (unsigned long)length, bytes); return nil; }
+    RedNaviMTLTexture *t = [RedNaviMTLTexture textureOver:c->copy descriptor:rn_first_level(x) storage:MTLStorageModeShared offset:offset bytesPerRow:bpr];
+    if (!t) return nil;
+    t->client = c;
+    if (dealloc) c->gone = ^{ dealloc(bytes, length); };
+    return t;
 }
 
 void rn_texture_install(Class k, Class sup) {

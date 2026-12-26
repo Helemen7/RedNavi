@@ -11,6 +11,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <math.h>
+#include <sys/mman.h>
 extern char **environ;
 
 static int bad;
@@ -625,19 +626,26 @@ static void client_storage(void) {
     const NSUInteger w = 37, h = 19, row = w * 4 + 12, offset = 52, n = offset + row * h;
     uint8_t *raw = valloc(65536);
     uint8_t *bytes = raw + 1236;
+    // As WindowServer has its clients' images: the writer's mapping is another one, and this one cannot be written.
+    char name[] = "/tmp/rn-client-XXXXXX";
+    const int f = mkstemp(name);
+    unlink(name); ftruncate(f, 65536);
+    uint8_t *writer = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0), *reader = mmap(NULL, 65536, PROT_READ, MAP_SHARED, f, 0);
+    close(f);
     __block int gone = 0;
     id<MTLBuffer> b = [d newBufferWithLength:n options:MTLResourceStorageModeShared], back = [d newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
     MTLTextureDescriptor *x = describe(MTLTextureType2D, MTLPixelFormatBGRA8Unorm, w, h);
     x.mipmapLevelCount = 6; x.usage = MTLTextureUsageShaderRead; x.storageMode = MTLStorageModeShared;
     @autoreleasepool {
-        id<MTLTexture> t[3] = {[(id<RNTiled>)b newTiledTextureWithDescriptor:x offset:offset bytesPerRow:row],
+        id<MTLTexture> t[4] = {[(id<RNTiled>)b newTiledTextureWithDescriptor:x offset:offset bytesPerRow:row],
                                [(id<RNTiled>)d newTiledTextureWithBytesNoCopy:bytes length:n descriptor:x offset:offset bytesPerRow:row],
-                               [(id<RNTiled>)d newTiledTextureWithBytesNoCopy:bytes length:n deallocator:^(void *p, NSUInteger l) { gone += p == bytes && l == n; } descriptor:x offset:offset bytesPerRow:row]};
-        for (int i = 0; i < 3; i++) for (unsigned seed = 1; seed < 3; seed++) {
+                               [(id<RNTiled>)d newTiledTextureWithBytesNoCopy:bytes length:n deallocator:^(void *p, NSUInteger l) { gone += p == bytes && l == n; } descriptor:x offset:offset bytesPerRow:row],
+                               [(id<RNTiled>)d newTiledTextureWithBytesNoCopy:reader + 1236 length:n deallocator:^(void *p, NSUInteger l) { gone += p == reader + 1236 && l == n; } descriptor:x offset:offset bytesPerRow:row]};
+        for (int i = 0; i < 4; i++) for (unsigned seed = 1; seed < 3; seed++) {
             CHECK(t[i], "client storage %d", i);
             if (!t[i]) break;
             id<MTLTexture> one = t[i];
-            uint8_t *from = i ? bytes : b.contents;
+            uint8_t *from = i == 3 ? writer + 1236 : i ? bytes : b.contents;
             fill(from, n, seed);
             blit(^(id<MTLBlitCommandEncoder> e) {
                 [e copyFromTexture:one sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:back destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:0];
@@ -647,8 +655,9 @@ static void client_storage(void) {
             CHECK(!wrong, "client storage %d, use %u: %lu rows differ", i, seed, wrong);
         }
     }
-    for (int i = 0; i < 200 && !gone; i++) usleep(10000);
-    CHECK(gone == 1, "the caller's memory given back %d times", gone);
+    for (int i = 0; i < 200 && gone < 2; i++) usleep(10000);
+    CHECK(gone == 2, "the caller's memory given back %d times", gone);
+    munmap(writer, 65536); munmap(reader, 65536);
     free(raw);
 }
 
