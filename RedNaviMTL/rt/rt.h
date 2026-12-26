@@ -21,7 +21,8 @@ rn_rt_device *rn_rt(void);                // the process's one runtime device, o
 void rn_caps_install(Class k, Class sup);
 NSError *rn_rt_nserror(NSErrorDomain domain, NSInteger code, NSString *what);     // `what` and the reason of this thread's last failure
 uint32_t rn_u32(NSUInteger v);            // saturates: the runtime then refuses the value, where a cut one would pass
-void rn_refused(const char *what);        // an encoder call the runtime refused: Metal has no error to answer, so it is logged, once per place and reason
+void rn_refused(const char *what);
+extern _Atomic uint64_t rn_allocated;     // currentAllocatedSize: the bytes of the live buffers, textures and heaps that were made on the device (resource.m)        // an encoder call the runtime refused: Metal has no error to answer, so it is logged, once per place and reason
 // Installs a method on the device class. Each block returns what its selector's "new" says, retained, as an integer: ARC would not give it away.
 void rn_make(Class k, Class sup, const char *name, const char *enc, id block);
 #define GIVE(object) ((uintptr_t)CFBridgingRetain(object))
@@ -66,6 +67,7 @@ void rn_indirect_copy(id<MTLIndirectCommandBuffer> from, NSRange range, id<MTLIn
     BOOL shareable;                // made by newSharedTexture (shared.m)
     rn_rt_texture *t;
     rn_rt_texture_desc desc;      // what the runtime holds of it
+    uint64_t counted;             // in rn_allocated
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)requested surface:(IOSurfaceRef)io plane:(NSUInteger)p;
 // Takes the texture over; nil (and nothing to free) where it is null.

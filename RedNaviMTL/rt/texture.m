@@ -87,6 +87,7 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
     return self;
 }
 - (void)dealloc {
+    rn_allocated -= counted;
     rn_rt_texture_free(t);
     if (surf) rn_surface_texture_gone(surf);
     if (surface) CFRelease(surface);
@@ -271,7 +272,9 @@ void rn_texture_install(Class k, Class sup) {
         rn_rt_texture *t = rn_rt_texture_new(rn_rt(), &c);
         if (!t) rn_log("texture type %u, format %u, %ux%ux%u, %u levels, %u samples, usage 0x%x, storage %u: %s", c.texture_type, c.pixel_format, c.width, c.height, c.depth,
                        c.mipmap_level_count, c.sample_count, c.usage, c.storage, rn_rt_error());
-        return GIVE([[RedNaviMTLTexture alloc] initWithDevice:self texture:t descriptor:x]);
+        RedNaviMTLTexture *made = [[RedNaviMTLTexture alloc] initWithDevice:self texture:t descriptor:x];
+        if (made) rn_allocated += made->counted = made.allocatedSize;
+        return GIVE(made);
     });
     rn_make(k, sup, "newTextureWithDescriptor:iosurface:plane:", "@40@0:8@16^{__IOSurface=}24Q32", ^uintptr_t(id self, MTLTextureDescriptor *x, IOSurfaceRef io, NSUInteger p) {
         return io ? GIVE([[RedNaviMTLTexture alloc] initWithDevice:self descriptor:x surface:io plane:p]) : 0;

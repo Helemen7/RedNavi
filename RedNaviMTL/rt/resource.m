@@ -4,7 +4,10 @@
 #import "rt.h"
 #include <mach/mach.h>
 
+_Atomic uint64_t rn_allocated;
+
 @implementation RedNaviMTLBuffer {
+    BOOL counted;
     id<MTLDevice> dev;
     NSUInteger len;
     MTLResourceOptions options;
@@ -18,6 +21,7 @@
     const MTLStorageMode mode = self.storageMode;
     b = rn_rt_buffer_new(rn_rt(), l, mode == MTLStorageModePrivate ? RN_RT_PRIVATE : mode == MTLStorageModeManaged ? RN_RT_MANAGED : RN_RT_SHARED, bytes);
     if (!b) rn_log("buffer of %lu bytes, options 0x%lx: %s", (unsigned long)l, (unsigned long)o, rn_rt_error());
+    if ((counted = b != NULL)) rn_allocated += len;
     return b ? self : nil;
 }
 - (instancetype)initWithHeap:(id<MTLHeap>)heap buffer:(rn_rt_buffer *)buffer length:(NSUInteger)l options:(MTLResourceOptions)o {
@@ -32,13 +36,16 @@ static void rn_release_pages(void *context) { ((void (^)(void))CFBridgingRelease
     void (^release)(void) = ^{ if (dealloc) dealloc(bytes, l); };
     void *context = (void *)CFBridgingRetain([release copy]);
     b = rn_rt_buffer_new_no_copy(rn_rt(), bytes, l, rn_release_pages, context);
-    if (b) return self;
+    if (b) { counted = YES; rn_allocated += l; return self; }
     static _Atomic int told;       // the compositor meets read-only memory at every image of a client's
     if (told++ < 4) rn_log("buffer over %lu bytes of the caller at %p: %s", (unsigned long)l, bytes, rn_rt_error());
     CFRelease(context);
     return nil;
 }
-- (void)dealloc { rn_rt_buffer_free(b); }
+- (void)dealloc {
+    if (counted) rn_allocated -= len;
+    rn_rt_buffer_free(b);
+}
 - (id<MTLDevice>)device { return dev; }
 - (NSUInteger)length { return len; }
 - (void *)contents { return rn_rt_buffer_contents(b); }

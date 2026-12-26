@@ -20,9 +20,13 @@
     if (type_ != MTLHeapTypeAutomatic && type_ != MTLHeapTypePlacement) { rn_log("heap of type %ld: not supported", (long)type_); return nil; }
     h = rn_rt_heap_new(rn_rt(), size_, (uint32_t)mode, type_ == MTLHeapTypePlacement);
     if (!h) rn_log("heap of %lu bytes, storage mode %lu: %s", (unsigned long)size_, (unsigned long)mode, rn_rt_error());
+    if (h) rn_allocated += size_;
     return h ? self : nil;
 }
-- (void)dealloc { rn_rt_heap_free(h); }
+- (void)dealloc {
+    if (h) rn_allocated -= size_;
+    rn_rt_heap_free(h);
+}
 - (id<MTLDevice>)device { return dev; }
 - (NSUInteger)size { return size_; }
 - (NSUInteger)usedSize { return rn_rt_heap_used_size(h); }

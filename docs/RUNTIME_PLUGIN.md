@@ -30,7 +30,7 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Mesh and object shaders | refused at pipeline creation | device lost: the kernel rejects the submission with -22 |
 | Residency sets | works | missing |
 | Metal IO queues | works | works (Metal's own, over the plug-in) |
-| `recommendedMaxWorkingSetSize`, `currentAllocatedSize` | works | `currentAllocatedSize` is 0 |
+| `recommendedMaxWorkingSetSize`, `currentAllocatedSize` | works | works: VRAM less 1 GB (13648330752 on the 7800 XT, same as the old one); buffers, textures and heaps are counted |
 | Counters and timestamps | missing | missing |
 | Sparse resources | a heap is made; nothing sparse was checked | refused |
 | Ray tracing | not offered | not offered |

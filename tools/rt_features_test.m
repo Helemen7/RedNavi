@@ -454,6 +454,7 @@ static int ioQueue(void) {
 }
 static int memoryFigures(void) {
     NEED(d.recommendedMaxWorkingSetSize > (1ull << 30), @"recommendedMaxWorkingSetSize %llu", d.recommendedMaxWorkingSetSize);
+    fprintf(stderr, "recommendedMaxWorkingSetSize %llu, maxBufferLength %lu\n", d.recommendedMaxWorkingSetSize, (unsigned long)d.maxBufferLength);
     const NSUInteger before = d.currentAllocatedSize;
     id<MTLBuffer> b = [d newBufferWithLength:64 << 20 options:MTLResourceStorageModePrivate];
     const NSUInteger after = d.currentAllocatedSize;
