@@ -7996,7 +7996,6 @@ class IOAccelRedNaviClient : public IOUserClient {
     uint32_t fenceNow() const {
         return *reinterpret_cast<volatile uint32_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy());
     }
-    // Sequence numbers are 31-bit counters (bit 31 names the queue) compared modulo 2^31 against the fence of their queue.
     // Copies up to count dwords from an address of this connection's space (for recordGfxHang): how many were readable.
     uint32_t readVa(uint64_t va, uint32_t count, uint32_t *out) {
         for (uint32_t i = 0; maps && i < kMaxMaps; i++) {
@@ -8017,6 +8016,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
         return 0;
     }
+    // Sequence numbers are 31-bit counters (bit 31 names the queue) compared modulo 2^31 against the fence of their queue.
     uint32_t fenceWord(uint32_t ring) const {
         return *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8);
     }
@@ -8865,11 +8865,18 @@ void RedNaviProbe::recordGfxHang() {
         char name[40];
         snprintf(name, sizeof(name), "gfx-hang-ib%u-vmid%u-ring%u", saved, vmid, i);
         setProperty(name, ib, n * 4);
-        uint64_t code = 0;
-        for (uint32_t k = 0; k + 3 < n; k++)
-            if ((ib[k] & 0xC000FF00u) == 0xC0007600u && ib[k + 1] == 0x20Cu) code = ((static_cast<uint64_t>(ib[k + 3]) << 32) | ib[k + 2]) << 8;   // SET_SH_REG COMPUTE_PGM_LO
-        const uint32_t m = code ? c->readVa(code & 0xFFFFFFFFFFFFull, 1024, ib) : 0;
-        snprintf(name, sizeof(name), "gfx-hang-shader%u", saved++);
+        uint32_t code = 0, args = 0;
+        for (uint32_t k = 0; k + 2 < n; k++) {
+            if ((ib[k] & 0xC000FF00u) != 0xC0007600u) continue;                  // SET_SH_REG
+            if (ib[k + 1] == 0x20Cu) code = ib[k + 2];                           // COMPUTE_PGM_LO: RADV keeps shaders and descriptors in the 32-bit window at 0x8000 << 32
+            if (ib[k + 1] == 0x240u) args = ib[k + 2];                           // COMPUTE_USER_DATA_0: a pointer into the same window
+        }
+        const uint64_t window = 0x8000ull << 32;
+        uint32_t m = code ? c->readVa(window + (static_cast<uint64_t>(code) << 8 & 0xFFFFFFFFull), 1024, ib) : 0;
+        snprintf(name, sizeof(name), "gfx-hang-shader%u", saved);
+        if (m) setProperty(name, ib, m * 4);
+        m = args ? c->readVa(window + args, 64, ib) : 0;
+        snprintf(name, sizeof(name), "gfx-hang-args%u", saved++);
         if (m) setProperty(name, ib, m * 4);
     }
 }
