@@ -9,6 +9,7 @@
 #pragma clang diagnostic ignored "-Wincomplete-implementation"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurface.h>
 #import <objc/runtime.h>
 #include "rn_m2rt.h"
 
@@ -25,6 +26,8 @@ void rn_refused(const char *what);        // an encoder call the runtime refused
 void rn_make(Class k, Class sup, const char *name, const char *enc, id block);
 #define GIVE(object) ((uintptr_t)CFBridgingRetain(object))
 void rn_texture_install(Class k, Class sup);
+void rn_resolver_install(void);          // answers, and logs, the selectors no class implements (resolver.m)
+const char *rn_driver_path(void);        // the Vulkan driver the runtime loaded, or null for the system's
 void rn_sampler_install(Class k, Class sup);
 void rn_heap_install(Class k, Class sup);
 void rn_render_install(Class k, Class sup);
@@ -35,11 +38,15 @@ void rn_render_install(Class k, Class sup);
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(MTLResourceOptions)o bytes:(const void *)bytes;
 - (instancetype)initWithDevice:(id<MTLDevice>)d noCopy:(void *)bytes length:(NSUInteger)l options:(MTLResourceOptions)o deallocator:(void (^)(void *, NSUInteger))dealloc;
+// Shared pages of the caller (page-aligned) that textures lie in place over; nil where the runtime or the driver refuses them.
+- (instancetype)initWithDevice:(id<MTLDevice>)d pages:(void *)bytes length:(NSUInteger)l release:(void (^)(void))release;
 - (instancetype)initWithHeap:(id<MTLHeap>)heap buffer:(rn_rt_buffer *)buffer length:(NSUInteger)l options:(MTLResourceOptions)o;     // takes the buffer over
 @end
 
+@class RedNaviScanout;
 @interface RedNaviMTLTexture : NSObject <MTLTexture> {
 @public
+    RedNaviScanout *scan;          // of a view over one of CoreDisplay's scanout surfaces (scanout.m)
     rn_rt_texture *t;
     rn_rt_texture_desc desc;      // what the runtime holds of it
 }
@@ -48,6 +55,20 @@ void rn_render_install(Class k, Class sup);
 - (instancetype)initWithHeap:(id<MTLHeap>)heap texture:(rn_rt_texture *)texture descriptor:(MTLTextureDescriptor *)requested;
 @end
 rn_rt_texture_desc rn_texture_desc(MTLTextureDescriptor *d);
+// The runtime's buffer over a surface's pages, one a surface (texture.m).
+RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base, size_t length);
+
+// ---- CoreDisplay's scanout surfaces (scanout.m)
+@interface RedNaviScanout : NSObject
+- (RedNaviMTLTexture *)texture;         // the surface's pixels
+@end
+RedNaviScanout *rn_scanout(id<MTLDevice> d, MTLTextureDescriptor *x, IOSurfaceRef io);      // nil: not such a surface
+@interface RedNaviStage : NSObject      // what a command buffer has to commit to the display, and the drawables to present, once it has completed
+- (void)present:(dispatch_block_t)block;
+- (void)completed;
+@end
+BOOL rn_scanout_presents(void);         // whether this process owns the display (WindowServer)
+void rn_scanout_encode(id<MTLCommandBuffer> c, NSSet<RedNaviScanout *> *written, RedNaviStage *stage);
 
 @interface RedNaviMTLSamplerState : NSObject <MTLSamplerState> {
 @public
@@ -131,6 +152,7 @@ MTLComputePipelineReflection *rn_compute_reflection(char *json);
     rn_rt_command_buffer *c;
 }
 - (instancetype)initWithQueue:(RedNaviMTLCommandQueue *)q;
+- (void)wrote:(id<MTLTexture>)t;       // a texture the command buffer may write, for the scanout surfaces
 @end
 
 @interface RedNaviMTLCommandEncoder : NSObject <MTLCommandEncoder> {

@@ -271,6 +271,11 @@ id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BO
     NSUInteger size[2] = {0, 0};
     rn_rt_render_encoder *e = rn_begin(cb->c, d, size);
     if (!e) { rn_refused(parallel ? "parallelRenderCommandEncoder" : "renderCommandEncoder"); return nil; }
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPassColorAttachmentDescriptor *color = d.colorAttachments[i];
+        [cb wrote:color.texture];
+        [cb wrote:color.resolveTexture];
+    }
     if (parallel) {
         RedNaviMTLParallelRenderCommandEncoder *x = [RedNaviMTLParallelRenderCommandEncoder new];
         x->cb = cb; x->e = e; x->size[0] = size[0]; x->size[1] = size[1]; x->children = [NSMutableArray new];

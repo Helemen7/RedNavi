@@ -24,6 +24,8 @@ BOOL rn_gate(void) {
     return on;
 }
 
+static NSString *rn_driver;
+const char *rn_driver_path(void) { return rn_driver.fileSystemRepresentation; }
 rn_rt_device *rn_rt(void) {
     static rn_rt_device *d;
     static dispatch_once_t once;
@@ -37,8 +39,9 @@ rn_rt_device *rn_rt(void) {
         cache = [cache stringByAppendingPathComponent:@"org.rednavi.m2rt"];      // inside its container for a sandboxed process
         if (cache && ![NSFileManager.defaultManager createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:nil]) cache = nil;
         const BOOL own = folder.length != 0;
+        if (own) rn_driver = [folder stringByAppendingPathComponent:@"libvulkan_radeon.dylib"];
         d = rn_rt_abi() != RN_RT_ABI ? NULL : rn_rt_device_new(own ? [folder stringByAppendingPathComponent:@"libvulkan.1.dylib"].UTF8String : NULL,
-                                                              own ? [folder stringByAppendingPathComponent:@"libvulkan_radeon.dylib"].UTF8String : NULL, cache.fileSystemRepresentation);
+                                                              rn_driver.UTF8String, cache.fileSystemRepresentation);
         rn_log("runtime: %s", d ? rn_rt_device_name(d) : rn_rt_error());
     });
     return d;
@@ -81,6 +84,7 @@ static id rn_library_file(id self, NSString *path, NSError **error) {
 
 // Everything the device makes. What is not here yet is Metal's base class's, which has no driver below it.
 void rn_compute_install(Class k, Class sup) {
+    rn_resolver_install();
     rn_caps_install(k, sup);
     rn_texture_install(k, sup);
     rn_sampler_install(k, sup);

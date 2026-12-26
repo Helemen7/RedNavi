@@ -17,6 +17,8 @@
 #include "ac_apple_iokit.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include "rn_pages.h"
+
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -27,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define RN_HANG_RESET_MS 7000u                                /* no progress of a queue for this long inside one wait: reset it (the kext's own hang time is 8 s) */
 #define RN_HANG_SLICE_MS 1000u
@@ -39,6 +42,7 @@ struct amdgpu_bo {
    uint64_t size;
    void *cpu;
    mach_vm_size_t cpu_len;
+   int own;                                                   /* cpu is the caller's memory (a dma-buf import, rn_pages.h): nothing to unmap */
 };
 
 struct vamgr_seg {
@@ -824,7 +828,7 @@ int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu)
 int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
 {
    struct amdgpu_bo *b = bo.abo;
-   if (!b->cpu)
+   if (!b->cpu || b->own)
       return 0;
    kern_return_t kr = IOConnectUnmapMemory64(dev->conn, b->handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)b->cpu);
    b->cpu = NULL;
@@ -842,6 +846,22 @@ int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_typ
 
 int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32_t shared_handle, struct ac_drm_bo_import_result *output)
 {
+   if (type == amdgpu_bo_handle_type_dma_buf_fd) {             /* rn_pages.h: the file names a range of this process's memory */
+      struct rn_pages_file f;
+      if (pread((int)shared_handle, &f, sizeof(f), 0) != sizeof(f) || f.magic != RN_PAGES_MAGIC)
+         return -EOPNOTSUPP;
+      ac_drm_bo bo;
+      int r = ac_drm_create_bo_from_user_mem(dev, (void *)(uintptr_t)f.addr, f.size, &bo);
+      if (r)
+         return r;
+      if (!bo.abo->cpu) {                                      /* a display surface has the kext's mapping already, and is not the caller's to keep */
+         bo.abo->cpu = (void *)(uintptr_t)f.addr;
+         bo.abo->own = 1;
+      }
+      output->bo = bo;
+      output->alloc_size = bo.abo->size;
+      return 0;
+   }
    if (type != amdgpu_bo_handle_type_kms || shared_handle >= dev->nbos || !dev->bos[shared_handle])
       return -EOPNOTSUPP;
    output->bo.abo = dev->bos[shared_handle];

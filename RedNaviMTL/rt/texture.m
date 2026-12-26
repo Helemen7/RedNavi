@@ -17,6 +17,28 @@ static uint32_t rn_slices(const rn_rt_texture_desc *d) {
     return d->array_length * (cube ? 6 : 1);
 }
 
+// The runtime's buffer over a surface's pages, one for all the textures of the surface: it orders accesses by the memory it knows, and two imports of the same pages are two
+// memories to it. The entry goes with the last texture (the buffer holds the surface until the runtime has let the pages go).
+RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base, size_t length) {
+    static NSMapTable<NSNumber *, RedNaviMTLBuffer *> *made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ made = [NSMapTable strongToWeakObjectsMapTable]; });
+    @synchronized (made) {
+        NSNumber *key = @(IOSurfaceGetID(io));
+        RedNaviMTLBuffer *pages = [made objectForKey:key];
+        if (pages && pages.length == length && rn_rt_buffer_contents(pages->b) == base) return pages;
+        // Over the pages as host memory the runtime copies the bytes in before each use and back after a write. Over the same pages as a dma-buf's import the texture lies in
+        // place and the GPU reads system memory across PCIe, which on the RX 7800 XT is no faster (tools/rt_surface_bench.m): off unless asked for, to measure it.
+        CFRetain(io);
+        void (^release)(void) = ^{ CFRelease(io); };
+        pages = getenv("RN_RT_SURFACE_IN_PLACE") ? [[RedNaviMTLBuffer alloc] initWithDevice:d pages:base length:length release:release] : nil;
+        if (!pages) pages = [[RedNaviMTLBuffer alloc] initWithDevice:d noCopy:base length:length options:MTLResourceStorageModeShared deallocator:^(void *bytes, NSUInteger n) { release(); }];
+        if (!pages) { CFRelease(io); return nil; }
+        [made setObject:pages forKey:key];
+        return pages;
+    }
+}
+
 @implementation RedNaviMTLTexture {
     id<MTLDevice> dev;
     MTLStorageMode mode;                // as asked for
@@ -154,15 +176,22 @@ static uint32_t rn_slices(const rn_rt_texture_desc *d) {
 
 // ---- over an IOSurface: the surface's pages imported as a buffer, and a linear texture over it, so that the CPU and other processes read what the GPU wrote.
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)x surface:(IOSurfaceRef)io plane:(NSUInteger)p {
+    RedNaviScanout *shown = p == 0 ? rn_scanout(d, x, io) : nil;
+    if (shown) {
+        rn_rt_texture *v = rn_rt_texture_new_view(shown.texture->t, rn_u32(x.pixelFormat), MTLTextureType2D, 0, 1, 0, 1, NULL);
+        if (!v) rn_log("scanout surface as format %lu: %s", (unsigned long)x.pixelFormat, rn_rt_error());
+        if (!(self = [self initWithDevice:d texture:v descriptor:x])) return nil;
+        scan = shown; surface = (IOSurfaceRef)CFRetain(io);
+        return self;
+    }
     const size_t planes = IOSurfaceGetPlaneCount(io);
     if (p >= (planes ? planes : 1)) { rn_log("IOSurface texture: no plane %lu", (unsigned long)p); return nil; }
     uint8_t *base = IOSurfaceGetBaseAddress(io);
     const size_t offset = planes ? (uint8_t *)IOSurfaceGetBaseAddressOfPlane(io, p) - base : 0;
     const size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(io, p) : IOSurfaceGetBytesPerRow(io);
     const size_t page = getpagesize(), length = (IOSurfaceGetAllocSize(io) + page - 1) & ~(page - 1);
-    CFRetain(io);        // until the runtime has let the pages go, which may be after the texture
-    RedNaviMTLBuffer *pages = [[RedNaviMTLBuffer alloc] initWithDevice:d noCopy:base length:length options:MTLResourceStorageModeShared deallocator:^(void *bytes, NSUInteger n) { CFRelease(io); }];
-    if (!pages) { CFRelease(io); return nil; }
+    RedNaviMTLBuffer *pages = rn_surface_pages(d, io, base, length);
+    if (!pages) return nil;
     rn_rt_texture_desc c = rn_texture_desc(x);
     c.storage = RN_RT_SHARED;
     rn_rt_texture *made = rn_rt_texture_new_buffer(rn_rt(), pages->b, &c, offset, bpr);

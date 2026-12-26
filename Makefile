@@ -203,9 +203,9 @@ mtl: $(MTLBUNDLE) $(OUT)/mtl_probe $(OUT)/rn_air_warm
 # cargo build --release. The bundle has no Vulkan driver of its own: put the loader and RADV in its vk folder, or name one with RN_RT_VK.
 RN_M2RT ?= build/rn-m2rt
 RTBUNDLE := $(OUT)/rt/RedNaviMTLDriver.bundle
-$(RTBUNDLE): RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m RedNaviMTL/rt/*.h) RedNaviMTL/Info.plist $(RN_M2RT)/target/release/librn_m2rt.dylib $(RN_M2RT)/include/rn_m2rt.h
+$(RTBUNDLE): RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m RedNaviMTL/rt/*.h) RedNaviMTL/Info.plist mesa-bridge/include/rn_pages.h RedNavi/rn_uapi.h $(RN_M2RT)/target/release/librn_m2rt.dylib $(RN_M2RT)/include/rn_m2rt.h
 	@mkdir -p $(RTBUNDLE)/Contents/MacOS $(RTBUNDLE)/Contents/Resources/vk
-	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall -fobjc-arc -I$(RN_M2RT)/include -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
+	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall -fobjc-arc -I$(RN_M2RT)/include -Imesa-bridge/include -IRedNavi -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
 		-Wl,-rpath,@loader_path/../Resources/vk RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m) $(RN_M2RT)/target/release/librn_m2rt.dylib -o $(RTBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	cp RedNaviMTL/Info.plist $(RTBUNDLE)/Contents/Info.plist
 	cp $(RN_M2RT)/target/release/librn_m2rt.dylib $(RTBUNDLE)/Contents/Resources/vk/
