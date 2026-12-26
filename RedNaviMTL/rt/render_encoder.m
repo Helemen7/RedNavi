@@ -65,7 +65,7 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 @interface RedNaviMTLRenderCommandEncoder : RedNaviMTLCommandEncoder <MTLRenderCommandEncoder> {
 @public
     rn_rt_render_encoder *e;
-    NSMutableArray *held;       // of a parallel encoder's child: what its recorded calls name, until they are made
+    BOOL child;                 // of a parallel encoder: its calls are recorded, and made when the parent ends
     __unsafe_unretained id<MTLRenderPipelineState> pipeline;
     RNSurfaceBinds *surfaces[4];        // vertex, fragment, object, mesh
     BOOL anySurfaces, openGL;
@@ -74,15 +74,14 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 @end
 @implementation RedNaviMTLRenderCommandEncoder
 // A child's calls are made when its parent ends: its end marks it done alone.
-- (void)endEncoding { if (e && !held) { rn_rt_render_end(e); e = NULL; } }
+- (void)endEncoding { if (e && !child) { rn_rt_render_end(e); e = NULL; } }
 - (void)dealloc {
     [self endEncoding];
     if (e) rn_rt_render_end(e);
 }
 - (NSUInteger)tileWidth { return 0; }
 - (NSUInteger)tileHeight { return 0; }
-// The runtime's recorded calls hold its own objects; this holds the Metal ones, whose pages and surfaces must stay.
-- (void)keep:(id)x { if (x) [held addObject:x]; }
+- (void)keep:(id)x { [cb keep:x]; }
 
 - (void)bindSurface:(id<MTLTexture>)x at:(NSUInteger)i in:(uint32_t)stage {
     const int n = stage == RN_RT_VERTEX ? 0 : stage == RN_RT_FRAGMENT ? 1 : stage == RN_RT_OBJECT ? 2 : 3;
@@ -100,7 +99,7 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 - (void)setPrimitiveRestartEnabled:(BOOL)on { REFUSE(rn_rt_render_set_restart(e, on ? RN_RT_RESTART_ALL_ONES : RN_RT_RESTART_NEVER, 0, openGL)); }
 - (void)setPrimitiveRestartEnabled:(BOOL)on index:(NSUInteger)i { REFUSE(rn_rt_render_set_restart(e, on ? RN_RT_RESTART_INDEX : RN_RT_RESTART_NEVER, (uint32_t)i, openGL)); }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)s { pipeline = s; [self keep:s]; REFUSE(rn_rt_render_set_pipeline(e, ((RedNaviMTLRenderPipelineState *)s)->p)); }
-- (void)setDepthStencilState:(id<MTLDepthStencilState>)s { REFUSE(rn_rt_render_set_depth_stencil(e, s ? ((RedNaviMTLDepthStencilState *)s)->s : NULL)); }
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)s { [self keep:s]; REFUSE(rn_rt_render_set_depth_stencil(e, s ? ((RedNaviMTLDepthStencilState *)s)->s : NULL)); }
 
 #define STAGE_CALLS(Name, stage) \
 - (void)set##Name##Buffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self keep:b]; rn_bind(Name##Bound, i, b, o); REFUSE(rn_rt_render_set_buffer(e, stage, BUF(b), b ? o : 0, rn_u32(i))); } \
@@ -121,7 +120,7 @@ STAGE_CALLS(Vertex, RN_RT_VERTEX)
 STAGE_CALLS(Fragment, RN_RT_FRAGMENT)
 #define TABLE(x) ((x) ? ((RedNaviMTLVisibleFunctionTable *)(x))->t : NULL)
 #define TABLE_CALLS(Name, stage) \
-- (void)set##Name##VisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_table(e, stage, TABLE(t), rn_u32(i))); } \
+- (void)set##Name##VisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i { [self keep:t]; REFUSE(rn_rt_render_set_table(e, stage, TABLE(t), rn_u32(i))); } \
 - (void)set##Name##VisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])t withBufferRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self set##Name##VisibleFunctionTable:t[i] atBufferIndex:r.location + i]; }
 TABLE_CALLS(Vertex, RN_RT_VERTEX)
 TABLE_CALLS(Fragment, RN_RT_FRAGMENT)
@@ -240,8 +239,8 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s { [self useHeap:h]; }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useHeap:h[i]]; }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)s { [self useHeaps:h count:n]; }
-- (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s { REFUSE(rn_rt_render_update_fence(e, ((RedNaviMTLFence *)f)->f)); }
-- (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)s { REFUSE(rn_rt_render_wait_fence(e, ((RedNaviMTLFence *)f)->f)); }
+- (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s { [self keep:f]; REFUSE(rn_rt_render_update_fence(e, ((RedNaviMTLFence *)f)->f)); }
+- (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)s { [self keep:f]; REFUSE(rn_rt_render_wait_fence(e, ((RedNaviMTLFence *)f)->f)); }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before { REFUSE(rn_rt_render_barrier(e)); }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
     REFUSE(rn_rt_render_barrier(e));
@@ -276,7 +275,7 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 @implementation RedNaviMTLParallelRenderCommandEncoder
 - (id<MTLRenderCommandEncoder>)renderCommandEncoder {
     RedNaviMTLRenderCommandEncoder *x = [RedNaviMTLRenderCommandEncoder new];
-    x->cb = cb; x->e = rn_rt_render_recorder(); x->held = [NSMutableArray new];
+    x->cb = cb; x->e = rn_rt_render_recorder(); x->child = YES;
     @synchronized (self) { [children addObject:x]; }
     return x;
 }
@@ -308,7 +307,6 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
         [self defaults];
         if (x->e && !rn_rt_render_replay(e, x->e)) rn_refused("a call of a parallel encoder's child");      // the replay frees the recorder
         x->e = NULL;
-        x->held = nil;
     }
     children = nil;
     rn_rt_render_end(e);
@@ -327,6 +325,9 @@ id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BO
         [cb use:color.texture write:YES];
         [cb use:color.resolveTexture write:YES];
     }
+    [cb keep:d.depthAttachment.texture]; [cb keep:d.depthAttachment.resolveTexture];
+    [cb keep:d.stencilAttachment.texture]; [cb keep:d.stencilAttachment.resolveTexture];
+    [cb keep:d.visibilityResultBuffer];
     if (parallel) {
         RedNaviMTLParallelRenderCommandEncoder *x = [RedNaviMTLParallelRenderCommandEncoder new];
         x->cb = cb; x->e = e; x->size[0] = size[0]; x->size[1] = size[1]; x->children = [NSMutableArray new];

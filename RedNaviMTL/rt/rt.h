@@ -40,7 +40,7 @@ NSData *rn_gl_bitcode(NSData *request);      // gl.m
 void rn_gl_committed(id<MTLCommandBuffer> c);
 BOOL rn_gl_idle(void);                 // none of the command buffers committed since is still running
 void rn_gl_wait(void);
-// What an encoder has bound, which executing an indirect command buffer leaves as it was. The buffers are the application's to keep.
+// What an encoder has bound, which executing an indirect command buffer leaves as it was. The command buffer keeps the buffers.
 typedef struct { __unsafe_unretained id<MTLBuffer> buffer; NSUInteger offset; } RNBound;
 #define RN_BOUND 31
 static inline void rn_bind(RNBound *slots, NSUInteger i, id<MTLBuffer> b, NSUInteger o) { if (i < RN_BOUND) slots[i] = (RNBound){b, o}; }
@@ -238,7 +238,8 @@ void rn_surface_use(RNSurfaceBinds *b, RedNaviMTLCommandBuffer *cb, RNWrites wri
     rn_rt_command_buffer *c;
 }
 - (instancetype)initWithQueue:(RedNaviMTLCommandQueue *)q;
-- (void)use:(id<MTLTexture>)t write:(BOOL)write;       // a texture the command buffer reads or writes, for the surfaces
+- (void)use:(id<MTLTexture>)t write:(BOOL)write;       // a texture the command buffer reads or writes, for the surfaces; keeps it
+- (void)keep:(id)x;                                    // until the command buffer has completed, as Metal does: an application may let go of what it has just bound
 @end
 
 @interface RedNaviMTLCommandEncoder : NSObject <MTLCommandEncoder> {
