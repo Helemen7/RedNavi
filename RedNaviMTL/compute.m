@@ -1733,7 +1733,7 @@ static void rn_add_default_resolver(Class c) { class_addMethod(object_getClass(c
     size_t scanW, scanH;                        // size of the surface scanSrc belongs to
     rn_vk_image *scanSrc;                       // the card's copy of the surface the last such pass finished: copied into the scanout when the command buffer ends
     BOOL ran;                                   // the body has started
-    uint32_t scanId, scanSlot;                  // the IOSurface the frame belongs to, and the display surface leased for it (staged frames)
+    uint32_t scanId, scanSlot, scanHead;        // the IOSurface, leased display slot (0..2), and head (0 or 1) for staged frames
     BOOL scanStaged;                            // scanSlot holds a lease
     BOOL scanCopied;                            // the scanout copy was recorded in the batch
     BOOL handlersRun;                           // the completed handlers have been called
@@ -2821,9 +2821,85 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
 // passes into CoreDisplay's scanout surfaces are redirected to an image over the display's own VRAM surface (display surface 0, mapped by the bridge), so the GPU writes locally,
 // and the accelerator's display pipe, told by RN_PRESENT_FRAME_DONE, does not copy the IOSurface into the scanout. File /Users/Shared/rednavi-nodirectscan turns it off.
 // The display surfaces as images, one set per mode size, made when a size is first drawn and kept: the mode can change while the process runs.
-typedef struct { size_t w, h; unsigned n; rn_vk_image *img[3]; } RNScanSet;
-static RNScanSet *rn_scan_set(rn_vk *vk, size_t w, size_t h) {
-    static RNScanSet sets[32]; static unsigned count; static RNScanSet *cur; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static dispatch_once_t once;
+static pthread_mutex_t g_stage_mu = PTHREAD_MUTEX_INITIALIZER;
+static int (*rn_present_fn(rn_vk *vk))(uint32_t, int) {
+    static int (*fn)(uint32_t, int); static dispatch_once_t once;
+    dispatch_once(&once, ^{ fn = vk ? rn_vk_symbol(vk, "rn_bridge_present") : NULL; });
+    return fn;
+}
+static void rn_stage_id_locked(int (*present)(uint32_t, int), uint32_t id) {
+    static uint32_t last = ~0u;
+    if (id != last) { present(0xFFFD0000u | (id & 0xFFFF), 0); present(0xFFFC0000u | (id >> 16), 0); last = id; }
+}
+// Ask the kernel (RN_PRESENT_QUERY_HEAD) which display head owns IOSurface `surfId` (recorded by RedNaviAccel2::performTransaction).
+// Short TTL (4 ms) keeps multiple queries within one frame zero-cost while immediately following IOSurfaceID recycling across heads
+// (e.g. LoginWindow -> desktop or display reconfiguration when both heads share the same resolution).
+static int rn_query_surf_head(rn_vk *vk, uint32_t surfId) {
+    if (!surfId) return -1;
+    typedef struct { uint32_t id; int8_t head; uint64_t ts; } RNSurfHead;
+    static RNSurfHead cache[64]; static unsigned nextSlot;
+    static mach_timebase_info_data_t tb;
+    int (*present)(uint32_t, int) = rn_present_fn(vk);
+    if (!present) return -1;
+    pthread_mutex_lock(&g_stage_mu);
+    if (!tb.denom) mach_timebase_info(&tb);
+    const uint64_t now = mach_absolute_time();
+    int found = -1;
+    for (unsigned i = 0; i < 64; i++) {
+        if (cache[i].id == surfId) {
+            found = (int)i;
+            if ((now - cache[i].ts) * tb.numer / tb.denom < 4000000ull) {
+                int hd = cache[i].head;
+                pthread_mutex_unlock(&g_stage_mu);
+                return hd;
+            }
+            break;
+        }
+    }
+    rn_stage_id_locked(present, surfId);
+    int hd = present(0xFFFF0300u, 0);
+    if (hd == 0 || hd == 1) {
+        const unsigned slot = found >= 0 ? (unsigned)found : (nextSlot++ & 63u);
+        cache[slot] = (RNSurfHead){surfId, (int8_t)hd, now};
+    } else {
+        if (found >= 0) cache[found].id = 0;
+        hd = -1;
+    }
+    pthread_mutex_unlock(&g_stage_mu);
+    return hd;
+}
+
+// Distinguish true CoreDisplay scanout ring surfaces (presented by RedNaviAccel2::performTransaction) from intermediate
+// WindowServer compositor surfaces that also carry IOSurfaceName="CoreDisplay Scanout". Allow the first 2 frames of any
+// new surface through so brand-new scanout rings display immediately and record their head; if performTransaction still
+// has never presented scanId on head after 2 frames, skip scanout lease/blit to halve blit bandwidth and prevent evicting
+// committed real frames from the 3-slot scanout ring.
+static BOOL rn_surf_should_present(rn_vk *vk, uint32_t scanId, unsigned head) {
+    if (!scanId || head >= 2u) return YES;
+    const int kh = rn_query_surf_head(vk, scanId);
+    typedef struct { uint32_t id; uint8_t head; uint8_t misses; } RNUnpres;
+    static RNUnpres tab[32]; static unsigned nextSlot; static os_unfair_lock mu = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&mu);
+    int found = -1;
+    for (int i = 0; i < 32; i++) if (tab[i].id == scanId && tab[i].head == head) { found = i; break; }
+    if (kh == (int)head) {
+        if (found >= 0) tab[found].id = 0;
+        os_unfair_lock_unlock(&mu);
+        return YES;
+    }
+    if (found < 0) {
+        found = (int)(nextSlot++ & 31u);
+        tab[found] = (RNUnpres){scanId, (uint8_t)head, 0};
+    }
+    if (tab[found].misses < 8) tab[found].misses++;
+    const BOOL allow = tab[found].misses <= 2;
+    os_unfair_lock_unlock(&mu);
+    return allow;
+}
+
+typedef struct { size_t w, h; unsigned n, head; rn_vk_image *img[3]; } RNScanSet;
+static RNScanSet *rn_scan_set(rn_vk *vk, uint32_t surfId, size_t w, size_t h) {
+    static RNScanSet sets[32]; static unsigned count; static RNScanSet *cur0, *cur1; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static dispatch_once_t once;
     static int (*scan)(uint32_t, uint32_t *, uint32_t *, uint32_t *, void **, size_t *); static int (*info)(uint32_t *, uint32_t *, uint32_t *, uint32_t *); static int fmt;
     dispatch_once(&once, ^{
         if (access("/Users/Shared/rednavi-nodirectscan", F_OK) == 0) { rn_log("direct scanout: turned off by /Users/Shared/rednavi-nodirectscan"); return; }
@@ -2831,26 +2907,78 @@ static RNScanSet *rn_scan_set(rn_vk *vk, size_t w, size_t h) {
         if (!scan || !info) rn_log("direct scanout: rn_bridge_scanout not found in the Vulkan driver");
     });
     if (!scan || !info || !fmt) return NULL;
+    static bool p1Have; static uint32_t p1W, p1H; static uint64_t p1NegTs; static mach_timebase_info_data_t p1Tb;
     pthread_mutex_lock(&mu);
-    RNScanSet *r = cur && cur->w == w && cur->h == h ? cur : NULL;
-    uint32_t bw = 0, bh = 0, bp = 0, n = 0;
-    if (!r && info(&bw, &bh, &bp, &n) == 0 && bw == w && bh == h && bp == bw * 4) {        // another size than the last one: only the mode the display is in now has display surfaces
-        for (unsigned i = 0; i < count && !r; i++) if (sets[i].w == w && sets[i].h == h) r = &sets[i];
+    RNScanSet *r = NULL;
+    uint32_t bw0 = 0, bh0 = 0, bp0 = 0, n0 = 0;
+    const bool have0 = (info(&bw0, &bh0, &bp0, &n0) == 0 && bp0 >= bw0 * 4 && bw0 && bh0);
+    const bool match0 = have0 && bw0 == w && bh0 == h;
+    uint32_t bw1 = 0, bh1 = 0, bp1 = 0; void *cpu1 = NULL; size_t len1 = 0;
+    bool match1 = (cur1 && cur1->w == w && cur1->h == h) || (p1Have && p1W == w && p1H == h);
+    if (!cur1 && !p1Have) {
+        if (!p1Tb.denom) mach_timebase_info(&p1Tb);
+        const uint64_t now = mach_absolute_time();
+        if (!p1NegTs || (now - p1NegTs) * p1Tb.numer / p1Tb.denom >= 500000000ull) {
+            if (scan(3, &bw1, &bh1, &bp1, &cpu1, &len1) == 0 && cpu1 && bw1 && bh1 && bp1 >= bw1 * 4) {
+                p1Have = true; p1W = bw1; p1H = bh1;
+                if (bw1 == w && bh1 == h) match1 = true;
+            } else {
+                p1NegTs = now;
+            }
+        }
+    }
+    int targetHead = -1;
+    if (match0 && !match1) targetHead = 0;
+    else if (match1 && !match0) targetHead = 1;
+    else if (match0 && match1) {
+        // Both heads share identical (w, h): disambiguate via kernel surfHead table without holding mu across g_stage_mu.
+        pthread_mutex_unlock(&mu);
+        const int knownHead = surfId ? rn_query_surf_head(vk, surfId) : -1;
+        pthread_mutex_lock(&mu);
+        targetHead = (knownHead == 0 || knownHead == 1) ? knownHead : -1;
+    }
+    // If both heads share identical (w, h) and this IOSurfaceID has not yet been presented by RedNaviAccel2,
+    // skip direct scanout for this single first frame so performTransaction records surfId -> head; frame 2+ hits knownHead.
+
+    if (targetHead == 0) {
+        if (cur0 && cur0->w == w && cur0->h == h && cur0->n == (n0 > 3 ? 3 : n0)) r = cur0;
+        for (unsigned i = 0; i < count && !r; i++) if (sets[i].head == 0 && sets[i].w == w && sets[i].h == h && sets[i].n == (n0 > 3 ? 3 : n0)) r = &sets[i];
         if (!r && count < 32) {
-            r = &sets[count++]; r->w = w; r->h = h;
-            for (unsigned i = 0; i < n && i < 3; i++) {
-                void *cpu = NULL; size_t len = 0;
-                if (scan(i, &bw, &bh, &bp, &cpu, &len) || !cpu || bw != w || bh != h || !(r->img[i] = rn_vk_image_from_host(vk, fmt, bw, bh, cpu, bp, len))) { rn_log("direct scanout: display surface %u not usable at %zux%zu", i, w, h); break; }
+            r = &sets[count++]; r->w = w; r->h = h; r->head = 0; r->n = 0;
+            for (unsigned i = 0; i < n0 && i < 3; i++) {
+                uint32_t sw = 0, sh = 0, sp = 0; void *cpu = NULL; size_t len = 0;
+                if (scan(i, &sw, &sh, &sp, &cpu, &len) || !cpu || sw != w || sh != h || !(r->img[i] = rn_vk_image_from_host(vk, fmt, sw, sh, cpu, sp, len))) { rn_log("direct scanout: display surface %u not usable at %zux%zu", i, w, h); break; }
                 r->n++;
             }
-            if (r->n) rn_log("direct scanout: rendering CoreDisplay's passes into %u display surfaces of %zux%zu", r->n, w, h);
+            if (r->n) rn_log("direct scanout: rendering CoreDisplay's passes into %u display surfaces of %zux%zu (pipe 0)", r->n, w, h);
         }
-        if (r) cur = r;
+        if (r) cur0 = r;
+    } else if (targetHead == 1) {
+        if (cur1 && cur1->w == w && cur1->h == h) r = cur1;
+        for (unsigned i = 0; i < count && !r; i++) if (sets[i].head == 1 && sets[i].w == w && sets[i].h == h) r = &sets[i];
+        if (!r && count < 32) {
+            if (!cpu1) (void)scan(3, &bw1, &bh1, &bp1, &cpu1, &len1);
+            if (cpu1 && bw1 == w && bh1 == h && bp1 >= bw1 * 4) {
+                r = &sets[count++]; r->w = w; r->h = h; r->head = 1; r->n = 0;
+                if ((r->img[0] = rn_vk_image_from_host(vk, fmt, bw1, bh1, cpu1, bp1, len1))) {
+                    r->n = 1;
+                    for (unsigned i = 1; i < 3; i++) {
+                        uint32_t sw = 0, sh = 0, sp = 0; void *cpu = NULL; size_t len = 0;
+                        if (scan(3u + i, &sw, &sh, &sp, &cpu, &len) || !cpu || sw != w || sh != h || !(r->img[i] = rn_vk_image_from_host(vk, fmt, sw, sh, cpu, sp, len))) break;
+                        r->n++;
+                    }
+                    rn_log("direct scanout: rendering CoreDisplay's passes into %u display surface(s) of %zux%zu (pipe 1)", r->n, w, h);
+                } else {
+                    rn_log("direct scanout: Pipe 1 display surface not usable at %zux%zu", w, h);
+                }
+            }
+        }
+        if (r) cur1 = r;
     }
     pthread_mutex_unlock(&mu);
     return r && r->n ? r : NULL;
 }
-static rn_vk_image *rn_scanout_image(rn_vk *vk, size_t w, size_t h) { RNScanSet *s = rn_scan_set(vk, w, h); return s ? s->img[0] : NULL; }
+static rn_vk_image *rn_scanout_image(rn_vk *vk, uint32_t surfId, size_t w, size_t h) { RNScanSet *s = rn_scan_set(vk, surfId, w, h); return s ? s->img[0] : NULL; }
 // The card's own copy of a CoreDisplay scanout surface (device memory), one per IOSurface and not per texture: CoreDisplay makes a new MTLTexture over the same ring surface
 // for each frame and draws only the changed part into it, so the contents have to outlive the texture object.
 // Glitch locator (with /Users/Shared/rednavi-scandump): the last passes into display surfaces, one record per draw (shaders, the rectangle it covers, what it samples), kept in a ring.
@@ -2942,28 +3070,57 @@ static rn_vk_image *rn_vram_as(rn_vk *vk, rn_vk_image *base, MTLPixelFormat pf) 
     return v;
 }
 // The card copy of the frame the display shows now (staged frames: display surface 0 is not kept up to date, the display scans the leased surfaces). A new ring surface starts from it.
-static rn_vk_image *g_last_shown;
+static rn_vk_image *g_last_shown[2]; static size_t g_last_w[2], g_last_h[2];
+static rn_vk_image *rn_last_shown_get(unsigned head, size_t w, size_t h) {
+    if (head < 2 && g_last_shown[head] && g_last_w[head] == w && g_last_h[head] == h) return g_last_shown[head];
+    return NULL;
+}
+static void rn_last_shown_set(unsigned head, rn_vk_image *img, size_t w, size_t h) {
+    if (head >= 2) head = 0;
+    g_last_shown[head] = img; g_last_w[head] = w; g_last_h[head] = h;
+}
+static void rn_last_shown_drop(rn_vk_image *img) {
+    for (int i = 0; i < 2; i++) if (g_last_shown[i] == img) { g_last_shown[i] = NULL; g_last_w[i] = 0; g_last_h[i] = 0; }
+}
+static void rn_defer_drop(rn_vk_image *img);
+static int rn_vram_fmt_family(int f) {
+    if (f == RN_VK_BGRA8_SRGB) return RN_VK_BGRA8;
+    if (f == RN_VK_RGBA8_SRGB) return RN_VK_RGBA8;
+    return f;
+}
 static rn_vk_image *rn_display_vram_get(rn_vk *vk, RedNaviMTLTexture *rt, BOOL create) {
     static NSMutableDictionary<NSNumber *, NSValue *> *cache; static NSMutableArray<NSNumber *> *order;
     if (!rt->surf) return NULL;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(rt->surf);
+    RNScanSet *ss = rn_scan_set(vk, sid, rt->w, rt->h);
+    if (!ss) return NULL;
+    const unsigned head = ss->head < 2 ? ss->head : 0;
+    const int wantFmt = rn_vk_format_of(rt->pf);
+    if (!wantFmt) return NULL;
     @synchronized ([RedNaviMTLTexture class]) {
         if (!cache) { cache = [NSMutableDictionary new]; order = [NSMutableArray new]; }
-        NSNumber *key = @(((unsigned long long)IOSurfaceGetID(rt->surf) << 32) | ((rt->w & 0xFFFF) << 16) | (rt->h & 0xFFFF));
+        NSNumber *key = @(((unsigned long long)sid << 32) | ((unsigned long long)(head & 3u) << 30) | ((rt->w & 0x7FFF) << 15) | (rt->h & 0x7FFF));
         NSValue *v = cache[key];
         if (v) {        // least recently used goes first: the ring surfaces in use stay at the end, and the copy dropped for a new surface is one nothing has touched for longest
-            if (order.lastObject != key && ![order.lastObject isEqual:key]) { [order removeObject:key]; [order addObject:key]; }
-            return (rn_vk_image *)v.pointerValue;
+            rn_vk_image *old = (rn_vk_image *)v.pointerValue;
+            if (rn_vram_fmt_family(rn_vk_image_rnfmt(old)) == rn_vram_fmt_family(wantFmt)) {
+                if (order.lastObject != key && ![order.lastObject isEqual:key]) { [order removeObject:key]; [order addObject:key]; }
+                return old;
+            }
+            rn_defer_drop(old); rn_last_shown_drop(old); rn_vram_views_drop(vk, old); rn_vk_image_destroy(vk, old);
+            [cache removeObjectForKey:key]; [order removeObject:key];
         }
         if (!create) return NULL;
-        rn_vk_image *img = rn_vk_image_create(vk, rn_vk_format_of(rt->pf), (uint32_t)rt->w, (uint32_t)rt->h);
+        rn_vk_image *img = rn_vk_image_create(vk, wantFmt, (uint32_t)rt->w, (uint32_t)rt->h);
         if (!img) return NULL;
-        if (order.count >= 16) { if ((rn_vk_image *)cache[order[0]].pointerValue == g_last_shown) g_last_shown = NULL; rn_vram_views_drop(vk, (rn_vk_image *)cache[order[0]].pointerValue); rn_vk_image_destroy(vk, (rn_vk_image *)cache[order[0]].pointerValue); [cache removeObjectForKey:order[0]]; [order removeObjectAtIndex:0]; }
+        if (order.count >= 16) { rn_vk_image *ev = (rn_vk_image *)cache[order[0]].pointerValue; rn_defer_drop(ev); rn_last_shown_drop(ev); rn_vram_views_drop(vk, ev); rn_vk_image_destroy(vk, ev); [cache removeObjectForKey:order[0]]; [order removeObjectAtIndex:0]; }
         cache[key] = [NSValue valueWithPointer:img]; [order addObject:key];
         // A new ring surface starts with whatever the card's memory held, and CoreDisplay draws only what changed into it: the picture on the screen is its best starting point.
-        rn_vk_image *shown = g_last_shown ? g_last_shown : rn_scanout_image(vk, rt->w, rt->h);
+        rn_vk_image *last = rn_last_shown_get(head, rt->w, rt->h);
+        rn_vk_image *shown = last ? last : (ss ? ss->img[0] : NULL);
         int copied = shown ? rn_vk_image_copy(vk, shown, img) : 0;
-        if (copied && shown == g_last_shown) { shown = rn_scanout_image(vk, rt->w, rt->h); copied = shown ? rn_vk_image_copy(vk, shown, img) : 0; }      // the last frame was of another mode
-        if (copied) rn_log("direct scanout: the card copy for IOSurface %u could not be filled from the scanout", (unsigned)IOSurfaceGetID(rt->surf));
+        if (copied && shown == last) { shown = ss ? ss->img[0] : NULL; copied = shown ? rn_vk_image_copy(vk, shown, img) : 0; }      // the last frame was of another mode
+        if (copied) rn_log("direct scanout: the card copy for IOSurface %u could not be filled from the scanout", (unsigned)sid);
         {   // Experiment switch /Users/Shared/rednavi-magenta: a new ring surface starts as bright magenta instead of the picture on the screen, so that tiles CoreDisplay never draws show up.
             static int mag = -1;
             if (mag < 0) mag = access("/Users/Shared/rednavi-magenta", F_OK) == 0;
@@ -2981,8 +3138,12 @@ static rn_vk_image *rn_display_vram_peek(void *tp) {
     rn_vk *vk = rn_vk_shared();
     // With direct scanout a scanout surface's pixels are only ever on the card: its own image is never drawn into. A surface whose copy is not there (never drawn yet, or dropped
     // from the cache) is given one, filled from the picture on the screen; the texture's own image would be read as old pixels in exactly the rectangles a frame carries over.
-    rn_vk_image *vr = rn_display_vram_get(vk, rt, rn_scanout_image(vk, rt->w, rt->h) != NULL);
-    if (!vr || t->pf == rt->pf) return vr;
+    const uint32_t sid = rt->surf ? (uint32_t)IOSurfaceGetID(rt->surf) : 0u;
+    if (!rn_scanout_image(vk, sid, rt->w, rt->h)) return NULL;
+    rn_vk_image *vr = rn_display_vram_get(vk, rt, YES);
+    if (!vr) return NULL;
+    const int tf = rn_vk_format_of(t->pf);
+    if (!tf || rn_vk_image_rnfmt(vr) == tf) return vr;
     if (t->texel != rt->texel || t->swz.red != MTLTextureSwizzleRed || t->swz.green != MTLTextureSwizzleGreen || t->swz.blue != MTLTextureSwizzleBlue || t->swz.alpha != MTLTextureSwizzleAlpha) return NULL;
     @synchronized ([RedNaviMTLTexture class]) { return rn_vram_as(vk, vr, t->pf); }
 }
@@ -2990,31 +3151,38 @@ static rn_vk_image *rn_display_vram_peek(void *tp) {
 // the card copy keeps its old pixels there. Not handled; the log says whether a client ever does it, and how.
 static void rn_display_host_write_note(void *tp, const char *how) {
     RedNaviMTLTexture *t = (__bridge RedNaviMTLTexture *)tp, *rt = t->parent ? t->parent : t;
-    if (!rt->displayScan || !rn_scanout_image(rn_vk_shared(), rt->w, rt->h)) return;
+    const uint32_t sid = rt->surf ? (uint32_t)IOSurfaceGetID(rt->surf) : 0u;
+    if (!rt->displayScan || !rn_scanout_image(rn_vk_shared(), sid, rt->w, rt->h)) return;
     static atomic_uint said; const unsigned n = atomic_fetch_add(&said, 1);
-    if (n < 20 || n % 1000 == 0) rn_log("direct scanout: %s writes the host image of scanout IOSurface %u, the card copy does not get it (%u such writes so far)", how, rt->surf ? (unsigned)IOSurfaceGetID(rt->surf) : 0u, n + 1);
+    if (n < 20 || n % 1000 == 0) rn_log("direct scanout: %s writes the host image of scanout IOSurface %u, the card copy does not get it (%u such writes so far)", how, (unsigned)sid, n + 1);
 }
 static void rn_frame_done(void);
 // Staged frames (rn_uapi.h RN_PRESENT_LEASE): the finished frame goes into a display surface the display is not scanning (leased from the kext for that IOSurface) and the kext flips
 // to it when WindowServer shows the IOSurface, so a frame that CoreDisplay builds from several command buffers is never on the screen half done, and a surface being written is
-// never scanned. Used when the display has three surfaces; /Users/Shared/rednavi-nostage copies into surface 0 as before.
-static int (*g_present)(uint32_t, int); static pthread_mutex_t g_stage_mu = PTHREAD_MUTEX_INITIALIZER;
-static void rn_stage_id(uint32_t id) { static uint32_t last = ~0u; if (id != last) { g_present(0xFFFD0000u | (id & 0xFFFF), 0); g_present(0xFFFC0000u | (id >> 16), 0); last = id; } }
-static int rn_stage_commit(uint32_t id, uint32_t slot) { pthread_mutex_lock(&g_stage_mu); rn_stage_id(id); int r = g_present(0xFFFF0100u | slot, 0); pthread_mutex_unlock(&g_stage_mu); return r; }
-static rn_vk_image *rn_stage_lease(rn_vk *vk, uint32_t id, size_t w, size_t h, uint32_t *slot) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        if (access("/Users/Shared/rednavi-nostage", F_OK) == 0) { rn_log("direct scanout: staged frames turned off by /Users/Shared/rednavi-nostage"); return; }
-        g_present = rn_vk_symbol(vk, "rn_bridge_present");
-        if (!g_present) rn_log("direct scanout: staged frames not available (no rn_bridge_present)");
-    });
-    RNScanSet *set = g_present && id ? rn_scan_set(vk, w, h) : NULL;
-    if (!set || set->n != 3) return NULL;
-    pthread_mutex_lock(&g_stage_mu); rn_stage_id(id);
-    int sf = g_present(0xFFFF0200u, 0);        // the status of the answer is the display surface leased (negative: an error)
+// never scanned. Used when Head 0 has three surfaces; /Users/Shared/rednavi-nostage copies into surface 0 as before.
+static int rn_stage_commit(uint32_t head, uint32_t id, uint32_t slot) {
+    int (*present)(uint32_t, int) = rn_present_fn(rn_vk_shared());
+    if (!present) return -1;
+    const uint32_t cmd = (head == 1u ? 0xFFFF0110u : 0xFFFF0100u) | (slot & 0xFu);
+    pthread_mutex_lock(&g_stage_mu); rn_stage_id_locked(present, id); int r = present(cmd, 0); pthread_mutex_unlock(&g_stage_mu); return r;
+}
+static rn_vk_image *rn_stage_lease(rn_vk *vk, uint32_t id, size_t w, size_t h, uint32_t *slot, uint32_t *headOut) {
+    static int nostage = -1;
+    if (nostage < 0) {
+        nostage = access("/Users/Shared/rednavi-nostage", F_OK) == 0;
+        if (nostage) rn_log("direct scanout: staged frames turned off by /Users/Shared/rednavi-nostage");
+    }
+    if (nostage || !id) return NULL;
+    int (*present)(uint32_t, int) = rn_present_fn(vk);
+    RNScanSet *set = present ? rn_scan_set(vk, id, w, h) : NULL;
+    if (!set || (set->head != 0 && set->head != 1) || set->n != 3) return NULL;
+    const uint32_t cmd = set->head == 1 ? 0xFFFF0210u : 0xFFFF0200u;
+    pthread_mutex_lock(&g_stage_mu); rn_stage_id_locked(present, id);
+    int sf = present(cmd, 0);        // the status of the answer is the display surface slot leased (0..2; negative: an error)
     pthread_mutex_unlock(&g_stage_mu);
     if (sf < 0 || sf > 2) return NULL;
     *slot = (uint32_t)sf;
+    if (headOut) *headOut = set->head;
     return set->img[sf];
 }
 static void rn_scan_dump(rn_vk_image *src, size_t w, size_t h);
@@ -3023,10 +3191,17 @@ static void rn_scan_dump(rn_vk_image *src, size_t w, size_t h);
 // surface, or when nothing more was drawn into this one for RN_DEFER_MS (12 ms). /Users/Shared/rednavi-nodefer keeps the copy at the end of every command buffer.
 static int rn_defer_on(void) { static int v = -1; if (v < 0) v = access("/Users/Shared/rednavi-nodefer", F_OK) != 0; return v; }
 static os_unfair_lock g_defer_lock = OS_UNFAIR_LOCK_INIT;
-static rn_vk_image *g_defer_src; static size_t g_defer_w, g_defer_h; static uint64_t g_defer_gen;
-static void rn_defer_copy(rn_vk_image *src, size_t w, size_t h) {
+typedef struct { rn_vk_image *src; uint32_t surfId; size_t w, h; uint64_t gen, lastSwitch; } RNDeferSlot;
+static RNDeferSlot g_defer[2];
+static void rn_defer_drop(rn_vk_image *img) {
+    if (!img) return;
+    os_unfair_lock_lock(&g_defer_lock);
+    for (unsigned i = 0; i < 2; i++) if (g_defer[i].src == img) { g_defer[i].src = NULL; ++g_defer[i].gen; }
+    os_unfair_lock_unlock(&g_defer_lock);
+}
+static void rn_defer_copy(rn_vk_image *src, uint32_t surfId, size_t w, size_t h) {
     rn_vk *vk = rn_vk_shared();
-    rn_vk_image *scan = rn_scanout_image(vk, w, h);
+    rn_vk_image *scan = rn_scanout_image(vk, surfId, w, h);
     if (scan && rn_vk_image_copy(vk, src, scan) == 0) { rn_frame_note(src); rn_scan_dump(src, w, h); }
 }
 // How long a frame may rest before it is copied although nothing else was drawn: the Launchpad folder animation has command buffers 3 to 18 ms apart inside one frame, and a copy after 3 ms
@@ -3034,32 +3209,99 @@ static void rn_defer_copy(rn_vk_image *src, size_t w, size_t h) {
 // While frames are changing surface (an animation) the wait is longer: a big folder has frames whose command buffers are further apart than 12 ms, and the next frame arriving on another
 // surface is what finishes this one anyway. After 100 ms without a change of surface a single frame waits only RN_DEFER_MS.
 #define RN_DEFER_MS 12
-#define RN_DEFER_ANIM_MS 60
+#define RN_DEFER_ANIM_MS 24
 // /Users/Shared/rednavi-defer-ms (a number of milliseconds, read once at start) replaces the 12 ms idle wait and, if larger, the 60 ms animation wait: an experiment for the black top third that
 // shows under GPU load (2026-11-29), where the command buffers of one frame may be further apart than 12 ms. Not a setting to keep: a longer wait adds latency to every frame.
 static uint64_t rn_defer_idle_ms(void) { static uint64_t v; static dispatch_once_t once; dispatch_once(&once, ^{ v = RN_DEFER_MS; FILE *f = fopen("/Users/Shared/rednavi-defer-ms", "r"); unsigned n = 0; if (f) { if (fscanf(f, "%u", &n) == 1 && n >= 1 && n <= 500) { v = n; rn_log("direct scanout: idle wait %u ms (rednavi-defer-ms)", n); } fclose(f); } }); return v; }
 static uint64_t rn_defer_anim_ms(void) { uint64_t i = rn_defer_idle_ms(); return i > RN_DEFER_ANIM_MS ? i : RN_DEFER_ANIM_MS; }
-static void rn_defer_frame(rn_vk_image *src, size_t w, size_t h) {
-    static dispatch_queue_t q; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.scanout", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
-    os_unfair_lock_lock(&g_defer_lock);
-    rn_vk_image *old = g_defer_src != src ? g_defer_src : NULL; const size_t ow = g_defer_w, oh = g_defer_h;
-    g_defer_src = src; g_defer_w = w; g_defer_h = h;
-    const uint64_t gen = ++g_defer_gen;
-    static uint64_t lastSwitch; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-    const uint64_t nowAbs = mach_absolute_time();
-    const uint64_t sinceMs = lastSwitch ? (nowAbs - lastSwitch) * tb.numer / tb.denom / 1000000ull : ~0ull;
-    if (old) lastSwitch = nowAbs;
-    const uint64_t waitMs = sinceMs < 100 ? rn_defer_anim_ms() : rn_defer_idle_ms();
-    os_unfair_lock_unlock(&g_defer_lock);
-    if (old) rn_defer_copy(old, ow, oh);         // the surface before this one is finished
+// The idle wait ends the frame only when no shader translation is running: with a cold translator cache WindowServer's encoding of one frame stops
+// for each pipeline it compiles, so while a translation runs the wait starts again.
+static void rn_defer_wait(dispatch_queue_t q, unsigned idx, uint64_t gen, uint64_t waitMs) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitMs * NSEC_PER_MSEC), q, ^{
         os_unfair_lock_lock(&g_defer_lock);
-        rn_vk_image *mine = g_defer_gen == gen ? g_defer_src : NULL; const size_t mw = g_defer_w, mh = g_defer_h;
-        if (mine) g_defer_src = NULL;
+        RNDeferSlot *s = &g_defer[idx];
+        BOOL current = s->gen == gen && s->src;
         os_unfair_lock_unlock(&g_defer_lock);
-        if (mine) rn_defer_copy(mine, mw, mh);
+        if (!current) return;
+        rn_vk *vk = rn_vk_shared();
+        if (!vk) return;
+        // Take the batch lock before popping s->src so this timer can never copy a VRAM surface after a concurrent clear/ColorFill pass overwrites it.
+        rn_vk_batch_begin(vk);
+        os_unfair_lock_lock(&g_defer_lock);
+        current = s->gen == gen && s->src;
+        rn_vk_image *mine = current ? s->src : NULL; const uint32_t msid = s->surfId; const size_t mw = s->w, mh = s->h;
+        if (mine) s->src = NULL;
+        os_unfair_lock_unlock(&g_defer_lock);
+        BOOL copied = NO;
+        if (mine) {
+            rn_vk_image *scan = rn_scanout_image(vk, msid, mw, mh);
+            if (scan && rn_vk_batch_copy(vk, mine, scan) == 0) copied = YES;
+        }
+        rn_vk_batch_end(vk);
+        if (copied) { rn_frame_note(mine); rn_scan_dump(mine, mw, mh); }
     });
+}
+// Flush and cancel a deferred scanout copy before a new frame clears or overwrites the same offscreen VRAM surface (called inside an open batch).
+static void rn_defer_before_overwrite(rn_vk *vk, rn_vk_image *vr) {
+    if (!vk || !vr || !rn_defer_on()) return;
+    rn_vk_image *mine = NULL; uint32_t msid = 0; size_t mw = 0, mh = 0;
+    os_unfair_lock_lock(&g_defer_lock);
+    for (unsigned i = 0; i < 2; i++) {
+        if (g_defer[i].src == vr) {
+            mine = g_defer[i].src; msid = g_defer[i].surfId; mw = g_defer[i].w; mh = g_defer[i].h;
+            g_defer[i].src = NULL; ++g_defer[i].gen;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_defer_lock);
+    if (mine) {
+        rn_vk_image *scan = rn_scanout_image(vk, msid, mw, mh);
+        if (scan && rn_vk_batch_copy(vk, mine, scan) == 0) rn_frame_note(mine);
+    }
+}
+static dispatch_queue_t rn_defer_queue(void) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("rednavi.scanout", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
+    return q;
+}
+typedef struct { BOOL active, copiedOld; unsigned head; uint64_t gen, waitMs; rn_vk_image *old; size_t ow, oh; } RNDeferBatch;
+static void rn_defer_batch_prepare(rn_vk *vk, rn_vk_image *src, uint32_t surfId, size_t w, size_t h, RNDeferBatch *out) {
+    memset(out, 0, sizeof(*out));
+    RNScanSet *set = rn_scan_set(vk, surfId, w, h);
+    const unsigned idx = (set && set->head < 2) ? set->head : 0;
+    os_unfair_lock_lock(&g_defer_lock);
+    RNDeferSlot *slot = &g_defer[idx];
+    rn_vk_image *old = slot->src != src ? slot->src : NULL; const uint32_t osid = slot->surfId; const size_t ow = slot->w, oh = slot->h;
+    slot->src = src; slot->surfId = surfId; slot->w = w; slot->h = h;
+    const uint64_t gen = ++slot->gen;
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    const uint64_t nowAbs = mach_absolute_time();
+    const uint64_t sinceMs = slot->lastSwitch ? (nowAbs - slot->lastSwitch) * tb.numer / tb.denom / 1000000ull : ~0ull;
+    if (old) slot->lastSwitch = nowAbs;
+    const uint64_t waitMs = sinceMs < 100 ? rn_defer_anim_ms() : rn_defer_idle_ms();
+    os_unfair_lock_unlock(&g_defer_lock);
+    out->active = YES; out->head = idx; out->gen = gen; out->waitMs = waitMs;
+    if (old) {
+        rn_vk_image *scan = rn_scanout_image(vk, osid, ow, oh);
+        if (scan && rn_vk_batch_copy(vk, old, scan) == 0) { out->copiedOld = YES; out->old = old; out->ow = ow; out->oh = oh; }
+    }
+}
+static void rn_defer_frame(rn_vk_image *src, uint32_t surfId, size_t w, size_t h) {
+    RNScanSet *set = rn_scan_set(rn_vk_shared(), surfId, w, h);
+    const unsigned idx = (set && set->head < 2) ? set->head : 0;
+    os_unfair_lock_lock(&g_defer_lock);
+    RNDeferSlot *slot = &g_defer[idx];
+    rn_vk_image *old = slot->src != src ? slot->src : NULL; const uint32_t osid = slot->surfId; const size_t ow = slot->w, oh = slot->h;
+    slot->src = src; slot->surfId = surfId; slot->w = w; slot->h = h;
+    const uint64_t gen = ++slot->gen;
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    const uint64_t nowAbs = mach_absolute_time();
+    const uint64_t sinceMs = slot->lastSwitch ? (nowAbs - slot->lastSwitch) * tb.numer / tb.denom / 1000000ull : ~0ull;
+    if (old) slot->lastSwitch = nowAbs;
+    const uint64_t waitMs = sinceMs < 100 ? rn_defer_anim_ms() : rn_defer_idle_ms();
+    os_unfair_lock_unlock(&g_defer_lock);
+    if (old) rn_defer_copy(old, osid, ow, oh);         // the surface before this one is finished
+    rn_defer_wait(rn_defer_queue(), idx, gen, waitMs);
 }
 static void rn_frame_done(void) {      // RN_PRESENT_FRAME_DONE through the bridge's present call (selector RN_UC_PRESENT)
     static int (*present)(uint32_t, int); static dispatch_once_t once;
@@ -3245,15 +3487,32 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
 // Not unbounded: the first try let WindowServer run ahead of the card until the animation played in slow motion (the display showed frames that were many frames old). Before each flush
 // the one from two flushes back has to be complete, so at most two are in flight (the one being drawn and the one being recorded).
 - (void)rn_asyncFlush {
-    static NSLock *lk; static __strong RedNaviMTLCommandBuffer *ring[2]; static unsigned n; static dispatch_once_t once;
+    static NSLock *lk;
+    static __strong RedNaviMTLCommandBuffer *scanRing[2][2];
+    static unsigned scanN[2];
+    static __strong RedNaviMTLCommandBuffer *cbRing[16];
+    static unsigned cbN;
+    static dispatch_once_t once;
     dispatch_once(&once, ^{ lk = [NSLock new]; });
-    // A buffer that draws into an IOSurface another process reads (the capture of a window for the Dock's minimized preview, a Mission Control thumbnail) must have run when the call returns:
-    // WindowServer answers the client right after the flush. Only the display's own surfaces may be left to run behind the caller.
     __block BOOL foreign = NO;
-    [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) { if (written && t && t->surf && !t->displayScan) foreign = YES; }];
+    __block RedNaviMTLTexture *scanTex = nil;
+    [self eachTexture:^(RedNaviMTLTexture *t, BOOL written) {
+        if (!written || !t) return;
+        RedNaviMTLTexture *rt = t->parent ? t->parent : t;
+        if (rt->surf && !rt->displayScan) foreign = YES;
+        else if (rt->displayScan && rt->surf) scanTex = rt;
+    }];
     if (foreign) { [self commitAsync:YES]; return; }
-    RedNaviMTLCommandBuffer *old;
-    [lk lock]; old = ring[n & 1]; ring[n & 1] = self; n++; [lk unlock];
+    RedNaviMTLCommandBuffer *old = nil;
+    rn_vk *fvk = scanTex ? rn_vk_shared() : NULL;
+    const uint32_t fsid = (scanTex && scanTex->surf) ? (uint32_t)IOSurfaceGetID(scanTex->surf) : 0u;
+    RNScanSet *set = (fvk && fsid) ? rn_scan_set(fvk, fsid, scanTex->w, scanTex->h) : NULL;
+    const unsigned h = (set && set->head < 2u) ? set->head : 0u;
+    if (scanTex && (!set || rn_surf_should_present(fvk, fsid, h))) {
+        [lk lock]; old = scanRing[h][scanN[h] & 1u]; scanRing[h][scanN[h] & 1u] = self; scanN[h]++; [lk unlock];
+    } else {
+        [lk lock]; old = cbRing[cbN & 15u]; cbRing[cbN & 15u] = self; cbN++; [lk unlock];
+    }
     [self commitAsync:NO];
     if (old && old != self) [old waitUntilCompleted];
 }
@@ -3349,8 +3608,10 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
     for (unsigned i = 0; i < rp->nt; i++) { tg[i] = (rn_vk_target){rp->tex[i]->img, rp->clear[i], {rp->clearColor[i][0], rp->clearColor[i][1], rp->clearColor[i][2], rp->clearColor[i][3]}, !rp->store[i]}; tg[i].area_w = rp->areaW; tg[i].area_h = rp->areaH;
         if (rp->resolve[i] && rp->resolve[i]->img && rp->tex[i]->img && rn_vk_image_samples(rp->tex[i]->img) > 1) tg[i].resolve = rp->resolve[i]->img;   // resolved on the card after the pass
         RedNaviMTLTexture *rt = rp->tex[i]->parent ? rp->tex[i]->parent : rp->tex[i];
-        if (rt->displayScan && rp->tex[i]->texel == rt->texel && rn_scanout_image(vk, rt->w, rt->h)) {
+        const uint32_t rsid = rt->surf ? (uint32_t)IOSurfaceGetID(rt->surf) : 0u;
+        if (rt->displayScan && rp->tex[i]->texel == rt->texel && rn_scanout_image(vk, rsid, rt->w, rt->h)) {
             rn_vk_image *vr = rn_display_vram(vk, rt);
+            if (vr && rp->clear[i]) rn_defer_before_overwrite(vk, vr);
             if (vr && rp->tex[i]->pf != rt->pf) { @synchronized ([RedNaviMTLTexture class]) { vr = rn_vram_as(vk, vr, rp->tex[i]->pf); } }
             if (vr) { tg[i].image = vr; direct = YES; }
         } }
@@ -3362,7 +3623,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             said++;
             CFTypeRef nm = t0->surf ? IOSurfaceCopyValue(t0->surf, CFSTR("IOSurfaceName")) : NULL;
             rn_log("probe pass: %lux%lu pf %lu texel %lu, surface %u '%s', displayScan %d, scanout image %d, %u targets, %lu draws, first %s", (unsigned long)t0->w, (unsigned long)t0->h, (unsigned long)rp->tex[0]->pf, (unsigned long)t0->texel, t0->surf ? (unsigned)IOSurfaceGetID(t0->surf) : 0,
-                   nm && CFGetTypeID(nm) == CFStringGetTypeID() ? [(__bridge NSString *)nm UTF8String] : "-", t0->displayScan, t0->displayScan ? (rn_scanout_image(vk, t0->w, t0->h) != NULL) : -1, rp->nt, (unsigned long)nd, nd ? ((RNDraw *)rp->draws[0])->pso->names[1].UTF8String : "-");
+                   nm && CFGetTypeID(nm) == CFStringGetTypeID() ? [(__bridge NSString *)nm UTF8String] : "-", t0->displayScan, t0->displayScan ? (rn_scanout_image(vk, t0->surf ? (uint32_t)IOSurfaceGetID(t0->surf) : 0u, t0->w, t0->h) != NULL) : -1, rp->nt, (unsigned long)nd, nd ? ((RNDraw *)rp->draws[0])->pso->names[1].UTF8String : "-");
             if (nm) CFRelease(nm);
         }
     }
@@ -3659,7 +3920,7 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         if (!t || (!t->surf && !t->srcBuf && !t->srcRaw)) return;
         // A CoreDisplay scanout surface lives on the card with direct scanout (its pixels are the card copy, never the IOSurface's memory): copying it in and out of the IOSurface at every command
         // buffer moves 8 MB each way for nothing. Its host copy goes stale, as it does in the display's own path.
-        if (t->displayScan && rn_scanout_image(rn_vk_shared(), t->w, t->h)) return;
+        if (t->displayScan && rn_scanout_image(rn_vk_shared(), t->surf ? (uint32_t)IOSurfaceGetID(t->surf) : 0u, t->w, t->h)) return;
         [surfUsed addObject:t];
         if (written) [surfWritten addObject:t];
     };
@@ -3819,13 +4080,21 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
         else if (rc == 6) [self fail:@"a resource of the pipeline is missing or cannot be used as bound (a texture whose format cannot be a storage image?)"];
         else if (rc) [self fail:[NSString stringWithFormat:@"dispatch failed (%d)", rc]];
     }
-    if (vk && scanSrc && st != MTLCommandBufferStatusError && scanId) {       // staged frame: the copy into a leased display surface rides in the same submit
-        uint32_t sl = 0; rn_vk_image *stage = rn_stage_lease(vk, scanId, scanW, scanH, &sl);
-        if (stage && rn_vk_batch_copy(vk, scanSrc, stage) == 0) { scanStaged = YES; scanSlot = sl; scanCopied = YES; }
+    if (vk && scanSrc && st != MTLCommandBufferStatusError && scanId) {       // skip scanout lease/copy for compositor intermediate surfaces never presented by performTransaction
+        RNScanSet *preSet = rn_scan_set(vk, scanId, scanW, scanH);
+        if (preSet && !rn_surf_should_present(vk, scanId, preSet->head)) scanSrc = NULL;
     }
-    if (vk && scanSrc && st != MTLCommandBufferStatusError && !scanStaged && !rn_defer_on()) {       // the scanout copy rides in the same submit as the passes
-        rn_vk_image *scan = rn_scanout_image(vk, scanW, scanH);
-        if (scan && rn_vk_batch_copy(vk, scanSrc, scan) == 0) scanCopied = YES;
+    if (vk && scanSrc && st != MTLCommandBufferStatusError && scanId) {       // staged frame: the copy into a leased display surface rides in the same submit
+        uint32_t sl = 0, hd = 0; rn_vk_image *stage = rn_stage_lease(vk, scanId, scanW, scanH, &sl, &hd);
+        if (stage && rn_vk_batch_copy(vk, scanSrc, stage) == 0) { scanStaged = YES; scanSlot = sl; scanHead = hd; scanCopied = YES; }
+    }
+    RNDeferBatch deferBatch = {0};
+    if (vk && scanSrc && st != MTLCommandBufferStatusError && !scanStaged) {
+        if (rn_defer_on()) rn_defer_batch_prepare(vk, scanSrc, scanId, scanW, scanH, &deferBatch);
+        else {
+            rn_vk_image *scan = rn_scanout_image(vk, scanId, scanW, scanH);
+            if (scan && rn_vk_batch_copy(vk, scanSrc, scan) == 0) scanCopied = YES;
+        }
     }
     if (vk) rn_shadow_store(vk, shadowDirty);
     if (vk) { const int br = rn_vk_batch_end(vk); if (br) { [self fail:[NSString stringWithFormat:@"render passes failed (%d)", br]]; rn_log_failed_records(records); } }
@@ -3859,12 +4128,17 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             for (id rec in records) if ([rec isKindOfClass:[RNRenderPass class]]) { RNRenderPass *rp = rec; if (rp->nt && rp->tex[0]) rn_trace_dump(rp->tex[0], (unsigned)rp->draws.count); }
     }
     { const uint64_t ph4 = mach_absolute_time(); if (st != MTLCommandBufferStatusError) [RedNaviMTLBuffer syncNoCopy:noCopyUsed in:NO]; rn_ph(4, ph4); }
-    if (scanSrc && scanStaged && st != MTLCommandBufferStatusError) { uint32_t sl = scanSlot; if (rn_stage_commit(scanId, sl) == 0) { rn_frame_done(); rn_frame_note(scanSrc); @synchronized ([RedNaviMTLTexture class]) { g_last_shown = scanSrc; } rn_scan_dump(scanSrc, scanW, scanH); } }
-    else if (scanSrc && st != MTLCommandBufferStatusError && rn_defer_on()) { rn_frame_done(); rn_defer_frame(scanSrc, scanW, scanH); }
-    else if (scanSrc && st != MTLCommandBufferStatusError) {      // the frame reaches the scanout before the buffer is reported complete: a completion handler lets the client reuse the surface
-        rn_vk_image *scan = scanCopied ? NULL : rn_scanout_image(rn_vk_shared(), scanW, scanH);
-        if (scanCopied || (scan && rn_vk_image_copy(rn_vk_shared(), scanSrc, scan) == 0)) { rn_frame_done(); rn_frame_note(scanSrc); rn_scan_dump(scanSrc, scanW, scanH); }
-        else { static unsigned said; if (said++ < 20) rn_log("direct scanout: the finished frame (%lux%lu) could not be copied into the scanout", (unsigned long)scanW, (unsigned long)scanH); }
+    if (scanSrc && st != MTLCommandBufferStatusError) {
+        RNScanSet *finSet = rn_scan_set(rn_vk_shared(), scanId, scanW, scanH);
+        const unsigned finHead = (finSet && finSet->head < 2) ? finSet->head : 0;
+        if (scanStaged) { uint32_t sl = scanSlot, hd = scanHead; if (rn_stage_commit(hd, scanId, sl) == 0) { rn_frame_done(); rn_frame_note(scanSrc); @synchronized ([RedNaviMTLTexture class]) { rn_last_shown_set(finHead, scanSrc, scanW, scanH); } rn_scan_dump(scanSrc, scanW, scanH); } }
+        else if (deferBatch.active) { @synchronized ([RedNaviMTLTexture class]) { rn_last_shown_set(finHead, scanSrc, scanW, scanH); } rn_frame_done(); if (deferBatch.copiedOld) { rn_frame_note(deferBatch.old); rn_scan_dump(deferBatch.old, deferBatch.ow, deferBatch.oh); } rn_defer_wait(rn_defer_queue(), deferBatch.head, deferBatch.gen, deferBatch.waitMs); }
+        else if (rn_defer_on()) { @synchronized ([RedNaviMTLTexture class]) { rn_last_shown_set(finHead, scanSrc, scanW, scanH); } rn_frame_done(); rn_defer_frame(scanSrc, scanId, scanW, scanH); }
+        else {
+            rn_vk_image *scan = scanCopied ? NULL : rn_scanout_image(rn_vk_shared(), scanId, scanW, scanH);
+            if (scanCopied || (scan && rn_vk_image_copy(rn_vk_shared(), scanSrc, scan) == 0)) { @synchronized ([RedNaviMTLTexture class]) { rn_last_shown_set(finHead, scanSrc, scanW, scanH); } rn_frame_done(); rn_frame_note(scanSrc); rn_scan_dump(scanSrc, scanW, scanH); }
+            else { static unsigned said; if (said++ < 20) rn_log("direct scanout: the finished frame (%lux%lu) could not be copied into the scanout", (unsigned long)scanW, (unsigned long)scanH); }
+        }
     }
     if (queuedTex) {        // the card's work is done and the surfaces are written back: host accesses to the textures may go on
         pthread_mutex_lock(&g_texq_mu);
