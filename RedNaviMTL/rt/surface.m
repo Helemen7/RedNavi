@@ -215,7 +215,8 @@ static BOOL rn_copy(rn_rt_blit_encoder *e, RNSurface *s, BOOL load, const RedNav
     const size_t length = row * s->h;
     const rn_rt_buffer_layout layout = {offset, row, length};
     RedNaviMTLBuffer *through = nil;
-    if (to == s->pages && length >= RN_STAGED_BYTES) {
+    // A write back with padding between the rows goes straight: the padding belongs to the surface's other users, and the whole buffer would overwrite it.
+    if (to == s->pages && length >= RN_STAGED_BYTES && (load || row == s->w * s->texel)) {
         @synchronized (s) {
             if (!s->staging) s->staging = [[RedNaviMTLBuffer alloc] initWithDevice:s->root.device length:length options:MTLResourceStorageModePrivate bytes:NULL];
             through = s->staging;
