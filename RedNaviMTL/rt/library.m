@@ -34,6 +34,7 @@ static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *val
 
 @interface RedNaviMTLLibrary (Twin)
 - (id<MTLLibrary>)metalTwin;
+- (void)setMetalTwin:(id<MTLLibrary>)x;
 @end
 static id<MTLLibrary> rn_metal_library(id<MTLDevice> d, dispatch_data_t data, NSError **error);
 
@@ -96,6 +97,7 @@ static id<MTLLibrary> rn_metal_library(id<MTLDevice> d, dispatch_data_t data, NS
 - (void)dealloc { rn_rt_library_free(l); }
 - (id<MTLDevice>)device { return dev; }
 - (NSArray<NSString *> *)functionNames { return names; }
+- (void)setMetalTwin:(id<MTLLibrary>)x { twin = x; }
 - (id<MTLLibrary>)metalTwin {
     @synchronized (self) {
         if (!twin) {
@@ -170,8 +172,32 @@ static id<MTLFunction> rn_metal_function(id<MTLFunction> f) {
     return made;
 }
 
+// A library that Metal's compiler service wrote (from source, or stitched) as one of ours, from the metallib it holds; Metal's own object stays as the twin. So its
+// functions keep their constant values and can be linked. A library without one (a dynamic library, say) stays Metal's.
+static id rn_own_library(id<MTLLibrary> made, id<MTLDevice> d) {
+    if (!made || made.type != MTLLibraryTypeExecutable || ![(id)made respondsToSelector:sel_registerName("libraryDataContents")]) return made;
+    NSData *data = ((id (*)(id, SEL))objc_msgSend)(made, sel_registerName("libraryDataContents"));
+    if (![data isKindOfClass:[NSData class]] || !data.length) return made;
+    NSError *e = nil;
+    RedNaviMTLLibrary *own = [[RedNaviMTLLibrary alloc] initWithDevice:d data:data error:&e];
+    if (!own) { rn_log("a library from source: %s", e.localizedDescription.UTF8String); return made; }
+    [own setMetalTwin:made];
+    own.label = made.label;
+    return own;
+}
+
+// newLibraryWithSource:options:error: and its asynchronous form: Metal's, then ours from what it made.
+static id rn_source_library(id self, NSString *source, MTLCompileOptions *options, NSError **error) {
+    SEL s = sel_registerName("newLibraryWithSource:options:error:");
+    IMP make = class_getMethodImplementation(rn_super, s);
+    NSError *e = nil;
+    id library = CFBridgingRelease(((void *(*)(id, SEL, id, id, NSError **))make)(self, s, source, options, &e));
+    if (error) *error = e;                  // with a library it holds the warnings
+    return rn_own_library(library, self);
+}
+
 // Stitching is Metal's own work: its compiler service writes the stitched function's AIR, from functions of its own classes. The library that comes out is Metal's, and a
-// pipeline takes its functions as it takes those of a library compiled from source (rn_own_function).
+// pipeline takes its functions as it takes those of a library compiled from source.
 void rn_stitch_install(Class k, Class sup) {
     rn_super = sup;
     SEL s = sel_registerName("newLibraryWithStitchedDescriptor:error:");
@@ -192,8 +218,20 @@ void rn_stitch_install(Class k, Class sup) {
         id library = CFBridgingRelease(((void *(*)(id, SEL, id, NSError **))make)(self, s, twins, &e));
         if (!library) rn_log("stitched library: %s", e.localizedDescription.UTF8String);
         if (error) *error = e;
-        return library;
+        return rn_own_library(library, self);
     };
+    rn_make(k, sup, "newLibraryWithSource:options:error:", "@40@0:8@16@24^@32", ^uintptr_t(id self, NSString *source, id options, NSError **e) {
+        return GIVE(rn_source_library(self, source, options, e));
+    });
+    rn_make(k, sup, "newLibraryWithSource:options:completionHandler:", "v40@0:8@16@24@?32", ^(id self, NSString *source, MTLCompileOptions *options, void (^handler)(id<MTLLibrary>, NSError *)) {
+        NSString *text = [source copy];
+        MTLCompileOptions *as = [options copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *e = nil;
+            id library = rn_source_library(self, text, as, &e);
+            handler(library, e);
+        });
+    });
     rn_make(k, sup, sel_getName(s), "@32@0:8@16^@24", ^uintptr_t(id self, id d, NSError **e) { return GIVE(stitch(self, d, e)); });
     rn_make(k, sup, "newLibraryWithStitchedDescriptor:completionHandler:", "v32@0:8@16@?24", ^(id self, id d, void (^handler)(id<MTLLibrary>, NSError *)) {
         NSError *e = nil;
@@ -202,7 +240,7 @@ void rn_stitch_install(Class k, Class sup) {
     });
 }
 
-// A function as one of ours. Those of a library that Metal compiled from source (newLibraryWithSource:) are Metal's own objects, whose bitcodeData is AIR.
+// A function as one of ours. Metal's own objects (of a library that stayed Metal's) have AIR as their bitcodeData.
 // TODO: the constant values such a function was specialized with are not in its bitcode, and are not carried over.
 RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     if ([(id)f isKindOfClass:[RedNaviMTLFunction class]]) return (RedNaviMTLFunction *)f;

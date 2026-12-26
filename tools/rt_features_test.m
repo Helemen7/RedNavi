@@ -448,6 +448,30 @@ static int surfaceOnlyRead(void) {
     SAME(now, 0x22222222);
     return 0;
 }
+// Function constants of a library compiled from source.
+static int sourceConstants(void) {
+    NSError *e = nil;
+    id<MTLLibrary> l = [d newLibraryWithSource:@"constant int k [[function_constant(0)]]; kernel void set(device int *out [[buffer(0)]]) { out[0] = is_function_constant_defined(k) ? k : 7; }"
+                                       options:nil error:&e];
+    NEED(l, @"%@", e.localizedDescription);
+    for (int want = 5; want <= 9; want += 4) {
+        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+        [v setConstantValue:&want type:MTLDataTypeInt atIndex:0];
+        id<MTLFunction> f = [l newFunctionWithName:@"set" constantValues:v error:&e];
+        NEED(f, @"%@", e.localizedDescription);
+        id<MTLComputePipelineState> p = [d newComputePipelineStateWithFunction:f error:&e];
+        NEED(p, @"%@", e.localizedDescription);
+        id<MTLBuffer> out = buffer(4);
+        id<MTLCommandBuffer> c = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [c computeCommandEncoder];
+        [enc setComputePipelineState:p]; [enc setBuffer:out offset:0 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc endEncoding];
+        if (run(c)) return 1;
+        SAME(*(int *)out.contents, want);
+    }
+    return 0;
+}
 static int residency(void) {
     NEED([d respondsToSelector:@selector(newResidencySetWithDescriptor:error:)], @"no residency sets");
     NSError *e = nil;
@@ -580,7 +604,7 @@ static const struct { const char *name; int (*f)(void); } parts[] = {
     {"argument-encoder-function", argumentEncoderOfFunction}, {"argument-encoder-arguments", argumentEncoderOfArguments}, {"argument-buffer-direct", argumentBufferDirect},
     {"visible-function-table", functionTable}, {"linked-functions", linkedFunctions}, {"render-function-table", renderFunctionTable}, {"stitched-functions", stitched}, {"dynamic-library", dynamicLibrary},
     {"binary-archive", binaryArchive}, {"indirect-compute", indirectCompute}, {"indirect-render", indirectRender}, {"depth-bounds", depthBounds},
-    {"vertex-amplification", amplification}, {"mesh-draw", mesh}, {"mesh-object-draw", meshWithObject}, {"residency-set", residency}, {"surface-only-read", surfaceOnlyRead}, {"io-queue", ioQueue},
+    {"vertex-amplification", amplification}, {"mesh-draw", mesh}, {"mesh-object-draw", meshWithObject}, {"residency-set", residency}, {"source-constants", sourceConstants}, {"surface-only-read", surfaceOnlyRead}, {"io-queue", ioQueue},
     {"memory-figures", memoryFigures}, {"counters", counters}, {"sparse", sparse}, {"raytracing", raytracing}, {"metal4", metal4}, {"pixel-formats", formats},
     {"msaa", msaa}, {"core-image", coreImage}, {"mps", mps}};
 

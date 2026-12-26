@@ -16,6 +16,7 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Argument encoder from a function | works | works |
 | Argument encoder from `MTLArgumentDescriptor`s | crashes | works |
 | Visible function tables, compute and render | compute only | works (also `function_table_test`) |
+| Libraries compiled from source, with function constants | works | works: the plug-in reads the metallib out of Metal's library and makes its own library of it |
 | Linked functions | works | works (also `linked_function_test`); `MTLLinkedFunctions.groups` is not passed on |
 | Intersection function tables | not offered | not offered: no ray tracing |
 | Stitched functions | fails in this test | works: Metal's own compiler service writes them, from its twins of the functions |
@@ -44,9 +45,8 @@ Selectors the runtime plug-in logged as not implemented during these runs: `prot
 
 ## Known from reading the code, not yet tried
 
-- A texture bound with `MTLTextureUsageShaderWrite` counts as written even when the shader only reads it (`command.m`, `render_encoder.m`).
-- A texture that a shader reaches only through an argument buffer, without `useResource:`, is not tracked.
-- Function constants of a function that Metal compiled from source are not carried over by `rn_own_function` (`library.m`).
+- A texture over an IOSurface that a shader reaches only through an argument buffer, without `useResource:`, is neither loaded from nor written back to the surface. Residency sets do not change that.
+- A library that stays Metal's own (a dynamic one) has its functions converted one by one, and their constant values are lost (`rn_own_function`). `functionConstantsDictionary` of the plug-in's functions is empty.
 - `newArgumentEncoderWithBufferBinding:` and the encoder reflection of `newArgumentEncoderWithBufferIndex:reflection:` are not there (the latter answers nil).
 - An indirect command buffer is replayed by the CPU as it is executed (`rt/icb.m`): a range or a command that the GPU writes earlier in the same command buffer is not seen.
 - Parts upstream's runtime does not have (`docs/METAL-COVERAGE.md` at the pin): argument encoders, stitching, sparse resources, depth bounds, vertex amplification, Metal 4, IO queues, ray tracing, tile shaders. Binary archives are the consumer's job.
