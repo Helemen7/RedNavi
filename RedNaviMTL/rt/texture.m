@@ -102,6 +102,11 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
 - (NSUInteger)sampleCount { return desc.sample_count; }
 - (NSUInteger)arrayLength { return desc.array_length; }
 - (MTLTextureUsage)usage { return desc.usage ? desc.usage : 0x17; }       // Unknown: Metal answers every use but atomics
+// Private, for AppleMetalOpenGLRenderer. The swizzle packed one channel a byte, red lowest: it compares this with the swizzle a GL texture wants before it makes a view.
+- (uint32_t)swizzleKey { const MTLTextureSwizzleChannels c = self.swizzle; return (uint32_t)c.red | (uint32_t)c.green << 8 | (uint32_t)c.blue << 16 | (uint32_t)c.alpha << 24; }
+- (void)waitUntilComplete { rn_gl_wait(); }
+- (BOOL)isComplete { return rn_gl_idle(); }
+- (BOOL)isWriteComplete { return rn_gl_idle(); }
 - (MTLTextureSwizzleChannels)swizzle { return (MTLTextureSwizzleChannels){desc.swizzle[0], desc.swizzle[1], desc.swizzle[2], desc.swizzle[3]}; }
 - (MTLStorageMode)storageMode { return mode; }
 - (MTLCPUCacheMode)cpuCacheMode { return cache; }

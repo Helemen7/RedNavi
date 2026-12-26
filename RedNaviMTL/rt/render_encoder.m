@@ -20,8 +20,9 @@ static void rn_attachment(rn_rt_attachment *a, MTLRenderPassAttachmentDescriptor
 }
 
 // The runtime's encoder for a pass. size: the render target's, which a viewport and a scissor start as.
-static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDescriptor *d, NSUInteger size[2]) {
+static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDescriptor *d, NSUInteger size[2], BOOL *openGL) {
     rn_rt_pass pass = {0};
+    pass.open_gl = [d respondsToSelector:NSSelectorFromString(@"openGLModeEnabled")] && [[(id)d valueForKey:@"openGLModeEnabled"] boolValue];
     id<MTLTexture> any = nil;
     NSUInteger level = 0;
     for (NSUInteger i = 0; i < 8; i++) {
@@ -56,6 +57,7 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
     }
     size[0] = d.renderTargetWidth ?: MAX(any.width >> level, 1u);
     size[1] = d.renderTargetHeight ?: MAX(any.height >> level, 1u);
+    *openGL = pass.open_gl != 0;
     return rn_rt_render_begin(c, &pass);
 }
 
@@ -66,7 +68,7 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
     NSMutableArray *held;       // of a parallel encoder's child: what its recorded calls name, until they are made
     __unsafe_unretained id<MTLRenderPipelineState> pipeline;
     RNSurfaceBinds *surfaces[4];        // vertex, fragment, object, mesh
-    BOOL anySurfaces;
+    BOOL anySurfaces, openGL;
     RNBound VertexBound[RN_BOUND], FragmentBound[RN_BOUND], ObjectBound[RN_BOUND], MeshBound[RN_BOUND];
 }
 @end
@@ -91,6 +93,12 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
     for (int n = 0; n < 4; n++) if (surfaces[n]) rn_surface_use(surfaces[n], cb, [(RedNaviMTLRenderPipelineState *)pipeline textureWrites:n]);
 }
 #define SURFACES if (anySurfaces) [self useSurfaces]
+// Private, for AppleMetalOpenGLRenderer (and setProvokingVertexMode: from anyone on Metal's SPI).
+- (void)setAlphaTestReferenceValue:(float)v { REFUSE(rn_rt_render_set_alpha_test_reference(e, v)); }
+- (void)setProvokingVertexMode:(NSUInteger)m { REFUSE(rn_rt_render_set_provoking_vertex(e, m != 0)); }
+// OpenGL restarts the lists too, and Metal does that in a GL pass.
+- (void)setPrimitiveRestartEnabled:(BOOL)on { REFUSE(rn_rt_render_set_restart(e, on ? RN_RT_RESTART_ALL_ONES : RN_RT_RESTART_NEVER, 0, openGL)); }
+- (void)setPrimitiveRestartEnabled:(BOOL)on index:(NSUInteger)i { REFUSE(rn_rt_render_set_restart(e, on ? RN_RT_RESTART_INDEX : RN_RT_RESTART_NEVER, (uint32_t)i, openGL)); }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)s { pipeline = s; [self keep:s]; REFUSE(rn_rt_render_set_pipeline(e, ((RedNaviMTLRenderPipelineState *)s)->p)); }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)s { REFUSE(rn_rt_render_set_depth_stencil(e, s ? ((RedNaviMTLDepthStencilState *)s)->s : NULL)); }
 
@@ -131,8 +139,17 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 - (void)setVertexBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_vertex_buffer_offset_stride(e, o, stride, rn_u32(i))); }
 - (void)setVertexBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)stride atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_vertex_bytes_stride(e, p, n, stride, rn_u32(i))); }
 
-- (void)setViewport:(MTLViewport)v { REFUSE(rn_rt_render_set_viewports(e, (const double (*)[6])&v, 1)); }
-- (void)setViewports:(const MTLViewport [])v count:(NSUInteger)n { REFUSE(rn_rt_render_set_viewports(e, (const double (*)[6])v, rn_u32(n))); }
+// In a GL pass Apple's renderer hands over glDepthRange and means what the Intel and AMD drivers do: -w <= z <= w onto [znear, zfar]. The runtime maps as an
+// Apple GPU does (depth = znear + z / w * (zfar - znear)), so it is given the middle of the range for znear.
+- (void)setViewport:(MTLViewport)v { [self setViewports:&v count:1]; }
+- (void)setViewports:(const MTLViewport [])v count:(NSUInteger)n {
+    MTLViewport g[16];
+    if (openGL && n <= 16) {
+        for (NSUInteger i = 0; i < n; i++) { g[i] = v[i]; g[i].znear = (v[i].znear + v[i].zfar) / 2; }
+        v = g;
+    }
+    REFUSE(rn_rt_render_set_viewports(e, (const double (*)[6])v, rn_u32(n)));
+}
 - (void)setScissorRect:(MTLScissorRect)r { REFUSE(rn_rt_render_set_scissors(e, (const uint64_t (*)[4])&r, 1)); }
 - (void)setScissorRects:(const MTLScissorRect [])r count:(NSUInteger)n { REFUSE(rn_rt_render_set_scissors(e, (const uint64_t (*)[4])r, rn_u32(n))); }
 - (void)setFrontFacingWinding:(MTLWinding)w { REFUSE(rn_rt_render_set_winding(e, rn_u32(w))); }
@@ -302,7 +319,8 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 
 id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BOOL parallel) {
     NSUInteger size[2] = {0, 0};
-    rn_rt_render_encoder *e = rn_begin(cb->c, d, size);
+    BOOL openGL = NO;
+    rn_rt_render_encoder *e = rn_begin(cb->c, d, size, &openGL);
     if (!e) { rn_refused(parallel ? "parallelRenderCommandEncoder" : "renderCommandEncoder"); return nil; }
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *color = d.colorAttachments[i];
@@ -316,5 +334,10 @@ id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BO
     }
     RedNaviMTLRenderCommandEncoder *x = [RedNaviMTLRenderCommandEncoder new];
     x->cb = cb; x->e = e;
+    if (openGL) {
+        x->openGL = YES;
+        [x setViewport:(MTLViewport){0, 0, size[0], size[1], 0, 1}];
+        [x setPrimitiveRestartEnabled:YES];
+    }
     return x;
 }

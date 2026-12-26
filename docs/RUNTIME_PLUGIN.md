@@ -38,10 +38,16 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Metal 4 | missing | missing |
 | MSAA | works | works |
 | Pixel formats | lacks 11, 31, 40 to 43, 93, 130 to 135, 140 to 143, 150 to 153, 240, 241, 261 | lacks only 255 (Depth24Unorm_Stencil8, which this hardware does not have) |
-| OpenGL (AppleMetalOpenGLRenderer over the plug-in) | works, see `OPENGL_PLAN.md` | not tried; `newFunctionWithGLCoreIR:` is missing |
+| OpenGL (AppleMetalOpenGLRenderer over the plug-in) | works, see `OPENGL_PLAN.md`; `tools/gl_probe.m` shows logic operations ignored and a uniform block beside a texture not bound | works as far as `tools/gl_probe.m` asks (all of it, on the RX 7800 XT, private run of one process; no application was run); gaps below |
 | VCN video decoding | works | not tried |
 
 Selectors the runtime plug-in logged as not implemented during these runs: `protectionOptions` (command buffer, heap), `setGPUPriority:` and `setBackgroundGPUPriority:` (queue), `globalTraceObjectID` (compute encoder), `bitCodeFileSize`, `bitCodeOffset` and `libraryData` (function), `externFunctionNames` (library), `isDrawable` and `length` (texture).
+
+## OpenGL
+
+`RedNaviMTL/rt/gl.m` makes the functions: Apple's `libGLVMPlugin` generates an LLVM module from the renderer's request, the module is stated as Metal (the runtime refuses the language name "OpenGL GLSL") and its arguments get the names the renderer binds them by. A uniform block `k` is at AIR buffer 18 + k in a vertex function and 2 + k in a fragment function. In a GL pass the runtime is given `(znear + zfar) / 2` as `znear`, because the renderer passes `glDepthRange` as the Intel and AMD drivers take it and the runtime maps as an Apple GPU does; lists restart at the restart index too.
+
+Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`), the multisample resolves with `yInvert` (`set...ResolveTexture:...yInvert:`), `gpuCoreCount`, `singleFPConfig`. Not tried: geometry shaders, transform feedback, any application.
 
 ## Known from reading the code, not yet tried
 

@@ -36,6 +36,10 @@ void rn_argument_install(Class k, Class sup);
 void rn_stitch_install(Class k, Class sup);
 void rn_indirect_install(Class k, Class sup);
 void rn_residency_install(Class k, Class sup);
+NSData *rn_gl_bitcode(NSData *request);      // gl.m
+void rn_gl_committed(id<MTLCommandBuffer> c);
+BOOL rn_gl_idle(void);                 // none of the command buffers committed since is still running
+void rn_gl_wait(void);
 // What an encoder has bound, which executing an indirect command buffer leaves as it was. The buffers are the application's to keep.
 typedef struct { __unsafe_unretained id<MTLBuffer> buffer; NSUInteger offset; } RNBound;
 #define RN_BOUND 31

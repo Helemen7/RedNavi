@@ -71,4 +71,8 @@ static void rn_release_pages(void *context) { ((void (^)(void))CFBridgingRelease
 - (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range {}
 - (void)removeAllDebugMarkers {}
+// Private, for AppleMetalOpenGLRenderer, as a texture's.
+- (BOOL)isComplete { return rn_gl_idle(); }
+- (BOOL)isWriteComplete { return rn_gl_idle(); }
+- (void)waitUntilComplete { rn_gl_wait(); }
 @end

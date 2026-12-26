@@ -58,6 +58,24 @@ static NSError *rn_pipeline_error(NSString *what) {
     return [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: what}];
 }
 
+// MTLRenderPipelineDescriptor's private properties, which OpenGL on Metal sets; all zero (Metal's defaults) where none is away from its default.
+static rn_rt_private_state rn_private_state(id desc) {
+    uint64_t (^read)(NSString *, uint64_t) = ^uint64_t(NSString *key, uint64_t other) {
+        NSString *is = [NSString stringWithFormat:@"is%@%@", [key substringToIndex:1].uppercaseString, [key substringFromIndex:1]];       // a BOOL's getter
+        return [desc respondsToSelector:NSSelectorFromString(key)] || [desc respondsToSelector:NSSelectorFromString(is)] ? [[desc valueForKey:key] unsignedLongLongValue] : other;
+    };
+    rn_rt_private_state s = {0};
+    s.open_gl = read(@"openGLModeEnabled", 0) != 0;
+    s.alpha_test = read(@"alphaTestEnabled", 0) != 0; s.alpha_function = (uint32_t)read(@"alphaTestFunction", 0);
+    s.logic_operation_enabled = read(@"logicOperationEnabled", 0) != 0; s.logic_operation = (uint32_t)read(@"logicOperation", 0);
+    s.point_smooth = read(@"pointSmoothEnabled", 0) != 0;
+    s.sample_coverage = [desc respondsToSelector:NSSelectorFromString(@"sampleCoverage")] ? [[desc valueForKey:@"sampleCoverage"] floatValue] : 1;
+    s.sample_mask = read(@"sampleMask", ~0ull);
+    s.set = s.open_gl || s.alpha_test || s.logic_operation_enabled || s.point_smooth || s.sample_coverage != 1 || s.sample_mask != ~0ull;
+    if (!s.set) s = (rn_rt_private_state){0};
+    return s;
+}
+
 // The description of a MTLRenderPipelineDescriptor or a MTLMeshRenderPipelineDescriptor; nil with the reason.
 static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **error) {
     RNRenderDescription *r = [RNRenderDescription new];
@@ -92,6 +110,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
         r->d.tess_factor_format = rn_u32(x.tessellationFactorFormat); r->d.tess_step_function = rn_u32(x.tessellationFactorStepFunction);
         r->d.tess_winding = rn_u32(x.tessellationOutputWindingOrder); r->d.tess_index_type = rn_u32(x.tessellationControlPointIndexType);
         r->d.tess_factor_scale = x.tessellationFactorScaleEnabled;
+        r->d.private_state = rn_private_state(x);
     }
     r->indirect = [desc respondsToSelector:@selector(supportIndirectCommandBuffers)] && [[desc valueForKey:@"supportIndirectCommandBuffers"] boolValue];
     if (own) return r;
@@ -161,8 +180,14 @@ static RedNaviMTLRenderPipelineState *rn_pipeline(id<MTLDevice> dev, id desc, MT
 @public
     id<MTLDevice> dev;
     NSString *label;
+    BOOL depthReads, depthWrites, stencilReads, stencilWrites;
 }
 - (void)dealloc { rn_rt_depth_stencil_free(s); }
+// Private: AppleMetalOpenGLRenderer asks what a state does to the depth and stencil attachments.
+- (BOOL)readsDepth { return depthReads; }
+- (BOOL)writesDepth { return depthWrites; }
+- (BOOL)readsStencil { return stencilReads; }
+- (BOOL)writesStencil { return stencilWrites; }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label; }
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){0}; }
@@ -178,6 +203,12 @@ static id rn_depth_stencil(id<MTLDevice> dev, MTLDepthStencilDescriptor *x) {
     RedNaviMTLDepthStencilState *state = [RedNaviMTLDepthStencilState new];
     state->s = rn_rt_depth_stencil_new(rn_rt(), &d);
     state->dev = dev; state->label = [x.label copy];
+    state->depthReads = x.depthCompareFunction != MTLCompareFunctionAlways && x.depthCompareFunction != MTLCompareFunctionNever;
+    state->depthWrites = x.depthWriteEnabled;
+    for (MTLStencilDescriptor *f in @[x.frontFaceStencil ?: [MTLStencilDescriptor new], x.backFaceStencil ?: [MTLStencilDescriptor new]]) {
+        if (f.stencilCompareFunction != MTLCompareFunctionAlways && f.stencilCompareFunction != MTLCompareFunctionNever) state->stencilReads = YES;
+        if (f.writeMask && (f.stencilFailureOperation || f.depthFailureOperation || f.depthStencilPassOperation)) state->stencilWrites = YES;
+    }
     if (state->s) return state;
     rn_log("depth stencil state: %s", rn_rt_error());
     return nil;

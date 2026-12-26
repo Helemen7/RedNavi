@@ -253,7 +253,11 @@ RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     size_t n = 0;
     dispatch_data_t whole = held && ![held isKindOfClass:[NSData class]] ? dispatch_data_create_map(held, &p, &n) : nil;
     NSData *air = whole ? [[NSData alloc] initWithBytesNoCopy:(void *)p length:n deallocator:^(void *b, NSUInteger length) { (void)whole; }] : held;
-    RedNaviMTLFunction *own = air.length ? (RedNaviMTLFunction *)[[[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:NULL] newFunctionWithName:f.name] : nil;
+    // bitcodeType 1: an OpenGL function, whose data is the request for its AIR (gl.m). Its module names the entry.
+    const BOOL gl = [(id)f respondsToSelector:sel_registerName("bitcodeType")] && ((NSUInteger (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeType")) == 1;
+    if (gl) air = rn_gl_bitcode([air copy]);
+    RedNaviMTLLibrary *library = air.length ? [[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:NULL] : nil;
+    RedNaviMTLFunction *own = (RedNaviMTLFunction *)[library newFunctionWithName:gl ? library.functionNames.firstObject : f.name];
     if (own && f.functionConstantsDictionary.count) rn_log("function %s from source: its constant values are not carried over", f.name.UTF8String);
     if (own) objc_setAssociatedObject(f, &own_key, own, OBJC_ASSOCIATION_RETAIN);
     return own;

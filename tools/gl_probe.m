@@ -46,6 +46,107 @@ static GLuint compile(GLenum type, const char *src) {
     return s;
 }
 
+// Further state a GL program sets: clip space z in [-w, w] with a depth test, the colour logic operation, flat shading from the last vertex, a restart index, a uniform block
+// with a texture, and a multisampled resolve. Returns how many are wrong.
+static int features(void) {
+    static const char *vs = "#version 330 core\nlayout(location=0) in vec3 p; layout(location=1) in vec4 c; flat out vec4 v; out vec2 uv;\n"
+        "layout(std140) uniform V { vec4 shift; };\n"
+        "void main(){ v = c; uv = p.xy * 0.5 + 0.5; gl_Position = vec4(p, 1.0) + shift; }\n";
+    static const char *fsFlat = "#version 330 core\nflat in vec4 v; out vec4 o; void main(){ o = v; }\n";
+    static const char *fsTex = "#version 330 core\nflat in vec4 v; in vec2 uv; out vec4 o; uniform sampler2D t; layout(std140) uniform U { vec4 tint; }; layout(std140) uniform W { vec4 more; }; uniform float half_;\n"
+        "void main(){ o = texture(t, uv) * tint * more * half_; }\n";
+    int bad = 0;
+    GLuint programs[2];
+    const char *fragments[2] = {fsFlat, fsTex};
+    for (int i = 0; i < 2; i++) {
+        GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fragments[i]);
+        programs[i] = glCreateProgram();
+        glAttachShader(programs[i], v); glAttachShader(programs[i], f); glLinkProgram(programs[i]);
+    }
+    GLuint fbo, rb, depth, vao, vbo, ibo, tex, ubo;
+    glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGenRenderbuffers(1, &rb); glBindRenderbuffer(GL_RENDERBUFFER, rb); glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 16, 16);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    glGenRenderbuffers(1, &depth); glBindRenderbuffer(GL_RENDERBUFFER, depth); glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 16, 16);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    glGenVertexArrays(1, &vao); glBindVertexArray(vao);
+    glGenBuffers(1, &vbo); glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 7 * 4, 0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 7 * 4, (void *)12);
+    glViewport(0, 0, 16, 16);
+    glDisable(GL_BLEND);
+    // one triangle over the whole target at depth z, its last vertex's colour c
+    void (^cover)(float, float, float, float) = ^(float z, float r, float g, float b) {
+        const float d[21] = {-1, -1, z, 0.5f, 0.5f, 0.5f, 1,  3, -1, z, 0.5f, 0.5f, 0.5f, 1,  -1, 3, z, r, g, b, 1};
+        glBufferData(GL_ARRAY_BUFFER, sizeof d, d, GL_STATIC_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    };
+    int (^is)(const char *, int, int, int) = ^int(const char *what, int r, int g, int b) {
+        uint8_t p[4] = {0};
+        glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+        const int wrong = abs(p[0] - r) + abs(p[1] - g) + abs(p[2] - b) > 6;
+        const GLenum e = glGetError();
+        printf("  %-28s %3d %3d %3d, want %3d %3d %3d%s%s\n", what, p[0], p[1], p[2], r, g, b, wrong ? "  BAD" : "", e ? "  (GL error)" : "");
+        return wrong || e;
+    };
+    // the vertex shader's block, at binding 2: nothing is shifted
+    const float none[4] = {0}, one[4] = {1, 1, 1, 1};
+    GLuint vubo, wubo;
+    glGenBuffers(1, &vubo); glBindBuffer(GL_UNIFORM_BUFFER, vubo); glBufferData(GL_UNIFORM_BUFFER, sizeof none, none, GL_STATIC_DRAW);
+    glGenBuffers(1, &wubo); glBindBuffer(GL_UNIFORM_BUFFER, wubo); glBufferData(GL_UNIFORM_BUFFER, sizeof one, one, GL_STATIC_DRAW);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 2, vubo);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 1, wubo);
+    for (int i = 0; i < 2; i++) glUniformBlockBinding(programs[i], glGetUniformBlockIndex(programs[i], "V"), 2);
+    glUseProgram(programs[0]);
+    glClearColor(0, 0, 0, 1); glClearDepth(1); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    cover(-0.5f, 0, 1, 0);
+    bad += is("flat colour, z = -0.5", 0, 255, 0);
+    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    cover(-0.5f, 0, 1, 0); cover(0.0f, 1, 0, 0);
+    bad += is("depth, z -0.5 before 0", 0, 255, 0);
+    glDisable(GL_DEPTH_TEST);
+    glClear(GL_COLOR_BUFFER_BIT); cover(0, 1, 1, 0);
+    glEnable(GL_COLOR_LOGIC_OP); glLogicOp(GL_XOR); cover(0, 0, 1, 1); glDisable(GL_COLOR_LOGIC_OP);
+    bad += is("logic op xor", 255, 0, 255);
+    // a strip cut by the restart index 9: without the restart the middle of the target would be covered
+    {
+        const float d[] = {-1, -1, 0, 1, 0, 0, 1,  -0.9f, -1, 0, 1, 0, 0, 1,  -1, -0.9f, 0, 1, 0, 0, 1,  1, 1, 0, 1, 0, 0, 1,  0.9f, 1, 0, 1, 0, 0, 1,  1, 0.9f, 0, 1, 0, 0, 1};
+        const uint32_t index[] = {0, 1, 2, 9, 3, 4, 5};
+        glGenBuffers(1, &ibo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo); glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof index, index, GL_STATIC_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, sizeof d, d, GL_STATIC_DRAW);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_PRIMITIVE_RESTART); glPrimitiveRestartIndex(9);
+        glDrawElements(GL_TRIANGLE_STRIP, 7, GL_UNSIGNED_INT, 0);
+        glDisable(GL_PRIMITIVE_RESTART);
+        bad += is("primitive restart index", 0, 0, 0);
+    }
+    const uint8_t white[16] = {200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255};
+    glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    const float tint[4] = {1, 1, 1, 1};
+    glGenBuffers(1, &ubo); glBindBuffer(GL_UNIFORM_BUFFER, ubo); glBufferData(GL_UNIFORM_BUFFER, sizeof tint, tint, GL_STATIC_DRAW);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
+    glUseProgram(programs[1]);
+    glUniformBlockBinding(programs[1], glGetUniformBlockIndex(programs[1], "U"), 0);
+    glUniformBlockBinding(programs[1], glGetUniformBlockIndex(programs[1], "W"), 1);
+    glUniform1i(glGetUniformLocation(programs[1], "t"), 0);
+    glUniform1f(glGetUniformLocation(programs[1], "half_"), 0.5f);
+    cover(0, 0, 0, 0);
+    bad += is("texture, uniforms, block", 100, 50, 25);
+    // four samples, resolved by a blit
+    GLuint msfb, msrb;
+    glGenFramebuffers(1, &msfb); glBindFramebuffer(GL_FRAMEBUFFER, msfb);
+    glGenRenderbuffers(1, &msrb); glBindRenderbuffer(GL_RENDERBUFFER, msrb); glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA8, 16, 16);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msrb);
+    glUseProgram(programs[0]); cover(0, 0, 1, 1);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, msfb); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glBlitFramebuffer(0, 0, 16, 16, 0, 0, 16, 16, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    bad += is("4 samples, resolved", 0, 255, 255);
+    return bad;
+}
+
 // Returns 0 when the pixels are right, 1 when not, 2 when the context could not be made.
 static int probeOne(CGLRendererInfoObj info, int idx, int W, int H) {
     GLint rid = 0, accel = 0, vram = 0, online = 0;
@@ -133,6 +234,7 @@ static int probeOne(CGLRendererInfoObj info, int idx, int W, int H) {
         if (d > 6) bad++;
     }
     free(px);
+    bad += features();
     result = bad ? 1 : 0;
     printf("  %s\n", result ? "FAIL" : "PASS");
 done:

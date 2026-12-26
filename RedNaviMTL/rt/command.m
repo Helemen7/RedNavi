@@ -230,7 +230,10 @@ void rn_surface_use(RNSurfaceBinds *b, RedNaviMTLCommandBuffer *cb, RNWrites wri
     [[self record] enqueueOn:queue->q];
     REFUSE(rn_rt_command_buffer_enqueue(c));
 }
+// Private: AppleMetalOpenGLRenderer commits with it.
+- (void)commitAndHold { [self commit]; }
 - (void)commit {
+    rn_gl_committed(self);
     if (!record) { REFUSE(rn_rt_command_buffer_commit(c)); return; }
     // RN_RT_TEST_FAIL (tools/rt_surface_test.m): a command buffer so labelled is treated as failed once it has run, which nothing but a broken card does otherwise.
     static int test = -1;
