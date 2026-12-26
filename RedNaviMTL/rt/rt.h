@@ -35,6 +35,7 @@ void rn_render_install(Class k, Class sup);
 void rn_argument_install(Class k, Class sup);
 void rn_stitch_install(Class k, Class sup);
 void rn_indirect_install(Class k, Class sup);
+void rn_residency_install(Class k, Class sup);
 // What an encoder has bound, which executing an indirect command buffer leaves as it was. The buffers are the application's to keep.
 typedef struct { __unsafe_unretained id<MTLBuffer> buffer; NSUInteger offset; } RNBound;
 #define RN_BOUND 31

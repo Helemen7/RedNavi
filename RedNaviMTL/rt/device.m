@@ -97,6 +97,7 @@ void rn_compute_install(Class k, Class sup) {
     rn_argument_install(k, sup);
     rn_stitch_install(k, sup);
     rn_indirect_install(k, sup);
+    rn_residency_install(k, sup);
     // The working set is the card's VRAM less 1 GB kept for the system, as in compute.m. The base class answers from system memory.
     rn_make(k, sup, "recommendedMaxWorkingSetSize", "Q16@0:8", ^uint64_t(id self) {
         const uint64_t v = rn_rt_device_vram(rn_rt());
