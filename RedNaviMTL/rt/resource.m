@@ -8,6 +8,8 @@
     id<MTLDevice> dev;
     NSUInteger len;
     MTLResourceOptions options;
+    id<MTLHeap> owner;       // the heap the buffer lies in, or nil
+    BOOL aliasable;
 }
 @synthesize label;
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(MTLResourceOptions)o bytes:(const void *)bytes {
@@ -16,6 +18,11 @@
     const MTLStorageMode mode = self.storageMode;
     b = rn_rt_buffer_new(rn_rt(), l, mode == MTLStorageModePrivate ? RN_RT_PRIVATE : mode == MTLStorageModeManaged ? RN_RT_MANAGED : RN_RT_SHARED, bytes);
     if (!b) rn_log("buffer of %lu bytes, options 0x%lx: %s", (unsigned long)l, (unsigned long)o, rn_rt_error());
+    return b ? self : nil;
+}
+- (instancetype)initWithHeap:(id<MTLHeap>)heap buffer:(rn_rt_buffer *)buffer length:(NSUInteger)l options:(MTLResourceOptions)o {
+    if (!(self = [super init])) return nil;       // ARC then deallocs nothing: the buffer is freed below
+    dev = heap.device; owner = heap; len = l; options = o; b = buffer;
     return b ? self : nil;
 }
 static void rn_release_pages(void *context) { ((void (^)(void))CFBridgingRelease(context))(); }
@@ -41,13 +48,14 @@ static void rn_release_pages(void *context) { ((void (^)(void))CFBridgingRelease
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)((options & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift); }
 - (MTLHazardTrackingMode)hazardTrackingMode {
     const MTLHazardTrackingMode m = (MTLHazardTrackingMode)((options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
-    return m == MTLHazardTrackingModeDefault ? MTLHazardTrackingModeTracked : m;      // what the runtime does with a buffer outside a heap
+    if (m != MTLHazardTrackingModeDefault) return m;
+    return owner ? owner.hazardTrackingMode : MTLHazardTrackingModeTracked;       // Metal's defaults; the runtime tracks every resource all the same
 }
 - (NSUInteger)allocatedSize { return len; }
-- (id<MTLHeap>)heap { return nil; }
-- (NSUInteger)heapOffset { return 0; }
-- (BOOL)isAliasable { return NO; }
-- (void)makeAliasable {}
+- (id<MTLHeap>)heap { return owner; }
+- (NSUInteger)heapOffset { return owner ? rn_rt_buffer_heap_offset(b) : 0; }
+- (BOOL)isAliasable { return aliasable; }
+- (void)makeAliasable { if (owner) { rn_rt_buffer_make_aliasable(b); aliasable = YES; } }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)token { return KERN_SUCCESS; }
 - (id<MTLBuffer>)remoteStorageBuffer { return nil; }

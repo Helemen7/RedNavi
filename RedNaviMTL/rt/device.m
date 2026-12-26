@@ -61,13 +61,11 @@ void rn_refused(const char *what) {
     rn_log("%s", line.UTF8String);
 }
 
-// Installs a method on the device class. Each block returns what its selector's "new" says, retained, as an integer: ARC would not give it away.
-static void rn_make(Class k, Class sup, const char *name, const char *enc, id block) {
+void rn_make(Class k, Class sup, const char *name, const char *enc, id block) {
     SEL s = sel_registerName(name);
     Method m = class_getInstanceMethod(sup, s);
     class_addMethod(k, s, imp_implementationWithBlock(block), m ? method_getTypeEncoding(m) : enc);
 }
-#define GIVE(object) ((uintptr_t)CFBridgingRetain(object))
 
 static MTLComputePipelineDescriptor *rn_descriptor(id<MTLFunction> f) {
     MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
@@ -84,6 +82,9 @@ static id rn_library_file(id self, NSString *path, NSError **error) {
 // Everything the device makes. What is not here yet is Metal's base class's, which has no driver below it.
 void rn_compute_install(Class k, Class sup) {
     rn_caps_install(k, sup);
+    rn_texture_install(k, sup);
+    rn_sampler_install(k, sup);
+    rn_heap_install(k, sup);
     rn_make(k, sup, "newCommandQueue", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:0]); });
     rn_make(k, sup, "newCommandQueueWithMaxCommandBufferCount:", "@24@0:8Q16", ^uintptr_t(id self, NSUInteger n) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:n]); });
     rn_make(k, sup, "newCommandQueueWithDescriptor:", "@24@0:8@16", ^uintptr_t(id self, id d) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:[[d valueForKey:@"maxCommandBufferCount"] unsignedIntegerValue]]); });
@@ -136,6 +137,7 @@ void rn_compute_install(Class k, Class sup) {
         later(self, d, ^(id p, NSError *e) { h(p, nil, e); });
     });
 
+    rn_make(k, sup, "newFence", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLFence alloc] initWithDevice:self]); });
     rn_make(k, sup, "newSharedEvent", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLSharedEvent alloc] initWithDevice:self]); });
     rn_make(k, sup, "newEvent", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLSharedEvent alloc] initWithDevice:self]); });
 }

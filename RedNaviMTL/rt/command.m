@@ -31,6 +31,23 @@ static void rn_notified(void *context, uint64_t value) { ((void (^)(uint64_t))CF
 - (MTLSharedEventHandle *)newSharedEventHandle { rn_log("newSharedEventHandle: not written yet"); return nil; }
 @end
 
+@implementation RedNaviMTLFence { id<MTLDevice> dev; }
+@synthesize label;
+- (instancetype)initWithDevice:(id<MTLDevice>)d {
+    if (!(self = [super init])) return nil;
+    dev = d;
+    f = rn_rt_fence_new(rn_rt());
+    if (!f) rn_log("fence: %s", rn_rt_error());
+    return f ? self : nil;
+}
+- (void)dealloc { rn_rt_fence_free(f); }
+- (id<MTLDevice>)device { return dev; }
+@end
+
+#define TEX(x) ((x) ? ((RedNaviMTLTexture *)(x))->t : NULL)
+#define SMP(x) ((x) ? ((RedNaviMTLSamplerState *)(x))->s : NULL)
+#define BUF(x) (((RedNaviMTLBuffer *)(x))->b)
+
 // -------------------------------------------------------------------------------------------------------------------------------------------------------- encoders
 @interface RedNaviMTLCommandEncoder : NSObject <MTLCommandEncoder> {
 @public
@@ -65,8 +82,21 @@ static void rn_notified(void *context, uint64_t value) { ((void (^)(uint64_t))CF
 - (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_bytes(e, p, n, rn_u32(i))); }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_threadgroup_memory(e, rn_u32(n), rn_u32(i))); }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
-    if ([r isKindOfClass:[RedNaviMTLBuffer class]]) REFUSE(rn_rt_compute_use_buffer(e, ((RedNaviMTLBuffer *)r)->b, (uint32_t)u));
+    if ([r isKindOfClass:[RedNaviMTLBuffer class]]) REFUSE(rn_rt_compute_use_buffer(e, BUF(r), (uint32_t)u));
+    else if ([r isKindOfClass:[RedNaviMTLTexture class]]) REFUSE(rn_rt_compute_use_texture(e, TEX(r), (uint32_t)u));
 }
+- (void)useHeap:(id<MTLHeap>)h { REFUSE(rn_rt_compute_use_heap(e, ((RedNaviMTLHeap *)h)->h)); }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useHeap:h[i]]; }
+- (void)setTexture:(id<MTLTexture>)x atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_texture(e, TEX(x), rn_u32(i))); }
+- (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])x withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setTexture:x[i] atIndex:r.location + i]; }
+- (void)setSamplerState:(id<MTLSamplerState>)x atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_sampler(e, SMP(x), rn_u32(i))); }
+- (void)setSamplerState:(id<MTLSamplerState>)x lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_sampler_lod(e, SMP(x), lo, hi, rn_u32(i))); }
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])x withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setSamplerState:x[i] atIndex:r.location + i]; }
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])x lodMinClamps:(const float [])lo lodMaxClamps:(const float [])hi withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self setSamplerState:x[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i];
+}
+- (void)updateFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_update_fence(e, ((RedNaviMTLFence *)f)->f)); }
+- (void)waitForFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_wait_fence(e, ((RedNaviMTLFence *)f)->f)); }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) [self useResource:r[i] usage:u]; }
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { REFUSE(rn_rt_compute_dispatch_threadgroups(e, SIZE3(g), SIZE3(t))); }
 - (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { REFUSE(rn_rt_compute_dispatch_threads(e, SIZE3(g), SIZE3(t))); }
@@ -89,7 +119,44 @@ static void rn_notified(void *context, uint64_t value) { ((void (^)(uint64_t))CF
     REFUSE(rn_rt_blit_copy_buffer(e, ((RedNaviMTLBuffer *)s)->b, so, ((RedNaviMTLBuffer *)d)->b, o, n));
 }
 - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v { REFUSE(rn_rt_blit_fill_buffer(e, ((RedNaviMTLBuffer *)b)->b, r.location, r.length, v)); }
-- (void)synchronizeResource:(id<MTLResource>)r { if ([r isKindOfClass:[RedNaviMTLBuffer class]]) REFUSE(rn_rt_blit_synchronize_buffer(e, ((RedNaviMTLBuffer *)r)->b)); }
+- (void)synchronizeResource:(id<MTLResource>)r {
+    if ([r isKindOfClass:[RedNaviMTLBuffer class]]) REFUSE(rn_rt_blit_synchronize_buffer(e, BUF(r)));
+    else if ([r isKindOfClass:[RedNaviMTLTexture class]]) REFUSE(rn_rt_blit_synchronize_texture(e, TEX(r)));
+}
+- (void)synchronizeTexture:(id<MTLTexture>)x slice:(NSUInteger)slice level:(NSUInteger)level { REFUSE(rn_rt_blit_synchronize_texture_level(e, TEX(x), rn_u32(slice), rn_u32(level))); }
+#define PLACE(slice, level, o) (&(rn_rt_texture_place){rn_u32(slice), rn_u32(level), {rn_u32((o).x), rn_u32((o).y), rn_u32((o).z)}})
+- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)d
+        destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)o {
+    REFUSE(rn_rt_blit_copy_texture(e, TEX(s), PLACE(ss, sl, so), SIZE3(n), TEX(d), PLACE(ds, dl, o)));
+}
+- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds
+        destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)slices levelCount:(NSUInteger)levels {
+    REFUSE(rn_rt_blit_copy_texture_levels(e, TEX(s), rn_u32(ss), rn_u32(sl), TEX(d), rn_u32(ds), rn_u32(dl), rn_u32(slices), rn_u32(levels)));
+}
+- (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d { REFUSE(rn_rt_blit_copy_texture_whole(e, TEX(s), TEX(d))); }
+- (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi sourceSize:(MTLSize)n
+        toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)o options:(MTLBlitOption)options {
+    REFUSE(rn_rt_blit_copy_buffer_to_texture(e, BUF(s), &(rn_rt_buffer_layout){so, bpr, bpi}, SIZE3(n), TEX(d), PLACE(ds, dl, o), rn_u32(options)));
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi sourceSize:(MTLSize)n
+        toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)o {
+    [self copyFromBuffer:s sourceOffset:so sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:n toTexture:d destinationSlice:ds destinationLevel:dl destinationOrigin:o options:MTLBlitOptionNone];
+}
+- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)n toBuffer:(id<MTLBuffer>)d
+        destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi options:(MTLBlitOption)options {
+    REFUSE(rn_rt_blit_copy_texture_to_buffer(e, TEX(s), PLACE(ss, sl, so), SIZE3(n), BUF(d), &(rn_rt_buffer_layout){o, bpr, bpi}, rn_u32(options)));
+}
+- (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)n toBuffer:(id<MTLBuffer>)d
+        destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi {
+    [self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:n toBuffer:d destinationOffset:o destinationBytesPerRow:bpr destinationBytesPerImage:bpi options:MTLBlitOptionNone];
+}
+- (void)generateMipmapsForTexture:(id<MTLTexture>)x { REFUSE(rn_rt_blit_generate_mipmaps(e, TEX(x))); }
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)x { REFUSE(rn_rt_blit_optimize_contents(e, TEX(x), 0)); }
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)x slice:(NSUInteger)s level:(NSUInteger)l { REFUSE(rn_rt_blit_optimize_contents_level(e, TEX(x), 0, rn_u32(s), rn_u32(l))); }
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)x { REFUSE(rn_rt_blit_optimize_contents(e, TEX(x), 1)); }
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)x slice:(NSUInteger)s level:(NSUInteger)l { REFUSE(rn_rt_blit_optimize_contents_level(e, TEX(x), 1, rn_u32(s), rn_u32(l))); }
+- (void)updateFence:(id<MTLFence>)f { REFUSE(rn_rt_blit_update_fence(e, ((RedNaviMTLFence *)f)->f)); }
+- (void)waitForFence:(id<MTLFence>)f { REFUSE(rn_rt_blit_wait_fence(e, ((RedNaviMTLFence *)f)->f)); }
 @end
 
 // ------------------------------------------------------------------------------------------------------------------------------------------ command buffer and queue

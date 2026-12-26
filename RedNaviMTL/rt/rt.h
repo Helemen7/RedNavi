@@ -21,6 +21,12 @@ void rn_caps_install(Class k, Class sup);
 NSError *rn_rt_nserror(NSErrorDomain domain, NSInteger code, NSString *what);     // `what` and the reason of this thread's last failure
 uint32_t rn_u32(NSUInteger v);            // saturates: the runtime then refuses the value, where a cut one would pass
 void rn_refused(const char *what);        // an encoder call the runtime refused: Metal has no error to answer, so it is logged, once per place and reason
+// Installs a method on the device class. Each block returns what its selector's "new" says, retained, as an integer: ARC would not give it away.
+void rn_make(Class k, Class sup, const char *name, const char *enc, id block);
+#define GIVE(object) ((uintptr_t)CFBridgingRetain(object))
+void rn_texture_install(Class k, Class sup);
+void rn_sampler_install(Class k, Class sup);
+void rn_heap_install(Class k, Class sup);
 
 @interface RedNaviMTLBuffer : NSObject <MTLBuffer> {
 @public
@@ -28,6 +34,38 @@ void rn_refused(const char *what);        // an encoder call the runtime refused
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d length:(NSUInteger)l options:(MTLResourceOptions)o bytes:(const void *)bytes;
 - (instancetype)initWithDevice:(id<MTLDevice>)d noCopy:(void *)bytes length:(NSUInteger)l options:(MTLResourceOptions)o deallocator:(void (^)(void *, NSUInteger))dealloc;
+- (instancetype)initWithHeap:(id<MTLHeap>)heap buffer:(rn_rt_buffer *)buffer length:(NSUInteger)l options:(MTLResourceOptions)o;     // takes the buffer over
+@end
+
+@interface RedNaviMTLTexture : NSObject <MTLTexture> {
+@public
+    rn_rt_texture *t;
+    rn_rt_texture_desc desc;      // what the runtime holds of it
+}
+// Takes the texture over; nil (and nothing to free) where it is null.
+- (instancetype)initWithDevice:(id<MTLDevice>)d texture:(rn_rt_texture *)texture descriptor:(MTLTextureDescriptor *)requested;
+- (instancetype)initWithHeap:(id<MTLHeap>)heap texture:(rn_rt_texture *)texture descriptor:(MTLTextureDescriptor *)requested;
+@end
+rn_rt_texture_desc rn_texture_desc(MTLTextureDescriptor *d);
+
+@interface RedNaviMTLSamplerState : NSObject <MTLSamplerState> {
+@public
+    rn_rt_sampler *s;
+}
+@end
+
+@interface RedNaviMTLHeap : NSObject <MTLHeap> {
+@public
+    rn_rt_heap *h;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLHeapDescriptor *)desc;
+@end
+
+@interface RedNaviMTLFence : NSObject <MTLFence> {
+@public
+    rn_rt_fence *f;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)d;
 @end
 
 @interface RedNaviMTLLibrary : NSObject <MTLLibrary> {
