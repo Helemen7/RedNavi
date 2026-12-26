@@ -216,6 +216,8 @@ test:
 	./build/mode_regs_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_fb_test.cpp -o build/navi33_fb_test
 	./build/navi33_fb_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/vram_pool_test.cpp -o build/vram_pool_test
+	./build/vram_pool_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/display_policy_test.cpp -o build/display_policy_test
 	./build/display_policy_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/accel_abi_test.cpp -o build/accel_abi_test

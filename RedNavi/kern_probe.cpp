@@ -101,6 +101,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "gfx11.h"
 #include "rn_uapi.h"
+#include "vram_pool.h"
 #include "splash_1920x1080.h"
 #include "gc_regs.h"
 #include "asic.h"
@@ -322,41 +323,6 @@ class RedNaviProbe : public IOService {
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
     struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; IOMemoryDescriptor *umd; uint32_t mapRefs; bool dying; };   // umd: a buffer over a caller's memory (RN_UC_BO_USERPTR), wired by prepare(); md is then null
-    // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
-    // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
-    struct VramPool {
-        struct Seg { uint64_t first, pages; };
-        static constexpr uint32_t kMax = 256;
-        Seg seg[kMax];
-        uint32_t n {0};
-        uint64_t totalPages {0}, freePages {0};
-        void init(uint64_t base, uint64_t bytes) { n = 1; seg[0] = {base / 4096, bytes / 4096}; totalPages = freePages = bytes / 4096; }
-        void add(uint64_t base, uint64_t bytes) { if (n < kMax) { seg[n++] = {base / 4096, bytes / 4096}; totalPages += bytes / 4096; freePages += bytes / 4096; } }
-        bool alloc(uint64_t bytes, uint64_t *off) {
-            const uint64_t pages = bytes / 4096;
-            for (uint32_t i = 0; i < n; i++) {
-                if (seg[i].pages < pages) continue;
-                *off = seg[i].first * 4096;
-                seg[i].first += pages; seg[i].pages -= pages;
-                if (seg[i].pages == 0) { for (uint32_t k = i + 1; k < n; k++) seg[k - 1] = seg[k]; n--; }
-                freePages -= pages;
-                return true;
-            }
-            return false;
-        }
-        void release(uint64_t off, uint64_t bytes) {
-            const uint64_t first = off / 4096, pages = bytes / 4096;
-            uint32_t i = 0;
-            while (i < n && seg[i].first < first) i++;
-            const bool joinPrev = i > 0 && seg[i - 1].first + seg[i - 1].pages == first;
-            const bool joinNext = i < n && first + pages == seg[i].first;
-            if (joinPrev && joinNext) { seg[i - 1].pages += pages + seg[i].pages; for (uint32_t k = i + 1; k < n; k++) seg[k - 1] = seg[k]; n--; }
-            else if (joinPrev) seg[i - 1].pages += pages;
-            else if (joinNext) { seg[i].first = first; seg[i].pages += pages; }
-            else if (n < kMax) { for (uint32_t k = n; k > i; k--) seg[k] = seg[k - 1]; seg[i] = {first, pages}; n++; }
-            freePages += pages;                               // (a full list loses the range's address space, never its accounting)
-        }
-    };
     VramPool devPool, visPool;
     IODeviceMemory *bar0Mem {nullptr};                    // the PCI aperture of VRAM (BAR0), whose first visPool.. bytes the CPU reaches
     int createVramBo(uint32_t size, bool visible);
@@ -8168,7 +8134,7 @@ class IOAccelRedNaviClient : public IOUserClient {
             return kIOReturnSuccess;
         }
         case AMDGPU_INFO_VRAM_USAGE: case AMDGPU_INFO_VIS_VRAM_USAGE: {
-            const RedNaviProbe::VramPool &p = r->query == AMDGPU_INFO_VIS_VRAM_USAGE ? gpuOwner->visPool : gpuOwner->devPool;
+            const VramPool &p = r->query == AMDGPU_INFO_VIS_VRAM_USAGE ? gpuOwner->visPool : gpuOwner->devPool;
             const uint64_t v = r->query == AMDGPU_INFO_VIS_VRAM_USAGE ? (p.totalPages - p.freePages) * 4096
                                                                       : (gpuOwner->devPool.totalPages - gpuOwner->devPool.freePages + gpuOwner->visPool.totalPages - gpuOwner->visPool.freePages) * 4096;
             putOut(out, outSize, &v, sizeof(v));
@@ -9590,13 +9556,16 @@ void RedNaviProbe::sdmaTest() {
         // The pool ends 256 MB below the PSP TMR (the 7800 XT: TMR at 15.5 GB, pool end 0x3D0000000); a board without a known TMR offset keeps 768 MB free at the top.
         const uint64_t devTop = (board && board->psp_tmr_mb ? static_cast<uint64_t>(board->psp_tmr_mb) << 20 : (static_cast<uint64_t>(vramMbytes) << 20) - 0x20000000ull) - 0x10000000ull;
         const uint64_t devBase = kVmTables + static_cast<uint64_t>(kVmPoolTotal) * 4096;
-        if (devTop > devBase) devPool.init(devBase, devTop - devBase);
+        VramPool *const pools[] = {&devPool, &visPool};
+        for (VramPool *p : pools)
+            if (!p->seg) p->seg = static_cast<VramPool::Seg *>(IOMalloc(sizeof(VramPool::Seg) * VramPool::kMax));   // null: the pool stays empty and buffers go to host memory
+        if (devTop > devBase) devPool.add(devBase, devTop - devBase);
         if (apLen >= 0x10000000ull) {
             if (inheritPipe) {     // a Navi 33 board on the GOP's pipe: Pipe 1's cursor and flip surfaces sit behind Pipe 0's cursor, and no high display surfaces are kept
-                visPool.init(kRNPipe1FlipVramEnd, kRNKernelVramOff - kRNPipe1FlipVramEnd);
+                visPool.add(kRNPipe1FlipVramEnd, kRNKernelVramOff - kRNPipe1FlipVramEnd);
                 visPool.add(kRNHighVramOff, kRNApertureEnd - kRNHighVramOff);
             } else {
-                visPool.init(kRNCursorVramOff + kRNCursorVramSize, kRNKernelVramOff - (kRNCursorVramOff + kRNCursorVramSize));
+                visPool.add(kRNCursorVramOff + kRNCursorVramSize, kRNKernelVramOff - (kRNCursorVramOff + kRNCursorVramSize));
                 visPool.add(kRNVisPoolHighOff, kRNApertureEnd - kRNVisPoolHighOff);
             }
         }
@@ -11081,6 +11050,8 @@ void RedNaviProbe::stop(IOService *provider) {
         if (bos[i].bus) IOFree(bos[i].bus, sizeof(uint64_t) * (bos[i].size / 4096));
     }
     boCount = 0;
+    VramPool *const pools[] = {&devPool, &visPool};
+    for (VramPool *p : pools) { if (p->seg) IOFree(p->seg, sizeof(VramPool::Seg) * VramPool::kMax); *p = {}; }
     if (bos) { IOFree(bos, sizeof(RNBo) * kBoCap); bos = nullptr; }
     if (boLock) { IOLockFree(boLock); boLock = nullptr; }
     if (vmPtLock) { IOLockFree(vmPtLock); vmPtLock = nullptr; }
