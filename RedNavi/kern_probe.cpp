@@ -7877,11 +7877,12 @@ class IOAccelRedNaviClient : public IOUserClient {
 
     // Synchronisation objects (rn_uapi.h): the binary state and a timeline per object. Work that signals one is attached as a number of this connection's
     // fence and counts as done when the fence has reached it; nothing here is in the kernel's way, it is all evaluated when somebody looks.
+    static constexpr uint32_t kMaxPend = 32;
     struct Syncobj {
         bool used, binSignaled;
         uint32_t binSeq;                           // work attached to the binary state (0: none)
         uint64_t tlValue;                          // the timeline, as far as it is known to be done
-        struct { uint64_t point; uint32_t seq; } pend[8];   // work attached to timeline points
+        struct { uint64_t point; uint32_t seq; } pend[kMaxPend];   // work attached to timeline points, of one queue in the order of its numbers
         uint32_t npend;
     };
     static constexpr uint32_t kMaxSync = 512;
@@ -8059,14 +8060,25 @@ class IOAccelRedNaviClient : public IOUserClient {
         for (uint32_t i = 0; i < s.npend; i++) if (s.pend[i].point >= point) return true;
         return false;
     }
-    bool canAttach(Syncobj &s, uint64_t point) {
+    // More work than the list holds is not refused: the driver takes a refused job for a lost card. metal2vulkan's runtime signals one timeline from every queue of the program, three
+    // jobs each: with a list of 8 (until 2026-12-26) four busy queues were enough, and WindowServer lost its device seconds after the boot. The newest entry of the same queue takes
+    // the point over instead, which then signals with the later of the two jobs: late, never early.
+    bool canAttach(Syncobj &s, uint64_t point, uint32_t seqRing) {
         if (point == 0) return true;
         tlNow(s);
-        return s.npend < 8;
+        return s.npend < kMaxPend || lastOfRing(s, seqRing) < kMaxPend;
+    }
+    static uint32_t lastOfRing(const Syncobj &s, uint32_t ring) {
+        for (uint32_t i = s.npend; i-- > 0;) if (ringOf(s.pend[i].seq) == ring) return i;
+        return kMaxPend;
     }
     void attachWork(Syncobj &s, uint64_t point, uint32_t seq) {
         if (point == 0) { s.binSignaled = false; s.binSeq = seq; return; }
-        if (s.npend < 8) { s.pend[s.npend].point = point; s.pend[s.npend].seq = seq; s.npend++; }
+        if (s.npend < kMaxPend) { s.pend[s.npend].point = point; s.pend[s.npend].seq = seq; s.npend++; return; }
+        const uint32_t i = lastOfRing(s, ringOf(seq));
+        if (i == kMaxPend) return;                                        // canAttach was asked first
+        if (point > s.pend[i].point) s.pend[i].point = point;
+        s.pend[i].seq = seq;
     }
     void signalNow(Syncobj &s, uint64_t point) {
         if (point == 0) { s.binSignaled = true; s.binSeq = 0; }
@@ -8390,14 +8402,14 @@ public:
                 if (in->in_count > RN_UC_SUBMIT_SYNC_MAX || in->out_count > RN_UC_SUBMIT_SYNC_MAX) break;
                 bool badSync = false;
                 for (uint32_t i = 0; i < in->in_count; i++) if (!findSync(in->in[i].handle)) badSync = true;
-                for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
+                for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point, vcn ? 2 : gfx ? 1 : 0)) badSync = true; }
                 if (badSync) break;
                 IOReturn waitRc = kIOReturnSuccess;                                 // the objects this work waits for, before anything goes to the ring
                 for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(in->in[i].handle, in->in[i].point, 10000, true, false);
                 if (waitRc != kIOReturnSuccess) { rc = waitRc; break; }
                 if (in->in_count > 0) {
                     if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { rc = kIOReturnNotOpen; break; }
-                    for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
+                    for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point, vcn ? 2 : gfx ? 1 : 0)) badSync = true; }
                     if (badSync) { rc = kIOReturnBadArgument; break; }
                 }
                 int hw = -1;                                                         // a VMID for this address space; one that has work in flight is not taken from another space
@@ -8717,7 +8729,7 @@ public:
                 uint32_t seq = 0;                                                     // not done yet: the destination waits for the same work
                 if (in->src_point == 0) seq = src->binSeq;
                 else for (uint32_t i = 0; i < src->npend; i++) if (src->pend[i].point >= in->src_point) { seq = src->pend[i].seq; break; }
-                if (seq == 0 || !canAttach(*dst, in->dst_point)) break;
+                if (seq == 0 || !canAttach(*dst, in->dst_point, ringOf(seq))) break;
                 attachWork(*dst, in->dst_point, seq);
                 rc = kIOReturnSuccess;
             }
