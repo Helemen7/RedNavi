@@ -177,10 +177,14 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
 MTLRenderPipelineReflection *rn_render_reflection(char *json);
 MTLComputePipelineReflection *rn_compute_reflection(char *json);
 
+// The texture indices a pipeline's stage writes, from its reflection. A texture with ShaderWrite usage that a shader only reads is not written back to its surface.
+typedef struct { uint64_t w[2]; } RNWrites;
+RNWrites rn_texture_writes(NSArray *bindings);      // all of them for nil
 @interface RedNaviMTLRenderPipelineState : NSObject <MTLRenderPipelineState> {
 @public
     rn_rt_render_pipeline *p;
 }
+- (RNWrites)textureWrites:(int)stage;      // vertex, fragment, object, mesh
 @end
 
 @interface RedNaviMTLDepthStencilState : NSObject <MTLDepthStencilState> {
@@ -194,6 +198,7 @@ MTLComputePipelineReflection *rn_compute_reflection(char *json);
     rn_rt_compute_pipeline *p;
 }
 + (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error;
+- (RNWrites)textureWrites;
 @end
 
 @interface RedNaviMTLSharedEvent : NSObject <MTLSharedEvent> {
@@ -212,6 +217,17 @@ MTLComputePipelineReflection *rn_compute_reflection(char *json);
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d max:(NSUInteger)max;
 @end
+
+// The surface textures with ShaderWrite usage that an encoder has bound, by stage. It has one only when there is such a texture.
+@interface RNSurfaceBinds : NSObject {
+@public
+    uint64_t mask[2];
+    id<MTLTexture> t[128];
+}
+- (void)set:(id<MTLTexture>)x at:(NSUInteger)i;      // nil or a texture that nothing writes back clears the place
+@end
+@class RedNaviMTLCommandBuffer;
+void rn_surface_use(RNSurfaceBinds *b, RedNaviMTLCommandBuffer *cb, RNWrites writes);      // before a draw or a dispatch
 
 @interface RedNaviMTLCommandBuffer : NSObject <MTLCommandBuffer> {
 @public

@@ -268,6 +268,12 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
     uint32_t max, width, memory;
     RedNaviMTLFunction *function;       // for the reflection
     BOOL indirect;
+    RNWrites writes;
+    dispatch_once_t writesOnce;
+}
+- (RNWrites)textureWrites {
+    dispatch_once(&writesOnce, ^{ self->writes = rn_texture_writes(self.reflection.bindings); });
+    return writes;
 }
 + (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error {
     if (error) *error = nil;

@@ -65,6 +65,8 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
     rn_rt_render_encoder *e;
     NSMutableArray *held;       // of a parallel encoder's child: what its recorded calls name, until they are made
     __unsafe_unretained id<MTLRenderPipelineState> pipeline;
+    RNSurfaceBinds *surfaces[4];        // vertex, fragment, object, mesh
+    BOOL anySurfaces;
     RNBound VertexBound[RN_BOUND], FragmentBound[RN_BOUND], ObjectBound[RN_BOUND], MeshBound[RN_BOUND];
 }
 @end
@@ -80,6 +82,15 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 // The runtime's recorded calls hold its own objects; this holds the Metal ones, whose pages and surfaces must stay.
 - (void)keep:(id)x { if (x) [held addObject:x]; }
 
+- (void)bindSurface:(id<MTLTexture>)x at:(NSUInteger)i in:(uint32_t)stage {
+    const int n = stage == RN_RT_VERTEX ? 0 : stage == RN_RT_FRAGMENT ? 1 : stage == RN_RT_OBJECT ? 2 : 3;
+    if (!surfaces[n] && x && ((RedNaviMTLTexture *)x)->surf) { surfaces[n] = [RNSurfaceBinds new]; anySurfaces = YES; }
+    [surfaces[n] set:x at:i];
+}
+- (void)useSurfaces {
+    for (int n = 0; n < 4; n++) if (surfaces[n]) rn_surface_use(surfaces[n], cb, [(RedNaviMTLRenderPipelineState *)pipeline textureWrites:n]);
+}
+#define SURFACES if (anySurfaces) [self useSurfaces]
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)s { pipeline = s; [self keep:s]; REFUSE(rn_rt_render_set_pipeline(e, ((RedNaviMTLRenderPipelineState *)s)->p)); }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)s { REFUSE(rn_rt_render_set_depth_stencil(e, s ? ((RedNaviMTLDepthStencilState *)s)->s : NULL)); }
 
@@ -89,7 +100,7 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 - (void)set##Name##Buffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r { \
     for (NSUInteger i = 0; i < r.length; i++) [self set##Name##Buffer:b[i] offset:o[i] atIndex:r.location + i]; } \
 - (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { rn_bind(Name##Bound, i, nil, 0); REFUSE(rn_rt_render_set_bytes(e, stage, p, n, rn_u32(i))); } \
-- (void)set##Name##Texture:(id<MTLTexture>)x atIndex:(NSUInteger)i { [self keep:x]; [cb use:x write:(x.usage & MTLTextureUsageShaderWrite) != 0]; REFUSE(rn_rt_render_set_texture(e, stage, TEX(x), rn_u32(i))); } \
+- (void)set##Name##Texture:(id<MTLTexture>)x atIndex:(NSUInteger)i { [self keep:x]; [cb use:x write:NO]; [self bindSurface:x at:i in:stage]; REFUSE(rn_rt_render_set_texture(e, stage, TEX(x), rn_u32(i))); } \
 - (void)set##Name##Textures:(const id<MTLTexture> __unsafe_unretained [])x withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self set##Name##Texture:x[i] atIndex:r.location + i]; } \
 - (void)set##Name##SamplerState:(id<MTLSamplerState>)x atIndex:(NSUInteger)i { [self keep:x]; REFUSE(rn_rt_render_set_sampler(e, stage, SMP(x), rn_u32(i))); } \
 - (void)set##Name##SamplerState:(id<MTLSamplerState>)x lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i { \
@@ -147,15 +158,15 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 
 #define PRIM(p) rn_u32(p)
 - (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)base {
-    REFUSE(rn_rt_render_draw(e, PRIM(p), rn_u32(s), rn_u32(n), rn_u32(i), rn_u32(base)));
+    SURFACES; REFUSE(rn_rt_render_draw(e, PRIM(p), rn_u32(s), rn_u32(n), rn_u32(i), rn_u32(base)));
 }
 - (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i { [self drawPrimitives:p vertexStart:s vertexCount:n instanceCount:i baseInstance:0]; }
 - (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n { [self drawPrimitives:p vertexStart:s vertexCount:n instanceCount:1 baseInstance:0]; }
-- (void)drawPrimitives:(MTLPrimitiveType)p indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o { [self keep:b]; REFUSE(rn_rt_render_draw_indirect(e, PRIM(p), BUF(b), o)); }
+- (void)drawPrimitives:(MTLPrimitiveType)p indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o { [self keep:b]; SURFACES; REFUSE(rn_rt_render_draw_indirect(e, PRIM(p), BUF(b), o)); }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o instanceCount:(NSUInteger)i
                    baseVertex:(NSInteger)vertex baseInstance:(NSUInteger)base {
     [self keep:b];
-    REFUSE(rn_rt_render_draw_indexed(e, PRIM(p), rn_u32(n), rn_u32(t), BUF(b), o, rn_u32(i), (int32_t)vertex, rn_u32(base)));
+    SURFACES; REFUSE(rn_rt_render_draw_indexed(e, PRIM(p), rn_u32(n), rn_u32(t), BUF(b), o, rn_u32(i), (int32_t)vertex, rn_u32(base)));
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o instanceCount:(NSUInteger)i {
     [self drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:b indexBufferOffset:o instanceCount:i baseVertex:0 baseInstance:0];
@@ -166,14 +177,14 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o indirectBuffer:(id<MTLBuffer>)args
          indirectBufferOffset:(NSUInteger)ao {
     [self keep:b]; [self keep:args];
-    REFUSE(rn_rt_render_draw_indexed_indirect(e, PRIM(p), rn_u32(t), BUF(b), o, BUF(args), ao));
+    SURFACES; REFUSE(rn_rt_render_draw_indexed_indirect(e, PRIM(p), rn_u32(t), BUF(b), o, BUF(args), ao));
 }
 
-- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { REFUSE(rn_rt_render_draw_mesh_threadgroups(e, SIZE3(g), SIZE3(o), SIZE3(m))); }
-- (void)drawMeshThreads:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { REFUSE(rn_rt_render_draw_mesh_threads(e, SIZE3(g), SIZE3(o), SIZE3(m))); }
+- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { SURFACES; REFUSE(rn_rt_render_draw_mesh_threadgroups(e, SIZE3(g), SIZE3(o), SIZE3(m))); }
+- (void)drawMeshThreads:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { SURFACES; REFUSE(rn_rt_render_draw_mesh_threads(e, SIZE3(g), SIZE3(o), SIZE3(m))); }
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)off threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
     [self keep:b];
-    REFUSE(rn_rt_render_draw_mesh_indirect(e, BUF(b), off, SIZE3(o), SIZE3(m)));
+    SURFACES; REFUSE(rn_rt_render_draw_mesh_indirect(e, BUF(b), off, SIZE3(o), SIZE3(m)));
 }
 
 - (void)setTessellationFactorBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o instanceStride:(NSUInteger)s { [self keep:b]; REFUSE(rn_rt_render_set_tess_factor_buffer(e, BUF(b), o, s)); }
@@ -181,21 +192,21 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 - (void)drawPatches:(NSUInteger)k patchStart:(NSUInteger)s patchCount:(NSUInteger)n patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po instanceCount:(NSUInteger)i
        baseInstance:(NSUInteger)base {
     [self keep:pi];
-    REFUSE(rn_rt_render_draw_patches(e, rn_u32(k), rn_u32(s), rn_u32(n), BUF(pi), po, NULL, 0, rn_u32(i), rn_u32(base)));
+    SURFACES; REFUSE(rn_rt_render_draw_patches(e, rn_u32(k), rn_u32(s), rn_u32(n), BUF(pi), po, NULL, 0, rn_u32(i), rn_u32(base)));
 }
 - (void)drawIndexedPatches:(NSUInteger)k patchStart:(NSUInteger)s patchCount:(NSUInteger)n patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po
     controlPointIndexBuffer:(id<MTLBuffer>)ci controlPointIndexBufferOffset:(NSUInteger)co instanceCount:(NSUInteger)i baseInstance:(NSUInteger)base {
     [self keep:pi]; [self keep:ci];
-    REFUSE(rn_rt_render_draw_patches(e, rn_u32(k), rn_u32(s), rn_u32(n), BUF(pi), po, BUF(ci), co, rn_u32(i), rn_u32(base)));
+    SURFACES; REFUSE(rn_rt_render_draw_patches(e, rn_u32(k), rn_u32(s), rn_u32(n), BUF(pi), po, BUF(ci), co, rn_u32(i), rn_u32(base)));
 }
 - (void)drawPatches:(NSUInteger)k patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po indirectBuffer:(id<MTLBuffer>)args indirectBufferOffset:(NSUInteger)ao {
     [self keep:pi]; [self keep:args];
-    REFUSE(rn_rt_render_draw_patches_indirect(e, rn_u32(k), BUF(pi), po, NULL, 0, BUF(args), ao));
+    SURFACES; REFUSE(rn_rt_render_draw_patches_indirect(e, rn_u32(k), BUF(pi), po, NULL, 0, BUF(args), ao));
 }
 - (void)drawIndexedPatches:(NSUInteger)k patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po controlPointIndexBuffer:(id<MTLBuffer>)ci
     controlPointIndexBufferOffset:(NSUInteger)co indirectBuffer:(id<MTLBuffer>)args indirectBufferOffset:(NSUInteger)ao {
     [self keep:pi]; [self keep:ci]; [self keep:args];
-    REFUSE(rn_rt_render_draw_patches_indirect(e, rn_u32(k), BUF(pi), po, BUF(ci), co, BUF(args), ao));
+    SURFACES; REFUSE(rn_rt_render_draw_patches_indirect(e, rn_u32(k), BUF(pi), po, BUF(ci), co, BUF(args), ao));
 }
 
 // The runtime tracks every resource whatever the stages; it takes no stage mask.

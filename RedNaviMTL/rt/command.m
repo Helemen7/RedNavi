@@ -33,15 +33,29 @@
 - (void)popDebugGroup {}
 @end
 
+@implementation RNSurfaceBinds
+- (void)set:(id<MTLTexture>)x at:(NSUInteger)i {
+    if (i >= 128) return;
+    const BOOL written = x && ((RedNaviMTLTexture *)x)->surf && (x.usage & MTLTextureUsageShaderWrite);
+    t[i] = written ? x : nil;
+    mask[i / 64] = (mask[i / 64] & ~(1ull << (i % 64))) | (uint64_t)written << (i % 64);
+}
+@end
+void rn_surface_use(RNSurfaceBinds *b, RedNaviMTLCommandBuffer *cb, RNWrites writes) {
+    for (int w = 0; w < 2; w++) for (uint64_t m = b->mask[w] & writes.w[w]; m; m &= m - 1) [cb use:b->t[w * 64 + __builtin_ctzll(m)] write:YES];
+}
+
 @interface RedNaviMTLComputeCommandEncoder : RedNaviMTLCommandEncoder <MTLComputeCommandEncoder> {
 @public
     rn_rt_compute_encoder *e;
     MTLDispatchType kind;
     __unsafe_unretained id<MTLComputePipelineState> pipeline;
     RNBound bound[RN_BOUND];
+    RNSurfaceBinds *surfaces;
 }
 @end
 @implementation RedNaviMTLComputeCommandEncoder
+#define SURFACES if (surfaces) rn_surface_use(surfaces, cb, [(RedNaviMTLComputePipelineState *)pipeline textureWrites])
 - (void)endEncoding { if (e) rn_rt_compute_end(e); e = NULL; }
 - (void)dealloc { [self endEncoding]; }
 - (MTLDispatchType)dispatchType { return kind; }
@@ -63,7 +77,9 @@
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_table(e, t ? ((RedNaviMTLVisibleFunctionTable *)t)->t : NULL, rn_u32(i))); }
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])t withBufferRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setVisibleFunctionTable:t[i] atBufferIndex:r.location + i]; }
 - (void)setTexture:(id<MTLTexture>)x atIndex:(NSUInteger)i {
-    [cb use:x write:(x.usage & MTLTextureUsageShaderWrite) != 0];
+    [cb use:x write:NO];
+    if (!surfaces && x && ((RedNaviMTLTexture *)x)->surf) surfaces = [RNSurfaceBinds new];
+    [surfaces set:x at:i];
     REFUSE(rn_rt_compute_set_texture(e, TEX(x), rn_u32(i)));
 }
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])x withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setTexture:x[i] atIndex:r.location + i]; }
@@ -88,10 +104,10 @@
 - (void)updateFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_update_fence(e, ((RedNaviMTLFence *)f)->f)); }
 - (void)waitForFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_wait_fence(e, ((RedNaviMTLFence *)f)->f)); }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) [self useResource:r[i] usage:u]; }
-- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { REFUSE(rn_rt_compute_dispatch_threadgroups(e, SIZE3(g), SIZE3(t))); }
-- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { REFUSE(rn_rt_compute_dispatch_threads(e, SIZE3(g), SIZE3(t))); }
+- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { SURFACES; REFUSE(rn_rt_compute_dispatch_threadgroups(e, SIZE3(g), SIZE3(t))); }
+- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { SURFACES; REFUSE(rn_rt_compute_dispatch_threads(e, SIZE3(g), SIZE3(t))); }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)t {
-    REFUSE(rn_rt_compute_dispatch_indirect(e, ((RedNaviMTLBuffer *)b)->b, o, SIZE3(t)));
+    SURFACES; REFUSE(rn_rt_compute_dispatch_indirect(e, ((RedNaviMTLBuffer *)b)->b, o, SIZE3(t)));
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { rn_rt_compute_barrier(e); }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n { rn_rt_compute_barrier(e); }

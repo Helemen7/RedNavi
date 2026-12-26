@@ -6,6 +6,7 @@
 //   clang -fobjc-arc -mmacosx-version-min=14.0 -framework Foundation -framework Metal -framework CoreImage -framework CoreGraphics -framework MetalPerformanceShaders rt_features_test.m -o rt_features_test
 //   rt_features_test [name...]      each part runs in a process of its own, so that one crash is one line
 #import <CoreImage/CoreImage.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <mach-o/dyld.h>
@@ -412,6 +413,41 @@ static int mesh(void) { return meshDraw(0); }
 static int meshWithObject(void) { return meshDraw(1); }
 
 // ------------------------------------------------------------------------------------------------------------------------------------------------ residency, IO, memory
+// A surface texture with ShaderWrite usage that the kernel only reads: what the CPU writes into the surface while the command buffer waits must survive it.
+static int surfaceOnlyRead(void) {
+    IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @64, (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')});
+    NEED(s, @"no surface");
+    MTLTextureDescriptor *x = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+    x.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> t = [d newTextureWithDescriptor:x iosurface:s plane:0];
+    NSError *e = nil;
+    id<MTLLibrary> l = [d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void first(texture2d<float> t [[texture(0)]], device float4 *out [[buffer(0)]]) { out[0] = t.read(uint2(0, 0)); }" options:nil error:&e];
+    id<MTLComputePipelineState> p = kernel(l, @"first", &e);
+    NEED(t && p, @"%@", e.localizedDescription ?: @"no texture");
+    IOSurfaceLock(s, 0, NULL); memset(IOSurfaceGetBaseAddress(s), 0x11, IOSurfaceGetAllocSize(s)); IOSurfaceUnlock(s, 0, NULL);
+    id<MTLSharedEvent> gate = [d newSharedEvent];
+    id<MTLBuffer> out = buffer(16);
+    id<MTLCommandBuffer> c = [q commandBuffer];
+    [c encodeWaitForEvent:gate value:1];
+    id<MTLComputeCommandEncoder> enc = [c computeCommandEncoder];
+    [enc setComputePipelineState:p]; [enc setTexture:t atIndex:0]; [enc setBuffer:out offset:0 atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc endEncoding];
+    [c commit];
+    usleep(200000);
+    IOSurfaceLock(s, 0, NULL); memset(IOSurfaceGetBaseAddress(s), 0x22, IOSurfaceGetAllocSize(s)); IOSurfaceUnlock(s, 0, NULL);
+    gate.signaledValue = 1;
+    [c waitUntilCompleted];
+    NEED(c.status == MTLCommandBufferStatusCompleted, @"command buffer: %@", c.error.localizedDescription);
+    usleep(200000);
+    IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+    const uint32_t now = *(const uint32_t *)IOSurfaceGetBaseAddress(s);
+    IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+    CFRelease(s);
+    SAME(now, 0x22222222);
+    return 0;
+}
 static int residency(void) {
     NEED([d respondsToSelector:@selector(newResidencySetWithDescriptor:error:)], @"no residency sets");
     NSError *e = nil;
@@ -544,7 +580,7 @@ static const struct { const char *name; int (*f)(void); } parts[] = {
     {"argument-encoder-function", argumentEncoderOfFunction}, {"argument-encoder-arguments", argumentEncoderOfArguments}, {"argument-buffer-direct", argumentBufferDirect},
     {"visible-function-table", functionTable}, {"linked-functions", linkedFunctions}, {"render-function-table", renderFunctionTable}, {"stitched-functions", stitched}, {"dynamic-library", dynamicLibrary},
     {"binary-archive", binaryArchive}, {"indirect-compute", indirectCompute}, {"indirect-render", indirectRender}, {"depth-bounds", depthBounds},
-    {"vertex-amplification", amplification}, {"mesh-draw", mesh}, {"mesh-object-draw", meshWithObject}, {"residency-set", residency}, {"io-queue", ioQueue},
+    {"vertex-amplification", amplification}, {"mesh-draw", mesh}, {"mesh-object-draw", meshWithObject}, {"residency-set", residency}, {"surface-only-read", surfaceOnlyRead}, {"io-queue", ioQueue},
     {"memory-figures", memoryFigures}, {"counters", counters}, {"sparse", sparse}, {"raytracing", raytracing}, {"metal4", metal4}, {"pixel-formats", formats},
     {"msaa", msaa}, {"core-image", coreImage}, {"mps", mps}};
 

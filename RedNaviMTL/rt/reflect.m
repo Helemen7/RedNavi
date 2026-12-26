@@ -149,6 +149,16 @@ static NSDictionary<NSString *, NSArray *> *rn_stages(char *json) {
 - (NSArray *)arguments { return (id)self.bindings; }
 @end
 
+RNWrites rn_texture_writes(NSArray *bindings) {
+    RNWrites out = {{0, 0}};
+    if (!bindings) return (RNWrites){{~0ull, ~0ull}};
+    for (RNBinding *b in bindings) {
+        if (b.type != MTLBindingTypeTexture || b.access == MTLBindingAccessReadOnly) continue;
+        for (NSUInteger i = b.index; i < b.index + b.arrayLength && i < 128; i++) out.w[i / 64] |= 1ull << (i % 64);
+    }
+    return out;
+}
+
 MTLRenderPipelineReflection *rn_render_reflection(char *json) {
     NSDictionary *stages = rn_stages(json);
     if (!stages) return nil;

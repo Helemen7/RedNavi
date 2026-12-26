@@ -102,12 +102,22 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
 @implementation RedNaviMTLRenderPipelineState {
 @public
     RNRenderDescription *description_;      // for the reflection
+    RNWrites writes[4];
+    dispatch_once_t writesOnce;
     id<MTLDevice> dev;
     NSString *label;
 }
 - (void)dealloc { rn_rt_render_pipeline_free(p); }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label; }
+- (RNWrites)textureWrites:(int)stage {
+    dispatch_once(&writesOnce, ^{
+        MTLRenderPipelineReflection *r = self.reflection;
+        NSArray *all[4] = {r.vertexBindings, r.fragmentBindings, r.objectBindings, r.meshBindings};
+        for (int i = 0; i < 4; i++) self->writes[i] = rn_texture_writes(r ? all[i] : nil);
+    });
+    return writes[stage];
+}
 - (MTLRenderPipelineReflection *)reflection { return rn_render_reflection(rn_rt_render_reflection(&description_->d)); }
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
