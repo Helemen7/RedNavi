@@ -8,8 +8,8 @@
 // Command buffers in flight. A surface has `agreed`, the IOSurface seed at which the private texture and the pages hold the same picture, as seen by the order of commits. Everything is
 // decided at commit time, under one lock that serializes the commits of command buffers that use surfaces, because the runtime runs them in the order they were committed (one VkQueue):
 //  - a used surface is loaded (pages to private, in a command buffer of its own committed just before, on the same queue) when it was never loaded, when its seed is not `agreed`, when a
-//    load is still pending on another queue (that one may sit behind an event wait, and this one would overtake it), or when the command buffer was enqueued explicitly (its place in the
-//    order was fixed before its commit, so what commits see between the two says nothing about it). The load sets `agreed` to the seed at commit;
+//    load is still pending on another queue (that one may sit behind an event wait, and this one would overtake it), or when the command buffer was enqueued explicitly and the last load
+//    was committed after that (its place in the order is before that load). The load sets `agreed` to the seed at commit;
 //  - a second command buffer committed before the first has completed therefore finds `agreed` equal to the seed, loads nothing, and runs after the first on the private texture;
 //  - a written surface is copied back to the pages at the end of the command buffer (and before an event it signals);
 //  - at completion the seed is moved with an empty lock and unlock. `agreed` follows it only if the seed was still `agreed` before the move, that is, if nobody else wrote the surface
@@ -24,6 +24,7 @@
 #import "rt.h"
 #import <IOSurface/IOSurface.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 #define RN_PARKED 64
@@ -43,6 +44,7 @@ static pthread_mutex_t rn_state_mutex = PTHREAD_MUTEX_INITIALIZER;      // the f
     RedNaviMTLBuffer *pages;
     BOOL scanout, valid, pagesStale;
     uint32_t agreed, loads, misses;
+    uint64_t loadedAt;                // rn_order at the last load
     rn_rt_queue *loadQueue;
     unsigned textures;                // the MTLTextures over it that are alive
     uint64_t used;                    // clock_gettime_nsec_np at the last texture made or command buffer committed
@@ -55,6 +57,7 @@ static pthread_mutex_t rn_state_mutex = PTHREAD_MUTEX_INITIALIZER;      // the f
 @end
 
 static NSMutableDictionary<NSNumber *, RNSurface *> *rn_all;      // by surface ID and plane
+static _Atomic uint64_t rn_order;                                  // counts loads: a command buffer enqueued explicitly takes the number as its place
 static RNSurface *rn_newest;                                       // the scanout surface written last: a new one of the ring starts from it
 
 static uint64_t rn_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -211,6 +214,16 @@ static BOOL rn_copy(rn_rt_blit_encoder *e, RNSurface *s, BOOL load, const RedNav
     return ok;
 }
 static void rn_record_completed(void *context);
+
+// For the diagnosis of a slow desktop: how much the command buffers with surfaces cost the card, and what the copies above move.
+static struct { _Atomic uint64_t buffers, card, loads, loaded, stores, stored, shown, handed, waits, waited, first, seed, order, other, kept; } rn_n;
+void rn_surface_counts(double seconds) {
+#define TAKE(f) ((double)atomic_exchange(&rn_n.f, 0))
+    const double buffers = TAKE(buffers), card = TAKE(card);
+    rn_log("surfaces: in %.1f s %.0f command buffers, %.2f ms of the card each; %.0f loads of %.0f MB (%.0f first, %.0f by the seed, %.0f enqueued before a load, %.0f pending on another queue), %.0f write backs of %.0f MB (%.0f kept on the card), %.0f copies to the display (%.0f leases handed on), %.0f waits of %.0f ms", seconds,
+           buffers, buffers ? card / buffers / 1e6 : 0, TAKE(loads), TAKE(loaded) / 1e6, TAKE(first), TAKE(seed), TAKE(order), TAKE(other), TAKE(stores), TAKE(stored) / 1e6, TAKE(kept), TAKE(shown), TAKE(handed), TAKE(waits), TAKE(waited) / 1e6);
+#undef TAKE
+}
 static void rn_bump(IOSurfaceRef io) {
     if (IOSurfaceLock(io, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(io, 0, NULL);
 }
@@ -229,6 +242,7 @@ static void rn_bump(IOSurfaceRef io) {
     NSMutableArray<RNSurface *> *loads;             // loaded by the preamble
     RedNaviMTLBuffer *picture;                      // a copy of a shown frame, for diagnosis
     size_t pictureW, pictureH;
+    uint64_t place;                                 // rn_order at an explicit enqueue
     BOOL enqueued, committed, finished, failed;
 }
 - (instancetype)init {
@@ -247,7 +261,7 @@ static void rn_bump(IOSurfaceRef io) {
 // Before the command buffer's own enqueue: the loads have to run ahead of it.
 - (void)enqueueOn:(rn_rt_queue *)q {
     if (preamble || enqueued) return;
-    enqueued = YES;
+    enqueued = YES; place = rn_order;
     preamble = rn_rt_command_buffer_new(q);
     if (preamble) rn_rt_command_buffer_enqueue(preamble);
 }
@@ -264,6 +278,31 @@ static void rn_bump(IOSurfaceRef io) {
     }
 }
 
+// Takes over the lease an earlier command buffer still holds of the surface: a new lease would give the same display surface, and its picture would be shown unfinished. One handed on
+// twice is waited for, so that a surface written without a pause is shown all the same. (rn_commit_mutex held)
+- (BOOL)take:(RNFrame *)f of:(RNSurface *)s {
+    pthread_mutex_lock(&rn_state_mutex); RNRecord *h = s->holder; pthread_mutex_unlock(&rn_state_mutex);
+    if (!h || h == self) return NO;
+    BOOL wait = NO;
+    @synchronized (h) {
+        for (unsigned i = 0; i < h->nframes && !h->finished; i++) {
+            if (h->frames[i].id != s->sid || !h->frames[i].lease) continue;
+            if (h->frames[i].handed >= 2) { wait = YES; break; }
+            *f = h->frames[i];
+            f->handed++;
+            h->frames[i] = h->frames[--h->nframes];
+            rn_n.handed++;
+            return YES;
+        }
+    }
+    if (wait) {
+        const uint64_t from = rn_now();
+        [h waitFor:100];
+        rn_n.waits++; rn_n.waited += rn_now() - from;
+    }
+    return NO;
+}
+
 // Loads and write backs, decided in the order of commits (rn_commit_mutex held).
 - (void)prepare:(rn_rt_command_buffer *)buffer device:(id<MTLDevice>)d {
     rn_rt_blit_encoder *e = NULL;
@@ -271,7 +310,8 @@ static void rn_bump(IOSurfaceRef io) {
         if (!s->root) continue;
         pthread_mutex_lock(&rn_state_mutex);
         const uint32_t seed = IOSurfaceGetSeed(s->io);
-        const BOOL need = !s->pagesStale && (enqueued || !s->valid || seed != s->agreed || (s->loads && s->loadQueue != queue));
+        const BOOL need = !s->pagesStale && ((enqueued && s->loadedAt > place) || !s->valid || seed != s->agreed || (s->loads && s->loadQueue != queue));
+        if (need) { if (!s->valid) rn_n.first++; else if (seed != s->agreed) rn_n.seed++; else if (enqueued && s->loadedAt > place) rn_n.order++; else rn_n.other++; }
         RNSurface *from = nil;      // CoreDisplay draws only what changed: a new surface of the ring starts from the newest frame
         if (need && !s->valid && s->scanout && rn_newest && rn_newest != s && rn_newest->valid && rn_newest->w == s->w && rn_newest->h == s->h) from = rn_newest;
         pthread_mutex_unlock(&rn_state_mutex);
@@ -280,10 +320,11 @@ static void rn_bump(IOSurfaceRef io) {
             if (preamble && !e) e = rn_rt_blit_begin(preamble);
             if (e && (from ? rn_rt_blit_copy_texture_whole(e, from->root->t, s->root->t) : rn_copy(e, s, YES, s->pages, s->offset, s->row))) {
                 pthread_mutex_lock(&rn_state_mutex);
-                s->valid = YES; s->agreed = seed; s->loads++; s->loadQueue = queue; s->pagesStale = from != nil;
+                s->valid = YES; s->agreed = seed; s->loads++; s->loadQueue = queue; s->loadedAt = ++rn_order; s->pagesStale = from != nil;
                 pthread_mutex_unlock(&rn_state_mutex);
                 if (!loads) loads = [NSMutableArray new];
                 [loads addObject:s];
+                rn_n.loads++; rn_n.loaded += s->h * s->row;
             }
         }
     }
@@ -297,22 +338,27 @@ static void rn_bump(IOSurfaceRef io) {
         if (s->scanout && nframes < sizeof(frames) / sizeof(frames[0])) {
             uint32_t pitch = 0;
             RNFrame f;
-            RedNaviMTLBuffer *display = s->holder ? nil : rn_display_target(d, s->io, s->w, s->h, &s->misses, &pitch, &f);
+            RedNaviMTLBuffer *display = [self take:&f of:s] ? rn_display_again(d, &f, s->w, s->h, &pitch) : rn_display_target(d, s->io, s->w, s->h, &s->misses, &pitch, &f);
             if (display) {
                 to = display; offset = 0; row = pitch; shown = YES;
                 frames[nframes++] = f;
                 if (f.lease) s->holder = self;
             }
         }
-        if (s->root && ((!e && !(e = rn_rt_blit_begin(buffer))) || !rn_copy(e, s, NO, to, offset, row))) continue;
+        // CoreDisplay composes in surfaces of the same name that it never shows: once the frames go through leases, nobody reads their pages.
+        const BOOL kept = s->root && s->scanout && !shown && rn_scanout_direct();
+        if (s->root && !kept && ((!e && !(e = rn_rt_blit_begin(buffer))) || !rn_copy(e, s, NO, to, offset, row))) continue;
+        if (kept) rn_n.kept++;
+        else if (shown) rn_n.shown++;
+        else if (s->root) { rn_n.stores++; rn_n.stored += s->h * s->row; }
         if (shown && s->root && !picture && rn_picture_due()) {
             RedNaviMTLBuffer *b = [[RedNaviMTLBuffer alloc] initWithDevice:d length:s->w * s->h * 4 options:MTLResourceStorageModeShared bytes:NULL];
             if (b && rn_copy(e, s, NO, b, 0, s->w * 4)) { picture = b; pictureW = s->w; pictureH = s->h; }
         }
         pthread_mutex_lock(&rn_state_mutex);
-        if (s->root) s->pagesStale = shown;
+        if (s->root) s->pagesStale = shown || kept;
         pthread_mutex_unlock(&rn_state_mutex);
-        if (!shown) [stored addObject:s];
+        if (!shown && !kept) [stored addObject:s];
     }
     if (e) rn_rt_blit_end(e);
     [written removeAllObjects];
@@ -320,12 +366,6 @@ static void rn_bump(IOSurfaceRef io) {
 
 - (int)commit:(rn_rt_command_buffer *)buffer queue:(rn_rt_queue *)q device:(id<MTLDevice>)d owner:(id)owner failForTest:(BOOL)fail {
     c = buffer; queue = q; keep = owner; failed = fail;
-    // A lease of a surface that an earlier command buffer still holds would give the same display surface again: wait for that one, a frame's length at most.
-    for (RNSurface *s in written) {
-        if (!s->scanout) continue;
-        pthread_mutex_lock(&rn_state_mutex); RNRecord *h = s->holder; pthread_mutex_unlock(&rn_state_mutex);
-        if (h && h != self) [h waitFor:100];
-    }
     const BOOL surfaces = used.count != 0 || preamble != NULL;
     if (surfaces) pthread_mutex_lock(&rn_commit_mutex);
     if (surfaces) [self prepare:buffer device:d];
@@ -356,6 +396,9 @@ static void rn_record_completed(void *context) {
     RNRecord *r = CFBridgingRelease(context);
     rn_failed(r->c);
     if (r->preamble) rn_failed(r->preamble);
+    uint64_t t[4];
+    rn_rt_command_buffer_times(r->c, &t[0], &t[1], &t[2], &t[3]);
+    rn_n.buffers++; rn_n.card += t[3] - t[2];
     [r finish];
     NSArray<dispatch_block_t> *told;
     @synchronized (r) { r->finished = YES; told = r->handlers; r->handlers = [NSMutableArray new]; }      // the command buffer may be gone once `keep` is

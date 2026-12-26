@@ -7,8 +7,8 @@
 // whose mode has its size; with two heads of one size, for the head the kext has seen show it. A surface the kext has seen on no head gets two frames leased so that a new ring is shown
 // at once, then goes to its pages only (an intermediate surface of the same name is never shown).
 // Once a frame has been shown this way the accelerator's display transaction no longer copies surface pages, so where a lease fails for a surface of a head, the frame is copied into
-// that head's first display surface (it may tear; the alternative is a picture that stops). A frame spread over several command buffers is flipped at the first one's completion, and the
-// copies of the others go to the surfaces leased next: there is no hold of the kind compute.m's copy into the live scanout needed.
+// that head's first display surface (it may tear; the alternative is a picture that stops). A frame spread over several command buffers keeps one lease: a later one takes it over from an
+// earlier one that has not completed (surface.m), copies into the same display surface, and flips to it.
 #import "rt.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOSurface/IOSurface.h>
@@ -71,6 +71,7 @@ BOOL rn_scanout_is(MTLTextureDescriptor *x, IOSurfaceRef io) {
 BOOL rn_scanout_presents(void) { return rn_display_usable(); }
 
 static _Atomic BOOL rn_direct;      // a frame was shown through a lease: the accelerator copies no surface pages from then on
+BOOL rn_scanout_direct(void) { return rn_direct; }
 
 RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, size_t h, uint32_t *misses, uint32_t *pitch, RNFrame *frame) {
     if (!rn_display_usable()) return nil;
@@ -97,8 +98,28 @@ RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, 
     const BOOL leased = slot >= 0 && slot <= 2;
     if (!leased && !rn_direct) return nil;
     RedNaviMTLBuffer *b = rn_slot_buffer(d, (uint32_t)head * 3 + (leased ? (uint32_t)slot : 0), w, h, pitch);
-    if (b) *frame = (RNFrame){id, leased ? (uint32_t)slot : 0, (uint32_t)head, leased};
+    if (b) *frame = (RNFrame){id, leased ? (uint32_t)slot : 0, (uint32_t)head, 0, leased};
     return b;
+}
+RedNaviMTLBuffer *rn_display_again(id<MTLDevice> d, const RNFrame *f, size_t w, size_t h, uint32_t *pitch) { return rn_slot_buffer(d, f->head * 3 + f->slot, w, h, pitch); }
+
+// While /Users/Shared/rednavi-log exists, the line tools/bench_minimize.sh reads, in the old plug-in's words. rn_present_mutex held.
+static void rn_count_frame(void) {
+    static uint64_t since, last, longest;
+    static unsigned frames, late;
+    static BOOL on;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), gap = now - last;
+    if (now - since > 5000000000ull) {
+        if (on) rn_surface_counts((now - since) / 1e9);
+        if (on && frames) rn_log("frames: %u reached the scanout in %.1f s, longest gap %.1f ms, %u gaps over 12 ms", frames, (now - since) / 1e9, longest / 1e6, late);
+        on = access("/Users/Shared/rednavi-log", F_OK) == 0;
+        since = now; longest = 0; frames = late = 0;
+    }
+    if (last && gap < 100000000) {      // a longer one is a still picture
+        if (gap > longest) longest = gap;
+        late += gap > 12000000;
+    }
+    frames++; last = now;
 }
 
 void rn_display_commit(const RNFrame *f) {
@@ -109,6 +130,7 @@ void rn_display_commit(const RNFrame *f) {
         done = rn_scan_present((f->head ? RN_PRESENT_COMMIT_P1 : RN_PRESENT_COMMIT) | f->slot, 0) == 0;
     }
     if (done && rn_scan_present(RN_PRESENT_FRAME_DONE, 0) >= 0) rn_direct = YES;
+    rn_count_frame();
     pthread_mutex_unlock(&rn_present_mutex);
 }
 
