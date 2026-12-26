@@ -20,6 +20,7 @@
 #import <IOKit/IOKitLib.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 #include <os/lock.h>
@@ -87,6 +88,20 @@ extern CFDictionaryRef VTDecoderSessionGetDestinationPixelBufferAttributes(VTVid
 void rn_log(const char *fmt, ...);
 #ifndef RN_IN_MTL_PLUGIN                                            // inside the Metal plug-in these come from plugin.m and rn_vk.c
 // The libraries (RADV, FFmpeg) are the ones the Metal plug-in carries.
+#ifdef RN_IN_MTL_RUNTIME                                            // in the runtime plug-in, which has its own rn_log: the bundle this code is in
+const char *rn_vk_dir(void) {
+    static char dir[PATH_MAX];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info info;
+        if (dladdr((const void *)rn_vk_dir, &info) && info.dli_fname) {
+            NSString *macos = [@(info.dli_fname) stringByDeletingLastPathComponent];
+            strlcpy(dir, [[macos stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Resources/vk"].fileSystemRepresentation, sizeof dir);
+        }
+    });
+    return getenv("RN_VK_DIR") ? getenv("RN_VK_DIR") : dir;
+}
+#else
 static const char *const kVkDir = "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk";
 
 void rn_log(const char *fmt, ...) {
@@ -102,6 +117,7 @@ void rn_log(const char *fmt, ...) {
 }
 
 const char *rn_vk_dir(void) { return getenv("RN_VK_DIR") ? getenv("RN_VK_DIR") : kVkDir; }
+#endif
 int rn_vk_video_client_allowed(void) { return !getenv("RN_VIDEO_DISABLE"); }
 int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out) { (void)vk; (void)out; return 0; }   // no shared device: the bridge opens its own
 
@@ -265,7 +281,7 @@ __attribute__((visibility("default"))) OSStatus RedNaviVTDecoder_CreateInstance(
     return noErr;
 }
 
-#ifdef RN_IN_MTL_PLUGIN
+#if defined(RN_IN_MTL_PLUGIN) || defined(RN_IN_MTL_RUNTIME)
 // VTRegisterVideoDecoder(codec, factory) is VTRegisterVideoDecoderWithInfo(codec, NULL, factory); the info is the CMMatchingInfo of a bundle's Info.plist.
 extern OSStatus VTRegisterVideoDecoderWithInfo(FourCharCode codec, CFDictionaryRef info, OSStatus (*factory)(FourCharCode, CFAllocatorRef, VTVideoDecoderRef *));
 

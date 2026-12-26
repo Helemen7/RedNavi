@@ -33,23 +33,39 @@
 - (void)popDebugGroup {}
 @end
 
+@implementation RNSurfaceBinds
+- (void)set:(id<MTLTexture>)x at:(NSUInteger)i {
+    if (i >= 128) return;
+    const BOOL written = x && ((RedNaviMTLTexture *)x)->surf && (x.usage & MTLTextureUsageShaderWrite);
+    t[i] = written ? x : nil;
+    mask[i / 64] = (mask[i / 64] & ~(1ull << (i % 64))) | (uint64_t)written << (i % 64);
+}
+@end
+void rn_surface_use(RNSurfaceBinds *b, RedNaviMTLCommandBuffer *cb, RNWrites writes) {
+    for (int w = 0; w < 2; w++) for (uint64_t m = b->mask[w] & writes.w[w]; m; m &= m - 1) [cb use:b->t[w * 64 + __builtin_ctzll(m)] write:YES];
+}
+
 @interface RedNaviMTLComputeCommandEncoder : RedNaviMTLCommandEncoder <MTLComputeCommandEncoder> {
 @public
     rn_rt_compute_encoder *e;
     MTLDispatchType kind;
+    __unsafe_unretained id<MTLComputePipelineState> pipeline;
+    RNBound bound[RN_BOUND];
+    RNSurfaceBinds *surfaces;
 }
 @end
 @implementation RedNaviMTLComputeCommandEncoder
+#define SURFACES if (surfaces) rn_surface_use(surfaces, cb, [(RedNaviMTLComputePipelineState *)pipeline textureWrites])
 - (void)endEncoding { if (e) rn_rt_compute_end(e); e = NULL; }
 - (void)dealloc { [self endEncoding]; }
 - (MTLDispatchType)dispatchType { return kind; }
-- (void)setComputePipelineState:(id<MTLComputePipelineState>)s { REFUSE(rn_rt_compute_set_pipeline(e, ((RedNaviMTLComputePipelineState *)s)->p)); }
-- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_buffer(e, b ? ((RedNaviMTLBuffer *)b)->b : NULL, b ? o : 0, rn_u32(i))); }
-- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_buffer_offset(e, o, rn_u32(i))); }
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)s { pipeline = s; REFUSE(rn_rt_compute_set_pipeline(e, ((RedNaviMTLComputePipelineState *)s)->p)); }
+- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { rn_bind(bound, i, b, o); REFUSE(rn_rt_compute_set_buffer(e, b ? ((RedNaviMTLBuffer *)b)->b : NULL, b ? o : 0, rn_u32(i))); }
+- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { rn_bind_offset(bound, i, o); REFUSE(rn_rt_compute_set_buffer_offset(e, o, rn_u32(i))); }
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setBuffer:b[i] offset:o[i] atIndex:r.location + i];
 }
-- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_bytes(e, p, n, rn_u32(i))); }
+- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { rn_bind(bound, i, nil, 0); REFUSE(rn_rt_compute_set_bytes(e, p, n, rn_u32(i))); }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_threadgroup_memory(e, rn_u32(n), rn_u32(i))); }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
     if ([r isKindOfClass:[RedNaviMTLTexture class]]) [cb use:(id<MTLTexture>)r write:(u & MTLResourceUsageWrite) != 0];
@@ -58,8 +74,12 @@
 }
 - (void)useHeap:(id<MTLHeap>)h { REFUSE(rn_rt_compute_use_heap(e, ((RedNaviMTLHeap *)h)->h)); }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useHeap:h[i]]; }
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_table(e, t ? ((RedNaviMTLVisibleFunctionTable *)t)->t : NULL, rn_u32(i))); }
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])t withBufferRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setVisibleFunctionTable:t[i] atBufferIndex:r.location + i]; }
 - (void)setTexture:(id<MTLTexture>)x atIndex:(NSUInteger)i {
-    [cb use:x write:(x.usage & MTLTextureUsageShaderWrite) != 0];
+    [cb use:x write:NO];
+    if (!surfaces && x && ((RedNaviMTLTexture *)x)->surf) surfaces = [RNSurfaceBinds new];
+    [surfaces set:x at:i];
     REFUSE(rn_rt_compute_set_texture(e, TEX(x), rn_u32(i)));
 }
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])x withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setTexture:x[i] atIndex:r.location + i]; }
@@ -69,13 +89,25 @@
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])x lodMinClamps:(const float [])lo lodMaxClamps:(const float [])hi withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setSamplerState:x[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i];
 }
+// The commands' pipelines and buffers are theirs: what the encoder had is bound again. (A slot that held setBytes: is not.)
+- (void)restoreAfter:(void (NS_NOESCAPE ^)(void))execute {
+    id<MTLComputePipelineState> was = pipeline;
+    RNBound saved[RN_BOUND];
+    memcpy(saved, bound, sizeof saved);
+    execute();
+    if (was) [self setComputePipelineState:was];
+    for (NSUInteger i = 0; i < RN_BOUND; i++) if (saved[i].buffer) [self setBuffer:saved[i].buffer offset:saved[i].offset atIndex:i];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { [self restoreAfter:^{ rn_indirect_execute(b, r, self); }]; }
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)o { [self restoreAfter:^{ rn_indirect_execute_range(b, range, o, self); }]; }
+- (void)memoryBarrierForIndirectCommands { rn_rt_compute_barrier(e); }
 - (void)updateFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_update_fence(e, ((RedNaviMTLFence *)f)->f)); }
 - (void)waitForFence:(id<MTLFence>)f { REFUSE(rn_rt_compute_wait_fence(e, ((RedNaviMTLFence *)f)->f)); }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) [self useResource:r[i] usage:u]; }
-- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { REFUSE(rn_rt_compute_dispatch_threadgroups(e, SIZE3(g), SIZE3(t))); }
-- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { REFUSE(rn_rt_compute_dispatch_threads(e, SIZE3(g), SIZE3(t))); }
+- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { SURFACES; REFUSE(rn_rt_compute_dispatch_threadgroups(e, SIZE3(g), SIZE3(t))); }
+- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { SURFACES; REFUSE(rn_rt_compute_dispatch_threads(e, SIZE3(g), SIZE3(t))); }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)t {
-    REFUSE(rn_rt_compute_dispatch_indirect(e, ((RedNaviMTLBuffer *)b)->b, o, SIZE3(t)));
+    SURFACES; REFUSE(rn_rt_compute_dispatch_indirect(e, ((RedNaviMTLBuffer *)b)->b, o, SIZE3(t)));
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { rn_rt_compute_barrier(e); }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n { rn_rt_compute_barrier(e); }
@@ -129,6 +161,9 @@
     [self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:n toBuffer:d destinationOffset:o destinationBytesPerRow:bpr destinationBytesPerImage:bpi options:MTLBlitOptionNone];
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)x { REFUSE(rn_rt_blit_generate_mipmaps(e, TEX(x))); }
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r { [b resetWithRange:r]; }
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)from sourceRange:(NSRange)r destination:(id<MTLIndirectCommandBuffer>)to destinationIndex:(NSUInteger)i { rn_indirect_copy(from, r, to, i); }
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)b withRange:(NSRange)r {}
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)x { REFUSE(rn_rt_blit_optimize_contents(e, TEX(x), 0)); }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)x slice:(NSUInteger)s level:(NSUInteger)l { REFUSE(rn_rt_blit_optimize_contents_level(e, TEX(x), 0, rn_u32(s), rn_u32(l))); }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)x { REFUSE(rn_rt_blit_optimize_contents(e, TEX(x), 1)); }
@@ -195,7 +230,10 @@
     [[self record] enqueueOn:queue->q];
     REFUSE(rn_rt_command_buffer_enqueue(c));
 }
+// Private: AppleMetalOpenGLRenderer commits with it.
+- (void)commitAndHold { [self commit]; }
 - (void)commit {
+    rn_gl_committed(self);
     if (!record) { REFUSE(rn_rt_command_buffer_commit(c)); return; }
     // RN_RT_TEST_FAIL (tools/rt_surface_test.m): a command buffer so labelled is treated as failed once it has run, which nothing but a broken card does otherwise.
     static int test = -1;

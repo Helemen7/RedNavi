@@ -42,6 +42,7 @@ static pthread_mutex_t rn_state_mutex = PTHREAD_MUTEX_INITIALIZER;      // the f
     size_t plane, offset, row, w, h, texel;
     RedNaviMTLTexture *root;          // the private texture; nil: not cached, textures lie over the pages
     RedNaviMTLBuffer *pages;
+    RedNaviMTLBuffer *staging;        // device memory between the pages and the texture, made at the first copy of a large surface
     BOOL scanout, valid, pagesStale;
     uint32_t agreed, loads, misses;
     uint64_t loadedAt;                // rn_order at the last load
@@ -204,12 +205,28 @@ RNSurface *rn_surface(id<MTLDevice> d, MTLTextureDescriptor *x, IOSurfaceRef io,
 }
 
 // ---- copies. One encoder for a run of them: the runtime orders only those that touch the same memory, the others run side by side.
+// Between the pages (host memory) and the texture a copy goes through a buffer in device memory: RADV copies between an image and host memory at half the speed of
+// these two copies (2560x1440 write back on the RX 7800 XT: 2.06 ms straight, 1.15 ms through the buffer; tools/rt_surface_bench.m). One buffer a surface, so that the runtime
+// orders only the copies that share one.
+#define RN_STAGED_BYTES (1u << 20)
 static BOOL rn_copy(rn_rt_blit_encoder *e, RNSurface *s, BOOL load, const RedNaviMTLBuffer *to, size_t offset, size_t row) {
     const rn_rt_texture_place place = {0, 0, {0, 0, 0}};
     const uint32_t size[3] = {(uint32_t)s->w, (uint32_t)s->h, 1};
-    const rn_rt_buffer_layout layout = {offset, row, row * s->h};
-    const int ok = load ? rn_rt_blit_copy_buffer_to_texture(e, to->b, &layout, size, s->root->t, &place, 0)
-                        : rn_rt_blit_copy_texture_to_buffer(e, s->root->t, &place, size, to->b, &layout, 0);
+    const size_t length = row * s->h;
+    const rn_rt_buffer_layout layout = {offset, row, length};
+    RedNaviMTLBuffer *through = nil;
+    if (to == s->pages && length >= RN_STAGED_BYTES) {
+        @synchronized (s) {
+            if (!s->staging) s->staging = [[RedNaviMTLBuffer alloc] initWithDevice:s->root.device length:length options:MTLResourceStorageModePrivate bytes:NULL];
+            through = s->staging;
+        }
+    }
+    const rn_rt_buffer_layout inside = {0, row, length};
+    int ok;
+    if (load) ok = through ? rn_rt_blit_copy_buffer(e, to->b, offset, through->b, 0, length) && rn_rt_blit_copy_buffer_to_texture(e, through->b, &inside, size, s->root->t, &place, 0)
+                           : rn_rt_blit_copy_buffer_to_texture(e, to->b, &layout, size, s->root->t, &place, 0);
+    else ok = through ? rn_rt_blit_copy_texture_to_buffer(e, s->root->t, &place, size, through->b, &inside, 0) && rn_rt_blit_copy_buffer(e, through->b, 0, to->b, offset, length)
+                      : rn_rt_blit_copy_texture_to_buffer(e, s->root->t, &place, size, to->b, &layout, 0);
     if (!ok) rn_log("surface %u %s: %s", s->sid, load ? "load" : "write back", rn_rt_error());
     return ok;
 }

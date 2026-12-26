@@ -11,6 +11,7 @@
     rn_rt_vertex_attribute attributes[31];
     rn_rt_vertex_layout layouts[31];
     NSMutableArray *held;
+    BOOL indirect;      // supportIndirectCommandBuffers
 }
 @end
 @implementation RNRenderDescription
@@ -26,11 +27,7 @@
     if (!function) return YES;
     RedNaviMTLFunction *f = rn_own_function(function, dev);
     if (!f) return NO;
-    NSMutableData *store = [NSMutableData new];
-    const uint32_t n = rn_constants(f, store);
-    [held addObject:f];
-    [held addObject:store];
-    *out = (rn_rt_function){f->lib->l, f->symbol.UTF8String, store.bytes, n, f->constants != nil};
+    *out = rn_describe_function(f, held);
     return YES;
 }
 - (void)colors:(MTLRenderPipelineColorAttachmentDescriptorArray *)a {
@@ -61,11 +58,35 @@ static NSError *rn_pipeline_error(NSString *what) {
     return [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: what}];
 }
 
+// MTLRenderPipelineDescriptor's private properties, which OpenGL on Metal sets; all zero (Metal's defaults) where none is away from its default.
+static rn_rt_private_state rn_private_state(id desc) {
+    uint64_t (^read)(NSString *, uint64_t) = ^uint64_t(NSString *key, uint64_t other) {
+        NSString *is = [NSString stringWithFormat:@"is%@%@", [key substringToIndex:1].uppercaseString, [key substringFromIndex:1]];       // a BOOL's getter
+        return [desc respondsToSelector:NSSelectorFromString(key)] || [desc respondsToSelector:NSSelectorFromString(is)] ? [[desc valueForKey:key] unsignedLongLongValue] : other;
+    };
+    rn_rt_private_state s = {0};
+    s.open_gl = read(@"openGLModeEnabled", 0) != 0;
+    s.alpha_test = read(@"alphaTestEnabled", 0) != 0; s.alpha_function = (uint32_t)read(@"alphaTestFunction", 0);
+    s.logic_operation_enabled = read(@"logicOperationEnabled", 0) != 0; s.logic_operation = (uint32_t)read(@"logicOperation", 0);
+    s.point_smooth = read(@"pointSmoothEnabled", 0) != 0;
+    s.sample_coverage = [desc respondsToSelector:NSSelectorFromString(@"sampleCoverage")] ? [[desc valueForKey:@"sampleCoverage"] floatValue] : 1;
+    s.sample_mask = read(@"sampleMask", ~0ull);
+    s.set = s.open_gl || s.alpha_test || s.logic_operation_enabled || s.point_smooth || s.sample_coverage != 1 || s.sample_mask != ~0ull;
+    if (!s.set) s = (rn_rt_private_state){0};
+    return s;
+}
+
 // The description of a MTLRenderPipelineDescriptor or a MTLMeshRenderPipelineDescriptor; nil with the reason.
 static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **error) {
     RNRenderDescription *r = [RNRenderDescription new];
     BOOL own = YES;
     if ([desc isKindOfClass:NSClassFromString(@"MTLMeshRenderPipelineDescriptor")]) {
+        // The pipeline is made, but the first draw's submission is rejected (-22) and the device is lost, so it is refused here, as the old plug-in does.
+        // RN_RT_MESH=1 lets it through, to work on that.
+        if (!getenv("RN_RT_MESH")) {
+            if (error) *error = rn_pipeline_error(@"mesh pipelines do not work on this driver yet");
+            return nil;
+        }
         if (@available(macOS 13.0, *)) {
             MTLMeshRenderPipelineDescriptor *x = desc;
             own = x.meshFunction && [r add:x.meshFunction to:&r->d.mesh device:dev] && [r add:x.objectFunction to:&r->d.object device:dev] && [r add:x.fragmentFunction to:&r->d.fragment device:dev];
@@ -81,6 +102,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
         own = x.vertexFunction && [r add:x.vertexFunction to:&r->d.vertex device:dev] && [r add:x.fragmentFunction to:&r->d.fragment device:dev];
         [r colors:x.colorAttachments];
         [r vertices:x.vertexDescriptor];
+        if (@available(macOS 12.0, *)) own = own && rn_link(&r->d.vertex, x.vertexLinkedFunctions, dev, r->held) && (!x.fragmentFunction || rn_link(&r->d.fragment, x.fragmentLinkedFunctions, dev, r->held));
         r->d.depth_format = rn_u32(x.depthAttachmentPixelFormat); r->d.stencil_format = rn_u32(x.stencilAttachmentPixelFormat);
         r->d.sample_count = rn_u32(x.rasterSampleCount); r->d.alpha_to_coverage = x.alphaToCoverageEnabled; r->d.alpha_to_one = x.alphaToOneEnabled;
         r->d.rasterization = x.rasterizationEnabled; r->d.topology = rn_u32(x.inputPrimitiveTopology); r->d.max_amplification = rn_u32(x.maxVertexAmplificationCount);
@@ -88,7 +110,9 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
         r->d.tess_factor_format = rn_u32(x.tessellationFactorFormat); r->d.tess_step_function = rn_u32(x.tessellationFactorStepFunction);
         r->d.tess_winding = rn_u32(x.tessellationOutputWindingOrder); r->d.tess_index_type = rn_u32(x.tessellationControlPointIndexType);
         r->d.tess_factor_scale = x.tessellationFactorScaleEnabled;
+        r->d.private_state = rn_private_state(x);
     }
+    r->indirect = [desc respondsToSelector:@selector(supportIndirectCommandBuffers)] && [[desc valueForKey:@"supportIndirectCommandBuffers"] boolValue];
     if (own) return r;
     if (error) *error = rn_pipeline_error(@"no vertex or mesh function, or a function that is not from this device's libraries");
     return nil;
@@ -97,12 +121,22 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
 @implementation RedNaviMTLRenderPipelineState {
 @public
     RNRenderDescription *description_;      // for the reflection
+    RNWrites writes[4];
+    dispatch_once_t writesOnce;
     id<MTLDevice> dev;
     NSString *label;
 }
 - (void)dealloc { rn_rt_render_pipeline_free(p); }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label; }
+- (RNWrites)textureWrites:(int)stage {
+    dispatch_once(&writesOnce, ^{
+        MTLRenderPipelineReflection *r = self.reflection;
+        NSArray *all[4] = {r.vertexBindings, r.fragmentBindings, r.objectBindings, r.meshBindings};
+        for (int i = 0; i < 4; i++) self->writes[i] = rn_texture_writes(r ? all[i] : nil);
+    });
+    return writes[stage];
+}
 - (MTLRenderPipelineReflection *)reflection { return rn_render_reflection(rn_rt_render_reflection(&description_->d)); }
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
@@ -111,7 +145,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
 - (BOOL)threadgroupSizeMatchesTileSize { return NO; }
 - (NSUInteger)imageblockSampleLength { return 0; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)s { return 0; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return description_->indirect; }
 - (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return 1024; }
 - (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return 1024; }
 - (NSUInteger)objectThreadExecutionWidth { return 64; }
@@ -146,8 +180,14 @@ static RedNaviMTLRenderPipelineState *rn_pipeline(id<MTLDevice> dev, id desc, MT
 @public
     id<MTLDevice> dev;
     NSString *label;
+    BOOL depthReads, depthWrites, stencilReads, stencilWrites;
 }
 - (void)dealloc { rn_rt_depth_stencil_free(s); }
+// Private: AppleMetalOpenGLRenderer asks what a state does to the depth and stencil attachments.
+- (BOOL)readsDepth { return depthReads; }
+- (BOOL)writesDepth { return depthWrites; }
+- (BOOL)readsStencil { return stencilReads; }
+- (BOOL)writesStencil { return stencilWrites; }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label; }
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){0}; }
@@ -163,6 +203,12 @@ static id rn_depth_stencil(id<MTLDevice> dev, MTLDepthStencilDescriptor *x) {
     RedNaviMTLDepthStencilState *state = [RedNaviMTLDepthStencilState new];
     state->s = rn_rt_depth_stencil_new(rn_rt(), &d);
     state->dev = dev; state->label = [x.label copy];
+    state->depthReads = x.depthCompareFunction != MTLCompareFunctionAlways && x.depthCompareFunction != MTLCompareFunctionNever;
+    state->depthWrites = x.depthWriteEnabled;
+    for (MTLStencilDescriptor *f in @[x.frontFaceStencil ?: [MTLStencilDescriptor new], x.backFaceStencil ?: [MTLStencilDescriptor new]]) {
+        if (f.stencilCompareFunction != MTLCompareFunctionAlways && f.stencilCompareFunction != MTLCompareFunctionNever) state->stencilReads = YES;
+        if (f.writeMask && (f.stencilFailureOperation || f.depthFailureOperation || f.depthStencilPassOperation)) state->stencilWrites = YES;
+    }
     if (state->s) return state;
     rn_log("depth stencil state: %s", rn_rt_error());
     return nil;

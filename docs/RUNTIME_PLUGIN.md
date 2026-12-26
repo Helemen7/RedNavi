@@ -1,0 +1,78 @@
+# The runtime plug-in: what works and what does not
+
+The Metal plug-in in `RedNaviMTL/rt/` (GPL-3.0-only) runs on `rn-m2rt` in the translator repository, which wraps steelbrain's metal2vulkan runtime. It is meant to replace the old plug-in (`RedNaviMTL/compute.m` and `librn_air2spirv.dylib`) for every application. This file is the inventory of what is still in the way. Keep it current: a part is "works" only after a run on hardware.
+
+`tools/rt_features_test.m` produces most of the table below. Each part runs in a process of its own and checks values, so one crash is one line.
+
+## Inventory
+
+Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-in of 13091bb9, both on the same machine and macOS 26.7.3.
+
+| Part | Old plug-in | Runtime plug-in |
+|---|---|---|
+| Compute, render, textures, samplers, heaps, fences, events | works | works (`rt_compute_test`, `rt_texture_test`, `rt_render_test`) |
+| IOSurface textures, presentation, Core Animation, WindowServer | works | works; WindowServer runs on it on the test desktop |
+| Argument buffers written by hand (`gpuAddress`, `gpuResourceID`) | works | works |
+| Argument encoder from a function | works | works |
+| Argument encoder from `MTLArgumentDescriptor`s | crashes | works |
+| Visible function tables, compute and render | compute only | works (also `function_table_test`) |
+| Libraries compiled from source, with function constants | works | works: the plug-in reads the metallib out of Metal's library and makes its own library of it |
+| Linked functions | works | works (also `linked_function_test`); `MTLLinkedFunctions.groups` is not passed on |
+| Intersection function tables | not offered | not offered: no ray tracing |
+| Stitched functions | fails in this test | works: Metal's own compiler service writes them, from its twins of the functions |
+| CoreImage | works | works: 17 filter chains give the old plug-in's pixel (`ci_test`) |
+| MetalPerformanceShaders | works | works for the kernels tried |
+| Dynamic libraries | missing | missing |
+| Binary archives | refused | refused |
+| Indirect command buffers, compute | works | works for commands the CPU encodes (`icb_test`) |
+| Indirect command buffers, render | missing | works for commands the CPU encodes; a shader cannot encode them |
+| Depth bounds | missing | refused |
+| Vertex amplification above 1 | missing | refused |
+| Mesh and object shaders | refused at pipeline creation | refused at pipeline creation: with `RN_RT_MESH=1` the pipeline is made and the first draw loses the device (the submission is rejected with -22; the cause is not found) |
+| Residency sets | works | works |
+| Metal IO queues | works | works (Metal's own, over the plug-in) |
+| `recommendedMaxWorkingSetSize`, `currentAllocatedSize` | works | works: VRAM less 1 GB (13648330752 on the 7800 XT, same as the old one); buffers, textures and heaps are counted |
+| Counters and timestamps | missing | missing |
+| Sparse resources | a heap is made; nothing sparse was checked | refused |
+| Ray tracing | not offered | not offered |
+| Metal 4 | missing | missing |
+| MSAA | works | works |
+| Pixel formats | lacks 11, 31, 40 to 43, 93, 130 to 135, 140 to 143, 150 to 153, 240, 241, 261 | lacks only 255 (Depth24Unorm_Stencil8, which this hardware does not have) |
+| OpenGL (AppleMetalOpenGLRenderer over the plug-in) | works, see `OPENGL_PLAN.md`; `tools/gl_probe.m` shows logic operations ignored and a uniform block beside a texture not bound | works as far as `tools/gl_probe.m` asks (all of it, on the RX 7800 XT, private run of one process; no application was run); gaps below |
+| VCN video decoding | works | the VideoToolbox decoder is registered and decodes (H.264 2560x1440, 120 frames, 611 fps against 615 with the installed plug-in, `tools/rn_vt_decode_test.m`, 2026-12-26); HEVC and playback in an application not tried; the opt-in hooks of `RN_VT_BRIDGE` are not armed. The build needs FFmpeg (`scripts/build_video_ffmpeg.sh`) |
+
+Selectors the runtime plug-in logged as not implemented during these runs: `protectionOptions` (command buffer, heap), `setGPUPriority:` and `setBackgroundGPUPriority:` (queue), `globalTraceObjectID` (compute encoder), `bitCodeFileSize`, `bitCodeOffset` and `libraryData` (function), `externFunctionNames` (library), `isDrawable` and `length` (texture).
+
+## OpenGL
+
+`RedNaviMTL/rt/gl.m` makes the functions: Apple's `libGLVMPlugin` generates an LLVM module from the renderer's request, the module is stated as Metal (the runtime refuses the language name "OpenGL GLSL") and its arguments get the names the renderer binds them by. A uniform block `k` is at AIR buffer 18 + k in a vertex function and 2 + k in a fragment function. In a GL pass the runtime is given `(znear + zfar) / 2` as `znear`, because the renderer passes `glDepthRange` as the Intel and AMD drivers take it and the runtime maps as an Apple GPU does; lists restart at the restart index too.
+
+Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`), the multisample resolves with `yInvert` (`set...ResolveTexture:...yInvert:`), `gpuCoreCount`, `singleFPConfig`. Not tried: geometry shaders, transform feedback, any application.
+
+## Speed
+
+RX 7800 XT, private runs of one process, old plug-in against the runtime one, 2026-12-26. Tools: `tools/rn_speed_bench.m`, `tools/gpu_bench.m`, `tools/rt_surface_bench.m`, `tools/rn_present_bench.m`. Not measured: a desktop with its window server on the new plug-in under load, games.
+
+| | Old | Runtime |
+|---|---|---|
+| Encode a draw / with new bytes (us) | 0.55 to 0.77 / 0.77 to 0.86 | 0.04 / 0.16 |
+| Encode a dispatch / with new bytes (us) | 0.56 / 0.62 to 0.66 | 0.26 to 0.31 / 1.24 to 1.29 |
+| One dispatch, commit and wait (us) | 63 | 60 |
+| 2000 empty command buffers, each (us) | 61.6 | 20.0 |
+| Render pipeline: first / the same again (us) | 10000 to 15000 / 62 | 3400 to 4200 / 31 |
+| 256-byte buffer made and freed (us) | 430 | 1.1 |
+| Arithmetic (TFLOP/s), private copies (GB/s) | 15.9, 489 | 15.2 to 15.6, 503 |
+| Render into a 2560x1440 surface, GPU time (ms) | 1.16 | 1.15 (2.06 before the copies went through device memory) |
+| Compose 20 surfaces at 1920x1080, all changed, wall (ms) | 8.23 | 7.99 (12.6 before) |
+| Device atomics, Managed buffer (million/s) | 18150 | 571 |
+| Device atomics, Shared buffer (million/s) | 21876 | 7 |
+
+The last two are not fixed: the runtime keeps a Shared buffer in host memory, where an atomic crosses PCIe; the old plug-in keeps the card's own copy.
+
+## Known from reading the code, not yet tried
+
+- A texture over an IOSurface that a shader reaches only through an argument buffer, without `useResource:`, is neither loaded from nor written back to the surface. Residency sets do not change that.
+- A library that stays Metal's own (a dynamic one) has its functions converted one by one, and their constant values are lost (`rn_own_function`). `functionConstantsDictionary` of the plug-in's functions is empty.
+- `newArgumentEncoderWithBufferBinding:` and the encoder reflection of `newArgumentEncoderWithBufferIndex:reflection:` are not there (the latter answers nil).
+- An indirect command buffer is replayed by the CPU as it is executed (`rt/icb.m`): a range or a command that the GPU writes earlier in the same command buffer is not seen.
+- Parts upstream's runtime does not have (`docs/METAL-COVERAGE.md` at the pin): argument encoders, stitching, sparse resources, depth bounds, vertex amplification, Metal 4, IO queues, ray tracing, tile shaders. Binary archives are the consumer's job.

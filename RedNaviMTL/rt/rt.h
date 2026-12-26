@@ -21,7 +21,8 @@ rn_rt_device *rn_rt(void);                // the process's one runtime device, o
 void rn_caps_install(Class k, Class sup);
 NSError *rn_rt_nserror(NSErrorDomain domain, NSInteger code, NSString *what);     // `what` and the reason of this thread's last failure
 uint32_t rn_u32(NSUInteger v);            // saturates: the runtime then refuses the value, where a cut one would pass
-void rn_refused(const char *what);        // an encoder call the runtime refused: Metal has no error to answer, so it is logged, once per place and reason
+void rn_refused(const char *what);
+extern _Atomic uint64_t rn_allocated;     // currentAllocatedSize: the bytes of the live buffers, textures and heaps that were made on the device (resource.m)        // an encoder call the runtime refused: Metal has no error to answer, so it is logged, once per place and reason
 // Installs a method on the device class. Each block returns what its selector's "new" says, retained, as an integer: ARC would not give it away.
 void rn_make(Class k, Class sup, const char *name, const char *enc, id block);
 #define GIVE(object) ((uintptr_t)CFBridgingRetain(object))
@@ -31,6 +32,24 @@ const char *rn_driver_path(void);        // the Vulkan driver the runtime loaded
 void rn_sampler_install(Class k, Class sup);
 void rn_heap_install(Class k, Class sup);
 void rn_render_install(Class k, Class sup);
+void rn_argument_install(Class k, Class sup);
+void rn_stitch_install(Class k, Class sup);
+void rn_indirect_install(Class k, Class sup);
+void rn_residency_install(Class k, Class sup);
+NSData *rn_gl_bitcode(NSData *request);      // gl.m
+void rn_gl_committed(id<MTLCommandBuffer> c);
+BOOL rn_gl_idle(void);                 // none of the command buffers committed since is still running
+void rn_gl_wait(void);
+// What an encoder has bound, which executing an indirect command buffer leaves as it was. The buffers are the application's to keep.
+typedef struct { __unsafe_unretained id<MTLBuffer> buffer; NSUInteger offset; } RNBound;
+#define RN_BOUND 31
+static inline void rn_bind(RNBound *slots, NSUInteger i, id<MTLBuffer> b, NSUInteger o) { if (i < RN_BOUND) slots[i] = (RNBound){b, o}; }
+static inline void rn_bind_offset(RNBound *slots, NSUInteger i, NSUInteger o) { if (i < RN_BOUND) slots[i].offset = o; }
+
+// The calls of an indirect command buffer's commands, made on `encoder` (icb.m).
+void rn_indirect_execute(id<MTLIndirectCommandBuffer> buffer, NSRange range, id encoder);
+void rn_indirect_execute_range(id<MTLIndirectCommandBuffer> buffer, id<MTLBuffer> ranges, NSUInteger offset, id encoder);
+void rn_indirect_copy(id<MTLIndirectCommandBuffer> from, NSRange range, id<MTLIndirectCommandBuffer> to, NSUInteger at);
 
 @interface RedNaviMTLBuffer : NSObject <MTLBuffer> {
 @public
@@ -53,6 +72,7 @@ void rn_render_install(Class k, Class sup);
     BOOL shareable;                // made by newSharedTexture (shared.m)
     rn_rt_texture *t;
     rn_rt_texture_desc desc;      // what the runtime holds of it
+    uint64_t counted;             // in rn_allocated
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)requested surface:(IOSurfaceRef)io plane:(NSUInteger)p;
 // Takes the texture over; nil (and nothing to free) where it is null.
@@ -147,14 +167,28 @@ RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d);
 // The function's constant values as the runtime takes them, in `store`; answers their number.
 uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store);
 
+// The function as the runtime takes it; what it points at is put into `held`. rn_link adds a stage's MTLLinkedFunctions, NO for a function of another device.
+rn_rt_function rn_describe_function(RedNaviMTLFunction *f, NSMutableArray *held);
+BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutableArray *held);
+
+@interface RedNaviMTLVisibleFunctionTable : NSObject <MTLVisibleFunctionTable> {
+@public
+    rn_rt_table *t;
+}
+@end
+
 // The reflection objects of a pipeline, from the runtime's JSON (reflect.m); nil where `json` is null. The string is freed.
 MTLRenderPipelineReflection *rn_render_reflection(char *json);
 MTLComputePipelineReflection *rn_compute_reflection(char *json);
 
+// The texture indices a pipeline's stage writes, from its reflection. A texture with ShaderWrite usage that a shader only reads is not written back to its surface.
+typedef struct { uint64_t w[2]; } RNWrites;
+RNWrites rn_texture_writes(NSArray *bindings);      // all of them for nil
 @interface RedNaviMTLRenderPipelineState : NSObject <MTLRenderPipelineState> {
 @public
     rn_rt_render_pipeline *p;
 }
+- (RNWrites)textureWrites:(int)stage;      // vertex, fragment, object, mesh
 @end
 
 @interface RedNaviMTLDepthStencilState : NSObject <MTLDepthStencilState> {
@@ -168,6 +202,7 @@ MTLComputePipelineReflection *rn_compute_reflection(char *json);
     rn_rt_compute_pipeline *p;
 }
 + (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error;
+- (RNWrites)textureWrites;
 @end
 
 @interface RedNaviMTLSharedEvent : NSObject <MTLSharedEvent> {
@@ -186,6 +221,17 @@ MTLComputePipelineReflection *rn_compute_reflection(char *json);
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d max:(NSUInteger)max;
 @end
+
+// The surface textures with ShaderWrite usage that an encoder has bound, by stage. It has one only when there is such a texture.
+@interface RNSurfaceBinds : NSObject {
+@public
+    uint64_t mask[2];
+    id<MTLTexture> t[128];
+}
+- (void)set:(id<MTLTexture>)x at:(NSUInteger)i;      // nil or a texture that nothing writes back clears the place
+@end
+@class RedNaviMTLCommandBuffer;
+void rn_surface_use(RNSurfaceBinds *b, RedNaviMTLCommandBuffer *cb, RNWrites writes);      // before a draw or a dispatch
 
 @interface RedNaviMTLCommandBuffer : NSObject <MTLCommandBuffer> {
 @public

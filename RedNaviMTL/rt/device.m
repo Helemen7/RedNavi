@@ -94,6 +94,16 @@ void rn_compute_install(Class k, Class sup) {
     rn_sampler_install(k, sup);
     rn_heap_install(k, sup);
     rn_render_install(k, sup);
+    rn_argument_install(k, sup);
+    rn_stitch_install(k, sup);
+    rn_indirect_install(k, sup);
+    rn_residency_install(k, sup);
+    // The working set is the card's VRAM less 1 GB kept for the system, as in compute.m. The base class answers from system memory.
+    rn_make(k, sup, "recommendedMaxWorkingSetSize", "Q16@0:8", ^uint64_t(id self) {
+        const uint64_t v = rn_rt_device_vram(rn_rt());
+        return v > (2ull << 30) ? v - (1ull << 30) : (v ? v : (4ull << 30));
+    });
+    rn_make(k, sup, "currentAllocatedSize", "Q16@0:8", ^NSUInteger(id self) { return (NSUInteger)rn_allocated; });
     rn_make(k, sup, "newCommandQueue", "@16@0:8", ^uintptr_t(id self) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:0]); });
     rn_make(k, sup, "newCommandQueueWithMaxCommandBufferCount:", "@24@0:8Q16", ^uintptr_t(id self, NSUInteger n) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:n]); });
     rn_make(k, sup, "newCommandQueueWithDescriptor:", "@24@0:8@16", ^uintptr_t(id self, id d) { return GIVE([[RedNaviMTLCommandQueue alloc] initWithDevice:self max:[[d valueForKey:@"maxCommandBufferCount"] unsignedIntegerValue]]); });
@@ -110,9 +120,8 @@ void rn_compute_install(Class k, Class sup) {
         const void *p = NULL;
         size_t n = 0;
         dispatch_data_t whole = data ? dispatch_data_create_map(data, &p, &n) : nil;
-        id l = [[RedNaviMTLLibrary alloc] initWithDevice:self data:[NSData dataWithBytesNoCopy:(void *)p length:n freeWhenDone:NO] error:error];
-        (void)whole;       // holds the bytes until the library has its own copy
-        return GIVE(l);
+        NSData *bytes = [[NSData alloc] initWithBytesNoCopy:(void *)p length:n deallocator:^(void *b, NSUInteger length) { (void)whole; }];     // the library keeps them
+        return GIVE([[RedNaviMTLLibrary alloc] initWithDevice:self data:bytes error:error]);
     });
     rn_make(k, sup, "newLibraryWithURL:error:", "@32@0:8@16^@24", ^uintptr_t(id self, NSURL *u, NSError **error) { return GIVE(rn_library_file(self, u.path, error)); });
     rn_make(k, sup, "newLibraryWithFile:error:", "@32@0:8@16^@24", ^uintptr_t(id self, NSString *p, NSError **error) { return GIVE(rn_library_file(self, p, error)); });

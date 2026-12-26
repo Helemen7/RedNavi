@@ -32,11 +32,18 @@ static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *val
     return out;
 }
 
+@interface RedNaviMTLLibrary (Twin)
+- (id<MTLLibrary>)metalTwin;
+- (void)setMetalTwin:(id<MTLLibrary>)x;
+@end
+static id<MTLLibrary> rn_metal_library(id<MTLDevice> d, dispatch_data_t data, NSError **error);
+
 @implementation RedNaviMTLFunction {
 @public
     uint32_t at;
     MTLFunctionType type;
     NSString *specialized;
+    MTLFunctionConstantValues *values;      // as given, for Metal's twin of the function
     uint8_t hash[32];
     dispatch_once_t hashed;
 }
@@ -60,12 +67,15 @@ static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *val
     id<MTLDevice> dev;
     NSArray<NSString *> *names;
     NSDictionary<NSString *, NSNumber *> *places;
+    NSData *bytes;
+    id<MTLLibrary> twin;
 }
 @synthesize label;
 - (instancetype)initWithDevice:(id<MTLDevice>)d data:(NSData *)data error:(NSError **)error {
     if (error) *error = nil;              // CoreDisplay leaves it uninitialised and reads it after a success
     if (!(self = [super init])) return nil;
     dev = d;
+    bytes = data;
     l = rn_rt_library_new(data.bytes, data.length);
     if (!l) { if (error) *error = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"unreadable library"); return nil; }
     const uint32_t n = rn_rt_library_count(l);
@@ -87,6 +97,19 @@ static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *val
 - (void)dealloc { rn_rt_library_free(l); }
 - (id<MTLDevice>)device { return dev; }
 - (NSArray<NSString *> *)functionNames { return names; }
+- (void)setMetalTwin:(id<MTLLibrary>)x { twin = x; }
+- (id<MTLLibrary>)metalTwin {
+    @synchronized (self) {
+        if (!twin) {
+            NSData *held = bytes;
+            dispatch_data_t data = dispatch_data_create(held.bytes, held.length, NULL, ^{ (void)held; });
+            NSError *e = nil;
+            twin = rn_metal_library(dev, data, &e);
+            if (!twin) rn_log("Metal's library of the same data: %s", e.localizedDescription.UTF8String);
+        }
+        return twin;
+    }
+}
 - (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
 - (NSString *)installName { return nil; }
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
@@ -102,6 +125,7 @@ static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *val
     RedNaviMTLFunction *f = (RedNaviMTLFunction *)[self newFunctionWithName:name];
     NSString *why = f ? nil : [NSString stringWithFormat:@"Function %@ was not found in the library", name];
     if (f) f->constants = values ? rn_read_constants(values, &why) : @[];
+    if (f) f->values = [values copy];
     if (!why) return f;
     if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:f ? MTLLibraryErrorCompileFailure : MTLLibraryErrorFunctionNotFound userInfo:@{NSLocalizedDescriptionKey: why}];
     return nil;
@@ -125,18 +149,117 @@ static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *val
 }
 @end
 
-// A function as one of ours. Those of a library that Metal compiled from source (newLibraryWithSource:) are Metal's own objects, whose bitcodeData is AIR.
+// Metal's own classes, over the same device: they make the libraries whose AIR Metal's compiler service writes.
+static Class rn_super;
+static id<MTLLibrary> rn_metal_library(id<MTLDevice> d, dispatch_data_t data, NSError **error) {
+    SEL s = @selector(newLibraryWithData:error:);
+    IMP make = class_getMethodImplementation(rn_super, s);
+    return CFBridgingRelease(((void *(*)(id, SEL, dispatch_data_t, NSError **))make)(d, s, data, error));
+}
+
+// Metal's twin of one of the plug-in's functions, with the same constants and name; another's function as it is.
+static id<MTLFunction> rn_metal_function(id<MTLFunction> f) {
+    if (![(id)f isKindOfClass:[RedNaviMTLFunction class]]) return f;
+    RedNaviMTLFunction *own = (RedNaviMTLFunction *)f;
+    id<MTLLibrary> twin = [own->lib metalTwin];
+    MTLFunctionDescriptor *d = [MTLFunctionDescriptor functionDescriptor];
+    d.name = own->symbol;
+    d.constantValues = own->values;
+    d.specializedName = own->specialized;
+    NSError *e = nil;
+    id<MTLFunction> made = own->values || own->specialized ? [twin newFunctionWithDescriptor:d error:&e] : [twin newFunctionWithName:own->symbol];
+    if (!made) rn_log("Metal's twin of %s: %s", own->symbol.UTF8String, e.localizedDescription.UTF8String);
+    return made;
+}
+
+// A library that Metal's compiler service wrote (from source, or stitched) as one of ours, from the metallib it holds; Metal's own object stays as the twin. So its
+// functions keep their constant values and can be linked. A library without one (a dynamic library, say) stays Metal's.
+static id rn_own_library(id<MTLLibrary> made, id<MTLDevice> d) {
+    if (!made || made.type != MTLLibraryTypeExecutable || ![(id)made respondsToSelector:sel_registerName("libraryDataContents")]) return made;
+    NSData *data = ((id (*)(id, SEL))objc_msgSend)(made, sel_registerName("libraryDataContents"));
+    if (![data isKindOfClass:[NSData class]] || !data.length) return made;
+    NSError *e = nil;
+    RedNaviMTLLibrary *own = [[RedNaviMTLLibrary alloc] initWithDevice:d data:data error:&e];
+    if (!own) { rn_log("a library from source: %s", e.localizedDescription.UTF8String); return made; }
+    [own setMetalTwin:made];
+    own.label = made.label;
+    return own;
+}
+
+// newLibraryWithSource:options:error: and its asynchronous form: Metal's, then ours from what it made.
+static id rn_source_library(id self, NSString *source, MTLCompileOptions *options, NSError **error) {
+    SEL s = sel_registerName("newLibraryWithSource:options:error:");
+    IMP make = class_getMethodImplementation(rn_super, s);
+    NSError *e = nil;
+    id library = CFBridgingRelease(((void *(*)(id, SEL, id, id, NSError **))make)(self, s, source, options, &e));
+    if (error) *error = e;                  // with a library it holds the warnings
+    return rn_own_library(library, self);
+}
+
+// Stitching is Metal's own work: its compiler service writes the stitched function's AIR, from functions of its own classes. The library that comes out is Metal's, and a
+// pipeline takes its functions as it takes those of a library compiled from source.
+void rn_stitch_install(Class k, Class sup) {
+    rn_super = sup;
+    SEL s = sel_registerName("newLibraryWithStitchedDescriptor:error:");
+    id (^stitch)(id, MTLStitchedLibraryDescriptor *, NSError **) = ^id(id self, MTLStitchedLibraryDescriptor *d, NSError **error) {
+        MTLStitchedLibraryDescriptor *twins = [d copy];
+        NSMutableArray *functions = [NSMutableArray new];
+        for (id<MTLFunction> f in d.functions) {
+            id<MTLFunction> m = rn_metal_function(f);
+            if (!m) {
+                if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey: @"a stitched function could not be read"}];
+                return nil;
+            }
+            [functions addObject:m];
+        }
+        twins.functions = functions;
+        IMP make = class_getMethodImplementation(rn_super, s);
+        NSError *e = nil;
+        id library = CFBridgingRelease(((void *(*)(id, SEL, id, NSError **))make)(self, s, twins, &e));
+        if (!library) rn_log("stitched library: %s", e.localizedDescription.UTF8String);
+        if (error) *error = e;
+        return rn_own_library(library, self);
+    };
+    rn_make(k, sup, "newLibraryWithSource:options:error:", "@40@0:8@16@24^@32", ^uintptr_t(id self, NSString *source, id options, NSError **e) {
+        return GIVE(rn_source_library(self, source, options, e));
+    });
+    rn_make(k, sup, "newLibraryWithSource:options:completionHandler:", "v40@0:8@16@24@?32", ^(id self, NSString *source, MTLCompileOptions *options, void (^handler)(id<MTLLibrary>, NSError *)) {
+        NSString *text = [source copy];
+        MTLCompileOptions *as = [options copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *e = nil;
+            id library = rn_source_library(self, text, as, &e);
+            handler(library, e);
+        });
+    });
+    rn_make(k, sup, sel_getName(s), "@32@0:8@16^@24", ^uintptr_t(id self, id d, NSError **e) { return GIVE(stitch(self, d, e)); });
+    rn_make(k, sup, "newLibraryWithStitchedDescriptor:completionHandler:", "v32@0:8@16@?24", ^(id self, id d, void (^handler)(id<MTLLibrary>, NSError *)) {
+        NSError *e = nil;
+        id library = stitch(self, d, &e);
+        handler(library, e);
+    });
+}
+
+// A function as one of ours. Metal's own objects (of a library that stayed Metal's) have AIR as their bitcodeData.
 // TODO: the constant values such a function was specialized with are not in its bitcode, and are not carried over.
 RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     if ([(id)f isKindOfClass:[RedNaviMTLFunction class]]) return (RedNaviMTLFunction *)f;
+    static const char own_key;      // made once a function: the runtime knows a linked function again by it
+    RedNaviMTLFunction *kept = f ? objc_getAssociatedObject(f, &own_key) : nil;
+    if (kept) return kept;
     if (![(id)f respondsToSelector:sel_registerName("bitcodeData")]) return nil;
     id held = ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeData"));
     const void *p = NULL;
     size_t n = 0;
     dispatch_data_t whole = held && ![held isKindOfClass:[NSData class]] ? dispatch_data_create_map(held, &p, &n) : nil;
-    NSData *air = whole ? [NSData dataWithBytesNoCopy:(void *)p length:n freeWhenDone:NO] : held;
-    RedNaviMTLFunction *own = air.length ? (RedNaviMTLFunction *)[[[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:NULL] newFunctionWithName:f.name] : nil;
+    NSData *air = whole ? [[NSData alloc] initWithBytesNoCopy:(void *)p length:n deallocator:^(void *b, NSUInteger length) { (void)whole; }] : held;
+    // bitcodeType 1: an OpenGL function, whose data is the request for its AIR (gl.m). Its module names the entry.
+    const BOOL gl = [(id)f respondsToSelector:sel_registerName("bitcodeType")] && ((NSUInteger (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeType")) == 1;
+    if (gl) air = rn_gl_bitcode([air copy]);
+    RedNaviMTLLibrary *library = air.length ? [[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:NULL] : nil;
+    RedNaviMTLFunction *own = (RedNaviMTLFunction *)[library newFunctionWithName:gl ? library.functionNames.firstObject : f.name];
     if (own && f.functionConstantsDictionary.count) rn_log("function %s from source: its constant values are not carried over", f.name.UTF8String);
+    if (own) objc_setAssociatedObject(f, &own_key, own, OBJC_ASSOCIATION_RETAIN);
     return own;
 }
 
@@ -152,11 +275,47 @@ uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store) {
     return (uint32_t)n;
 }
 
+rn_rt_function rn_describe_function(RedNaviMTLFunction *f, NSMutableArray *held) {
+    NSMutableData *store = [NSMutableData new];
+    const uint32_t n = rn_constants(f, store);
+    [held addObject:f];
+    [held addObject:store];
+    return (rn_rt_function){.library = f->lib->l, .name = f->symbol.UTF8String, .constants = store.bytes, .nconstants = n, .specialized = f->constants != nil,
+                            .specialized_name = f->specialized.UTF8String};
+}
+
+BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutableArray *held) {
+    MTLLinkedFunctions *l = linkedFunctions;
+    NSArray *lists[3] = {l.functions, nil, l.binaryFunctions};
+    if (@available(macOS 12.0, *)) lists[1] = l.privateFunctions;
+    const NSUInteger total = lists[0].count + lists[1].count + lists[2].count;
+    if (!total) return YES;
+    NSMutableData *store = [NSMutableData dataWithLength:total * sizeof(rn_rt_function)];
+    rn_rt_function *k = store.mutableBytes;
+    for (int i = 0; i < 3; i++)
+        for (id<MTLFunction> f in lists[i]) {
+            RedNaviMTLFunction *own = rn_own_function(f, d);
+            if (!own) return NO;
+            *k++ = rn_describe_function(own, held);
+        }
+    [held addObject:store];
+    out->linked = store.bytes;
+    out->nfunctions = (uint32_t)lists[0].count; out->nprivate = (uint32_t)lists[1].count; out->nbinary = (uint32_t)lists[2].count;
+    return YES;
+}
+
 @implementation RedNaviMTLComputePipelineState {
     id<MTLDevice> dev;
     NSString *label;
     uint32_t max, width, memory;
     RedNaviMTLFunction *function;       // for the reflection
+    BOOL indirect;
+    RNWrites writes;
+    dispatch_once_t writesOnce;
+}
+- (RNWrites)textureWrites {
+    dispatch_once(&writesOnce, ^{ self->writes = rn_texture_writes(self.reflection.bindings); });
+    return writes;
 }
 + (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error {
     if (error) *error = nil;
@@ -165,11 +324,14 @@ uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"the function is not from this device's libraries"}];
         return nil;
     }
-    NSMutableData *store = [NSMutableData new];
-    const uint32_t n = rn_constants(f, store);
-    const rn_rt_constant *k = store.bytes;
+    NSMutableArray *held = [NSMutableArray new];
+    rn_rt_function function = rn_describe_function(f, held);
+    if (!rn_link(&function, desc.linkedFunctions, d, held)) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"a linked function is not from this device's libraries"}];
+        return nil;
+    }
     const rn_rt_compute_options o = {rn_u32(desc.maxTotalThreadsPerThreadgroup), desc.threadGroupSizeIsMultipleOfThreadExecutionWidth};
-    rn_rt_compute_pipeline *p = rn_rt_compute_pipeline_new(rn_rt(), f->lib->l, f->symbol.UTF8String, k, n, &o);
+    rn_rt_compute_pipeline *p = rn_rt_compute_pipeline_new(rn_rt(), &function, &o);
     if (!p) {
         NSError *e = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, [NSString stringWithFormat:@"compute pipeline %@", f->symbol]);
         rn_log("%s", e.localizedDescription.UTF8String);
@@ -177,7 +339,7 @@ uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store) {
         return nil;
     }
     RedNaviMTLComputePipelineState *s = [self new];
-    s->p = p; s->dev = d; s->function = f; s->label = [desc.label copy];
+    s->p = p; s->dev = d; s->function = f; s->indirect = desc.supportIndirectCommandBuffers; s->label = [desc.label copy];
     rn_rt_compute_pipeline_limits(p, &s->max, &s->width, &s->memory);
     return s;
 }
@@ -187,7 +349,7 @@ uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store) {
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return max; }
 - (NSUInteger)threadExecutionWidth { return width; }
 - (NSUInteger)staticThreadgroupMemoryLength { return memory; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return indirect; }
 - (MTLComputePipelineReflection *)reflection {
     NSMutableData *store = [NSMutableData new];
     const uint32_t n = rn_constants(function, store);
