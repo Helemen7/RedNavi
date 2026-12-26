@@ -27,7 +27,7 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Indirect command buffers, render | missing | works for commands the CPU encodes; a shader cannot encode them |
 | Depth bounds | missing | refused |
 | Vertex amplification above 1 | missing | refused |
-| Mesh and object shaders | refused at pipeline creation | device lost: the kernel rejects the submission with -22 |
+| Mesh and object shaders | refused at pipeline creation | refused at pipeline creation: with `RN_RT_MESH=1` the pipeline is made and the first draw loses the device (the submission is rejected with -22, before the kext is called) |
 | Residency sets | works | works |
 | Metal IO queues | works | works (Metal's own, over the plug-in) |
 | `recommendedMaxWorkingSetSize`, `currentAllocatedSize` | works | works: VRAM less 1 GB (13648330752 on the 7800 XT, same as the old one); buffers, textures and heaps are counted |

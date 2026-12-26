@@ -63,6 +63,12 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
     RNRenderDescription *r = [RNRenderDescription new];
     BOOL own = YES;
     if ([desc isKindOfClass:NSClassFromString(@"MTLMeshRenderPipelineDescriptor")]) {
+        // The pipeline is made, but the first draw's submission is rejected (-22) and the device is lost, so it is refused here, as the old plug-in does.
+        // RN_RT_MESH=1 lets it through, to work on that.
+        if (!getenv("RN_RT_MESH")) {
+            if (error) *error = rn_pipeline_error(@"mesh pipelines do not work on this driver yet");
+            return nil;
+        }
         if (@available(macOS 13.0, *)) {
             MTLMeshRenderPipelineDescriptor *x = desc;
             own = x.meshFunction && [r add:x.meshFunction to:&r->d.mesh device:dev] && [r add:x.objectFunction to:&r->d.object device:dev] && [r add:x.fragmentFunction to:&r->d.fragment device:dev];
