@@ -16,6 +16,7 @@
  */
 #include "ac_apple_iokit.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -74,9 +75,10 @@ struct ac_drm_device {
    struct { uint32_t handle; uint64_t va, offset, size, when; struct rn_trace by; } maps[4096];   /* what is mapped where, for RN_BRIDGE_DUMP and the fault report */
    uint32_t nmaps;
    int refs;                                                  /* the device and every clone of its sync provider (vk_device keeps one past the winsys) */
-   void *scan_cpu[3];                                         /* the display surfaces, once rn_bridge_scanout mapped them: a host-pointer import of such a range gets the surface itself */
-   size_t scan_len[3];
-   int scan_index[3];
+   void *scan_cpu[6];                                         /* the display surfaces (0..2 = Pipe 0, 3..5 = Pipe 1), once rn_bridge_scanout mapped them */
+   size_t scan_len[6];
+   int scan_index[6];
+   uint32_t scan1_width, scan1_height, scan1_pitch;
    struct util_sync_provider sync;
    struct { uint32_t handle; uint64_t va, size, mapped, when; struct rn_trace map_by, unmap_by; } unmapped[256];  /* the last ranges unmapped, for the hang report */
    uint32_t nunmapped;
@@ -875,10 +877,60 @@ static int scanout_bo_new(struct ac_drm_device *dev, uint32_t surface, struct am
 __attribute__((visibility("default")))
 int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len);
 __attribute__((visibility("default")))
+static int query_head1_geometry(uint32_t *w, uint32_t *h, uint32_t *pitch)
+{
+   io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("RedNaviDisplayHead"));
+   if (!svc)
+      return -ENODEV;
+   uint32_t vals[3] = {0, 0, 0};
+   CFStringRef keys[3] = {CFSTR("fb-width"), CFSTR("fb-height"), CFSTR("fb-pitch")};
+   for (int i = 0; i < 3; i++) {
+      CFTypeRef ref = IORegistryEntryCreateCFProperty(svc, keys[i], kCFAllocatorDefault, 0);
+      if (ref) {
+         if (CFGetTypeID(ref) == CFNumberGetTypeID())
+            CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt32Type, &vals[i]);
+         CFRelease(ref);
+      }
+   }
+   IOObjectRelease(svc);
+   if (!vals[0] || !vals[1] || !vals[2])
+      return -ENODEV;
+   *w = vals[0];
+   *h = vals[1];
+   *pitch = vals[2];
+   return 0;
+}
+
 int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len)
 {
    struct ac_drm_device *dev = last_dev;
-   if (!dev || !dev->info.fb_pitch || surface >= dev->info.fb_surfaces)
+   if (!dev)
+      return -ENODEV;
+   if (surface >= 3 && surface <= 5) {
+      if (!dev->scan1_pitch && query_head1_geometry(&dev->scan1_width, &dev->scan1_height, &dev->scan1_pitch) != 0)
+         return -ENODEV;
+      if (!dev->scan_cpu[surface]) {
+         struct amdgpu_bo *b;
+         int r = scanout_bo_new(dev, surface, &b);
+         if (r)
+            return r;
+         ac_drm_bo bo = {.abo = b};
+         void *p;
+         r = ac_drm_bo_cpu_map(dev, bo, &p);
+         if (r)
+            return r;
+         dev->scan_cpu[surface] = p;
+         dev->scan_len[surface] = b->size;
+         dev->scan_index[surface] = (int)surface;
+      }
+      *width = dev->scan1_width;
+      *height = dev->scan1_height;
+      *pitch_bytes = dev->scan1_pitch;
+      *cpu = dev->scan_cpu[surface];
+      *len = dev->scan_len[surface];
+      return 0;
+   }
+   if (!dev->info.fb_pitch || surface >= dev->info.fb_surfaces)
       return -ENODEV;
    if (!dev->scan_cpu[surface]) {
       struct amdgpu_bo *b;
@@ -947,7 +999,7 @@ int rn_bridge_present(uint32_t surface, int wait)
 int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
 {
    /* The display surfaces the program got from rn_bridge_scanout are the kext's own memory and keep their special buffer; any other range goes through RN_UC_BO_USERPTR below. */
-   for (uint32_t i = 0; i < 3; i++) {
+   for (uint32_t i = 0; i < 6; i++) {
       if (dev->scan_cpu[i] && cpu == dev->scan_cpu[i] && size != 0 && size <= dev->scan_len[i]) {
          struct amdgpu_bo *b;
          int r = scanout_bo_new(dev, i, &b);
