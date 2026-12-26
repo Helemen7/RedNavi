@@ -4,6 +4,24 @@ The Metal plug-in in `RedNaviMTL/rt/` (GPL-3.0-only) runs on `rn-m2rt` in the tr
 
 `tools/rt_features_test.m` produces most of the table below. Each part runs in a process of its own and checks values, so one crash is one line.
 
+## State
+
+On the test desktop (RX 7800 XT, macOS 26.7.3) the window server and every application run on it since 2026-12-26. Two switches, both files, choose it (`RedNaviMTL/rt/loader.c`): `/Library/GPUBundles/rednavi-rt-on` for the window server (a change needs a restart) and `/Library/GPUBundles/rednavi-rt-apps` for everything else (a change counts from an application's next start). `RN_RT_USE=1` or `0` decides for one process.
+
+Seen in applications that day, old plug-in against this one:
+
+| | Old | Runtime |
+|---|---|---|
+| Geometry Dash, menu (OpenGL), frames per second | 41 to 61 | 143, the display's limit |
+| Geekbench 7.1.0 GPU (Metal) | 95699 at best | 113615, 115694, 120590; no failed validation in 3 runs |
+| MPSGraph, 18 operations against known results | `maxpool` wrong, `avgpool3` hangs the GPU | all right |
+| Vision: classification, lines of text found in a picture (39 on an Intel Mac) | wrong class, 0 | right class, 31 |
+| Preview, Xcode | Preview works; Xcode is reported to crash on a second libLLVM | both open; an image is shown right |
+| H.264 video in Brave | not measured | 686 frames, none dropped |
+| Brave, YouTube Music, Minecraft launcher, VS Code | work | work |
+
+Not tried: hours of use, mode changes and hotplug, games on Metal, any card but the RX 7800 XT.
+
 ## Inventory
 
 Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-in of 13091bb9, both on the same machine and macOS 26.7.3.
@@ -19,8 +37,8 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Libraries compiled from source, with function constants | works | works: the plug-in reads the metallib out of Metal's library and makes its own library of it |
 | Linked functions | works | works (also `linked_function_test`); `MTLLinkedFunctions.groups` is not passed on |
 | Intersection function tables | not offered | not offered: no ray tracing |
-| Stitched functions | fails in this test | works: Metal's own compiler service writes them, from its twins of the functions |
-| CoreImage | works | works: 17 filter chains give the old plug-in's pixel (`ci_test`) |
+| Stitched functions, function graphs (`newLibraryWithDAG:`, used by MPSGraph) | fails in this test | works: Metal's own compiler service writes them, from its twins of the functions |
+| CoreImage | works | works: 17 filter chains give the old plug-in's pixel (`ci_test`); kernels from source work, and stitchable functions state their types as an Intel driver does (`ci_kernel_test`) |
 | MetalPerformanceShaders | works | works for the kernels tried |
 | Dynamic libraries | missing | missing |
 | Binary archives | refused | refused |
@@ -38,20 +56,20 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Metal 4 | missing | missing |
 | MSAA | works | works |
 | Pixel formats | lacks 11, 31, 40 to 43, 93, 130 to 135, 140 to 143, 150 to 153, 240, 241, 261 | lacks only 255 (Depth24Unorm_Stencil8, which this hardware does not have) |
-| OpenGL (AppleMetalOpenGLRenderer over the plug-in) | works, see `OPENGL_PLAN.md`; `tools/gl_probe.m` shows logic operations ignored and a uniform block beside a texture not bound | works as far as `tools/gl_probe.m` asks (all of it, on the RX 7800 XT, private run of one process; no application was run); gaps below |
-| VCN video decoding | works | the VideoToolbox decoder is registered and decodes (H.264 2560x1440, 120 frames, 611 fps against 615 with the installed plug-in, `tools/rn_vt_decode_test.m`, 2026-12-26); HEVC and playback in an application not tried; the opt-in hooks of `RN_VT_BRIDGE` are not armed. The build needs FFmpeg (`scripts/build_video_ffmpeg.sh`) |
+| OpenGL (AppleMetalOpenGLRenderer over the plug-in) | works, see `OPENGL_PLAN.md`; `tools/gl_probe.m` shows logic operations ignored and a uniform block beside a texture not bound | works as far as `tools/gl_probe.m` asks (all of it, on the RX 7800 XT, private run of one process) and in Geometry Dash; gaps below |
+| VCN video decoding | works | the VideoToolbox decoder is registered and decodes (H.264 2560x1440, 120 frames, 611 fps against 615 with the installed plug-in, `tools/rn_vt_decode_test.m`, 2026-12-26); playback in Brave is right (whether it uses the decoder was not checked); HEVC not tried; the opt-in hooks of `RN_VT_BRIDGE` are not armed. The build needs FFmpeg (`scripts/build_video_ffmpeg.sh`) |
 
 Selectors the runtime plug-in logged as not implemented during these runs: `protectionOptions` (command buffer, heap), `setGPUPriority:` and `setBackgroundGPUPriority:` (queue), `globalTraceObjectID` (compute encoder), `bitCodeFileSize`, `bitCodeOffset` and `libraryData` (function), `externFunctionNames` (library), `isDrawable` and `length` (texture).
 
 ## OpenGL
 
-`RedNaviMTL/rt/gl.m` makes the functions: Apple's `libGLVMPlugin` generates an LLVM module from the renderer's request, the module is stated as Metal (the runtime refuses the language name "OpenGL GLSL") and its arguments get the names the renderer binds them by. A uniform block `k` is at AIR buffer 18 + k in a vertex function and 2 + k in a fragment function. In a GL pass the runtime is given `(znear + zfar) / 2` as `znear`, because the renderer passes `glDepthRange` as the Intel and AMD drivers take it and the runtime maps as an Apple GPU does; lists restart at the restart index too.
+`RedNaviMTL/rt/gl.m` makes the functions: Apple's `libGLVMPlugin` generates an LLVM module from the renderer's request, the module is stated as Metal (the runtime refuses the language names "OpenGL GLSL" and "OpenGL Program", and a module that asks for fast math both on and off) and its arguments get the names the renderer binds them by. A uniform block `k` is at AIR buffer 18 + k in a vertex function and 2 + k in a fragment function. In a GL pass the runtime is given `(znear + zfar) / 2` as `znear`, because the renderer passes `glDepthRange` as the Intel and AMD drivers take it and the runtime maps as an Apple GPU does; lists restart at the restart index too.
 
-Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`), the multisample resolves with `yInvert` (`set...ResolveTexture:...yInvert:`), `gpuCoreCount`, `singleFPConfig`. Not tried: geometry shaders, transform feedback, any application.
+Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`), the multisample resolves with `yInvert` (`set...ResolveTexture:...yInvert:`), `gpuCoreCount`, `singleFPConfig`. Not tried: geometry shaders, transform feedback.
 
 ## Speed
 
-RX 7800 XT, private runs of one process, old plug-in against the runtime one, 2026-12-26. Tools: `tools/rn_speed_bench.m`, `tools/gpu_bench.m`, `tools/rt_surface_bench.m`, `tools/rn_present_bench.m`. Not measured: a desktop with its window server on the new plug-in under load, games.
+RX 7800 XT, private runs of one process, old plug-in against the runtime one, 2026-12-26. Tools: `tools/rn_speed_bench.m`, `tools/gpu_bench.m`, `tools/rt_surface_bench.m`, `tools/rn_present_bench.m`. Not measured: games on Metal.
 
 | | Old | Runtime |
 |---|---|---|
