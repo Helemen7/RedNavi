@@ -196,6 +196,45 @@ static id rn_source_library(id self, NSString *source, MTLCompileOptions *option
     return rn_own_library(library, self);
 }
 
+static NSArray *rn_metal_functions(NSArray<id<MTLFunction>> *of, NSError **error) {
+    NSMutableArray *out = [NSMutableArray new];
+    for (id<MTLFunction> f in of) {
+        id<MTLFunction> m = rn_metal_function(f);
+        if (!m) {
+            if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey: @"a stitched function could not be read"}];
+            return nil;
+        }
+        [out addObject:m];
+    }
+    return out;
+}
+
+// newLibraryWithDAG:functions:error: (private): MetalPerformanceShaders stitches the pieces of its kernels with it, from a graph written as text. It asks again at every encode, so the
+// libraries are kept, by the text and the functions with their constants.
+static id rn_dag_library(id self, NSString *dag, NSArray<id<MTLFunction>> *of, NSError **error) {
+    static NSCache<NSArray *, id> *kept;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ kept = [NSCache new]; kept.countLimit = 4096; });
+    if (error) *error = nil;
+    NSMutableArray *key = [NSMutableArray arrayWithObjects:[dag copy] ?: @"", self, nil];
+    for (id<MTLFunction> f in of) {
+        RedNaviMTLFunction *own = [(id)f isKindOfClass:[RedNaviMTLFunction class]] ? (RedNaviMTLFunction *)f : nil;
+        if (own) [key addObjectsFromArray:@[own->lib, own->symbol, own->specialized ?: @"", own->constants ?: @[]]];
+        else [key addObject:f];
+    }
+    id library = [kept objectForKey:key];
+    if (library) return library;
+    NSArray *functions = rn_metal_functions(of, error);
+    if (!functions) return nil;
+    SEL s = sel_registerName("newLibraryWithDAG:functions:error:");
+    IMP make = class_getMethodImplementation(rn_super, s);
+    NSError *e = nil;
+    library = rn_own_library(CFBridgingRelease(((void *(*)(id, SEL, id, id, NSError **))make)(self, s, dag, functions, &e)), self);
+    if (library) [kept setObject:library forKey:key];
+    else { rn_log("library of a DAG: %s", e.localizedDescription.UTF8String); if (error) *error = e; }
+    return library;
+}
+
 // Stitching is Metal's own work: its compiler service writes the stitched function's AIR, from functions of its own classes. The library that comes out is Metal's, and a
 // pipeline takes its functions as it takes those of a library compiled from source.
 void rn_stitch_install(Class k, Class sup) {
@@ -203,15 +242,8 @@ void rn_stitch_install(Class k, Class sup) {
     SEL s = sel_registerName("newLibraryWithStitchedDescriptor:error:");
     id (^stitch)(id, MTLStitchedLibraryDescriptor *, NSError **) = ^id(id self, MTLStitchedLibraryDescriptor *d, NSError **error) {
         MTLStitchedLibraryDescriptor *twins = [d copy];
-        NSMutableArray *functions = [NSMutableArray new];
-        for (id<MTLFunction> f in d.functions) {
-            id<MTLFunction> m = rn_metal_function(f);
-            if (!m) {
-                if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey: @"a stitched function could not be read"}];
-                return nil;
-            }
-            [functions addObject:m];
-        }
+        NSArray *functions = rn_metal_functions(d.functions, error);
+        if (!functions) return nil;
         twins.functions = functions;
         IMP make = class_getMethodImplementation(rn_super, s);
         NSError *e = nil;
@@ -231,6 +263,9 @@ void rn_stitch_install(Class k, Class sup) {
             id library = rn_source_library(self, text, as, &e);
             handler(library, e);
         });
+    });
+    rn_make(k, sup, "newLibraryWithDAG:functions:error:", "@40@0:8@16@24^@32", ^uintptr_t(id self, id dag, NSArray *functions, NSError **e) {
+        return GIVE(rn_dag_library(self, dag, functions, e));
     });
     rn_make(k, sup, sel_getName(s), "@32@0:8@16^@24", ^uintptr_t(id self, id d, NSError **e) { return GIVE(stitch(self, d, e)); });
     rn_make(k, sup, "newLibraryWithStitchedDescriptor:completionHandler:", "v32@0:8@16@?24", ^(id self, id d, void (^handler)(id<MTLLibrary>, NSError *)) {
