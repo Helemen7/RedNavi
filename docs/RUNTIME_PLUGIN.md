@@ -49,6 +49,26 @@ Selectors the runtime plug-in logged as not implemented during these runs: `prot
 
 Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`), the multisample resolves with `yInvert` (`set...ResolveTexture:...yInvert:`), `gpuCoreCount`, `singleFPConfig`. Not tried: geometry shaders, transform feedback, any application.
 
+## Speed
+
+RX 7800 XT, private runs of one process, old plug-in against the runtime one, 2026-12-26. Tools: `tools/rn_speed_bench.m`, `tools/gpu_bench.m`, `tools/rt_surface_bench.m`, `tools/rn_present_bench.m`. Not measured: a desktop with its window server on the new plug-in under load, games.
+
+| | Old | Runtime |
+|---|---|---|
+| Encode a draw / with new bytes (us) | 0.55 to 0.77 / 0.77 to 0.86 | 0.04 / 0.16 |
+| Encode a dispatch / with new bytes (us) | 0.56 / 0.62 to 0.66 | 0.26 to 0.31 / 1.24 to 1.29 |
+| One dispatch, commit and wait (us) | 63 | 60 |
+| 2000 empty command buffers, each (us) | 61.6 | 20.0 |
+| Render pipeline: first / the same again (us) | 10000 to 15000 / 62 | 3400 to 4200 / 31 |
+| 256-byte buffer made and freed (us) | 430 | 1.1 |
+| Arithmetic (TFLOP/s), private copies (GB/s) | 15.9, 489 | 15.2 to 15.6, 503 |
+| Render into a 2560x1440 surface, GPU time (ms) | 1.16 | 1.15 (2.06 before the copies went through device memory) |
+| Compose 20 surfaces at 1920x1080, all changed, wall (ms) | 8.23 | 7.99 (12.6 before) |
+| Device atomics, Managed buffer (million/s) | 18150 | 571 |
+| Device atomics, Shared buffer (million/s) | 21876 | 7 |
+
+The last two are not fixed: the runtime keeps a Shared buffer in host memory, where an atomic crosses PCIe; the old plug-in keeps the card's own copy.
+
 ## Known from reading the code, not yet tried
 
 - A texture over an IOSurface that a shader reaches only through an argument buffer, without `useResource:`, is neither loaded from nor written back to the surface. Residency sets do not change that.
