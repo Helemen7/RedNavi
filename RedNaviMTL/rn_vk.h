@@ -51,7 +51,7 @@ void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b);
 // This is the first version of Metal textures (docs/M6_METAL_ON_RADV.md): an IOSurface or any host memory cannot be imported by RADV yet (the kext has no userptr).
 typedef struct rn_vk_image rn_vk_image;
 typedef struct rn_vk_sampler rn_vk_sampler;
-enum { RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F, RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U, RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F, RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8, RN_VK_D16, RN_VK_D32, RN_VK_D32S8, RN_VK_RG16U };   // D16, D32 and D32S8 are depth formats: rn_vk_depth only, never an rn_vk_image
+enum { RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F, RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U, RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F, RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8, RN_VK_D16, RN_VK_D32, RN_VK_D32S8, RN_VK_RG16U, RN_VK_RGBA8I, RN_VK_RGBA8S, RN_VK_RGBA16U, RN_VK_RGBA16I, RN_VK_RGBA32U, RN_VK_RGBA32I, RN_VK_R8U, RN_VK_R8I, RN_VK_RG8U, RN_VK_RG8I, RN_VK_R16U, RN_VK_R16I, RN_VK_RG16I, RN_VK_RG32U, RN_VK_RG32I };   // D16, D32 and D32S8 are depth formats: rn_vk_depth only, never an rn_vk_image
 unsigned rn_vk_format_texel_bytes(int format);                      // 0: unknown format
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t width, uint32_t height);   // NULL: format not supported by the card or no memory
 rn_vk_image *rn_vk_image_create3d(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth);   // depth > 1: a 3D image (sampled only); staging is depth slices of width * height texels
@@ -68,7 +68,8 @@ void rn_vk_image_host_wrote(rn_vk_image *img);
 // A view with another format of the same texel size (RN_VK_* as in rn_vk_image_create), components swizzled by VkComponentSwizzle values (NULL: as they are). It shares the image, its
 // memory and its host copy with `base`, which must outlive it; destroy it with rn_vk_image_destroy. NULL: sizes differ or the card cannot sample that format.
 rn_vk_image *rn_vk_image_view(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4]);
-rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count);   // levels first .. first + count - 1; NULL outside the image
+rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count);
+rn_vk_image *rn_vk_image_view_slice(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first_level, uint32_t level_count, uint32_t first_slice, uint32_t slice_count, int as_2d);   // levels first .. first + count - 1; NULL outside the image
 int rn_vk_image_set_swizzle(rn_vk *vk, rn_vk_image *im, const unsigned swizzle[4]);   // a descriptor swizzle: sampling only, attachments keep the identity
 void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *img);
 // Multisampling. rn_vk_sample_counts: the sample counts (VkSampleCountFlags: 1, 2, 4, 8 ...) a multisample image can have here (rendered into with colour and depth, and sampled).
@@ -145,6 +146,7 @@ typedef struct {
     unsigned nvlayout; const rn_vk_vlayout *vlayouts;
     int depth_format;                                  // RN_VK_D16, D32 or D32S8 when the pass has a depth (and stencil) attachment, else 0; needs VK_EXT_extended_dynamic_state (else ignored)
     unsigned samples;                                  // samples of the pass's attachments (Metal's rasterSampleCount); 0 or 1: plain images. A multisample pipeline cannot use framebuffer fetch
+    int opengl_clip;                                   // 1: clip z to [-w, w] (OpenGL's clip space via VK_EXT_depth_clip_control negativeOneToOne)
 } rn_vk_render_desc;
 rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d);   // NULL: RADV refused it
 void rn_vk_render_destroy(rn_vk *vk, rn_vk_render *r);

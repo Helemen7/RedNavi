@@ -84,6 +84,7 @@ struct rn_vk {
     VkCommandBuffer rcb; VkFence rfence;                      // and its command buffer and fence
     VkPipelineCache pcache; unsigned pcnew; uint64_t pcsaved; // the pipeline cache, kept on disk between runs (RADV compiles a shader the first time an effect shows up: hundreds of ms)
     int eds;                                   // VK_EXT_extended_dynamic_state is enabled: the depth and stencil state of a draw is set with commands
+    int dcc;                                   // VK_EXT_depth_clip_control is enabled: OpenGL pipelines can clip z to [-w, w] (negativeOneToOne)
     int brec, brc;                             // render passes are being recorded into rcb (one submit for all of a command buffer's passes); the failure a nested flush had
     struct rn_vk_buffer **retiredBuf; unsigned nretired, capretired;   // buffers released while a batch was recording: destroyed (or cached for reuse) once its submit has finished (Darren's retire list, simplified: every submit here is waited for)
     VkFramebuffer *bfb; unsigned nbfb, capbfb; // framebuffers of the recorded passes, destroyed after the submit
@@ -105,7 +106,7 @@ struct rn_vk {
 };
 
 struct rn_vk_buffer { VkBuffer buf; VkDeviceMemory mem; void *map; size_t size; int sub; int vram; int dev; uint64_t addr; };   // vram: in CPU-visible VRAM (rn_vk_buffer_create_vram), counted in g_vram_bytes   // sub: bound to the memory of another buffer (rn_vk_buffer_create_in), which owns mem
-struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; };   // memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
+struct rn_vk_image { int rnfmt; int pending; rn_vk_image *base; VkImage img; VkImageView view, view0; uint32_t levels, blevel, bslice, blayers; size_t hbytes; VkDeviceMemory mem; rn_vk_buffer *stage; VkFormat fmt; uint32_t w, h, d; int array; unsigned texel; int storage, color, initialized, dirty; int hostmem; void *hostptr; size_t hostpitch; int gpudirty; uint8_t *rec, *sub, *aft; size_t recn; int aftok; uint32_t samples; int unzeroed; rn_vk_image *storeProxy; uint32_t bslot; VkDeviceSize memsize; uint32_t memtype; int swizzled; };   // memsize/memtype: set when mem came from image_mem_alloc (poolable); unzeroed: the host copy stands for zeros that have not been written into it yet (stage_zero); gpudirty: a render pass wrote the image and the host copy is older; samples: 0 or 1 for a plain image, else a multisample image (rn_vk_image_create_ms)
 #define RN_IMG_MS(im) ((im)->samples > 1)
 // A 2D array keeps its layers in d like the depth of a 3D image (the host copy is the same: slice after slice), but Vulkan wants them as array layers.
 #define RN_IMG_LAYERS(im) ((im)->array ? (im)->d : 1u)
@@ -280,24 +281,71 @@ rn_vk *rn_vk_open(const char *dir, char *err, size_t errlen) {
     static const char *const diExt[] = {"VK_EXT_external_memory_host", "VK_EXT_extended_dynamic_state", "VK_KHR_buffer_device_address", "VK_EXT_descriptor_indexing"};
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT dif = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT, .runtimeDescriptorArray = VK_TRUE, .descriptorBindingPartiallyBound = VK_TRUE,
                                                          .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE, .descriptorBindingUpdateUnusedWhilePending = VK_TRUE, .shaderSampledImageArrayNonUniformIndexing = VK_TRUE};
+    // Depth clip control (VK_EXT_depth_clip_control): OpenGL pipelines output z in [-w, w] (MTLRenderPipelineDescriptor.openGLModeEnabled).
+    int haveDcc = 0;
+    {
+        PFN_vkEnumerateDeviceExtensionProperties edep = (PFN_vkEnumerateDeviceExtensionProperties)gipa(vk->inst, "vkEnumerateDeviceExtensionProperties");
+        uint32_t next = 0;
+        if (edep && edep(vk->pd, NULL, &next, NULL) == VK_SUCCESS && next) {
+            VkExtensionProperties *ep = calloc(next, sizeof(*ep));
+            if (ep && edep(vk->pd, NULL, &next, ep) == VK_SUCCESS)
+                for (uint32_t i = 0; i < next; i++) if (strcmp(ep[i].extensionName, "VK_EXT_depth_clip_control") == 0) { haveDcc = 1; break; }
+            free(ep);
+        }
+    }
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dccf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, .depthClipControl = VK_TRUE};
+    const char *extBuf[6];
     r = VK_ERROR_INITIALIZATION_FAILED;
     if (!getenv("RN_VK_NO_BDA") && !getenv("RN_VK_NO_BINDLESS")) {
-        bdaf.pNext = &dif; edsf.pNext = &bdaf;
-        dci.enabledExtensionCount = 4; dci.ppEnabledExtensionNames = diExt; dci.pNext = &edsf;
-        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        for (int i = 0; i < 4; i++) extBuf[i] = diExt[i];
+        if (haveDcc) {
+            extBuf[4] = "VK_EXT_depth_clip_control";
+            dif.pNext = &dccf; bdaf.pNext = &dif; edsf.pNext = &bdaf;
+            dci.enabledExtensionCount = 5; dci.ppEnabledExtensionNames = extBuf; dci.pNext = &edsf;
+            r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+            vk->dcc = r == VK_SUCCESS;
+            dif.pNext = NULL; edsf.pNext = NULL; bdaf.pNext = NULL;
+        }
+        if (r != VK_SUCCESS) {
+            bdaf.pNext = &dif; edsf.pNext = &bdaf;
+            dci.enabledExtensionCount = 4; dci.ppEnabledExtensionNames = diExt; dci.pNext = &edsf;
+            r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+            edsf.pNext = NULL; bdaf.pNext = NULL;
+        }
         vk->bda = vk->bindless = r == VK_SUCCESS;
-        edsf.pNext = NULL; bdaf.pNext = NULL;
     }
     if (r != VK_SUCCESS && !getenv("RN_VK_NO_BDA")) {
-        edsf.pNext = &bdaf;
-        dci.enabledExtensionCount = 3; dci.ppEnabledExtensionNames = allExt; dci.pNext = &edsf;
-        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        for (int i = 0; i < 3; i++) extBuf[i] = allExt[i];
+        if (haveDcc) {
+            extBuf[3] = "VK_EXT_depth_clip_control";
+            bdaf.pNext = &dccf; edsf.pNext = &bdaf;
+            dci.enabledExtensionCount = 4; dci.ppEnabledExtensionNames = extBuf; dci.pNext = &edsf;
+            r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+            vk->dcc = r == VK_SUCCESS;
+            bdaf.pNext = NULL; edsf.pNext = NULL;
+        }
+        if (r != VK_SUCCESS) {
+            edsf.pNext = &bdaf;
+            dci.enabledExtensionCount = 3; dci.ppEnabledExtensionNames = allExt; dci.pNext = &edsf;
+            r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+            edsf.pNext = NULL;
+        }
         vk->bda = r == VK_SUCCESS;
-        edsf.pNext = NULL;
     }
     if (r != VK_SUCCESS) {
-        dci.enabledExtensionCount = 2; dci.ppEnabledExtensionNames = bothExt; dci.pNext = &edsf;
-        r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        for (int i = 0; i < 2; i++) extBuf[i] = bothExt[i];
+        if (haveDcc) {
+            extBuf[2] = "VK_EXT_depth_clip_control";
+            edsf.pNext = &dccf;
+            dci.enabledExtensionCount = 3; dci.ppEnabledExtensionNames = extBuf; dci.pNext = &edsf;
+            r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+            vk->dcc = r == VK_SUCCESS;
+            edsf.pNext = NULL;
+        }
+        if (r != VK_SUCCESS) {
+            dci.enabledExtensionCount = 2; dci.ppEnabledExtensionNames = bothExt; dci.pNext = &edsf;
+            r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev);
+        }
     }
     vk->eds = r == VK_SUCCESS;
     if (r != VK_SUCCESS) { dci.pNext = NULL; dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = hostExt; r = vk->CreateDevice(vk->pd, &dci, NULL, &vk->dev); }
@@ -1014,11 +1062,11 @@ uint64_t rn_vk_storage_offset_alignment(const rn_vk *vk) { return vk->storageAli
 
 unsigned rn_vk_format_texel_bytes(int f) {
     switch (f) {
-    case RN_VK_R8: case RN_VK_A8: return 1;
-    case RN_VK_RG8: case RN_VK_R16F: case RN_VK_R16: return 2;
-    case RN_VK_RGBA8: case RN_VK_BGRA8: case RN_VK_RGBA8_SRGB: case RN_VK_BGRA8_SRGB: case RN_VK_RGB10A2: case RN_VK_BGR10A2: case RN_VK_RG16F: case RN_VK_RG16: case RN_VK_R32F: case RN_VK_R32U: case RN_VK_R32I: case RN_VK_RGBA8U: case RN_VK_RG16U: return 4;
-    case RN_VK_RGBA16F: case RN_VK_RG32F: case RN_VK_RGBA16: return 8;
-    case RN_VK_RGBA32F: return 16;
+    case RN_VK_R8: case RN_VK_A8: case RN_VK_R8U: case RN_VK_R8I: return 1;
+    case RN_VK_RG8: case RN_VK_R16F: case RN_VK_R16: case RN_VK_RG8U: case RN_VK_RG8I: case RN_VK_R16U: case RN_VK_R16I: return 2;
+    case RN_VK_RGBA8: case RN_VK_BGRA8: case RN_VK_RGBA8_SRGB: case RN_VK_BGRA8_SRGB: case RN_VK_RGB10A2: case RN_VK_BGR10A2: case RN_VK_RG16F: case RN_VK_RG16: case RN_VK_R32F: case RN_VK_R32U: case RN_VK_R32I: case RN_VK_RGBA8U: case RN_VK_RGBA8I: case RN_VK_RGBA8S: case RN_VK_RG16U: case RN_VK_RG16I: return 4;
+    case RN_VK_RGBA16F: case RN_VK_RG32F: case RN_VK_RGBA16: case RN_VK_RGBA16U: case RN_VK_RGBA16I: case RN_VK_RG32U: case RN_VK_RG32I: return 8;
+    case RN_VK_RGBA32F: case RN_VK_RGBA32U: case RN_VK_RGBA32I: return 16;
     default: return 0;
     }
 }
@@ -1045,6 +1093,21 @@ static VkFormat vk_format(int f) {
     case RN_VK_R32I: return VK_FORMAT_R32_SINT;
     case RN_VK_RGBA8U: return VK_FORMAT_R8G8B8A8_UINT;
     case RN_VK_RG16U: return VK_FORMAT_R16G16_UINT;
+    case RN_VK_RGBA8I: return VK_FORMAT_R8G8B8A8_SINT;
+    case RN_VK_RGBA8S: return VK_FORMAT_R8G8B8A8_SNORM;
+    case RN_VK_RGBA16U: return VK_FORMAT_R16G16B16A16_UINT;
+    case RN_VK_RGBA16I: return VK_FORMAT_R16G16B16A16_SINT;
+    case RN_VK_RGBA32U: return VK_FORMAT_R32G32B32A32_UINT;
+    case RN_VK_RGBA32I: return VK_FORMAT_R32G32B32A32_SINT;
+    case RN_VK_R8U: return VK_FORMAT_R8_UINT;
+    case RN_VK_R8I: return VK_FORMAT_R8_SINT;
+    case RN_VK_RG8U: return VK_FORMAT_R8G8_UINT;
+    case RN_VK_RG8I: return VK_FORMAT_R8G8_SINT;
+    case RN_VK_R16U: return VK_FORMAT_R16_UINT;
+    case RN_VK_R16I: return VK_FORMAT_R16_SINT;
+    case RN_VK_RG16I: return VK_FORMAT_R16G16_SINT;
+    case RN_VK_RG32U: return VK_FORMAT_R32G32_UINT;
+    case RN_VK_RG32I: return VK_FORMAT_R32G32_SINT;
     default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -1271,11 +1334,17 @@ rn_vk_image *rn_vk_image_view(rn_vk *vk, rn_vk_image *base, int format, const un
     return rn_vk_image_view_levels(vk, base, format, swizzle, 0, base->levels ? base->levels : 1);
 }
 // A view of levels first .. first + count - 1 of the root image: its size is that of level `first`, and its own level l is the root's level first + l (blevel).
-rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count) {
+rn_vk_image *rn_vk_image_view_slice(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count, uint32_t first_slice, uint32_t slice_count, int as_2d) {
     rn_vk_image *root = base->base ? base->base : base;
-    const uint32_t rl = base->levels ? base->levels : 1;            // levels are counted from base's first level (a view of a view)
+    const uint32_t rl = base->levels ? base->levels : 1;
+    const uint32_t rlayers = RN_IMG_LAYERS(root);
+    const uint32_t b_sl = base->base ? base->bslice : 0;
+    const uint32_t b_lc = (base->base && base->blayers) ? base->blayers : rlayers;
+    if (!slice_count) slice_count = b_lc;
     if (rn_vk_format_texel_bytes(format) != root->texel || !count || first >= rl || count > rl - first) return NULL;
+    if (first_slice >= b_lc || slice_count > b_lc - first_slice) return NULL;
     first += base->base ? base->blevel : 0;
+    first_slice += b_sl;
     VkFormatProperties fp;
     const VkFormat vf = vk_format(format);
     vk->GetPhysicalDeviceFormatProperties(vk->pd, vf, &fp);
@@ -1284,18 +1353,24 @@ rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, c
     if (!v) return NULL;
     *v = *root;
     v->storeProxy = NULL;
-    v->base = root; v->fmt = vf; v->view = v->view0 = VK_NULL_HANDLE; v->initialized = v->dirty = 0;
-    v->blevel = first; v->levels = count; v->w = lvl_dim(root->w, first); v->h = lvl_dim(root->h, first); if (!root->array) v->d = lvl_dim(root->d, first);
+    v->base = root; v->fmt = vf; v->rnfmt = format; v->view = v->view0 = VK_NULL_HANDLE; v->initialized = v->dirty = 0;
+    v->blevel = first; v->levels = count; v->bslice = first_slice; v->blayers = slice_count;
+    v->w = lvl_dim(root->w, first); v->h = lvl_dim(root->h, first);
+    if (as_2d && slice_count == 1) { v->array = 0; v->d = 1; }
+    else if (root->array) { v->d = slice_count; }
+    else { v->d = lvl_dim(root->d, first); }
     v->storage = root->storage && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
     v->color = root->color && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
-    VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = root->img, .viewType = root->array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : root->d > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D, .format = vf,
-                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, 0, VK_REMAINING_ARRAY_LAYERS}};
+    const VkImageViewType vt = (as_2d && slice_count == 1) ? VK_IMAGE_VIEW_TYPE_2D
+        : (as_2d == 2) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+        : root->array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+        : root->d > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+    VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = root->img, .viewType = vt, .format = vf,
+                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, first_slice, slice_count}};
     if (swizzle) vci.components = (VkComponentMapping){swizzle[0], swizzle[1], swizzle[2], swizzle[3]};
     if (format == RN_VK_A8) {
-        // An A8Unorm view samples as (0, 0, 0, a) like an A8 image (rn_vk_image_create): the R8 texel goes to alpha, and the view's own swizzle, if any, picks from (0, 0, 0, texel).
-        // Without this a view made A8 sampled (texel, 0, 0, 1): opaque everywhere. No attachment: an attachment view must not swizzle.
-        static const VkComponentSwizzle a8[7] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE,      // indexed by VkComponentSwizzle: IDENTITY (handled apart), ZERO, ONE
-                                                 VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R};   // R G B A
+        static const VkComponentSwizzle a8[7] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE,
+                                                 VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R};
         const VkComponentSwizzle in[4] = {vci.components.r, vci.components.g, vci.components.b, vci.components.a};
         VkComponentSwizzle out[4];
         for (int i = 0; i < 4; i++) out[i] = in[i] == VK_COMPONENT_SWIZZLE_IDENTITY ? (i == 3 ? VK_COMPONENT_SWIZZLE_R : VK_COMPONENT_SWIZZLE_ZERO) : (unsigned)in[i] < 7 ? a8[in[i]] : VK_COMPONENT_SWIZZLE_ZERO;
@@ -1304,8 +1379,16 @@ rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, c
     }
     if (vk->CreateImageView(vk->dev, &vci, NULL, &v->view) != VK_SUCCESS) { free(v); return NULL; }
     v->view0 = v->view;
-    if (count > 1) { vci.subresourceRange.levelCount = 1; if (vk->CreateImageView(vk->dev, &vci, NULL, &v->view0) != VK_SUCCESS) { vk->DestroyImageView(vk->dev, v->view, NULL); free(v); return NULL; } }
+    if (count > 1 || (vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY && slice_count > 1)) {
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.subresourceRange.levelCount = 1;
+        vci.subresourceRange.layerCount = 1;
+        if (vk->CreateImageView(vk->dev, &vci, NULL, &v->view0) != VK_SUCCESS) { vk->DestroyImageView(vk->dev, v->view, NULL); free(v); return NULL; }
+    }
     return v;
+}
+rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count) {
+    return rn_vk_image_view_slice(vk, base, format, swizzle, first, count, 0, 0, 0);
 }
 // The swizzle of a texture descriptor (MTLTextureDescriptor.swizzle): only sampling sees it, so `view` (sampling) is remade with the components and `view0` (attachments and
 // storage, which must not swizzle) keeps the identity. RenderBox makes its two-channel glyph masks this way (RG8Unorm); ignoring it lost the App Store glyph. A swizzled image is
@@ -2436,7 +2519,9 @@ rn_vk_render *rn_vk_render_create(rn_vk *vk, const rn_vk_render_desc *d) {
                                                .vertexAttributeDescriptionCount = d->nvattr, .pVertexAttributeDescriptions = va};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topo[d->topology < 5 ? d->topology : 3],
                                                          .primitiveRestartEnable = (d->topology == 2 || d->topology == 4) ? VK_TRUE : VK_FALSE};   // Metal restarts a strip at the maximum index (0xFFFF or 0xFFFFFFFF) of an indexed draw, always
-    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    VkPipelineViewportDepthClipControlCreateInfoEXT dcc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT, .negativeOneToOne = VK_TRUE};
+    if (d->opengl_clip && !vk->dcc) { static int saidDcc; if (rn_log && !saidDcc++) rn_log("rn_vk: opengl_clip requested but VK_EXT_depth_clip_control is unavailable"); }
+    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .pNext = (d->opengl_clip && vk->dcc) ? &dcc : NULL, .viewportCount = 1, .scissorCount = 1};
     VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = d->cull_mode,
                                                  .frontFace = d->front_clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)r->samples};
@@ -2851,7 +2936,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             if (!targets[i].clear) continue;
             VkClearColorValue cc;
             clear_value(targets[i].image, targets[i].color, &cc);
-            VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, scr[i] ? 0 : targets[i].image->blevel, 1, 0, VK_REMAINING_ARRAY_LAYERS};   // a view of a lower level clears that level
+            VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, scr[i] ? 0 : targets[i].image->blevel, 1, scr[i] ? 0 : targets[i].image->bslice, scr[i] ? VK_REMAINING_ARRAY_LAYERS : (targets[i].image->blayers ? targets[i].image->blayers : VK_REMAINING_ARRAY_LAYERS)};
             vk->CmdClearColorImage(cb, scr[i] ? scr[i]->img : targets[i].image->img, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &rg);
         }
     }
@@ -2986,7 +3071,7 @@ int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned nt, co
             vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toCopy, 0, NULL, 0, NULL);
             for (unsigned i = 0; i < nt; i++) {
                 if (!scr[i] || targets[i].discard) continue;
-                VkImageCopy rgn = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {AW, AH, 1}};
+                VkImageCopy rgn = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, targets[i].image->blevel, targets[i].image->bslice, 1}, .extent = {AW, AH, 1}};
                 vk->CmdCopyImage(cb, scr[i]->img, VK_IMAGE_LAYOUT_GENERAL, targets[i].image->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rgn);
             }
             VkMemoryBarrier fromCopy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
