@@ -98,6 +98,12 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
     for (NSUInteger i = 0; i < r.length; i++) [self set##Name##SamplerState:x[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i]; }
 STAGE_CALLS(Vertex, RN_RT_VERTEX)
 STAGE_CALLS(Fragment, RN_RT_FRAGMENT)
+#define TABLE(x) ((x) ? ((RedNaviMTLVisibleFunctionTable *)(x))->t : NULL)
+#define TABLE_CALLS(Name, stage) \
+- (void)set##Name##VisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_table(e, stage, TABLE(t), rn_u32(i))); } \
+- (void)set##Name##VisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])t withBufferRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self set##Name##VisibleFunctionTable:t[i] atBufferIndex:r.location + i]; }
+TABLE_CALLS(Vertex, RN_RT_VERTEX)
+TABLE_CALLS(Fragment, RN_RT_FRAGMENT)
 STAGE_CALLS(Object, RN_RT_OBJECT)
 STAGE_CALLS(Mesh, RN_RT_MESH)
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_object_threadgroup_memory(e, rn_u32(n), rn_u32(i))); }

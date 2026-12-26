@@ -136,6 +136,46 @@ static int functionTable(void) {
     return 0;
 }
 
+// A fragment shader that calls through a table it links: the colour is the called function's.
+static int renderFunctionTable(void) {
+    NSError *e = nil;
+    id<MTLLibrary> l = compile(@"[[visible]] float4 red() { return float4(1,0,0,1); }\n[[visible]] float4 green() { return float4(0,1,0,1); }\n"
+                                "vertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
+                                "fragment float4 f(visible_function_table<float4()> t [[buffer(0)]]) { return t[1](); }\n", &e);
+    NEED(l, @"library: %@", e.localizedDescription);
+    id<MTLFunction> red = [l newFunctionWithName:@"red"], green = [l newFunctionWithName:@"green"];
+    MTLLinkedFunctions *lf = [MTLLinkedFunctions new];
+    lf.functions = @[red, green];
+    MTLRenderPipelineDescriptor *x = [MTLRenderPipelineDescriptor new];
+    x.vertexFunction = [l newFunctionWithName:@"v"]; x.fragmentFunction = [l newFunctionWithName:@"f"];
+    x.fragmentLinkedFunctions = lf;
+    x.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> p = [d newRenderPipelineStateWithDescriptor:x error:&e];
+    NEED(p, @"pipeline: %@", e.localizedDescription);
+    id<MTLFunctionHandle> hr = [p functionHandleWithFunction:red stage:MTLRenderStageFragment], hg = [p functionHandleWithFunction:green stage:MTLRenderStageFragment];
+    NEED(hr && hg, @"no function handle");
+    MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor new];
+    td.functionCount = 2;
+    id<MTLVisibleFunctionTable> t = [p newVisibleFunctionTableWithDescriptor:td stage:MTLRenderStageFragment];
+    NEED(t, @"no table");
+    [t setFunction:hr atIndex:0]; [t setFunction:hg atIndex:1];
+    id<MTLTexture> to = texture(MTLPixelFormatRGBA8Unorm, 4, 4, MTLTextureUsageRenderTarget, MTLStorageModeShared);
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+    pass.colorAttachments[0].texture = to;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear; pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> c = [q commandBuffer];
+    id<MTLRenderCommandEncoder> re = [c renderCommandEncoderWithDescriptor:pass];
+    [re setRenderPipelineState:p];
+    [re setFragmentVisibleFunctionTable:t atBufferIndex:0];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+    if (run(c)) return 1;
+    uint32_t got = 0;
+    [to getBytes:&got bytesPerRow:16 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0];
+    SAME(got, 0xFF00FF00u);
+    return 0;
+}
+
 static int linkedFunctions(void) {
     NSError *e = nil;
     id<MTLLibrary> l = compile(@"[[visible]] uint twice(uint x) { return x * 2; }\n"
@@ -501,7 +541,7 @@ static int mps(void) {
 
 static const struct { const char *name; int (*f)(void); } parts[] = {
     {"argument-encoder-function", argumentEncoderOfFunction}, {"argument-encoder-arguments", argumentEncoderOfArguments}, {"argument-buffer-direct", argumentBufferDirect},
-    {"visible-function-table", functionTable}, {"linked-functions", linkedFunctions}, {"stitched-functions", stitched}, {"dynamic-library", dynamicLibrary},
+    {"visible-function-table", functionTable}, {"linked-functions", linkedFunctions}, {"render-function-table", renderFunctionTable}, {"stitched-functions", stitched}, {"dynamic-library", dynamicLibrary},
     {"binary-archive", binaryArchive}, {"indirect-compute", indirectCompute}, {"indirect-render", indirectRender}, {"depth-bounds", depthBounds},
     {"vertex-amplification", amplification}, {"mesh-draw", mesh}, {"mesh-object-draw", meshWithObject}, {"residency-set", residency}, {"io-queue", ioQueue},
     {"memory-figures", memoryFigures}, {"counters", counters}, {"sparse", sparse}, {"raytracing", raytracing}, {"metal4", metal4}, {"pixel-formats", formats},

@@ -148,6 +148,16 @@ RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d);
 // The function's constant values as the runtime takes them, in `store`; answers their number.
 uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store);
 
+// The function as the runtime takes it; what it points at is put into `held`. rn_link adds a stage's MTLLinkedFunctions, NO for a function of another device.
+rn_rt_function rn_describe_function(RedNaviMTLFunction *f, NSMutableArray *held);
+BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutableArray *held);
+
+@interface RedNaviMTLVisibleFunctionTable : NSObject <MTLVisibleFunctionTable> {
+@public
+    rn_rt_table *t;
+}
+@end
+
 // The reflection objects of a pipeline, from the runtime's JSON (reflect.m); nil where `json` is null. The string is freed.
 MTLRenderPipelineReflection *rn_render_reflection(char *json);
 MTLComputePipelineReflection *rn_compute_reflection(char *json);

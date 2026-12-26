@@ -26,11 +26,7 @@
     if (!function) return YES;
     RedNaviMTLFunction *f = rn_own_function(function, dev);
     if (!f) return NO;
-    NSMutableData *store = [NSMutableData new];
-    const uint32_t n = rn_constants(f, store);
-    [held addObject:f];
-    [held addObject:store];
-    *out = (rn_rt_function){f->lib->l, f->symbol.UTF8String, store.bytes, n, f->constants != nil};
+    *out = rn_describe_function(f, held);
     return YES;
 }
 - (void)colors:(MTLRenderPipelineColorAttachmentDescriptorArray *)a {
@@ -81,6 +77,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
         own = x.vertexFunction && [r add:x.vertexFunction to:&r->d.vertex device:dev] && [r add:x.fragmentFunction to:&r->d.fragment device:dev];
         [r colors:x.colorAttachments];
         [r vertices:x.vertexDescriptor];
+        if (@available(macOS 12.0, *)) own = own && rn_link(&r->d.vertex, x.vertexLinkedFunctions, dev, r->held) && (!x.fragmentFunction || rn_link(&r->d.fragment, x.fragmentLinkedFunctions, dev, r->held));
         r->d.depth_format = rn_u32(x.depthAttachmentPixelFormat); r->d.stencil_format = rn_u32(x.stencilAttachmentPixelFormat);
         r->d.sample_count = rn_u32(x.rasterSampleCount); r->d.alpha_to_coverage = x.alphaToCoverageEnabled; r->d.alpha_to_one = x.alphaToOneEnabled;
         r->d.rasterization = x.rasterizationEnabled; r->d.topology = rn_u32(x.inputPrimitiveTopology); r->d.max_amplification = rn_u32(x.maxVertexAmplificationCount);

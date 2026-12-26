@@ -129,6 +129,9 @@ static NSArray<NSDictionary *> *rn_read_constants(MTLFunctionConstantValues *val
 // TODO: the constant values such a function was specialized with are not in its bitcode, and are not carried over.
 RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     if ([(id)f isKindOfClass:[RedNaviMTLFunction class]]) return (RedNaviMTLFunction *)f;
+    static const char own_key;      // made once a function: the runtime knows a linked function again by it
+    RedNaviMTLFunction *kept = f ? objc_getAssociatedObject(f, &own_key) : nil;
+    if (kept) return kept;
     if (![(id)f respondsToSelector:sel_registerName("bitcodeData")]) return nil;
     id held = ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeData"));
     const void *p = NULL;
@@ -137,6 +140,7 @@ RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     NSData *air = whole ? [NSData dataWithBytesNoCopy:(void *)p length:n freeWhenDone:NO] : held;
     RedNaviMTLFunction *own = air.length ? (RedNaviMTLFunction *)[[[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:NULL] newFunctionWithName:f.name] : nil;
     if (own && f.functionConstantsDictionary.count) rn_log("function %s from source: its constant values are not carried over", f.name.UTF8String);
+    if (own) objc_setAssociatedObject(f, &own_key, own, OBJC_ASSOCIATION_RETAIN);
     return own;
 }
 
@@ -152,6 +156,35 @@ uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store) {
     return (uint32_t)n;
 }
 
+rn_rt_function rn_describe_function(RedNaviMTLFunction *f, NSMutableArray *held) {
+    NSMutableData *store = [NSMutableData new];
+    const uint32_t n = rn_constants(f, store);
+    [held addObject:f];
+    [held addObject:store];
+    return (rn_rt_function){.library = f->lib->l, .name = f->symbol.UTF8String, .constants = store.bytes, .nconstants = n, .specialized = f->constants != nil,
+                            .specialized_name = f->specialized.UTF8String};
+}
+
+BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutableArray *held) {
+    MTLLinkedFunctions *l = linkedFunctions;
+    NSArray *lists[3] = {l.functions, nil, l.binaryFunctions};
+    if (@available(macOS 12.0, *)) lists[1] = l.privateFunctions;
+    const NSUInteger total = lists[0].count + lists[1].count + lists[2].count;
+    if (!total) return YES;
+    NSMutableData *store = [NSMutableData dataWithLength:total * sizeof(rn_rt_function)];
+    rn_rt_function *k = store.mutableBytes;
+    for (int i = 0; i < 3; i++)
+        for (id<MTLFunction> f in lists[i]) {
+            RedNaviMTLFunction *own = rn_own_function(f, d);
+            if (!own) return NO;
+            *k++ = rn_describe_function(own, held);
+        }
+    [held addObject:store];
+    out->linked = store.bytes;
+    out->nfunctions = (uint32_t)lists[0].count; out->nprivate = (uint32_t)lists[1].count; out->nbinary = (uint32_t)lists[2].count;
+    return YES;
+}
+
 @implementation RedNaviMTLComputePipelineState {
     id<MTLDevice> dev;
     NSString *label;
@@ -165,11 +198,14 @@ uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"the function is not from this device's libraries"}];
         return nil;
     }
-    NSMutableData *store = [NSMutableData new];
-    const uint32_t n = rn_constants(f, store);
-    const rn_rt_constant *k = store.bytes;
+    NSMutableArray *held = [NSMutableArray new];
+    rn_rt_function function = rn_describe_function(f, held);
+    if (!rn_link(&function, desc.linkedFunctions, d, held)) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"a linked function is not from this device's libraries"}];
+        return nil;
+    }
     const rn_rt_compute_options o = {rn_u32(desc.maxTotalThreadsPerThreadgroup), desc.threadGroupSizeIsMultipleOfThreadExecutionWidth};
-    rn_rt_compute_pipeline *p = rn_rt_compute_pipeline_new(rn_rt(), f->lib->l, f->symbol.UTF8String, k, n, &o);
+    rn_rt_compute_pipeline *p = rn_rt_compute_pipeline_new(rn_rt(), &function, &o);
     if (!p) {
         NSError *e = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, [NSString stringWithFormat:@"compute pipeline %@", f->symbol]);
         rn_log("%s", e.localizedDescription.UTF8String);

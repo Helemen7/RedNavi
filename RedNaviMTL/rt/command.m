@@ -58,6 +58,8 @@
 }
 - (void)useHeap:(id<MTLHeap>)h { REFUSE(rn_rt_compute_use_heap(e, ((RedNaviMTLHeap *)h)->h)); }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useHeap:h[i]]; }
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i { REFUSE(rn_rt_compute_set_table(e, t ? ((RedNaviMTLVisibleFunctionTable *)t)->t : NULL, rn_u32(i))); }
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])t withBufferRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setVisibleFunctionTable:t[i] atBufferIndex:r.location + i]; }
 - (void)setTexture:(id<MTLTexture>)x atIndex:(NSUInteger)i {
     [cb use:x write:(x.usage & MTLTextureUsageShaderWrite) != 0];
     REFUSE(rn_rt_compute_set_texture(e, TEX(x), rn_u32(i)));

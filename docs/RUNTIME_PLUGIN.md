@@ -15,8 +15,9 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Argument buffers written by hand (`gpuAddress`, `gpuResourceID`) | works | works |
 | Argument encoder from a function | works | works |
 | Argument encoder from `MTLArgumentDescriptor`s | crashes | works |
-| Visible function tables | works | missing |
-| Linked functions | works | refused: no linked function reaches the runtime |
+| Visible function tables, compute and render | compute only | works (also `function_table_test`) |
+| Linked functions | works | works (also `linked_function_test`); `MTLLinkedFunctions.groups` is not passed on |
+| Intersection function tables | not offered | not offered: no ray tracing |
 | Stitched functions | fails in this test | fails: no function comes out |
 | CoreImage | works | crashes in `MTLCompilerStitchingRequest::serializedRequest` |
 | MetalPerformanceShaders | works | works for the kernels tried |
