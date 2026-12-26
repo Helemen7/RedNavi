@@ -44,7 +44,9 @@ static uint32_t fbExp() {
 class AMDRedNaviFB : public IOFramebuffer {
     OSDeclareDefaultStructors(AMDRedNaviFB)
 
-    uint64_t scanoutPhys {0};          // CPU physical address of the surface (BAR0 + offset)
+    static volatile uint32_t head0Started;   // ensures Head 0 claims Pipe 0 before Head 1 registers
+    uint32_t headIndex {0};                  // 0 = primary RedNaviProbe head, 1+ = RedNaviDisplayHead child nub
+    uint64_t scanoutPhys {0};                // CPU physical address of the surface (BAR0 + offset)
     uint32_t fbWidth {1920}, fbHeight {1080}, fbPitch {7680}, fbRefresh {60};   // the mode on the wire
 
     struct ModeEntry { uint32_t w, h, refresh, probeIndex; };
@@ -240,12 +242,25 @@ class AMDRedNaviFB : public IOFramebuffer {
 
 public:
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
-        gDefaults = provider->getProperty(kRNDefaultsKey) == kOSBooleanTrue;
+        IOService *probeParent = provider ? OSDynamicCast(IOService, provider->getProvider()) : nullptr;
+        gDefaults = (provider && provider->getProperty(kRNDefaultsKey) == kOSBooleanTrue) ||
+                    (probeParent && probeParent->getProperty(kRNDefaultsKey) == kOSBooleanTrue);
         if (!readNumber(provider, "fb-scanout-phys", &scanoutPhys)) {
             IOLog("RedNaviFB: provider has no fb-scanout-phys\n");
             return false;
         }
-        uint64_t v;
+        uint64_t v = 0;
+        if (readNumber(provider, "head-index", &v)) headIndex = static_cast<uint32_t>(v);
+        // Serialize Head 0 ahead of Head 1 so IOKit never swaps Pipe 0/1 ordering during early boot.
+        if (headIndex > 0) {
+            uint64_t deadline = 0, now = 0;
+            clock_interval_to_deadline(1500, NSEC_PER_MSEC, &deadline);
+            while (!__atomic_load_n(&head0Started, __ATOMIC_ACQUIRE)) {
+                clock_get_uptime(&now);
+                if (now >= deadline) break;
+                IOSleep(10);
+            }
+        }
         if (readNumber(provider, "fb-width", &v)) fbWidth = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-height", &v)) fbHeight = static_cast<uint32_t>(v);
         if (readNumber(provider, "fb-pitch", &v)) fbPitch = static_cast<uint32_t>(v);
@@ -263,25 +278,26 @@ public:
             modes[0] = {fbWidth, fbHeight, fbRefresh, 0};
             modeCount = 1;
         }
-        removeBootFramebuffer(provider);
-        {   // CoreDisplay maps a framebuffer to a GPU pipe by this property (a real AppleIntelFramebuffer has 0 here for its first display; 0xffff for an offline one): without it WindowServer logs
-            // "Unable to find display pipe for IOFB service" and its Metal compositor has no destination for the display ("Unsupported sw composite destination").
-            const uint32_t pipe = 0;
+        if (headIndex == 0) removeBootFramebuffer(provider);
+        {   // CoreDisplay maps a framebuffer to a GPU pipe by this property (0, 1, ... per active display head).
+            const uint32_t pipe = headIndex;
             OSData *pd = OSData::withBytes(&pipe, sizeof(pipe));
             if (pd) { setProperty("AAPL,DisplayPipe", pd); pd->release(); }
         }
-        {   // A real framebuffer names the controller it depends on and its head: AppleIntelFramebuffer@0..2 all have the registry ID of one AppleIntelFramebufferController as IOFBDependentID and
-            // 0, 1, 2 as IOFBDependentIndex (dev Mac, 2026-11-07). Here the object above is the probe. Boot-arg rednavi_fb_dependent=1.
+        {   // All heads share the controller's registry ID as IOFBDependentID, differentiated by IOFBDependentIndex = headIndex.
             uint32_t dep = 0;
             bootArg("rednavi_fb_dependent", &dep, sizeof(dep));
-            if (provider) {    // always, like the reference driver (rednavi_fb_dependent and bit 2 are no longer needed)
-                OSNumber *di = OSNumber::withNumber(static_cast<uint64_t>(0), 32);
-                OSNumber *dn = OSNumber::withNumber(provider->getRegistryEntryID(), 64);
+            if (provider) {
+                uint64_t depId = provider->getRegistryEntryID();
+                readNumber(provider, "controller-registry-id", &depId);
+                OSNumber *di = OSNumber::withNumber(static_cast<uint64_t>(headIndex), 32);
+                OSNumber *dn = OSNumber::withNumber(depId, 64);
                 if (di) { setProperty("IOFBDependentIndex", di); di->release(); }
                 if (dn) { setProperty("IOFBDependentID", dn); dn->release(); }
             }
         }
         if (!IOFramebuffer::start(provider)) return false;
+        if (headIndex == 0) __atomic_store_n(&head0Started, 1u, __ATOMIC_RELEASE);
         if (pmregOn()) {
             // No power driver is registered for this framebuffer (IOPowerManagement has no MaxPowerState, CurrentPowerState stays 0, changePowerStateTo does nothing), so the accelerator's
             // display machine never sees it powered on. Two states: off, and on (usable, powered). Boot-arg rednavi_fb_pmreg=1.
@@ -759,3 +775,4 @@ public:
 };
 
 OSDefineMetaClassAndStructors(AMDRedNaviFB, IOFramebuffer)
+volatile uint32_t AMDRedNaviFB::head0Started {0};
