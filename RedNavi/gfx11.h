@@ -202,6 +202,8 @@ struct rn_gfxq_result {
     u32 cp_stat, me_cntl, scratch, write_data, fence, rptr_word, fault_status, fault_lo, fault_hi, csb_dwords;
 };
 void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res, bool init33);
+static const u32 RN_GFX_RESET_LOG = 14;
+void rn_gfx_reset_log(u32 out[RN_GFX_RESET_LOG]);        // what each stage of the last graphics queue reset left (see gfx11.cpp)
 #define RN_GFX_HANG_REGS 51
 extern const char *const rn_gfx_hang_names[RN_GFX_HANG_REGS];
 void rn_gfx_hang_state(struct rn_device *adev, u32 regs[RN_GFX_HANG_REGS], u32 ring[128]);   // a stuck graphics queue as it stands: call before the reset

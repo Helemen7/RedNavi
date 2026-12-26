@@ -2671,6 +2671,20 @@ void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr) {
     *wptr = gGfxBlk ? gGfxWptr : 0;
 }
 
+// Which VMID the last jobs on the graphics ring belong to, by the write counter at their first dword: a reset asks for the stuck job's VMID only.
+static const u32 kGfxJobs = 256;                  // more than fit in the ring (a job is at least 40 dwords of 8192)
+static struct { u32 at, vmid; } gGfxJobs[kGfxJobs];
+static u32 gGfxJob = 0;
+
+static u32 gfxStuckVmid(struct rn_device *adev) {      // 0: not known
+    const u32 mask = kGfxRingBytes / 4 - 1, rptr = gGfxWptr - ((gGfxWptr - rn_vram_rd32(adev, gGfxBlk + 0x1000)) & mask);
+    for (u32 i = gGfxJob; i > 0 && gGfxJob - i < kGfxJobs; i--) {
+        const auto &j = gGfxJobs[(i - 1) % kGfxJobs];
+        if (static_cast<s32>(rptr - j.at) >= 0) return j.vmid;
+    }
+    return 0;
+}
+
 int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32 count, u64 fenceVa, u32 fenceValue, u32 vmid, u64 tsVa) {
     if (!gGfxBlk || !count || count > 8) return -EINVAL;
     u32 pk[96];
@@ -2713,7 +2727,7 @@ int rn_gfx_submit_chain(struct rn_device *adev, const struct rn_gfx_ib *ibs, u32
         const u32 now = rn_vram_rd32(adev, gGfxBlk + 0x1000);
         if (now != rptr) { rptr = now; spins = 1; }
     }
-    if (rc == 0) gfxRingEmit(adev, pk, n);
+    if (rc == 0) { gGfxJobs[gGfxJob++ % kGfxJobs] = {gGfxWptr, vmid}; gfxRingEmit(adev, pk, n); }
     if (gSubmitLock) IOLockUnlock(gSubmitLock);
     return rc;
 }
@@ -2731,6 +2745,10 @@ static bool gfxQueueAlive(struct rn_device *adev) {
 #ifndef regCP_VMID_RESET
 #define regCP_VMID_RESET 0x1e53          // gc_11_0_3_offset.h; RESET_REQUEST is bits 15:0 (one per VMID), PIPE0_QUEUES bits 23:16
 #define regCP_VMID_RESET_BASE_IDX 0
+#endif
+#ifndef regGRBM_GFX_INDEX
+#define regGRBM_GFX_INDEX 0x2200         // gc_11_0_0_offset.h and gc_11_0_3_offset.h
+#define regGRBM_GFX_INDEX_BASE_IDX 1
 #endif
 
 // What a stuck graphics queue is doing, read before a reset touches it. The registers are those Linux dumps for a hung GC 11 (gc_reg_list_11_0 of gfx_v11_0.c and the two
@@ -2758,21 +2776,61 @@ void rn_gfx_hang_state(struct rn_device *adev, u32 regs[RN_GFX_HANG_REGS], u32 r
     if (gSubmitLock) IOLockUnlock(gSubmitLock);
 }
 
-// A hung graphics queue: ask the CP to reset every VMID's work on queue 0 of pipe 0 (mes_v11_0_reset_queue_mmio, the path Linux takes with use_mmio), take the queue out of the
-// MES, and map it again from a fresh MQD with the clear state resent. If the HQD does not leave, the ME and PFP of pipe 0 are reset as well (mes_v11_0_reset_pipe_mmio).
+// A hung graphics queue: the MES resets the stuck job's VMID (MESAPI__RESET with reset_legacy_gfx, what Linux does on GC 11), then the queue is taken out of the MES and mapped again
+// from a fresh MQD with the clear state resent. If the MES does not answer, the CP is asked directly (mes_v11_0_reset_queue_mmio, the path with use_mmio; alone it did not recover an
+// endless compute shader on the RX 7800 XT). If the HQD does not leave, the ME and PFP of pipe 0 are reset as well (mes_v11_0_reset_pipe_mmio).
 // info: [0] failed step (0 none), [1] HQD_ACTIVE after the VMID reset, [2] api status of the failing frame, [3] HQD_ACTIVE after the re-map.
+static u32 gGfxResetLog[RN_GFX_RESET_LOG];       // the stuck VMID and the MES's api status, then per stage (MES reset, VMID reset, pipe reset): CP_GFX_HQD_ACTIVE, CP_VMID_RESET, CP_STAT and GRBM_STATUS at the end of its wait
+
+void rn_gfx_reset_log(u32 out[RN_GFX_RESET_LOG]) { memcpy(out, gGfxResetLog, sizeof(gGfxResetLog)); }
+
+static void gfxResetNote(struct rn_device *adev, u32 stage) {
+    u32 *const l = gGfxResetLog + 2 + stage * 4;
+    l[0] = RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE); l[1] = RREG32_SOC15(RN_GC, 0, regCP_VMID_RESET);
+    l[2] = RREG32_SOC15(RN_GC, 0, regCP_STAT); l[3] = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + 0xda4);
+}
+
+static bool gfxWaitInactive(struct rn_device *adev, u32 stage) {
+    bool gone = false;
+    for (int i = 0; i < 50000 && !gone; i++) { gone = !(RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE) & 1u); if (!gone) udelay(1); }
+    gfxResetNote(adev, stage);
+    return gone;
+}
+
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]) {
     memset(info, 0, 4 * sizeof(u32));
     if (!gGfxBlk) return -ENODEV;
     if (gSubmitLock) IOLockLock(gSubmitLock);
     int rc = -EIO;
+    memset(gGfxResetLog, 0, sizeof(gGfxResetLog));
+    const u32 stuck = gfxStuckVmid(adev);
+    gGfxResetLog[0] = stuck;
+    bool inactive = false;
+    if (stuck) {                                                             // the path Linux takes on GC 11 (mes_v11_0_reset_hw_queue without use_mmio): the MES resets the job's VMID
+        union MESAPI__RESET q;
+        memset(&q, 0, sizeof(q));
+        q.header.type = MES_API_TYPE_SCHEDULER;
+        q.header.opcode = MES_SCH_API_RESET;
+        q.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+        q.queue_type = MES_QUEUE_TYPE_GFX;
+        q.reset_legacy_gfx = 1;
+        q.pipe_id_lp = 0;
+        q.queue_id_lp = 0;
+        q.vmid_id_lp = stuck;
+        q.mqd_mc_addr_lp = gMesCtx.vaBase + gGfxBlk + 0x2000;
+        q.doorbell_offset_lp = kGfxDoorbell;
+        q.wptr_addr_lp = gMesCtx.vaBase + gGfxBlk + 0x1008;
+        const bool ok = mesSendLate(adev, &q, offsetof(union MESAPI__RESET, api_status) / 4, &gGfxResetLog[1]);
+        grbmSelect(adev, 0, 0, 0, 0);
+        gfxResetNote(adev, 0);
+        inactive = ok && !gGfxResetLog[2 + 2];                               // the queue stays active (the REMOVE_QUEUE below takes it out); what counts is that the CP is idle
+    }
     rn_gc_safe_mode(adev, 1);
     grbmSelect(adev, 0, 0, 0, 0);
-    WREG32_SOC15(RN_GC, 0, regCP_VMID_RESET, 0xFFFFu | (1u << 16));
-    bool inactive = false;
-    for (int i = 0; i < 100000; i++) {
-        if (!(RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE) & 1u)) { inactive = true; break; }
-        udelay(1);
+    if (!inactive) {
+        WREG32(SOC15_REG_OFFSET(RN_GC, 0, regGRBM_GFX_INDEX), 1u << 31 | 1u << 30 | 1u << 29);   // SE, instance and SA broadcast: the reset must reach every shader engine
+        WREG32_SOC15(RN_GC, 0, regCP_VMID_RESET, (stuck ? 1u << stuck : 0xFFFFu) | (1u << 16));
+        inactive = gfxWaitInactive(adev, 1);
     }
     if (!inactive) {                                                         // the front end is wedged: reset pfp and me of pipe 0, then the queue is released by the firmware's restart
         const u32 hold = RREG32_SOC15(RN_GC, 0, regCP_ME_CNTL);
@@ -2782,10 +2840,7 @@ int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]) {
         clean = REG_SET_FIELD(clean, CP_ME_CNTL, ME_PIPE0_RESET, 0);
         WREG32_SOC15(RN_GC, 0, regCP_ME_CNTL, reset);
         WREG32_SOC15(RN_GC, 0, regCP_ME_CNTL, clean);
-        for (int i = 0; i < 100000; i++) {
-            if (!(RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE) & 1u) && !(RREG32_SOC15(RN_GC, 0, regCP_VMID_RESET) & (1u << 16))) { inactive = true; break; }
-            udelay(1);
-        }
+        inactive = gfxWaitInactive(adev, 2);
     }
     info[1] = RREG32_SOC15(RN_GC, 0, regCP_GFX_HQD_ACTIVE);
     if (!inactive) { info[0] = 1; goto out; }
@@ -2806,6 +2861,7 @@ int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]) {
     }
     writeGfxMqd(adev, gMesCtx.vaBase, gGfxBlk, kGfxRingBytes, kGfxDoorbell);
     gGfxWptr = 0;
+    gGfxJob = 0;
     gGfxLastVmid = 0xffffffffu;
     {
         u32 st = 0;

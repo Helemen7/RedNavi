@@ -8795,6 +8795,13 @@ void RedNaviProbe::publishReset(bool gfx, int result, const uint32_t info[4], co
     const uint32_t v[] = {gfx, static_cast<uint32_t>(result), info[0], queueResets, gfxQueueResets, state[3], state[9], state[4],
                           state[5], state[6], hdmiReplugs};
     rnPublish(this, "queue-reset", n, v, 11);
+    if (gfx) {
+        const char *const ln[] = {"vmid", "mes_status", "mes_active", "mes_reset", "mes_cp_stat", "mes_grbm", "vmid_active", "vmid_reset", "vmid_cp_stat", "vmid_grbm", "pipe_active", "pipe_reset", "pipe_cp_stat", "pipe_grbm", "info1", "info2", "info3"};
+        uint32_t lv[RN_GFX_RESET_LOG + 3];
+        rn_gfx_reset_log(lv);
+        for (uint32_t i = 0; i < 3; i++) lv[RN_GFX_RESET_LOG + i] = info[1 + i];
+        rnPublish(this, gfxQueueResets > 1 ? "gfx-reset-log" : "gfx-reset-first", ln, lv, RN_GFX_RESET_LOG + 3);
+    }
 }
 
 // The queue is shared by every connection, so a reset drops everybody's work. Each connection's numbers from the last fence value it saw to the last it
@@ -8822,7 +8829,7 @@ int RedNaviProbe::resetQueue(uint32_t info[4]) {
 }
 
 // The first graphics hang of this boot, before any reset touches it: the CP's state ("gfx-hang"), the ring around the read pointer ("gfx-hang-ring"), the
-// buffers the CP is reading ("gfx-hang-ibN-vmidM": their first 1024 dwords), and which program each VMID and
+// buffers it points at ("gfx-hang-ibN-vmidM-ringP": their first 1024 dwords; P: place in gfx-hang-ring), their compute shader ("gfx-hang-shaderN"), and which program each VMID and
 // address space belonged to with its fences ("gfx-hang-clients"). Everything the reset and the clients' exit destroy.
 void RedNaviProbe::recordGfxHang() {
     static bool done;
@@ -8846,19 +8853,24 @@ void RedNaviProbe::recordGfxHang() {
         if (who) who->release();
     }
     setProperty("gfx-hang-clients", used ? s : "none");
-    // The two indirect buffers. The VMID is in the ring's INDIRECT_BUFFER packets, not in a register: every bound address space that maps the address is a candidate.
-    for (uint32_t level = 0; level < 2; level++) {
-        const uint64_t base = (static_cast<uint64_t>(regs[level ? 23 : 19] & 0xFFFF) << 32) | (regs[level ? 22 : 18] & ~3u);
-        const uint32_t size = regs[level ? 24 : 20] & 0xFFFFF;
-        if (!base || !size) continue;
-        for (uint32_t i = 1; i <= kVmHw; i++) {
-            IOAccelRedNaviClient *c = vmSlot[i].space > 0 ? vmClient[vmSlot[i].space] : nullptr;
-            const uint32_t n = c ? c->readVa(base, size < 1024 ? size : 1024, ib) : 0;
-            if (!n) continue;
-            char name[32];
-            snprintf(name, sizeof(name), "gfx-hang-ib%u-vmid%u", level + 1, i);
-            setProperty(name, ib, n * 4);
-        }
+    // The buffers and their VMID come from the ring's INDIRECT_BUFFER packets (CP_IB1_BUFSZ read 0 in a real hang). The shader is the last COMPUTE_PGM_LO/HI the buffer sets.
+    uint32_t saved = 0;
+    for (uint32_t i = 0; i + 3 < 128 && saved < 8; i++) {
+        if (ring[i] != 0xC0023F00u) continue;
+        const uint64_t base = (static_cast<uint64_t>(ring[i + 2] & 0xFFFF) << 32) | (ring[i + 1] & ~3u);
+        const uint32_t size = ring[i + 3] & 0xFFFFF, vmid = (ring[i + 3] >> 24) & 0xF;
+        IOAccelRedNaviClient *c = vmid >= 1 && vmid <= kVmHw && vmSlot[vmid].space > 0 ? vmClient[vmSlot[vmid].space] : nullptr;
+        const uint32_t n = c && base ? c->readVa(base, size < 1024 ? size : 1024, ib) : 0;
+        if (!n) continue;
+        char name[40];
+        snprintf(name, sizeof(name), "gfx-hang-ib%u-vmid%u-ring%u", saved, vmid, i);
+        setProperty(name, ib, n * 4);
+        uint64_t code = 0;
+        for (uint32_t k = 0; k + 3 < n; k++)
+            if ((ib[k] & 0xC000FF00u) == 0xC0007600u && ib[k + 1] == 0x20Cu) code = ((static_cast<uint64_t>(ib[k + 3]) << 32) | ib[k + 2]) << 8;   // SET_SH_REG COMPUTE_PGM_LO
+        const uint32_t m = code ? c->readVa(code & 0xFFFFFFFFFFFFull, 1024, ib) : 0;
+        snprintf(name, sizeof(name), "gfx-hang-shader%u", saved++);
+        if (m) setProperty(name, ib, m * 4);
     }
 }
 
