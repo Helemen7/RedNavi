@@ -1667,6 +1667,43 @@ static unsigned rn_vk_vertex_format(MTLVertexFormat f) {
     }
 }
 
+// The located variables of one storage class (1 Input, 3 Output) that carry a name (OpName): the varyings of a stage under their Metal names, which the translator writes.
+typedef struct { const char *name; uint32_t loc; size_t locWord; } rn_varying;
+static unsigned rn_spv_varyings(NSData *spv, uint32_t cls, rn_varying out[32]) {
+    const uint32_t *w = spv.bytes; const size_t n = spv.length / 4;
+    if (n < 5 || w[0] != 0x07230203 || !w[3] || w[3] > (1u << 22)) return 0;
+    const uint32_t bound = w[3];
+    size_t *name = calloc(bound, sizeof(size_t)), *loc = calloc(bound, sizeof(size_t));      // word index of the OpName text and of the Location value, by id
+    unsigned c = 0;
+    for (size_t i = 5; name && loc && i < n; ) {
+        const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > n) break;
+        if (op == 5 && wc >= 3 && w[i + 1] < bound && memchr(w + i + 2, 0, (wc - 2) * 4)) name[w[i + 1]] = i + 2;     // OpName id text
+        else if (op == 71 && wc >= 4 && w[i + 2] == 30 && w[i + 1] < bound) loc[w[i + 1]] = i + 3;                    // OpDecorate id Location n
+        else if (op == 59 && wc >= 4 && w[i + 3] == cls && w[i + 2] < bound && name[w[i + 2]] && loc[w[i + 2]] && c < 32)
+            out[c++] = (rn_varying){(const char *)(w + name[w[i + 2]]), w[loc[w[i + 2]]], loc[w[i + 2]]};
+        i += wc;
+    }
+    free(name); free(loc);
+    return c;
+}
+// Metal pairs the outputs of a vertex function with the inputs of a fragment function by name; the translator numbers those of each function in its own order. A fragment function that
+// leaves out an output the vertex function writes then read the wrong ones: the text of Chromium's Ganesh renderer over ANGLE took the atlas index, 0, for its colour and was invisible
+// (the Minecraft launcher, 2026-12-26). The fragment inputs get the locations of the outputs of the same name; when one has no such output the module is left as it is.
+static NSData *rn_spv_match_varyings(NSData *vs, NSData *fs) {
+    rn_varying vo[32], fi[32];
+    const unsigned nv = rn_spv_varyings(vs, 3, vo), nf = rn_spv_varyings(fs, 1, fi);
+    NSMutableData *m = nil;
+    for (unsigned i = 0; i < nf; i++) {
+        unsigned k = 0;
+        while (k < nv && strcmp(vo[k].name, fi[i].name)) k++;
+        if (k == nv) return fs;
+        if (vo[k].loc == fi[i].loc) continue;
+        if (!m) m = [fs mutableCopy];
+        ((uint32_t *)m.mutableBytes)[fi[i].locWord] = vo[k].loc;
+    }
+    return m ?: fs;
+}
 // The numeric type of each vertex shader input by its Location, read from the SPIR-V: 0 float (or not found), 1 unsigned, 2 signed integer. Metal converts a vertex attribute to the
 // type the shader declares (UChar into a uint input stays an integer, into a float input becomes a float); Vulkan takes the type from the format, so an integer input needs the
 // UINT or SINT format where rn_vk_vertex_format gives the scaled one (Kitty's cell attributes through the OpenGL renderer are UChar and UInt into uint inputs).
@@ -4081,7 +4118,14 @@ static BOOL rn_async_flush(void) { static int v = 0; static unsigned n; if ((n++
             const unsigned isz = d->index32 ? 4 : 2;
             char ix[200] = ""; int io = 0;
             for (unsigned j = 0; j < d->vertexCount && j < 12 && io < 180; j++) { unsigned v = isz == 4 ? ((const uint32_t *)ip)[j] : ((const uint16_t *)ip)[j]; io += snprintf(ix + io, sizeof(ix) - io, " %u", v); }
-            rn_log("  indices (%s, offset %llu, buffer %lu bytes):%s", d->index32 ? "uint32" : "uint16", (unsigned long long)d->indexOffset, (unsigned long)d->indexBuf->len, ix);
+            rn_log("  indices (%s, offset %llu, buffer %lu bytes, base vertex %d):%s", d->index32 ? "uint32" : "uint16", (unsigned long long)d->indexOffset, (unsigned long)d->indexBuf->len, d->baseVertex, ix);
+            const uint32_t vs = p->nvlayout ? p->vlayout[0].stride : 0;       // the first vertices the draw reads from vertex buffer 0
+            const uint64_t vo = d->offs[0][0] + (uint64_t)(uint32_t)d->baseVertex * vs;
+            if (vs && d->bufs[0][0] && rn_bufp(d->bufs[0][0]->b, 0) && vo + 64 <= d->bufs[0][0]->len) {
+                const uint32_t *vp = (const uint32_t *)((const uint8_t *)rn_vk_buffer_contents(d->bufs[0][0]->b) + vo);
+                char vx[200] = ""; int xo = 0; for (unsigned j = 0; j < 16; j++) xo += snprintf(vx + xo, sizeof(vx) - xo, " %08x", vp[j]);
+                rn_log("  vertices at the base vertex:%s", vx);
+            }
         }
         if (logPass || (rn_diag && getenv("RN_LOG_BUFFERS"))) {                       // debugging: what is bound at every buffer index, with the first bytes
             for (int st = 0; st < 2; st++) for (int i = 0; i < RN_MTL_SLOTS; i++) {
@@ -6095,6 +6139,7 @@ static id rn_render_pso_from_descriptor_body(id<MTLDevice> dev, MTLRenderPipelin
             p->args[s] = a;
         }
     }
+    if (!why && p->spv[0] && p->spv[1]) p->spv[1] = rn_spv_match_varyings(p->spv[0], p->spv[1]);
     if (!why) {
         for (NSUInteger i = 0; i < 8; i++) {
             const MTLPixelFormat pf = desc.colorAttachments[i].pixelFormat;
