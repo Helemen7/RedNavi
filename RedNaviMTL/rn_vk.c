@@ -124,7 +124,8 @@ static inline VkResult rn_qsubmit(rn_vk *vk, VkQueue q, uint32_t n, const VkSubm
 static pthread_mutex_t g_zero_mu = PTHREAD_MUTEX_INITIALIZER;
 static rn_vk *g_stage_vk;
 static rn_vk_buffer *rn_vk_buffer_create_opt(rn_vk *vk, size_t bytes, int zero_cached);
-static rn_vk_buffer *stage_ensure_opt(rn_vk *vk, rn_vk_image *r, int zero_cached) {
+static rn_vk_buffer *stage_ensure_opt(rn_vk *vk, rn_vk_image *r, int zero_cached, int *created_out) {
+    if (created_out) *created_out = 0;
     rn_vk_buffer *st = __atomic_load_n(&r->stage, __ATOMIC_ACQUIRE);
     if (st) return st;
     rn_vk *use = vk ? vk : (r->vk ? r->vk : g_stage_vk);
@@ -133,12 +134,12 @@ static rn_vk_buffer *stage_ensure_opt(rn_vk *vk, rn_vk_image *r, int zero_cached
     if (!nb) return NULL;
     pthread_mutex_lock(&g_zero_mu);
     st = r->stage;
-    if (!st) { __atomic_store_n(&r->stage, nb, __ATOMIC_RELEASE); st = nb; nb = NULL; }
+    if (!st) { __atomic_store_n(&r->stage, nb, __ATOMIC_RELEASE); st = nb; nb = NULL; if (created_out) *created_out = 1; }
     pthread_mutex_unlock(&g_zero_mu);
     if (nb) rn_vk_buffer_destroy(use, nb);
     return st;
 }
-static rn_vk_buffer *stage_ensure(rn_vk *vk, rn_vk_image *r) { return stage_ensure_opt(vk, r, 1); }
+static rn_vk_buffer *stage_ensure(rn_vk *vk, rn_vk_image *r) { return stage_ensure_opt(vk, r, 1, NULL); }
 static void stage_zero(rn_vk_image *r) {
     rn_vk_buffer *st = stage_ensure(NULL, r);
     if (!st || !__atomic_load_n(&r->unzeroed, __ATOMIC_ACQUIRE)) return;
@@ -1639,17 +1640,21 @@ void *rn_vk_image_staging_overwrite(rn_vk_image *im, int *was_stale) {
     if (im != r || r->levels > 1 || r->d > 1 || r->array) return rn_vk_image_staging(im);
     if (r->pending && g_readback_vk) bsync(g_readback_vk);
     if (r->hostmem) return r->hostptr;
-    // The card wrote the image after the host copy, or there was no host copy (it is made here, not cleared): what the copy holds says nothing about the image on the card.
-    const int stale = r->gpudirty || !__atomic_load_n(&r->stage, __ATOMIC_ACQUIRE);
-    if (r->gpudirty) { batch_lock(); r->gpudirty = 0; batch_unlock(); }
-    rn_vk_buffer *st = stage_ensure_opt(NULL, r, 0);
+    int stale = 0, created = 0;
+    if (r->gpudirty) {
+        batch_lock();
+        if (r->gpudirty) { r->gpudirty = 0; stale = 1; }
+        batch_unlock();
+    }
+    rn_vk_buffer *st = stage_ensure_opt(NULL, r, 0, &created);
     if (!st) return NULL;
-    if (stale && was_stale) *was_stale = 1;
+    if (created) stale = 1;
     if (__atomic_load_n(&r->unzeroed, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&g_zero_mu);
-        if (r->unzeroed) { __atomic_store_n(&r->unzeroed, 0, __ATOMIC_RELEASE); if (was_stale) *was_stale = 1; }
+        if (r->unzeroed) { __atomic_store_n(&r->unzeroed, 0, __ATOMIC_RELEASE); stale = 1; }
         pthread_mutex_unlock(&g_zero_mu);
     }
+    if (was_stale && stale) *was_stale = 1;
     return rn_vk_buffer_contents(st);
 }
 void rn_vk_image_host_wrote(rn_vk_image *im) { (im->base ? im->base : im)->dirty = 1; }
@@ -2321,7 +2326,7 @@ int rn_vk_batch_host_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_
         VkImageMemoryBarrier imb = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -2330,7 +2335,7 @@ int rn_vk_batch_host_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_
             .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels ? im->levels : 1u, 0, RN_IMG_LAYERS(im)},
         };
         vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                0, 0, NULL, 0, NULL, 1, &imb);
     } else {
         buf_barrier_out(vk, cb);
@@ -2390,7 +2395,7 @@ int rn_vk_batch_image_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint
         if (vk->bopen <= 0) { batch_unlock(); return 1; }
         rn_vk_buffer *hb = host_image_buffer(vk, host);
         if (!hb || !image_buffer_fits_level0(vk, card, hb, off, host->hostpitch, cx, cy, w, h)) { batch_unlock(); return 1; }
-        if (sroot->hostmem && cx == 0 && cy == 0 && w == card->w && h == card->h && card->d <= 1 && !card->array && (card->levels <= 1 || (!card->initialized && card->unzeroed))) {
+        if (sroot->hostmem && cx == 0 && cy == 0 && w == card->w && h == card->h && card->d <= 1 && !card->array && card->levels <= 1) {
             card->dirty = 0; __atomic_store_n(&card->unzeroed, 0, __ATOMIC_RELEASE);
         }
         batch_hold(vk, host);
@@ -3813,7 +3818,7 @@ int rn_vk_batch_copy(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst) {
 
 static void record_copy_region(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
     rn_vk_image *sroot = src->base ? src->base : src, *droot = dst->base ? dst->base : dst;
-    if (dx == 0 && dy == 0 && w == droot->w && h == droot->h && droot->d <= 1 && !droot->array && !droot->hostmem && (droot->levels <= 1 || (!droot->initialized && droot->unzeroed))) {
+    if (dx == 0 && dy == 0 && w == droot->w && h == droot->h && droot->d <= 1 && !droot->array && !droot->hostmem && droot->levels <= 1) {
         droot->dirty = 0; __atomic_store_n(&droot->unzeroed, 0, __ATOMIC_RELEASE);
     }
     rn_vk_image *both[2] = {sroot, droot};
@@ -3824,7 +3829,7 @@ static void record_copy_region(rn_vk *vk, VkCommandBuffer cb, rn_vk_image *src, 
     VkImageCopy rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, src->blevel, src->bslice, 1}, .srcOffset = {(int32_t)sx, (int32_t)sy, 0}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, dst->blevel, dst->bslice, 1}, .dstOffset = {(int32_t)dx, (int32_t)dy, 0}, .extent = {w, h, 1}};
     vk->CmdCopyImage(cb, sroot->img, VK_IMAGE_LAYOUT_GENERAL, droot->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     images_mark_gpu(&droot, 1);
-    const VkAccessFlags dstAcc = droot->hostmem ? (VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    const VkAccessFlags dstAcc = droot->hostmem ? (VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
     const VkPipelineStageFlags dstStage = droot->hostmem ? (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT) : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkMemoryBarrier done_ = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = dstAcc};
     vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage, 0, 1, &done_, 0, NULL, 0, NULL);

@@ -58,7 +58,7 @@
 
 ---
 
-## 3. Stress Case: 10-Second Active Scroll in `System Settings → Imagem de Fundo` (`Wallpaper.appex`)
+## 3. Stress Case: 10-Second Active Scroll in `System Settings → Wallpaper` (`Wallpaper.appex`)
 
 Measured with simultaneous 10-second `/usr/bin/sample` (`1 ms` interval) across `WindowServer`, `Wallpaper.appex`, `System Settings`, and `WallpaperAerialsExtension`:
 

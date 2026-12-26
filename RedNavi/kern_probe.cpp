@@ -321,7 +321,7 @@ class RedNaviProbe : public IOService {
     // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
-    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; IOMemoryDescriptor *umd; };   // umd: a buffer over a caller's memory (RN_UC_BO_USERPTR), wired by prepare(); md is then null
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; IOMemoryDescriptor *umd; uint32_t mapRefs; bool dying; };   // umd: a buffer over a caller's memory (RN_UC_BO_USERPTR), wired by prepare(); md is then null
     // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
     // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
     struct VramPool {
@@ -7881,7 +7881,7 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 // with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
 // A wait for the GPU polls: the first 2 ms in 20 us steps (a frame's fence is usually done within a few hundred microseconds; IOSleep(1) alone made every wait cost a millisecond or more,
 // several per frame), then in 1 ms sleeps as before. `ms` counts only the sleeps.
-#define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else if ((spins) < 160) { IODelay(50); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
+#define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
 
 class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
@@ -7891,6 +7891,8 @@ class IOAccelRedNaviClient : public IOUserClient {
     bool isCompositor {false};                     // WindowServer connection (scanout / present): may draw from the reserved host-BO cushion
     RedNaviProbe *gpuOwner {nullptr};
     IOLock *lock {nullptr};
+    bool closing {false};
+    uint32_t waiters {0};
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
     uint32_t boUsed {0};
     struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; };
@@ -8209,13 +8211,20 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
 
     // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
-    IOReturn syncWaitOne(Syncobj &s, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
+    IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
         uint32_t ms = 0, spins = 0;
         for (;;) {
-            if (availableOnly ? isAttached(s, point) : isDone(s, point)) return kIOReturnSuccess;
-            if (!forSubmit && !isAttached(s, point)) return kIOReturnBadArgument;
+            if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) return kIOReturnNotOpen;
+            Syncobj *sp = findSync(handle);
+            if (!sp) return kIOReturnBadArgument;
+            if (availableOnly ? isAttached(*sp, point) : isDone(*sp, point)) return kIOReturnSuccess;
+            if (!forSubmit && !isAttached(*sp, point)) return kIOReturnBadArgument;
             if (ms >= timeoutMs) return kIOReturnTimeout;
+            waiters++;
+            IOLockUnlock(lock);
             RN_WAIT_STEP(spins, ms);
+            IOLockLock(lock);
+            waiters--;
         }
     }
 
@@ -8251,6 +8260,8 @@ public:
     IOReturn clientClose() APPLE_KEXT_OVERRIDE {
         if (lock && gpuOwner) {
             IOLockLock(lock);
+            closing = true;
+            while (waiters > 0) { IOLockUnlock(lock); IOSleep(1); IOLockLock(lock); }
             freeAll();                                  // the PTEs go invalid before the pages are released, so a late GPU access faults instead of corrupting memory
             IOLockUnlock(lock);
             if (setDirect) { gpuOwner->gpuDirect = 0; setDirect = false; for (auto &f : gpuOwner->staged) f = {}; gpuOwner->stagedQuarantine = false; }       // the plug-in is gone: the display pipe copies surfaces again
@@ -8284,6 +8295,7 @@ public:
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) APPLE_KEXT_OVERRIDE {
         if (!gpuOwner || !args || !lock) return kIOReturnBadArgument;
         IOLockLock(lock);
+        if (closing) { IOLockUnlock(lock); return kIOReturnNotOpen; }
         IOReturn rc = kIOReturnBadArgument;
         switch (selector) {
         case RN_UC_INFO:
@@ -8394,8 +8406,13 @@ public:
                 for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
                 if (badSync) break;
                 IOReturn waitRc = kIOReturnSuccess;                                 // the objects this work waits for, before anything goes to the ring
-                for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(*findSync(in->in[i].handle), in->in[i].point, 10000, true, false);
+                for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(in->in[i].handle, in->in[i].point, 10000, true, false);
                 if (waitRc != kIOReturnSuccess) { rc = waitRc; break; }
+                if (in->in_count > 0) {
+                    if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { rc = kIOReturnNotOpen; break; }
+                    for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
+                    if (badSync) { rc = kIOReturnBadArgument; break; }
+                }
                 int hw = -1;                                                         // a VMID for this address space; one that has work in flight is not taken from another space
                 for (uint32_t waited = 0; hw < 0 && waited < 10000; waited++) { hw = gpuOwner->vmGrab(this, space); if (hw < 0) IOSleep(1); }
                 if (hw < 0) { rc = kIOReturnBusy; break; }
@@ -8468,11 +8485,14 @@ public:
                 const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
                 const uint32_t fence0 = fenceWord(ring);
                 uint32_t ms = 0, spins = 0;
+                bool aborted = false;
                 while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
+                    waiters++;
                     IOLockUnlock(lock);
                     RN_WAIT_STEP(spins, ms);
                     IOLockLock(lock);
-                    if (fenceIdx < 0) break;                                   // the connection was closed on another thread while the lock was dropped
+                    waiters--;
+                    if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { aborted = true; break; }   // the connection is being closed on another thread, or the GPU went away, while the lock was dropped
                     if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0 && ring != 2) {   // the VCN has no reset yet: the wait times out; otherwise no progress for the whole hang time: the queue is stuck
                         uint32_t info[4];
                         IOLockLock(gpuOwner->queueLock);
@@ -8481,9 +8501,9 @@ public:
                         IOLog("RedNavi: queue hung while waiting for sequence %u, reset: %d (step %u)\n", in->seq, rr, info[0]);
                     }
                 }
-                if (fenceIdx < 0) {                                            // closed meanwhile: the fence page is gone, nothing to read
-                    if (timeout && ring != 2) rn_gc_safe_mode(&gpuOwner->gpu, 0);
-                    rc = kIOReturnNotAttached;
+                if (aborted) {                                                 // the fence page may be gone, nothing to read
+                    if (timeout && ring != 2 && gpuOwner) rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                    rc = kIOReturnNotOpen;
                     break;
                 }
                 rn_uc_wait_seq_result *o = static_cast<rn_uc_wait_seq_result *>(args->structureOutput);
@@ -8645,13 +8665,15 @@ public:
                 const uint32_t timeoutMs = static_cast<uint32_t>(ns / 1000000);
                 uint32_t ms = 0, spins = 0;
                 for (;;) {
+                    if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { rc = kIOReturnNotOpen; break; }
                     uint32_t nDone = 0, first = 0xffffffffu;
                     bool noWork = false;
                     for (uint32_t i = 0; i < in->count; i++) {
-                        if (!so[i]->used) { noWork = true; break; }
-                        const bool ok = availOnly ? isAttached(*so[i], in->points[i]) : isDone(*so[i], in->points[i]);
+                        Syncobj *cur = findSync(in->handles[i]);
+                        if (!cur || !cur->used) { noWork = true; break; }
+                        const bool ok = availOnly ? isAttached(*cur, in->points[i]) : isDone(*cur, in->points[i]);
                         if (ok) { nDone++; if (first == 0xffffffffu) first = i; }
-                        else if (!forSubmit && !isAttached(*so[i], in->points[i])) noWork = true;
+                        else if (!forSubmit && !isAttached(*cur, in->points[i])) noWork = true;
                     }
                     if (noWork) { rc = kIOReturnBadArgument; break; }       // as drm_syncobj_array_wait_timeout: an object nothing was ever attached to is an error unless the caller waits for a submit
                     if (all ? nDone == in->count : nDone > 0) {
@@ -8662,10 +8684,11 @@ public:
                         break;
                     }
                     if (ms >= timeoutMs) { rc = kIOReturnTimeout; break; }
+                    waiters++;
                     IOLockUnlock(lock);
                     RN_WAIT_STEP(spins, ms);
                     IOLockLock(lock);
-                    if (fenceIdx < 0) { rc = kIOReturnNotAttached; break; }    // the connection was closed on another thread while the lock was dropped
+                    waiters--;
                 }
             }
             break;
@@ -8862,8 +8885,15 @@ struct RNLockGuard {
 void RedNaviProbe::destroyBo(int idx) {
     RNBo dying {};
     {
-        RNLockGuard g(boLock);
-        if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size) return;
+        IOLockLock(boLock);
+        if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size) { IOLockUnlock(boLock); return; }
+        bos[idx].dying = true;
+        while (bos[idx].mapRefs > 0) {
+            IOLockUnlock(boLock);
+            IOSleep(1);
+            IOLockLock(boLock);
+            if (!bos || !bos[idx].size) { IOLockUnlock(boLock); return; }
+        }
         if (bos[idx].gart) {
             const uint32_t firstPage = static_cast<uint32_t>((bos[idx].gpuVa - 0x2000000000ull) / 4096);
             for (uint32_t p = 0; p < bos[idx].size / 4096; p++) rn_gart_unmap_page(&gpu, &gmcLive, firstPage + p);
@@ -8878,6 +8908,7 @@ void RedNaviProbe::destroyBo(int idx) {
             boBytes -= dying.size;
             bos[idx] = {};
         }
+        IOLockUnlock(boLock);
     }
     // Release VRAM descriptors and unwire/free host backing pages outside boLock so WindowServer is never stalled.
     if (dying.vmd) dying.vmd->release();
@@ -9036,9 +9067,12 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     uint64_t vramPa = 0;
     {
         RNLockGuard g(boLock);
+        if (boIdx < 0 || boIdx >= static_cast<int>(kBoCap) || !bos[boIdx].size || bos[boIdx].dying) return false;
+        bos[boIdx].mapRefs++;
         bus = bos[boIdx].bus;
         vram = bos[boIdx].dom != 0;                        // a VRAM buffer is contiguous: page i is at kRNVramMcBase + vramOff + i * 4096
         vramPa = bos[boIdx].vramOff;                       // the PTE of a local page holds the offset in VRAM, not the MC address (measured 2026-11-02: with 0x80_0000_0000 added the GPU's writes vanish)
+        if (!vram && !bus) { bos[boIdx].mapRefs--; return false; }
     }
     // System pages of a program's address space are mapped MTYPE_NC, as Linux maps GTT buffers (gmc_v11_0_get_vm_pte): the GL2 caches them and does device-scope atomics
     // itself. With MTYPE_UC (all buffers but userptr ones until 2026-11-23) an atomic on host memory goes out as a PCIe AtomicOp, which macOS never enables on the GPU
@@ -9082,6 +9116,7 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
         }
     }
     RNLockGuard g(boLock);
+    if (boIdx >= 0 && boIdx < static_cast<int>(kBoCap) && bos[boIdx].mapRefs > 0) bos[boIdx].mapRefs--;
     if (vmSpace[vmid].vmid > 0) rn_vm_flush(&gpu, vmSpace[vmid].vmid);         // an unbound space is flushed when a VMID is bound to it
     return ok;
 }
