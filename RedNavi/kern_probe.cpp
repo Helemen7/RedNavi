@@ -455,6 +455,7 @@ class RedNaviProbe : public IOService {
     uint32_t hangMs {8000};                        // a wait this long without the fence moving resets the queue (rednavi_hang_ms)
     IOAccelRedNaviClient *vmClient[kVmSpaces + 1] {};     // the connection of each address space
     int resetQueue(uint32_t info[4]);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
+    void recordGfxHang();                          // the first graphics hang of the boot as properties; with queueLock held
     int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
     IOLock *boLock {nullptr};                      // the buffer table and the window allocator
     IOLock *vmPtLock {nullptr};                    // VM page-table pool & PTE MMIO writes (never nested with boLock)
@@ -7996,6 +7997,26 @@ class IOAccelRedNaviClient : public IOUserClient {
         return *reinterpret_cast<volatile uint32_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy());
     }
     // Sequence numbers are 31-bit counters (bit 31 names the queue) compared modulo 2^31 against the fence of their queue.
+    // Copies up to count dwords from an address of this connection's space (for recordGfxHang): how many were readable.
+    uint32_t readVa(uint64_t va, uint32_t count, uint32_t *out) {
+        for (uint32_t i = 0; maps && i < kMaxMaps; i++) {
+            if (!maps[i].used || va < maps[i].va || va >= maps[i].va + maps[i].size) continue;
+            const int idx = boOf(maps[i].handle);
+            if (idx < 0) return 0;
+            const uint64_t off = va - maps[i].va;
+            uint32_t n = 0;
+            IOLockLock(gpuOwner->boLock);
+            const auto &b = gpuOwner->bos[idx];
+            for (; b.size && !b.dying && n < count && off + n * 4ull + 4 <= b.size; n++) {
+                if (b.dom) out[n] = rn_vram_rd32(&gpuOwner->gpu, b.vramOff + off + n * 4ull);
+                else if (b.md && b.md->getBytesNoCopy()) out[n] = *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(b.md->getBytesNoCopy()) + off + n * 4ull);
+                else break;
+            }
+            IOLockUnlock(gpuOwner->boLock);
+            return n;
+        }
+        return 0;
+    }
     uint32_t fenceWord(uint32_t ring) const {
         return *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8);
     }
@@ -8800,10 +8821,52 @@ int RedNaviProbe::resetQueue(uint32_t info[4]) {
     return 0;
 }
 
+// The first graphics hang of this boot, before any reset touches it: the CP's state ("gfx-hang"), the ring around the read pointer ("gfx-hang-ring"), the
+// buffers the CP is reading ("gfx-hang-ibN-vmidM": their first 1024 dwords), and which program each VMID and
+// address space belonged to with its fences ("gfx-hang-clients"). Everything the reset and the clients' exit destroy.
+void RedNaviProbe::recordGfxHang() {
+    static bool done;
+    static uint32_t regs[RN_GFX_HANG_REGS], ring[128], ib[1024];                 // static: the kernel stack is small, and queueLock is held
+    if (done) return;
+    done = true;
+    rn_gfx_hang_state(&gpu, regs, ring);
+    rnPublish(this, "gfx-hang", rn_gfx_hang_names, regs, RN_GFX_HANG_REGS);
+    setProperty("gfx-hang-ring", ring, sizeof(ring));
+    static char s[1024];
+    uint32_t used = 0;
+    for (uint32_t v = 1; v <= kVmSpaces && used < sizeof(s) - 128; v++) {
+        IOAccelRedNaviClient *c = vmClient[v];
+        if (!c) continue;
+        uint32_t hw = 0;
+        for (uint32_t i = 1; i <= kVmHw; i++) if (vmSlot[i].space == static_cast<int>(v)) hw = i;
+        if (!hw && c->fenceWord(1) == c->gfxSeqSubmitted) continue;              // no VMID and nothing in flight
+        OSObject *who = c->copyProperty("IOUserClientCreator");                  // "pid N, NAME", set by IOKit
+        const OSString *name = OSDynamicCast(OSString, who);
+        used += static_cast<uint32_t>(snprintf(s + used, sizeof(s) - used, "space %u vmid %u %.40s fence %x of %x; ", v, hw, name ? name->getCStringNoCopy() : "?", c->fenceWord(1), c->gfxSeqSubmitted));
+        if (who) who->release();
+    }
+    setProperty("gfx-hang-clients", used ? s : "none");
+    // The two indirect buffers. The VMID is in the ring's INDIRECT_BUFFER packets, not in a register: every bound address space that maps the address is a candidate.
+    for (uint32_t level = 0; level < 2; level++) {
+        const uint64_t base = (static_cast<uint64_t>(regs[level ? 23 : 19] & 0xFFFF) << 32) | (regs[level ? 22 : 18] & ~3u);
+        const uint32_t size = regs[level ? 24 : 20] & 0xFFFFF;
+        if (!base || !size) continue;
+        for (uint32_t i = 1; i <= kVmHw; i++) {
+            IOAccelRedNaviClient *c = vmSlot[i].space > 0 ? vmClient[vmSlot[i].space] : nullptr;
+            const uint32_t n = c ? c->readVa(base, size < 1024 ? size : 1024, ib) : 0;
+            if (!n) continue;
+            char name[32];
+            snprintf(name, sizeof(name), "gfx-hang-ib%u-vmid%u", level + 1, i);
+            setProperty(name, ib, n * 4);
+        }
+    }
+}
+
 // The graphics queue's reset: same bookkeeping, with the fence in dword 2 and sequence numbers that carry bit 31.
 int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
     uint32_t state[11];
     rn_compute_diag(&gpu, state);
+    recordGfxHang();
     uint32_t *const before = resetBefore;
     for (uint32_t v = 1; v <= kVmSpaces; v++) before[v] = vmClient[v] ? vmClient[v]->fenceWord(1) : 0;
     bootMark("graphics reset");

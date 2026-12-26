@@ -2733,6 +2733,31 @@ static bool gfxQueueAlive(struct rn_device *adev) {
 #define regCP_VMID_RESET_BASE_IDX 0
 #endif
 
+// What a stuck graphics queue is doing, read before a reset touches it. The registers are those Linux dumps for a hung GC 11 (gc_reg_list_11_0 of gfx_v11_0.c and the two
+// header FIFOs); their offsets are the same in the gc_11_0_0 and gc_11_0_3 headers. ring: the 128 dwords around the read pointer, starting at regs' "ring_at".
+const char *const rn_gfx_hang_names[RN_GFX_HANG_REGS] = {
+    "grbm_status", "grbm_status2", "grbm_status3", "grbm_se0", "grbm_se1", "grbm_se2", "cp_stat", "stalled1", "stalled2", "stalled3", "cp_busy", "cpf_status", "cpf_busy",
+    "cpf_stalled", "gfx_error", "hpd_status", "rb_rptr", "rb_wptr", "ib1_lo", "ib1_hi", "ib1_size", "ib1_left", "ib2_lo", "ib2_hi", "ib2_size", "ib2_left", "me_pc", "pfp_pc",
+    "utcl1", "hqd_vmid", "vmid_reset", "safe_mode", "pfp_h0", "pfp_h1", "pfp_h2", "pfp_h3", "pfp_h4", "pfp_h5", "pfp_h6", "pfp_h7", "me_h0", "me_h1", "me_h2", "me_h3", "me_h4",
+    "me_h5", "me_h6", "me_h7", "ring_rptr", "ring_wptr", "ring_at"};
+
+void rn_gfx_hang_state(struct rn_device *adev, u32 regs[RN_GFX_HANG_REGS], u32 ring[128]) {
+    static const struct { u8 base; u16 reg; } list[] = {
+        {0, 0xda4}, {0, 0xda2}, {0, 0xda7}, {0, 0xda5}, {0, 0xda6}, {0, 0xdae}, {0, 0xf40}, {0, 0xf3d}, {0, 0xf3e}, {0, 0xf3c}, {0, 0xf3f}, {0, 0xe27}, {0, 0xe28},
+        {0, 0xe29}, {0, 0x1ddb}, {0, 0x1e72}, {0, 0xf60}, {0, 0x1df4}, {1, 0x20cc}, {1, 0x20cd}, {1, 0x20ce}, {1, 0x20c0}, {1, 0x20cf}, {1, 0x20d0}, {1, 0x20d1}, {1, 0x20c1},
+        {0, 0xf46}, {0, 0xf45}, {0, 0x1f54}, {0, 0x1e81}, {0, 0x1e53}, {1, 0x980}};
+    u32 n = 0;
+    if (gSubmitLock) IOLockLock(gSubmitLock);
+    grbmSelect(adev, 0, 0, 0, 0);
+    for (const auto &r : list) regs[n++] = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][r.base] + r.reg);
+    for (u32 i = 0; i < 8; i++) regs[n++] = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + 0xf42);   // CP_PFP_HEADER_DUMP: a FIFO of the last packet headers
+    for (u32 i = 0; i < 8; i++) regs[n++] = rn_rreg32(adev, adev->reg_offset[RN_GC_HWIP][0][0] + 0xf41);   // CP_ME_HEADER_DUMP
+    const u32 mask = kGfxRingBytes / 4 - 1, rptr = gGfxBlk ? rn_vram_rd32(adev, gGfxBlk + 0x1000) : 0, at = (rptr - 96) & mask;
+    regs[n++] = rptr & mask; regs[n++] = gGfxWptr & mask; regs[n++] = at;
+    for (u32 i = 0; i < 128; i++) ring[i] = gGfxBlk ? rn_vram_rd32(adev, gGfxBlk + kRingAt + ((at + i) & mask) * 4) : 0;
+    if (gSubmitLock) IOLockUnlock(gSubmitLock);
+}
+
 // A hung graphics queue: ask the CP to reset every VMID's work on queue 0 of pipe 0 (mes_v11_0_reset_queue_mmio, the path Linux takes with use_mmio), take the queue out of the
 // MES, and map it again from a fresh MQD with the clear state resent. If the HQD does not leave, the ME and PFP of pipe 0 are reset as well (mes_v11_0_reset_pipe_mmio).
 // info: [0] failed step (0 none), [1] HQD_ACTIVE after the VMID reset, [2] api status of the failing frame, [3] HQD_ACTIVE after the re-map.

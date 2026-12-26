@@ -202,6 +202,9 @@ struct rn_gfxq_result {
     u32 cp_stat, me_cntl, scratch, write_data, fence, rptr_word, fault_status, fault_lo, fault_hi, csb_dwords;
 };
 void rn_gfx_queue_map(struct rn_device *adev, struct rn_gfxq_result *res, bool init33);
+#define RN_GFX_HANG_REGS 51
+extern const char *const rn_gfx_hang_names[RN_GFX_HANG_REGS];
+void rn_gfx_hang_state(struct rn_device *adev, u32 regs[RN_GFX_HANG_REGS], u32 ring[128]);   // a stuck graphics queue as it stands: call before the reset
 void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr);   // the graphics ring's read pointer word (in memory) and the write counter
 void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]);   // GC clock gating and GUI idle interrupts; out: CGTT override, CGCG/CGLS, CP_INT_CNTL, CP_INT_CNTL_RING0
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4]);   // see gfx11.cpp; info as for rn_compute_queue_reset
