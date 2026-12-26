@@ -31,6 +31,7 @@ const char *rn_driver_path(void);        // the Vulkan driver the runtime loaded
 void rn_sampler_install(Class k, Class sup);
 void rn_heap_install(Class k, Class sup);
 void rn_render_install(Class k, Class sup);
+void rn_argument_install(Class k, Class sup);
 
 @interface RedNaviMTLBuffer : NSObject <MTLBuffer> {
 @public

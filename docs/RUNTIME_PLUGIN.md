@@ -13,8 +13,8 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Compute, render, textures, samplers, heaps, fences, events | works | works (`rt_compute_test`, `rt_texture_test`, `rt_render_test`) |
 | IOSurface textures, presentation, Core Animation, WindowServer | works | works; WindowServer runs on it on the test desktop |
 | Argument buffers written by hand (`gpuAddress`, `gpuResourceID`) | works | works |
-| Argument encoder from a function | works | crashes (Metal asserts that the index is not an argument buffer) |
-| Argument encoder from `MTLArgumentDescriptor`s | crashes | crashes |
+| Argument encoder from a function | works | works |
+| Argument encoder from `MTLArgumentDescriptor`s | crashes | works |
 | Visible function tables | works | missing |
 | Linked functions | works | refused: no linked function reaches the runtime |
 | Stitched functions | fails in this test | fails: no function comes out |
@@ -46,4 +46,5 @@ Selectors the runtime plug-in logged as not implemented during these runs: `prot
 - A texture bound with `MTLTextureUsageShaderWrite` counts as written even when the shader only reads it (`command.m`, `render_encoder.m`).
 - A texture that a shader reaches only through an argument buffer, without `useResource:`, is not tracked.
 - Function constants of a function that Metal compiled from source are not carried over by `rn_own_function` (`library.m`).
+- `newArgumentEncoderWithBufferBinding:` and the encoder reflection of `newArgumentEncoderWithBufferIndex:reflection:` are not there (the latter answers nil).
 - Parts upstream's runtime does not have (`docs/METAL-COVERAGE.md` at the pin): argument encoders, stitching, sparse resources, depth bounds, vertex amplification, Metal 4, IO queues, ray tracing, tile shaders. Binary archives are the consumer's job.
