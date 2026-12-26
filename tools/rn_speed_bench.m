@@ -19,6 +19,7 @@ int main(int argc, char **argv) {
         const unsigned tag = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : arc4random();
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> q = [dev newCommandQueue];
+        printf("%s, unified memory %d\n", dev.name.UTF8String, dev.hasUnifiedMemory);
         NSString *source = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
             "struct V { float4 p [[position]]; float4 c; };\n"
             "vertex V vs(uint i [[vertex_id]], constant float4 &o [[buffer(0)]]) { V v; v.p = float4(float2(i & 1, i >> 1) * 0.1 + o.xy, 0, 1); v.c = o; return v; }\n"
