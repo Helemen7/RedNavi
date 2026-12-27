@@ -171,9 +171,6 @@ MTLSharedTextureHandle *rn_shared_texture_handle(RedNaviMTLTexture *t);
 
 // A function as one of the plug-in's: `f` itself, or one made of the AIR of a function Metal compiled from source; nil for another's.
 RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d);
-// The function's constant values as the runtime takes them, in `store`; answers their number.
-uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store);
-
 // The function as the runtime takes it; what it points at is put into `held`. rn_link adds a stage's MTLLinkedFunctions, NO for a function of another device.
 rn_rt_function rn_describe_function(RedNaviMTLFunction *f, NSMutableArray *held);
 BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutableArray *held);
@@ -185,8 +182,15 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
 @end
 
 // The reflection objects of a pipeline, from the runtime's JSON (reflect.m); nil where `json` is null. The string is freed.
-MTLRenderPipelineReflection *rn_render_reflection(char *json);
-MTLComputePipelineReflection *rn_compute_reflection(char *json);
+// `functions`: the function of each stage ("vertex", "fragment", "object", "mesh"), which its buffer bindings remember.
+MTLRenderPipelineReflection *rn_render_reflection(char *json, NSDictionary<NSString *, RedNaviMTLFunction *> *functions);
+MTLComputePipelineReflection *rn_compute_reflection(char *json, RedNaviMTLFunction *function);
+// One function's own reflection, as JSON, with the functions linked to it; null where it has none, or where the runtime library is older than the call.
+char *rn_function_json(const rn_rt_function *f);
+// The function's buffer binding at `index` (both an MTLBufferBinding and an MTLArgument), or nil.
+id rn_buffer_binding(RedNaviMTLFunction *f, NSUInteger index);
+// The function a buffer binding of the plug-in's reflection belongs to; nil for a binding that is none, or no buffer.
+RedNaviMTLFunction *rn_binding_function(id binding);
 
 // The texture indices a pipeline's stage writes, from its reflection. A texture with ShaderWrite usage that a shader only reads is not written back to its surface.
 typedef struct { uint64_t w[2]; } RNWrites;
@@ -238,6 +242,7 @@ RNWrites rn_texture_writes(NSArray *bindings);      // all of them for nil
 - (void)set:(id<MTLTexture>)x at:(NSUInteger)i;      // nil or a texture that nothing writes back clears the place
 @end
 @class RedNaviMTLCommandBuffer;
+void rn_residency_use(RedNaviMTLCommandBuffer *cb);      // before its commit: the textures over surfaces that its residency sets name
 void rn_surface_use(RNSurfaceBinds *b, RedNaviMTLCommandBuffer *cb, RNWrites writes);      // before a draw or a dispatch
 
 @interface RedNaviMTLCommandBuffer : NSObject <MTLCommandBuffer> {

@@ -91,7 +91,7 @@ TYPE(rn_pointer, RNPointer)
 TYPE(rn_texture_reference, RNTextureReference)
 
 // One binding: MTLBinding's buffer, threadgroup memory and texture kinds, and MTLArgument. MTLArgumentType's values are MTLBindingType's.
-@interface RNBinding : NSObject <MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding> { @public NSDictionary *d; }
+@interface RNBinding : NSObject <MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding> { @public NSDictionary *d; RedNaviMTLFunction *function; }
 @end
 @implementation RNBinding
 - (NSString *)name { return d[@"name"]; }
@@ -114,7 +114,7 @@ TYPE(rn_texture_reference, RNTextureReference)
 - (NSUInteger)threadgroupMemoryDataSize { return self.type == MTLBindingTypeThreadgroupMemory ? U("size") : 0; }
 @end
 
-static NSDictionary<NSString *, NSArray *> *rn_stages(char *json) {
+static NSDictionary<NSString *, NSArray *> *rn_stages(char *json, NSDictionary<NSString *, RedNaviMTLFunction *> *functions) {
     if (!json) { rn_refused("pipeline reflection"); return nil; }
     NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:json length:strlen(json) freeWhenDone:NO] options:0 error:nil];
     rn_rt_string_free(json);
@@ -123,7 +123,7 @@ static NSDictionary<NSString *, NSArray *> *rn_stages(char *json) {
         NSMutableArray *list = [NSMutableArray array];
         for (NSDictionary *d in parsed[stage]) {
             RNBinding *b = [RNBinding new];
-            b->d = d;
+            b->d = d; b->function = functions[stage];
             [list addObject:b];
         }
         out[stage] = list;
@@ -160,19 +160,32 @@ RNWrites rn_texture_writes(NSArray *bindings) {
     return out;
 }
 
-MTLRenderPipelineReflection *rn_render_reflection(char *json) {
-    NSDictionary *stages = rn_stages(json);
+MTLRenderPipelineReflection *rn_render_reflection(char *json, NSDictionary<NSString *, RedNaviMTLFunction *> *functions) {
+    NSDictionary *stages = rn_stages(json, functions);
     if (!stages) return nil;
     RNRenderReflection *r = [RNRenderReflection new];
     r->stages = stages;
     return r;
 }
-MTLComputePipelineReflection *rn_compute_reflection(char *json) {
-    NSDictionary *stages = rn_stages(json);
+MTLComputePipelineReflection *rn_compute_reflection(char *json, RedNaviMTLFunction *function) {
+    NSDictionary *stages = rn_stages(json, @{@"kernel": function});
     if (!stages) return nil;
     RNComputeReflection *r = [RNComputeReflection new];
     r->stages = stages;
     return r;
+}
+
+id rn_buffer_binding(RedNaviMTLFunction *f, NSUInteger index) {
+    NSMutableArray *held = [NSMutableArray new];
+    const rn_rt_function described = rn_describe_function(f, held);
+    NSDictionary<NSString *, NSArray *> *stages = rn_stages(rn_function_json(&described), @{@"kernel": f, @"function": f});
+    for (NSString *stage in stages)
+        for (RNBinding *b in stages[stage]) if (b.type == MTLBindingTypeBuffer && b.index == index) return b;
+    return nil;
+}
+RedNaviMTLFunction *rn_binding_function(id binding) {
+    RNBinding *b = [binding isKindOfClass:[RNBinding class]] ? binding : nil;
+    return b && b.type == MTLBindingTypeBuffer ? b->function : nil;
 }
 
 // ---- the result and arguments of a [[stitchable]] function (private; Core Image makes its kernels of them), from the air.stitching_info node of its AIR (rn_rt_function_stitching).

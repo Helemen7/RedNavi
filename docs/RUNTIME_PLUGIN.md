@@ -34,11 +34,12 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | IOSurface textures, presentation, Core Animation, WindowServer | works | works; WindowServer runs on it on the test desktop |
 | Textures over protected IOSurfaces (a film with copy protection on the screen) | ends WindowServer | works in a program of its own (`rt_protected_test`, RX 7700 XT, 2026-12-27); a film with WindowServer on this plug-in was not tried |
 | Argument buffers written by hand (`gpuAddress`, `gpuResourceID`) | works | works |
-| Argument encoder from a function | works | works |
+| Argument encoder from a function, with its reflection | works, reflection not checked | works (`rt_reflection_test`) |
+| Argument encoder from a buffer binding of a reflection | not checked | works (`rt_reflection_test`, on lavapipe only) |
 | Argument encoder from `MTLArgumentDescriptor`s | crashes | works |
 | Visible function tables, compute and render | compute only | works (also `function_table_test`) |
 | Libraries compiled from source, with function constants | works | works: the plug-in reads the metallib out of Metal's library and makes its own library of it |
-| Linked functions | works | works (also `linked_function_test`); `MTLLinkedFunctions.groups` is not passed on |
+| Linked functions | works | works (also `linked_function_test`), with their reflection. `MTLLinkedFunctions.groups` is not passed on: it is a hint about which linked functions a call may reach, and the translator does not need it |
 | Intersection function tables | not offered | not offered: no ray tracing |
 | Stitched functions, function graphs (`newLibraryWithDAG:`, used by MPSGraph) | fails in this test | works: Metal's own compiler service writes them, from its twins of the functions |
 | CoreImage | works | works: 17 filter chains give the old plug-in's pixel (`ci_test`); kernels from source work, and stitchable functions state their types as an Intel driver does (`ci_kernel_test`) |
@@ -60,9 +61,7 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | MSAA | works | works |
 | Pixel formats | lacks 11, 31, 40 to 43, 93, 130 to 135, 140 to 143, 150 to 153, 240, 241, 261 | lacks only 255 (Depth24Unorm_Stencil8, which this hardware does not have) |
 | OpenGL (AppleMetalOpenGLRenderer over the plug-in) | works, see `OPENGL_PLAN.md`; `tools/gl_probe.m` shows logic operations ignored and a uniform block beside a texture not bound | works as far as `tools/gl_probe.m` asks (all of it, on the RX 7800 XT, private run of one process) and in Geometry Dash; gaps below |
-| VCN video decoding | works | the VideoToolbox decoder is registered and decodes (H.264 2560x1440, 120 frames, 611 fps against 615 with the installed plug-in, `tools/rn_vt_decode_test.m`, 2026-12-26); playback in Brave is right (whether it uses the decoder was not checked); HEVC not tried; the opt-in hooks of `RN_VT_BRIDGE` are not armed. The build needs FFmpeg (`scripts/build_video_ffmpeg.sh`) |
-
-Selectors the runtime plug-in logged as not implemented during these runs: `protectionOptions` (command buffer, heap), `setGPUPriority:` and `setBackgroundGPUPriority:` (queue), `globalTraceObjectID` (compute encoder), `bitCodeFileSize`, `bitCodeOffset` and `libraryData` (function), `externFunctionNames` (library), `isDrawable` and `length` (texture).
+| VCN video decoding | works | the VideoToolbox decoder is registered and decodes (H.264 2560x1440, 120 frames, 611 fps against 615 with the installed plug-in, `tools/rn_vt_decode_test.m`, 2026-12-26); playback in Brave is right (whether it uses the decoder was not checked); HEVC, VP9 and AV1 decode too (#93); the opt-in hooks of `RN_VT_BRIDGE` are not armed. The build needs FFmpeg (`scripts/build_video_ffmpeg.sh`) |
 
 ## Mesh shaders
 
@@ -77,11 +76,15 @@ Checked on the RX 7800 XT on 2026-12-27: `mesh-draw` and `mesh-object-draw` of `
 
 No game or application with mesh shaders was tried, and no other card.
 
+## Testing without the card
+
+`scripts/test_lavapipe.sh` runs the plug-in's test programs on any Mac over Mesa's lavapipe, Vulkan on the CPU. On an Intel Mac on 2026-12-27 they gave the same results as on the RX 7800 XT, with two exceptions in what lavapipe itself offers: `rt_compute_test` fails its check of the GPU's times against the host's, and `rt_features_test` lacks some more sample counts. It says nothing about RADV, the kext or speed.
+
 ## OpenGL
 
 `RedNaviMTL/rt/gl.m` makes the functions: Apple's `libGLVMPlugin` generates an LLVM module from the renderer's request, the module is stated as Metal (the runtime refuses the language names "OpenGL GLSL" and "OpenGL Program", and a module that asks for fast math both on and off) and its arguments get the names the renderer binds them by. A uniform block `k` is at AIR buffer 18 + k in a vertex function and 2 + k in a fragment function. In a GL pass the runtime is given `(znear + zfar) / 2` as `znear`, because the renderer passes `glDepthRange` as the Intel and AMD drivers take it and the runtime maps as an Apple GPU does; lists restart at the restart index too.
 
-Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`), the multisample resolves with `yInvert` (`set...ResolveTexture:...yInvert:`), `gpuCoreCount`, `singleFPConfig`. Not tried: geometry shaders, transform feedback.
+Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`). Not tried: geometry shaders, transform feedback.
 
 ## Speed
 
@@ -125,8 +128,7 @@ Checked besides: a change to 60 Hz and back (the clock follows in both), the Web
 
 ## Known from reading the code, not yet tried
 
-- A texture over an IOSurface that a shader reaches only through an argument buffer, without `useResource:`, is neither loaded from nor written back to the surface. Residency sets do not change that.
+- A texture over an IOSurface that a shader reaches only through an argument buffer, without `useResource:`, is neither loaded from nor written back to the surface; Metal asks for that call. One that a residency set of the command buffer or its queue names is loaded (`rt_reflection_test`, on lavapipe only), but what a shader writes to it goes back only with `useResource:usage:`.
 - A library that stays Metal's own (a dynamic one) has its functions converted one by one, and their constant values are lost (`rn_own_function`).
-- `newArgumentEncoderWithBufferBinding:` and the encoder reflection of `newArgumentEncoderWithBufferIndex:reflection:` are not there (the latter answers nil).
 - An indirect command buffer is replayed by the CPU as it is executed (`rt/icb.m`): a range or a command that the GPU writes earlier in the same command buffer is not seen.
 - Parts upstream's runtime does not have (`docs/METAL-COVERAGE.md` at the pin): argument encoders, stitching, sparse resources, depth bounds, vertex amplification, Metal 4, IO queues, ray tracing, tile shaders. Binary archives are the consumer's job.

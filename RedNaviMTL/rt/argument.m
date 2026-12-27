@@ -99,20 +99,23 @@ static NSDictionary *rn_member(NSDictionary *layout, NSUInteger index, NSUIntege
 }
 @end
 
-static id<MTLArgumentEncoder> rn_function_encoder(id<MTLFunction> fn, id<MTLDevice> d, NSUInteger index) {
+// The reflection, where it is asked for, is the function's binding at the index.
+static id<MTLArgumentEncoder> rn_function_encoder(id<MTLFunction> fn, id<MTLDevice> d, NSUInteger index, MTLAutoreleasedArgument *reflection) {
+    if (reflection) *reflection = nil;
     RedNaviMTLFunction *f = rn_own_function(fn, d);
     if (!f) { rn_log("newArgumentEncoderWithBufferIndex: no AIR for function %s", fn.name.UTF8String); return nil; }
-    NSMutableData *store = [NSMutableData new];
-    const uint32_t n = rn_constants(f, store);
-    NSDictionary *layout = rn_layout(rn_rt_argument_layout(f->lib->l, f->symbol.UTF8String, store.bytes, n, rn_u32(index)), "newArgumentEncoderWithBufferIndex:");
-    return layout ? rn_encoder(d, layout) : nil;
+    NSMutableArray *held = [NSMutableArray new];
+    const rn_rt_function r = rn_describe_function(f, held);
+    NSDictionary *layout = rn_layout(rn_rt_argument_layout(r.library, r.name, r.constants, r.nconstants, rn_u32(index)), "newArgumentEncoderWithBufferIndex:");
+    if (!layout) return nil;
+    if (reflection) *reflection = rn_buffer_binding(f, index);
+    return rn_encoder(d, layout);
 }
 
 @implementation RedNaviMTLFunction (ArgumentEncoder)
-- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index { return rn_function_encoder(self, self.device, index); }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index { return rn_function_encoder(self, self.device, index, NULL); }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index reflection:(MTLAutoreleasedArgument *)reflection {
-    if (reflection) *reflection = nil;
-    return rn_function_encoder(self, self.device, index);
+    return rn_function_encoder(self, self.device, index, reflection);
 }
 @end
 
@@ -124,8 +127,7 @@ static void rn_take_function_class(Class functions, Class device) {
         IMP was = m ? method_getImplementation(m) : NULL;
         // "new": the answer is handed over retained
         uintptr_t (^make)(id<MTLFunction>, NSUInteger, MTLAutoreleasedArgument *) = ^uintptr_t(id<MTLFunction> f, NSUInteger index, MTLAutoreleasedArgument *reflection) {
-            if (reflection) *reflection = nil;
-            return GIVE(rn_function_encoder(f, f.device, index));
+            return GIVE(rn_function_encoder(f, f.device, index, reflection));
         };
         IMP taken = reflected
             ? imp_implementationWithBlock(^uintptr_t(id<MTLFunction> f, NSUInteger index, MTLAutoreleasedArgument *reflection) {
@@ -143,6 +145,11 @@ static void rn_take_function_class(Class functions, Class device) {
 void rn_argument_install(Class k, Class sup) {
     Class metals = objc_getClass("_MTLFunctionInternal");
     if (metals) rn_take_function_class(metals, k);
+    rn_make(k, sup, "newArgumentEncoderWithBufferBinding:", "@24@0:8@16", ^uintptr_t(id self, id<MTLBufferBinding> binding) {
+        RedNaviMTLFunction *f = rn_binding_function(binding);
+        if (!f) { rn_log("newArgumentEncoderWithBufferBinding: not a buffer binding of this device's reflection"); return 0; }
+        return GIVE(rn_function_encoder(f, self, binding.index, NULL));
+    });
     rn_make(k, sup, "newArgumentEncoderWithArguments:", "@24@0:8@16", ^uintptr_t(id self, NSArray<MTLArgumentDescriptor *> *arguments) {
         NSMutableData *list = [NSMutableData dataWithLength:arguments.count * sizeof(rn_rt_argument)];
         rn_rt_argument *a = list.mutableBytes;
