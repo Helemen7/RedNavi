@@ -48,12 +48,24 @@ static inline int rn_cv_transfer_picture(rn_vk_video_picture_t *picture, CVPixel
         .uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
     };
     IOSurfaceRef io = CVPixelBufferGetIOSurface(pb);
-    int rc = rn_vk_video_transfer_picture(picture, &out, io ? IOSurfaceGetBaseAddress(io) : NULL,
-                                          io ? IOSurfaceGetAllocSize(io) : 0,
-                                          io ? (void *)io : (void *)pb,
-                                          io ? rn_cv_io_retain : rn_cv_video_retain,
-                                          io ? rn_cv_io_release : rn_cv_video_release);
+    rn_vk_video_vram_share_t share = {
+        .surface_id = io ? (uint32_t)IOSurfaceGetID(io) : 0u,
+        .fourcc = (uint32_t)format,
+        .force_host_copy = false,
+    };
+    int rc = rn_vk_video_transfer_picture_vram(
+        picture, &out,
+        io ? IOSurfaceGetBaseAddress(io) : NULL,
+        io ? IOSurfaceGetAllocSize(io) : 0,
+        io ? (void *)io : (void *)pb,
+        io ? rn_cv_io_retain : rn_cv_video_retain,
+        io ? rn_cv_io_release : rn_cv_video_release,
+        io ? &share : NULL);
     CVReturn unlock = CVPixelBufferUnlockBaseAddress(pb, 0);
+    if (rc == 0 && unlock == kCVReturnSuccess && io && share.twin_written) {
+        uint32_t post_seed = IOSurfaceGetSeed(io);
+        (void)rn_vk_video_publish_vram_twin(picture, &share, post_seed);
+    }
     return rc ? rc : (unlock == kCVReturnSuccess ? 0 : -EIO);
 }
 #endif
