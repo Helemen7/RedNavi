@@ -209,6 +209,7 @@ struct rn_gc_offsets {
     uint32_t CP_RB_WPTR_POLL_CNTL;
     uint32_t SDMA0_RLC_CGCG_CTRL;
     uint32_t SDMA1_RLC_CGCG_CTRL;
+    uint32_t SDMA1_F32_CNTL;
 };
 static const struct rn_gc_offsets kRNGcOffsets_primary = {
     0x168c,   // GCMC_VM_AGP_BASE
@@ -414,6 +415,7 @@ static const struct rn_gc_offsets kRNGcOffsets_primary = {
     0x0f62,   // CP_RB_WPTR_POLL_CNTL
     0x005c,   // SDMA0_RLC_CGCG_CTRL
     0x065c,   // SDMA1_RLC_CGCG_CTRL
+    0x58ba,   // SDMA1_F32_CNTL
 };
 static const struct rn_gc_offsets kRNGcOffsets_alt = {
     0x167c,   // GCMC_VM_AGP_BASE
@@ -619,6 +621,7 @@ static const struct rn_gc_offsets kRNGcOffsets_alt = {
     0x0f62,   // CP_RB_WPTR_POLL_CNTL
     0x005c,   // SDMA0_RLC_CGCG_CTRL
     0x065c,   // SDMA1_RLC_CGCG_CTRL
+    0x58ba,   // SDMA1_F32_CNTL
 };
 extern const struct rn_gc_offsets *rn_gc;
 
@@ -1772,5 +1775,13 @@ extern const struct rn_gc_offsets *rn_gc;
 #define regSDMA1_RLC_CGCG_CTRL_DEFAULT 0x00400000
 #define SDMA1_RLC_CGCG_CTRL__CGCG_INT_ENABLE__SHIFT 0x1
 #define SDMA1_RLC_CGCG_CTRL__CGCG_INT_ENABLE_MASK 0x00000002u
+
+#define regSDMA1_F32_CNTL (rn_gc->SDMA1_F32_CNTL)
+#define regSDMA1_F32_CNTL_BASE_IDX 1
+#define regSDMA1_F32_CNTL_DEFAULT 0x08084001
+#define SDMA1_F32_CNTL__HALT__SHIFT 0x0
+#define SDMA1_F32_CNTL__HALT_MASK 0x00000001u
+#define SDMA1_F32_CNTL__TH1_RESET__SHIFT 0xd
+#define SDMA1_F32_CNTL__TH1_RESET_MASK 0x00002000u
 
 #endif

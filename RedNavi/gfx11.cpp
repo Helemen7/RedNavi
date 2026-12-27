@@ -1590,7 +1590,11 @@ void rn_gc_safe_mode(struct rn_device *adev, int enter) {
 
 // gfx_v11_0_update_gfx_clock_gating(true) with the clock gating flags soc21.c gives GC 11.0.3 (CGCG, CGLS, MGCG, repeater FGCG), ending in the GUI idle interrupts on
 // (gfx_v11_0_enable_gui_idle_interrupt), which the bring-up switched off. Call once the queues are mapped.
-void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]) {
+//
+// The driver uses only the first SDMA engine, but the second must run too (sdma_v6_0_enable unhalts both): an engine halted since reset never raises CGCG_FENCE in its status
+// register, the RLC then never sees the block idle, no coarse clock gating happens, and the SMU reads 100 % activity and holds the top clock (RX 7800 XT: 97 W of board power
+// at an idle desktop against 63 W, 2026-12-27). The firmware is there: the PSP loads it into both engines. With no ring enabled the engine only idles.
+void rn_gfx_clock_gating(struct rn_device *adev, u32 out[5]) {
     rn_gc_safe_mode(adev, 1);
     grbmSelect(adev, 0, 0, 0, 0);
     u32 d = RREG32_SOC15(RN_GC, 0, regRLC_CGTT_MGCG_OVERRIDE);
@@ -1607,6 +1611,9 @@ void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]) {
     d &= ~(CP_RB_WPTR_POLL_CNTL__POLL_FREQUENCY_MASK | CP_RB_WPTR_POLL_CNTL__IDLE_POLL_COUNT_MASK);
     d |= (0x100u << CP_RB_WPTR_POLL_CNTL__POLL_FREQUENCY__SHIFT) | (0x90u << CP_RB_WPTR_POLL_CNTL__IDLE_POLL_COUNT__SHIFT);
     WREG32_SOC15(RN_GC, 0, regCP_RB_WPTR_POLL_CNTL, d);
+    d = RREG32_SOC15(RN_GC, 0, regSDMA1_F32_CNTL);
+    if (d != 0xffffffffu && (d & SDMA1_F32_CNTL__HALT_MASK))                 // all ones: no such engine
+        WREG32_SOC15(RN_GC, 0, regSDMA1_F32_CNTL, d & ~(SDMA1_F32_CNTL__HALT_MASK | SDMA1_F32_CNTL__TH1_RESET_MASK));
     const u32 idle = CP_INT_CNTL__CNTX_BUSY_INT_ENABLE_MASK | CP_INT_CNTL__CNTX_EMPTY_INT_ENABLE_MASK |
                      CP_INT_CNTL__CMP_BUSY_INT_ENABLE_MASK | CP_INT_CNTL__GFX_IDLE_INT_ENABLE_MASK;
     WREG32_SOC15(RN_GC, 0, regCP_INT_CNTL, RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL) | idle);
@@ -1618,6 +1625,7 @@ void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]) {
     out[1] = RREG32_SOC15(RN_GC, 0, regRLC_CGCG_CGLS_CTRL);
     out[2] = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL);
     out[3] = RREG32_SOC15(RN_GC, 0, regCP_INT_CNTL_RING0);
+    out[4] = RREG32_SOC15(RN_GC, 0, regSDMA1_F32_CNTL);
     rn_gc_safe_mode(adev, 0);
 }
 

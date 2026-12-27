@@ -30,7 +30,7 @@ Do not mix the files of the two folders. Other cards do not work.
 - More than one monitor, and sound over HDMI or DisplayPort.
 - Passive DisplayPort to HDMI cables (no picture).
 - Metal is not complete: a program can draw wrongly, refuse to start or crash.
-- The card does not reach its lowest idle power, and the memory clock stays up above 60 Hz.
+- The memory clock stays up above 60 Hz, which keeps the idle power higher than it could be.
 - Sleep is not verified.
 - DisplayPort can need a second try after the cable moves: plug it in again.
 

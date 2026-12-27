@@ -10308,10 +10308,10 @@ void RedNaviProbe::sdmaTest() {
                     // Without them the SMU reads the block as 100 % busy and holds the top clock (180 W at an idle desktop, 2026-11-29).
                     uint32_t cg = 0;
                     if (gfxQueueOk && bootArg("rednavi_gfx_cg", &cg, sizeof(cg)) && cg == 1) {
-                        uint32_t cv[4] = {};
+                        uint32_t cv[5] = {};
                         rn_gfx_clock_gating(&gpu, cv);
-                        static const char *const cn[] = {"cgtt_override", "cgcg_cgls_ctrl", "cp_int_cntl", "cp_int_cntl_ring0"};
-                        rnPublish(this, "gfx-cg", cn, cv, 4);
+                        static const char *const cn[] = {"cgtt_override", "cgcg_cgls_ctrl", "cp_int_cntl", "cp_int_cntl_ring0", "sdma1_f32_cntl"};
+                        rnPublish(this, "gfx-cg", cn, cv, 5);
                     }
                 }
                 if ((mr.q_active & 1u) || mr.add_ok) computeRingOff = gMesBaseUsed + 0x40000;   // the queue the MES mapped
@@ -10865,7 +10865,8 @@ void RedNaviProbe::powerStepManaged() {
 
 // "% GPU" of a process in Activity Monitor is the "Device Utilization %" of the accelerator's PerformanceStatistics times the process's share of the GPU time (seen with the
 // framework's session on macOS 15.7.3), and the family does not fill that key. It is the finished jobs' GPU time over the last interval, so the two queues together can pass 100
-// and are cut there, and a long job counts in the interval it ends in. The SMU's own activity figure is not used: it reads 100 on an idle desktop.
+// and are cut there, and a long job counts in the interval it ends in. The SMU's own activity figure is not used: it covers the whole block and it read 100
+// on an idle desktop until the second SDMA engine was started (rn_gfx_clock_gating).
 void RedNaviProbe::publishUtilization() {
     uint64_t t, now;
     clock_get_uptime(&t);
@@ -11578,10 +11579,10 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
     if (smuEnabled && !getProperty("gfx-cg") && bootArg("rednavi_gfx_cg", &cg, sizeof(cg)) && cg == 1) {
         step("gfx clock gating");
         if (rd((gpu.reg_offset[RN_GC_HWIP][0][1] + 0x4e82) * 4) & 0x80000000u) {   // regRLC_RLCS_BOOTLOAD_STATUS: boot complete
-            uint32_t cv[4] = {};
+            uint32_t cv[5] = {};
             rn_gfx_clock_gating(&gpu, cv);
-            static const char *const cn[] = {"cgtt_override", "cgcg_cgls_ctrl", "cp_int_cntl", "cp_int_cntl_ring0"};
-            rnPublish(this, "gfx-cg", cn, cv, 4);
+            static const char *const cn[] = {"cgtt_override", "cgcg_cgls_ctrl", "cp_int_cntl", "cp_int_cntl_ring0", "sdma1_f32_cntl"};
+            rnPublish(this, "gfx-cg", cn, cv, 5);
         }
     }
     powerStart();   // from rung 2 on: "smu-power", with the temperatures, the clocks and the fan. Returns at once when the SMU features are off

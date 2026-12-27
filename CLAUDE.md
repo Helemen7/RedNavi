@@ -55,6 +55,7 @@ make test                   # host tests: compiles no kext
 
 - VRAM is written through one index/data register pair (`MM_INDEX`, `MM_INDEX_HI`, `MM_DATA`) that every thread shares: always go through `rn_vram_rd32`/`rn_vram_wr32`, which hold `gpu.mmio_idx_lock`. A mode change (DMCUB mailbox) and a program's page tables met 194 times in about 12,000 accesses over ten mode changes under load on the RX 7800 XT; without the lock each of those can put a value at the wrong address.
 - OpenCore refuses to inject a kext whose `OSBundleLibraries` is incomplete or names a library outside the boot kernel collection. The only trace is `Prelinked injection ... - Invalid Parameter` in the OpenCore log.
+- Every engine must be started, also one the driver does not use: SDMA1 left halted since reset kept the RLC from ever seeing the GC idle, so the SMU read 100 % activity and held the top clock (97 W of board power at an idle desktop, 63 W with it running). Halting it again after it has run does not bring the fault back, so an A/B test in one boot misleads.
 - `IOLog` output may not show up in `log show`; read the properties on the `RedNaviProbe` node (`ioreg -rn RedNaviProbe -l -x`).
 - Reading all registers of the DCN list (`tools/dcn32_reglist.txt`) hangs the machine (clock- or power-gated blocks). Read only registers of live blocks.
 - `IODisplay::readFramebufferEDID` calls `getAttributeForConnection` with a NULL value pointer.

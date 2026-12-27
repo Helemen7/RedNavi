@@ -149,7 +149,7 @@ We want contributors. Good first areas, each of which will get an issue:
 - LinuxKPI-style compatibility layer for XNU (memory, locks, workqueues, dma-fence, firmware loading)
 - PSP 13 / SMU 13 bring-up
 - DCN 3.2: switching to the other DisplayPort connectors, and a second display pipe for several monitors
-- SMU 13 power management: GFXOFF, the graphics clock at idle, memory clock changes above 60 Hz
+- SMU 13 power management: GFXOFF, memory clock changes above 60 Hz
 - DisplayPort hot-plug, DP++ adapters, cursor sizes and modes other than the tested one
 - Other cards: the path is in [docs/ADDING_A_GPU.md](docs/ADDING_A_GPU.md); the Navi 32 constants that still have to move behind the ASIC table are listed there (issue #7)
 - SDMA through the MES, interrupts (MSI/IH) to the CPU, GC power management (GFXOFF) (finishing M4)

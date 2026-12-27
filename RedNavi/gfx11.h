@@ -208,7 +208,7 @@ void rn_gfx_reset_log(u32 out[RN_GFX_RESET_LOG]);        // what each stage of t
 extern const char *const rn_gfx_hang_names[RN_GFX_HANG_REGS];
 void rn_gfx_hang_state(struct rn_device *adev, u32 regs[RN_GFX_HANG_REGS], u32 ring[128]);   // a stuck graphics queue as it stands: call before the reset
 void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr);   // the graphics ring's read pointer word (in memory) and the write counter
-void rn_gfx_clock_gating(struct rn_device *adev, u32 out[4]);   // GC clock gating and GUI idle interrupts; out: CGTT override, CGCG/CGLS, CP_INT_CNTL, CP_INT_CNTL_RING0
+void rn_gfx_clock_gating(struct rn_device *adev, u32 out[5]);   // GC clock gating, GUI idle interrupts, second SDMA engine running; out: CGTT override, CGCG/CGLS, CP_INT_CNTL, CP_INT_CNTL_RING0, SDMA1_F32_CNTL
 u32 rn_gfx_reset_vmids(void);                            // the VMIDs whose jobs the last reset dropped, a bit each; every job of the others ran
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4], u32 (*stuckVmid)(void *), void *ctx);   // stuckVmid: whose job is the oldest one that has not ended;   // see gfx11.cpp; info as for rn_compute_queue_reset
 // An indirect buffer on the graphics queue followed by a fence write (the same two packets rn_compute_submit_ib sends); 0, -EAGAIN when the ring stayed full for 2 s without the

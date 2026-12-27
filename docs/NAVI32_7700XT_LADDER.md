@@ -82,7 +82,7 @@ Right: `ladder32` = `rung3-done`, `sdma-test` with `ok` 1 and `value` 0xdeadbeef
 | Memory | 74 °C | 71 °C |
 | Fan | 1856 rpm | 0 rpm |
 
-The clock still reads 2773 MHz and the activity 100 %, as on the RX 7800 XT (cause not known). One report each.
+The clock still reads 2773 MHz and the activity 100 %, as on the RX 7800 XT. The cause was found there on 2026-12-27: the second SDMA engine was never started (`docs/COMPAT.md`, "Power and GPU time"). The fix is in the function this step calls, and has not run on the RX 7700 XT yet. One report each.
 
 **Rung 4: graphics ring, compute ring, MES.** Rung 3 with `rednavi_ladder32=4`, plus:
 

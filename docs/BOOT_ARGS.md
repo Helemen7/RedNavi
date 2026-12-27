@@ -54,7 +54,7 @@ Some names say "test" because they began as one. They now gate the bring-up itse
 | `rednavi_gc_init=1` | Writes the constant graphics registers Linux writes at start. |
 | `rednavi_gc_awake=1` | Keeps the graphics core out of GFXOFF, which loses the queues. |
 | `rednavi_gfx_queue=1` | Adds the graphics queue. Metal and Vulkan drawing need it. |
-| `rednavi_gfx_cg=1` | Clock gating. Idle went from about 180 W to about 64 W. |
+| `rednavi_gfx_cg=1` | Clock gating, and the second SDMA engine running so that the card can lower its clocks. Idle socket power on the RX 7800 XT went from about 180 W to about 45 W. |
 
 ### Video
 
