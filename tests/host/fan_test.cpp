@@ -6,11 +6,38 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 #include "rn_fan.h"
 
 using namespace rn_fan;
 
 static int failed;
+
+// A pretended card. `sends` and `reads` say what each message does in turn, the last one for all that follow: 0 it works, a negative errno it fails before the card has the table,
+// kLate the card has the table and the answer is an error (the clock limits), kLateSilent the same without an answer, kIgnores the message is answered and nothing changes.
+enum : int { kLate = -1000, kLateSilent = -1001, kIgnores = -1002 };
+struct card {
+    table has;
+    std::vector<int> sends, reads;
+    std::vector<table> got;
+    size_t readCount = 0;
+    static int at(const std::vector<int> &v, size_t i) { return v.empty() ? 0 : v[i < v.size() ? i : v.size() - 1]; }
+    int send(const table &t) {
+        const int what = at(sends, got.size());
+        got.push_back(t);
+        if (what == kIgnores) return 0;
+        if (what && what != kLate && what != kLateSilent) return what;
+        has.mode = t.mode;
+        if (t.features & kFeatureZeroRpm) has.zeroRpm = t.zeroRpm;
+        memcpy(has.temp, t.temp, kPoints); memcpy(has.pwm, t.pwm, kPoints);
+        return what == kLate ? -EIO : what == kLateSilent ? -ETIMEDOUT : 0;
+    }
+    int read(table &t) {
+        const int what = at(reads, readCount++);
+        if (!what) t = has;
+        return what;
+    }
+};
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failed++; } } while (0)
 
 int main() {
@@ -88,6 +115,62 @@ int main() {
     { table g = t; g.pwm[3]--; CHECK(!taken(t, g)); }
     { table g = t; g.zeroRpm = 1; CHECK(!taken(t, g)); }
     { table f = factory(boot, false), g = boot; g.mode = kAuto; g.zeroRpm = 0; CHECK(taken(f, g)); }
+
+    // What the driver remembers when messages fail
+    table rules = {};
+    rules.mode = kAuto; rules.zeroRpm = 1;
+    parse("50:25 65:35 75:45 85:60 95:100 zero=0", c);
+    const auto run = [&](card &k, left &l, bool curve) {
+        const auto send = [&k](const table &x) { return k.send(x); };
+        const auto read = [&k](table &x) { return k.read(x); };
+        return curve ? give(rules, c, l, send, read) : restore(rules, l, send, read);
+    };
+    const auto fresh = [&](std::vector<int> sends, std::vector<int> reads) { card k; k.has = rules; k.sends = sends; k.reads = reads; return k; };
+    const auto isFactory = [](const card &k) { return k.has.mode == kAuto && k.has.zeroRpm == 1; };
+    {   // all goes well: the curve stays and is remembered, and the factory rules come back with the zero speed setting
+        card k = fresh({}, {}); left l;
+        CHECK(run(k, l, true) == 0 && k.has.mode == kManual && k.has.zeroRpm == 0 && l.curve && l.zeroRpm && k.got.size() == 1);
+        CHECK(run(k, l, false) == 0 && isFactory(k) && !l.curve && !l.zeroRpm && k.got.size() == 2);
+    }
+    {   // the card has the curve, but the clock limits after it fail: factory rules, also when they need a second try
+        card k = fresh({kLate, 0}, {}); left l;
+        CHECK(run(k, l, true) == -EIO && isFactory(k) && !l.curve && !l.zeroRpm);
+        k = fresh({kLate, -EIO, 0}, {}); l = left();
+        CHECK(run(k, l, true) == -EIO && isFactory(k) && !l.curve && k.got.size() == 3);
+        k = fresh({kLate}, {}); l = left();                 // the clock limits fail every time, but the card shows its factory rules
+        CHECK(run(k, l, true) == -EIO && isFactory(k) && !l.curve && k.got.size() == 2);
+    }
+    {   // the card has the curve and takes nothing after it: remembered, and the next try brings the factory rules back
+        card k = fresh({kLate, -EIO}, {}); left l;
+        CHECK(run(k, l, true) == -EIO && !isFactory(k) && l.curve && l.zeroRpm && k.got.size() == 4);
+        k.sends = {0};
+        CHECK(run(k, l, false) == 0 && isFactory(k) && !l.curve);
+    }
+    {   // the SMU stops answering after the card took the curve: no more messages now, one try at the end
+        card k = fresh({kLateSilent}, {}); left l;
+        CHECK(run(k, l, true) == -ETIMEDOUT && l.curve && l.zeroRpm && k.got.size() == 1 && k.readCount == 0);
+        CHECK(run(k, l, false) == -ETIMEDOUT && l.curve && l.zeroRpm && k.got.size() == 2);
+    }
+    {   // the curve cannot be read back: factory rules are sent, but without a read-back they do not count
+        card k = fresh({}, {-EIO}); left l;
+        CHECK(run(k, l, true) == -EIO && isFactory(k) && l.curve && l.zeroRpm);
+        k.reads = {0};
+        CHECK(run(k, l, false) == 0 && !l.curve && !l.zeroRpm);
+    }
+    {   // the factory command with a curve in the card, answered but not done: the curve is not forgotten
+        card k = fresh({0, kIgnores}, {}); left l;
+        CHECK(run(k, l, true) == 0 && run(k, l, false) == kNotTaken && k.has.mode == kManual && l.curve && l.zeroRpm);
+    }
+    {   // a card that ignores the curve still has its factory rules
+        card k = fresh({kIgnores}, {}); left l;
+        CHECK(run(k, l, true) == kNotTaken && isFactory(k) && !l.curve);
+    }
+    {   // a second curve that does not name the zero speed: the first one's setting is still taken back
+        card k = fresh({}, {}); left l;
+        CHECK(run(k, l, true) == 0);
+        c.zeroRpm = -1;
+        CHECK(run(k, l, true) == 0 && k.has.zeroRpm == 0 && l.zeroRpm && run(k, l, false) == 0 && isFactory(k));
+    }
 
     if (!failed) printf("fan_test ok\n");
     return failed != 0;

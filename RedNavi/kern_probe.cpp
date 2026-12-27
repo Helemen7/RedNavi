@@ -519,7 +519,8 @@ private:
     // The firmware's fan curve: from the boot-arg rednavi_fan at the start, and from user space while the machine runs (setProperties "fan", root only; rn_fan.h).
     rn_fan::table fanBoot {};               // the overdrive table before the first change; with smuLock, as everything below
     rn_fan::limits fanLow {}, fanHigh {};
-    bool fanKnown {false}, fanChanged {false}, fanZeroChanged {false};
+    rn_fan::left fanLeft;                   // a curve may be in the card, and is taken back before the machine goes down
+    bool fanKnown {false};
     int fanClocksRc {0};                    // clocksAgain after the last table
     uint32_t fanUclk[3] {};                 // the memory clock before the last table, right after it, and with the limits given again
     uint32_t fanUclkNow();
@@ -10965,7 +10966,9 @@ int RedNaviProbe::clocksAgain() {
 
 // The table, and right after it the limits of the clocks.
 int RedNaviProbe::fanTableSend(const rn_fan::table &t) {
+    fanClocksRc = 0;
     fanUclk[0] = fanUclkNow();
+    fanUclk[1] = fanUclk[2] = 0;
     const uint32_t *w = reinterpret_cast<const uint32_t *>(&t);
     for (uint32_t i = 0; i < sizeof(t) / 4; i++) rn_vram_wr32(&gpu, kSmuTableVram + i * 4, w[i]);
     for (uint32_t i = 0; i < sizeof(t) / 4; i++) if (rn_vram_rd32(&gpu, kSmuTableVram + i * 4) != w[i]) return -EIO;      // never hand the SMU a table that is not there
@@ -10997,7 +11000,7 @@ int RedNaviProbe::fanLearn(const char **why) {
     return 0;
 }
 
-// Sent, read back and compared. A card that does not show the curve afterwards gets its factory rules again.
+// Sent, read back and compared (rn_fan::give). A card that does not show the curve afterwards gets its factory rules again.
 IOReturn RedNaviProbe::fanCommand(const char *what) {
     if (!smuEnabled || !smuLock) return kIOReturnNotReady;
     if (!asic || !rn_fan::known(asic->mp1.major, asic->mp1.minor, asic->mp1.rev)) return kIOReturnUnsupported;
@@ -11015,17 +11018,13 @@ IOReturn RedNaviProbe::fanCommand(const char *what) {
     else if (why) { state = why; ret = kIOReturnUnsupported; }
     else if (!look && !factory && (why = rn_fan::curveWrong(c, fanLow, fanHigh))) { state = why; ret = kIOReturnBadArgument; }
     else if (!look) {
-        const rn_fan::table t = factory ? rn_fan::factory(fanBoot, fanZeroChanged) : rn_fan::with(fanBoot, c);
-        rc = fanTableSend(t);
-        if (!rc) {
-            fanChanged = !factory;
-            fanZeroChanged = !factory && (fanZeroChanged || c.zeroRpm >= 0);
-            rc = fanTableRead(now);
-        }
-        if (rc) { state = fanClocksRc ? "the SMU refuses the clock limits after the table" : "the SMU refuses the table"; ret = kIOReturnIOError; }
-        else if (!rn_fan::taken(t, now)) { state = "the card did not take it, factory rules"; ret = kIOReturnUnsupported; }
-        else state = factory ? "factory" : "curve";
-        if (ret != kIOReturnSuccess && !factory && rc != -ETIMEDOUT && fanTableSend(rn_fan::factory(fanBoot, fanZeroChanged || c.zeroRpm >= 0)) == 0) fanChanged = fanZeroChanged = false;
+        const auto send = [this](const rn_fan::table &t) { return fanTableSend(t); };
+        const auto read = [this](rn_fan::table &t) { return fanTableRead(t); };
+        rc = factory ? rn_fan::restore(fanBoot, fanLeft, send, read) : rn_fan::give(fanBoot, c, fanLeft, send, read);
+        if (!rc) state = factory ? "factory" : "curve";
+        else if (fanLeft.curve) state = "failed, and the factory rules are not back: a curve may be in the card";
+        else state = rc == rn_fan::kNotTaken ? "the card did not take it, factory rules" : "the SMU refuses the table or the clock limits after it, factory rules";
+        if (rc) ret = rc == rn_fan::kNotTaken ? kIOReturnUnsupported : kIOReturnIOError;
     }
     if (fanKnown && rc != -ETIMEDOUT) {
         const int again = fanTableRead(now);
@@ -11050,11 +11049,13 @@ void RedNaviProbe::fanStart() {
 
 // Before the machine goes down and when the kext stops: the factory rules again.
 void RedNaviProbe::fanEnd() {
-    if (!fanChanged || !smuLock) return;
+    if (!fanLeft.curve || !smuLock) return;
     bool locked = false;
     for (int i = 0; i < 200 && !(locked = IOLockTryLock(smuLock)); i++) IOSleep(5);
     if (!locked) return;
-    if (fanChanged && fanTableSend(rn_fan::factory(fanBoot, fanZeroChanged)) == 0) fanChanged = fanZeroChanged = false;
+    int rc = 0;
+    if (fanLeft.curve) rc = rn_fan::restore(fanBoot, fanLeft, [this](const rn_fan::table &t) { return fanTableSend(t); }, [this](rn_fan::table &t) { return fanTableRead(t); });
+    if (fanLeft.curve) IOLog("RedNavi: fan: the factory rules are not back (%d)\n", rc);
     IOLockUnlock(smuLock);
 }
 
@@ -11064,6 +11065,7 @@ void RedNaviProbe::fanPublish(const char *state, int rc, const rn_fan::table &no
     if (OSString *s = OSString::withCString(state)) { out->setObject("state", s); s->release(); }
     rnPublishOne(out, "rc", static_cast<uint32_t>(rc));
     rnPublishOne(out, "clocks_rc", static_cast<uint32_t>(fanClocksRc));
+    rnPublishOne(out, "restore_at_end", fanLeft.curve);
     rnPublishOne(out, "uclk_before_mhz", fanUclk[0]);
     rnPublishOne(out, "uclk_table_mhz", fanUclk[1]);
     rnPublishOne(out, "uclk_limits_mhz", fanUclk[2]);

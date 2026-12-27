@@ -9,6 +9,7 @@
 #define RN_FAN_H
 
 #include <stdint.h>
+#include <sys/errno.h>
 
 namespace rn_fan {
 
@@ -114,6 +115,43 @@ inline bool taken(const table &sent, const table &got) {
     if ((sent.features & kFeatureZeroRpm) && got.zeroRpm != sent.zeroRpm) return false;
     for (uint32_t i = 0; sent.mode == kManual && i < kPoints; i++) if (got.temp[i] != sent.temp[i] || got.pwm[i] != sent.pwm[i]) return false;
     return true;
+}
+
+// What may still be in the card because of this driver. Set before a curve goes out, and cleared only when the card itself shows its factory rules: a transfer can fail after the card
+// took the table, and the factory rules must still come back before the machine goes down.
+struct left { bool curve = false, zeroRpm = false; };
+
+// In both, send(table) and read(table &) return 0 or a negative errno. After -ETIMEDOUT the SMU does not answer and is left alone.
+constexpr int kNotTaken = 1;                           // every message was answered, but the card shows something else
+
+// The factory rules, up to three times until the card shows them. An error with `l` cleared means that they are back but something after the table failed (the clock limits).
+template <class Send, class Read> int restore(const table &boot, left &l, Send send, Read read) {
+    const table t = factory(boot, l.zeroRpm);
+    l.curve = true;
+    int rc = 0;
+    for (int i = 0; i < 3; i++) {
+        rc = send(t);
+        if (rc == -ETIMEDOUT) break;
+        table now = {};
+        const int seen = read(now);
+        if (!seen && taken(t, now)) { l = left(); break; }
+        rc = seen ? seen : rc ? rc : kNotTaken;
+        if (rc == -ETIMEDOUT) break;
+    }
+    return rc;
+}
+
+// A curve. When anything goes wrong on the way, the factory rules again.
+template <class Send, class Read> int give(const table &boot, const curve &c, left &l, Send send, Read read) {
+    const table t = with(boot, c);
+    l.curve = true;
+    l.zeroRpm = l.zeroRpm || c.zeroRpm >= 0;
+    int rc = send(t);
+    table now = {};
+    if (!rc) rc = read(now);
+    if (!rc && !taken(t, now)) rc = kNotTaken;
+    if (rc && rc != -ETIMEDOUT) restore(boot, l, send, read);
+    return rc;
 }
 
 // "50:20 65:28 75:38 85:55 95:100", optionally with " zero=0" or " zero=1" at the end. Digits, one separator, nothing else.

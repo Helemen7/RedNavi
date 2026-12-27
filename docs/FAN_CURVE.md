@@ -32,8 +32,9 @@ Right after the table the driver gives the SMU its soft limits of the memory and
 memory clock matters most: it is held at its top because the picture flickers when it changes at high refresh rates. The `fan` property has the memory clock before the table
 (`uclk_before_mhz`), right after it (`uclk_table_mhz`) and with the limits given again (`uclk_limits_mhz`).
 
-The table is read back afterwards. If the card does not show the curve, it gets its factory rules again, and also when the machine is switched off or restarted. The state is the
-`fan` property of the `RedNaviProbe` node.
+The table is read back afterwards. If the card does not show the curve, or a message fails on the way, it gets its factory rules again, and also when the machine is switched off or
+restarted. The driver takes a curve as gone only when the card itself shows the factory rules: until then `restore_at_end` is 1 and they are sent again at the shutdown. An SMU that
+does not answer gets no more messages until then. The state is the `fan` property of the `RedNaviProbe` node.
 
 Layouts, offsets and the order of the messages follow Linux 6.17 (`smu13_driver_if_v13_0_0.h`, `smu_v13_0_0_pptable.h`, `smu_v13_0_0_ppt.c`), which are for SMU 13.0.0 and 13.0.10
 (Navi 31 and Navi 32). Navi 33 (13.0.7) has other layouts, so the driver refuses the command there; the RX 7600 has `rednavi_fan_mode`. A
