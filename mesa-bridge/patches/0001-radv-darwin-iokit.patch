@@ -41,10 +41,10 @@ index 9741b41..8e830c8 100644
     info->scratch_wavesize_granularity_shift = info->gfx_level >= GFX11 ? 8 : 10;
 diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_apple_iokit.c
 new file mode 100644
-index 0000000..90cb84e
+index 0000000..a82a8d2
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1500 @@
+@@ -0,0 +1,1599 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -77,12 +77,17 @@ index 0000000..90cb84e
 +#define RN_TRACE_FRAMES 10
 +#define RN_WAIT_SLICE_MS 5000u                                /* the kext waits at most 10 s per call; longer waits are made of slices */
 +
++#ifndef MIN2
++#define MIN2(a, b) ((a) < (b) ? (a) : (b))
++#endif
++
 +struct amdgpu_bo {
 +   uint32_t handle;
 +   uint32_t placement;                                        /* what the kext gave: 0 host memory, RN_BO_VRAM device-local, RN_BO_VRAM_VISIBLE CPU-visible VRAM */
 +   uint64_t size;
 +   void *cpu;
 +   mach_vm_size_t cpu_len;
++   uint32_t refs;
 +};
 +
 +struct vamgr_seg {
@@ -605,12 +610,16 @@ index 0000000..90cb84e
 +{
 +   if (__atomic_sub_fetch(&dev->refs, 1, __ATOMIC_ACQ_REL) != 0)
 +      return;
-+   if (last_dev == dev)
-+      last_dev = NULL;
++   struct ac_drm_device *expected = dev;
++   __atomic_compare_exchange_n(&last_dev, &expected, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 +   IOServiceClose(dev->conn);                                 /* the kext frees the buffers, the address space and the syncobjs of a closed connection */
 +   free(dev->low.free_list);
 +   free(dev->high32.free_list);
-+   free(dev->bos);
++   if (dev->bos) {
++      for (uint32_t i = 0; i < dev->nbos; i++)
++         free(dev->bos[i]);
++      free(dev->bos);
++   }
 +   pthread_mutex_destroy(&dev->lock);
 +   free(dev);
 +}
@@ -792,6 +801,52 @@ index 0000000..90cb84e
 +__attribute__((visibility("default"))) void rn_bridge_prefer_vram(int on);
 +__attribute__((visibility("default"))) void rn_bridge_prefer_vram(int on) { t_prefer_vram = on; }
 +
++static int rn_bo_register(struct ac_drm_device *dev, const struct rn_uc_bo_info *info, struct amdgpu_bo **out_bo)
++{
++   if (!dev || !info || !out_bo || info->handle == 0)
++      return -EINVAL;
++   struct amdgpu_bo *b = calloc(1, sizeof(*b));
++   if (!b) {
++      struct rn_uc_bo_free f = {info->handle, 0};
++      call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
++      return -ENOMEM;
++   }
++   b->handle = info->handle;
++   b->size = info->size;
++   b->placement = info->flags;
++   b->refs = 1;
++
++   pthread_mutex_lock(&dev->lock);
++   if (b->handle >= dev->nbos) {
++      uint32_t new_nbos = dev->nbos ? dev->nbos : 1025u;
++      while (new_nbos <= b->handle) {
++         if (new_nbos > (UINT32_MAX / 2u)) {
++            pthread_mutex_unlock(&dev->lock);
++            struct rn_uc_bo_free f = {b->handle, 0};
++            call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
++            free(b);
++            return -ENOMEM;
++         }
++         new_nbos *= 2u;
++      }
++      struct amdgpu_bo **grown = realloc(dev->bos, (size_t)new_nbos * sizeof(*grown));
++      if (!grown) {
++         pthread_mutex_unlock(&dev->lock);
++         struct rn_uc_bo_free f = {b->handle, 0};
++         call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
++         free(b);
++         return -ENOMEM;
++      }
++      memset(grown + dev->nbos, 0, (size_t)(new_nbos - dev->nbos) * sizeof(*grown));
++      dev->bos = grown;
++      dev->nbos = new_nbos;
++   }
++   dev->bos[b->handle] = b;
++   pthread_mutex_unlock(&dev->lock);
++   *out_bo = b;
++   return 0;
++}
++
 +int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_drm_bo *bo)
 +{
 +   /* GDS, GWS and OA do not exist. VRAM requests come from the kext's VRAM allocator: a request that says NO_CPU_ACCESS gets the device-local pool the CPU cannot touch, any other the small
@@ -820,21 +875,12 @@ index 0000000..90cb84e
 +   }
 +   if (r)
 +      return r;
-+   struct amdgpu_bo *b = calloc(1, sizeof(*b));
-+   if (!b || out.handle >= dev->nbos) {
-+      struct rn_uc_bo_free f = {out.handle, 0};
-+      call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
-+      free(b);
-+      return -ENOMEM;
-+   }
-+   b->handle = out.handle;
-+   b->size = out.size;
-+   b->placement = out.flags;
++   struct amdgpu_bo *b = NULL;
++   r = rn_bo_register(dev, &out, &b);
++   if (r)
++      return r;
 +   if (getenv("RN_BRIDGE_DEBUG"))
 +      fprintf(stderr, "rn-bridge: bo %u, %llu bytes, domain 0x%x flags 0x%llx -> placement %u\n", b->handle, (unsigned long long)out.size, req->preferred_heap, (unsigned long long)req->flags, b->placement);
-+   pthread_mutex_lock(&dev->lock);
-+   dev->bos[b->handle] = b;
-+   pthread_mutex_unlock(&dev->lock);
 +   bo->abo = b;
 +   return 0;
 +}
@@ -842,15 +888,33 @@ index 0000000..90cb84e
 +int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo)
 +{
 +   struct amdgpu_bo *b = bo.abo;
-+   if (!b)
++   if (!dev || !b)
 +      return -EINVAL;
-+   if (b->cpu)
-+      ac_drm_bo_cpu_unmap(dev, bo);
-+   struct rn_uc_bo_free f = {b->handle, 0};
-+   int r = call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
++   uint32_t handle = 0;
++   void *mapped = NULL;
++   /* Clear dev->bos[handle] under dev->lock BEFORE sending RN_UC_BO_FREE to the kext:
++    * the kext recycles freed handle slots immediately on the next RN_UC_BO_CREATE
++    * from another thread, so touching dev->bos[handle] after RN_UC_BO_FREE would
++    * clobber a newly created BO in that slot. */
 +   pthread_mutex_lock(&dev->lock);
-+   dev->bos[b->handle] = NULL;
++   if (b->refs > 1) {
++      b->refs--;
++      pthread_mutex_unlock(&dev->lock);
++      return 0;
++   }
++   b->refs = 0;
++   handle = b->handle;
++   mapped = b->cpu;
++   b->cpu = NULL;
++   b->cpu_len = 0;
++   if (handle < dev->nbos && dev->bos[handle] == b)
++      dev->bos[handle] = NULL;
 +   pthread_mutex_unlock(&dev->lock);
++
++   if (mapped)
++      IOConnectUnmapMemory64(dev->conn, handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)mapped);
++   struct rn_uc_bo_free f = {handle, 0};
++   int r = call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
 +   free(b);
 +   return r;
 +}
@@ -858,29 +922,59 @@ index 0000000..90cb84e
 +int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu)
 +{
 +   struct amdgpu_bo *b = bo.abo;
++   if (!dev || !b || !cpu)
++      return -EINVAL;
 +   if (b->placement == RN_BO_VRAM)
 +      return -EINVAL;                                          /* device-local VRAM: only the GPU reaches it */
-+   if (!b->cpu) {
-+      mach_vm_address_t addr = 0;
-+      mach_vm_size_t len = 0;
-+      kern_return_t kr = IOConnectMapMemory64(dev->conn, b->handle, mach_task_self(), &addr, &len, kIOMapAnywhere);
-+      if (kr != KERN_SUCCESS)
-+         return errno_of(kr);
-+      b->cpu = (void *)(uintptr_t)addr;
-+      b->cpu_len = len;
++   pthread_mutex_lock(&dev->lock);
++   void *existing = b->cpu;
++   pthread_mutex_unlock(&dev->lock);
++   if (existing) {
++      *cpu = existing;
++      return 0;
 +   }
-+   *cpu = b->cpu;
++   mach_vm_address_t addr = 0;
++   mach_vm_size_t len = 0;
++   kern_return_t kr = IOConnectMapMemory64(dev->conn, b->handle, mach_task_self(), &addr, &len, kIOMapAnywhere);
++   if (kr != KERN_SUCCESS)
++      return errno_of(kr);
++   void *mapped = (void *)(uintptr_t)addr;
++   int dup_map = 0;
++   pthread_mutex_lock(&dev->lock);
++   if (!b->cpu) {
++      b->cpu = mapped;
++      b->cpu_len = len;
++   } else {
++      existing = b->cpu;
++      dup_map = 1;
++   }
++   pthread_mutex_unlock(&dev->lock);
++   if (dup_map) {
++      IOConnectUnmapMemory64(dev->conn, b->handle, mach_task_self(), addr);
++      *cpu = existing;
++   } else {
++      *cpu = mapped;
++   }
 +   return 0;
 +}
 +
 +int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
 +{
 +   struct amdgpu_bo *b = bo.abo;
-+   if (!b->cpu)
-+      return 0;
-+   kern_return_t kr = IOConnectUnmapMemory64(dev->conn, b->handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)b->cpu);
++   if (!dev || !b)
++      return -EINVAL;
++   pthread_mutex_lock(&dev->lock);
++   void *mapped = b->cpu;
 +   b->cpu = NULL;
-+   return errno_of(kr);
++   b->cpu_len = 0;
++   pthread_mutex_unlock(&dev->lock);
++   if (!mapped)
++      return 0;
++   kern_return_t kr = IOConnectUnmapMemory64(dev->conn, b->handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)mapped);
++   const int r = errno_of(kr);
++   if (r)
++      errno = -r;
++   return r;
 +}
 +
 +int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_type type, uint32_t *shared_handle)
@@ -894,10 +988,22 @@ index 0000000..90cb84e
 +
 +int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32_t shared_handle, struct ac_drm_bo_import_result *output)
 +{
-+   if (type != amdgpu_bo_handle_type_kms || shared_handle >= dev->nbos || !dev->bos[shared_handle])
++   if (!dev || !output)
++      return -EINVAL;
++   if (type != amdgpu_bo_handle_type_kms)
 +      return -EOPNOTSUPP;
-+   output->bo.abo = dev->bos[shared_handle];
-+   output->alloc_size = dev->bos[shared_handle]->size;
++   uint64_t size = 0;
++   pthread_mutex_lock(&dev->lock);
++   struct amdgpu_bo *b = (shared_handle > 0 && shared_handle < dev->nbos) ? dev->bos[shared_handle] : NULL;
++   if (b) {
++      b->refs++;
++      size = b->size;
++   }
++   pthread_mutex_unlock(&dev->lock);
++   if (!b)
++      return -EOPNOTSUPP;
++   output->bo.abo = b;
++   output->alloc_size = size;
 +   return 0;
 +}
 +
@@ -909,21 +1015,7 @@ index 0000000..90cb84e
 +   int r = call(dev, RN_UC_BO_CREATE, &in, sizeof(in), &info, sizeof(info));
 +   if (r)
 +      return r;
-+   struct amdgpu_bo *b = calloc(1, sizeof(*b));
-+   if (!b || info.handle >= dev->nbos) {
-+      struct rn_uc_bo_free f = {info.handle, 0};
-+      call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
-+      free(b);
-+      return -ENOMEM;
-+   }
-+   b->handle = info.handle;
-+   b->size = info.size;
-+   b->placement = info.flags;
-+   pthread_mutex_lock(&dev->lock);
-+   dev->bos[b->handle] = b;
-+   pthread_mutex_unlock(&dev->lock);
-+   *out = b;
-+   return 0;
++   return rn_bo_register(dev, &info, out);
 +}
 +
 +
@@ -935,7 +1027,7 @@ index 0000000..90cb84e
 +__attribute__((visibility("default")))
 +int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len)
 +{
-+   struct ac_drm_device *dev = last_dev;
++   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
 +   if (!dev || !dev->info.fb_pitch || surface >= dev->info.fb_surfaces)
 +      return -ENODEV;
 +   if (!dev->scan_cpu[surface]) {
@@ -967,7 +1059,7 @@ index 0000000..90cb84e
 +__attribute__((visibility("default")))
 +int rn_bridge_scanout_info(uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, uint32_t *surfaces)
 +{
-+   struct ac_drm_device *dev = last_dev;
++   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
 +   struct rn_uc_info now;
 +   if (dev && call(dev, RN_UC_INFO, NULL, 0, &now, sizeof(now)) == 0) {
 +      pthread_mutex_lock(&dev->lock);
@@ -993,7 +1085,7 @@ index 0000000..90cb84e
 +__attribute__((visibility("default")))
 +int rn_bridge_present(uint32_t surface, int wait)
 +{
-+   struct ac_drm_device *dev = last_dev;
++   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
 +   if (!dev)
 +      return -ENODEV;
 +   struct rn_uc_present in = {surface, wait ? RN_PRESENT_WAIT : 0};
@@ -1005,15 +1097,22 @@ index 0000000..90cb84e
 +int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
 +{
 +   /* The display surfaces the program got from rn_bridge_scanout are the kext's own memory and keep their special buffer; any other range goes through RN_UC_BO_USERPTR below. */
++   int scan_surf = -1;
++   pthread_mutex_lock(&dev->lock);
 +   for (uint32_t i = 0; i < 3; i++) {
 +      if (dev->scan_cpu[i] && cpu == dev->scan_cpu[i] && size != 0 && size <= dev->scan_len[i]) {
-+         struct amdgpu_bo *b;
-+         int r = scanout_bo_new(dev, i, &b);
-+         if (r)
-+            return r;
-+         bo->abo = b;
-+         return 0;
++         scan_surf = (int)i;
++         break;
 +      }
++   }
++   pthread_mutex_unlock(&dev->lock);
++   if (scan_surf >= 0) {
++      struct amdgpu_bo *b = NULL;
++      int r = scanout_bo_new(dev, (uint32_t)scan_surf, &b);
++      if (r)
++         return r;
++      bo->abo = b;
++      return 0;
 +   }
 +   /* A page-aligned range of this process's own memory (an IOSurface's, for the Metal plug-in): the kext wires the pages and maps them for the GPU, nothing is copied. */
 +   if (((uintptr_t)cpu & 4095) || (size & 4095) || size == 0)
@@ -1023,19 +1122,10 @@ index 0000000..90cb84e
 +   int r = call(dev, RN_UC_BO_USERPTR, &in, sizeof(in), &out, sizeof(out));
 +   if (r)
 +      return r;
-+   struct amdgpu_bo *b = calloc(1, sizeof(*b));
-+   if (!b || out.handle >= dev->nbos) {
-+      struct rn_uc_bo_free f = {out.handle, 0};
-+      call(dev, RN_UC_BO_FREE, &f, sizeof(f), NULL, 0);
-+      free(b);
-+      return -ENOMEM;
-+   }
-+   b->handle = out.handle;
-+   b->size = out.size;
-+   b->placement = out.flags;                                  /* 0: host memory; there is no kext mapping (b->cpu stays NULL: the caller has the memory) */
-+   pthread_mutex_lock(&dev->lock);
-+   dev->bos[b->handle] = b;
-+   pthread_mutex_unlock(&dev->lock);
++   struct amdgpu_bo *b = NULL;
++   r = rn_bo_register(dev, &out, &b);                         /* 0: host memory; there is no kext mapping (b->cpu stays NULL: the caller has the memory) */
++   if (r)
++      return r;
 +   bo->abo = b;
 +   return 0;
 +}
@@ -1048,10 +1138,18 @@ index 0000000..90cb84e
 +
 +int ac_drm_bo_query_info(ac_drm_device *dev, uint32_t bo_handle, struct amdgpu_bo_info *info)
 +{
-+   if (bo_handle >= dev->nbos || !dev->bos[bo_handle])
++   if (!dev || !info)
++      return -EINVAL;
++   uint64_t size = 0;
++   pthread_mutex_lock(&dev->lock);
++   struct amdgpu_bo *b = (bo_handle > 0 && bo_handle < dev->nbos) ? dev->bos[bo_handle] : NULL;
++   if (b)
++      size = b->size;
++   pthread_mutex_unlock(&dev->lock);
++   if (!b)
 +      return -EINVAL;
 +   memset(info, 0, sizeof(*info));
-+   info->alloc_size = dev->bos[bo_handle]->size;
++   info->alloc_size = size;
 +   info->phys_alignment = 4096;
 +   info->preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
 +   return 0;
@@ -1542,8 +1640,9 @@ index 0000000..90cb84e
 +__attribute__((visibility("default"))) void rn_bridge_fault_report(void);
 +__attribute__((visibility("default"))) void rn_bridge_fault_report(void)
 +{
-+   if (last_dev)
-+      fault_report(last_dev);
++   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
++   if (dev)
++      fault_report(dev);
 +}
 diff --git a/src/amd/common/apple/ac_apple_iokit.h b/src/amd/common/apple/ac_apple_iokit.h
 new file mode 100644
@@ -2021,8 +2120,8 @@ index 0000000..1e8f613
 +    uint32_t timeout_ms;       // 0: only look (a fence status query); at most 10000
 +};
 +
-+// A shader that hangs or faults can leave the compute queue stuck. When a wait for a sequence number ran for rednavi_hang_ms (boot-arg, default 8000) without
-+// the fence moving, the kernel resets the queue (as Linux resets a hung kernel compute queue through the MES): everything in the ring and running is
++// A shader that hangs or faults can leave the compute queue stuck. When the oldest job of a queue has not ended for rednavi_hang_ms (boot-arg, default 8000),
++// the kernel resets the queue (as Linux resets a hung queue through the MES). Graphics: that program's jobs are dropped, the others run on. Compute: everything is
 +// dropped, the fences of all connections jump to their last submitted number so that nobody waits for good, and the numbers that did not complete are
 +// reported as lost to the connection that owned them (RN_UC_SEQ_LOST, from wait_seq). The queue is usable again afterwards. RN_UC_QUEUE_RESET asks for
 +// the same reset right away, for a client that has its own watchdog.
