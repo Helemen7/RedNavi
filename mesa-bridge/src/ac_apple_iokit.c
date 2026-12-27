@@ -15,17 +15,26 @@
  *   - no external handles (dma-buf, sync files, opaque fds), no user queues, no sensors, no timestamp.
  */
 #include "ac_apple_iokit.h"
+#if __has_include("ac_gpu_info.h")
+#include "ac_gpu_info.h"
+#define RN_BRIDGE_IN_MESA 1
+#endif
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <execinfo.h>
+#include <fcntl.h>
+#include <libproc.h>
+#include <unistd.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #define RN_HANG_RESET_MS 7000u                                /* no progress of a queue for this long inside one wait: reset it (the kext's own hang time is 8 s) */
@@ -87,15 +96,46 @@ struct ac_drm_device {
    struct util_sync_provider sync;
    struct { uint32_t handle; uint64_t va, size, mapped, when; struct rn_trace map_by, unmap_by; } unmapped[256];  /* the last ranges unmapped, for the hang report */
    uint32_t nunmapped;
-   uint32_t last_seq[3];                                      /* the last sequence this device submitted to the compute (0) and graphics (1) queue, for the hang check */
+   uint32_t last_seq[3];                                      /* the last sequence this device submitted to the compute (0), graphics (1) and VCN (2) queue, for the hang check */
    uint64_t submitted_at[3][64];                              /* when sequence n of a queue was submitted, at n % 64 */
    int trace;                                                 /* RN_BRIDGE_TRACE */
+   int has_share;                                             /* UAPI v12 BO export/import and share registry */
 };
 
 /* The display geometry as the last opened device saw it. RADV opens a device to probe the physical device and closes it again before the logical device exists, but the surface
  * queries of a swapchain come in between. */
 static struct { uint32_t width, height, pitch, surfaces; } display_info;
 static struct ac_drm_device *last_dev;                        /* the device the scanout helper below works on: the process has one Vulkan device */
+
+#ifdef RN_BRIDGE_IN_MESA
+int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
+{
+   (void)dev;
+   /* the kext does not publish the PCI location yet (the Linux run had 0000:03:00.0) */
+   info->pci.domain = 0;
+   info->pci.bus = 3;
+   info->pci.dev = 0;
+   info->pci.func = 0;
+   return 0;
+}
+
+void ac_drm_query_has_vm_always_valid(ac_drm_device *dev, struct radeon_info *info)
+{
+   (void)dev;
+   info->has_vm_always_valid = true;
+}
+#endif
+
+int ac_apple_pci_bus_info(ac_drm_device *dev, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function);
+int ac_apple_pci_bus_info(ac_drm_device *dev, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function)
+{
+   (void)dev;
+   *domain = 0;
+   *bus = 3;
+   *device = 0;
+   *function = 0;
+   return 0;
+}
 
 /* ---------------------------------------------------------------------------------------------------------------------------------------------- errors, time */
 
@@ -285,6 +325,7 @@ static void fault_report(struct ac_drm_device *dev)
    pthread_mutex_unlock(&dev->lock);
 }
 
+/* The queue a sequence number belongs to: bit 31 clear compute (0), 10 graphics (1), 11 the VCN (2). */
 static inline uint32_t seq_ring(uint32_t seq) { return seq >> 31 ? ((seq >> 30) & 1 ? 2u : 1u) : 0u; }
 
 struct hang_watch { uint32_t word[2]; uint64_t since[2]; int seen[2], reset[2]; };
@@ -501,8 +542,10 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
    pthread_mutex_init(&dev->lock, NULL);
    dev->trace = getenv("RN_BRIDGE_TRACE") != NULL;
    int r = call(dev, RN_UC_INFO, NULL, 0, &dev->info, sizeof(dev->info));
-   if (r == 0 && dev->info.version != RN_UAPI_VERSION)
+   if (r == 0 && (dev->info.version < 11 || dev->info.version > RN_UAPI_VERSION))
       r = -EPROTO;                                            /* the kext and the bridge were built for different interfaces */
+   if (r == 0)
+      dev->has_share = (dev->info.version >= 12);
    if (r == 0)
       r = info_query(dev, AMDGPU_INFO_DEV_INFO, sizeof(dev->dev_info), &dev->dev_info, NULL);
    if (r == 0) {
@@ -521,8 +564,8 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
    vamgr_init(&dev->high32, dev->dev_info.high_va_offset, dev->dev_info.high_va_offset + (1ull << 32));
    dev->next_ctx = 1;
    dev->refs = 1;
-   last_dev = dev;
    display_info.width = dev->info.fb_width; display_info.height = dev->info.fb_height; display_info.pitch = dev->info.fb_pitch; display_info.surfaces = dev->info.fb_surfaces;
+   __atomic_store_n(&last_dev, dev, __ATOMIC_RELEASE);
    dev->sync = (struct util_sync_provider) {
       .create = sp_create, .destroy = sp_destroy, .handle_to_fd = sp_unsupported_fd, .fd_to_handle = sp_unsupported_fd_to_handle,
       .import_sync_file = sp_unsupported_import, .export_sync_file = sp_unsupported_fd, .wait = sp_wait, .reset = sp_reset, .signal = sp_signal,
@@ -570,17 +613,6 @@ const char *ac_drm_get_marketing_name(ac_drm_device *device)
    case 0x747e: return device->dev_info.pci_rev == 0xff ? "AMD Radeon RX 7700 XT" : "AMD Radeon RX 7800 XT";   /* one device ID, two boards */
    default: return "AMD Radeon Graphics";
    }
-}
-
-int ac_apple_pci_bus_info(ac_drm_device *dev, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function);   /* inside Mesa the header is the patch's, without it */
-int ac_apple_pci_bus_info(ac_drm_device *dev, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function)
-{
-   (void)dev;
-   *domain = 0;                                               /* the kext does not publish the location yet (the Linux run had 0000:03:00.0) */
-   *bus = 3;
-   *device = 0;
-   *function = 0;
-   return 0;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------------------------------------- queries */
@@ -713,7 +745,7 @@ int ac_drm_query_sensor_info(ac_drm_device *dev, unsigned sensor_type, unsigned 
 
 int ac_drm_query_video_caps_info(ac_drm_device *dev, unsigned cap_type, unsigned size, void *value)
 {
-   struct drm_amdgpu_info req;
+   struct drm_amdgpu_info req;                                /* the kext answers with the VCN 4.0 codec table (needs rednavi_vcn=3) */
    memset(&req, 0, sizeof(req));
    req.video_cap.type = cap_type;
    return info_query(dev, AMDGPU_INFO_VIDEO_CAPS, size, value, &req);
@@ -841,9 +873,9 @@ int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo)
    uint32_t handle = 0;
    void *mapped = NULL;
    /* Clear dev->bos[handle] under dev->lock BEFORE sending RN_UC_BO_FREE to the kext:
-    * the kext recycles freed handle slots immediately on the next RN_UC_BO_CREATE
-    * from another thread, so touching dev->bos[handle] after RN_UC_BO_FREE would
-    * clobber a newly created BO in that slot. */
+    * the kext recycles freed handle slots immediately on the next RN_UC_BO_CREATE or
+    * RN_UC_BO_IMPORT from another thread, so touching dev->bos[handle] after RN_UC_BO_FREE
+    * would clobber a newly imported/created BO in that slot. */
    pthread_mutex_lock(&dev->lock);
    if (b->refs > 1) {
       b->refs--;
@@ -925,34 +957,300 @@ int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
    return r;
 }
 
+#define RN_PIPE_TOK_SLOTS 64u
+
+struct rn_pipe_token_entry {
+   ino_t ino;
+   off_t tag_len;
+   uint64_t seq;
+   struct rn_bo_token_blob blob;
+};
+
+static pthread_mutex_t g_pipe_tok_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct rn_pipe_token_entry g_pipe_toks[RN_PIPE_TOK_SLOTS];
+static uint64_t g_pipe_tok_clock;
+static int g_pipe_tok_hi_fd;
+
+static void rn_pipe_tok_reclaim_closed_locked(int skip_fd)
+{
+   uint64_t live = 0;
+   int listed = 0;
+   int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+   if (bytes > 0) {
+      size_t alloc = (size_t)bytes + 64u * sizeof(struct proc_fdinfo);
+      struct proc_fdinfo *fds = malloc(alloc);
+      if (fds) {
+         int got = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, (int)alloc);
+         if (got > 0) {
+            listed = 1;
+            int nfds = got / (int)sizeof(struct proc_fdinfo);
+            for (int k = 0; k < nfds; k++) {
+               if (fds[k].proc_fd == skip_fd || fds[k].proc_fdtype != PROX_FDTYPE_PIPE)
+                  continue;
+               struct stat st;
+               if (fstat(fds[k].proc_fd, &st) == 0 && st.st_ino != 0) {
+                  for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+                     if (g_pipe_toks[i].ino == st.st_ino && g_pipe_toks[i].tag_len == st.st_size) {
+                        live |= ((uint64_t)1u << i);
+                        break;
+                     }
+                  }
+               }
+            }
+         }
+         free(fds);
+      }
+   }
+   if (!listed) {
+      int limit = g_pipe_tok_hi_fd + 256;
+      if (limit < 1024)
+         limit = 1024;
+      struct rlimit rl;
+      if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (rlim_t)limit > rl.rlim_cur)
+         limit = (int)rl.rlim_cur;
+      if (limit > 8192)
+         limit = 8192;
+      for (int fd = 0; fd < limit; fd++) {
+         if (fd == skip_fd)
+            continue;
+         struct stat st;
+         if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_ino != 0) {
+            for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+               if (g_pipe_toks[i].ino == st.st_ino && g_pipe_toks[i].tag_len == st.st_size) {
+                  live |= ((uint64_t)1u << i);
+                  break;
+               }
+            }
+         }
+      }
+   }
+   for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+      if ((live & ((uint64_t)1u << i)) == 0)
+         memset(&g_pipe_toks[i], 0, sizeof(g_pipe_toks[i]));
+   }
+}
+
+static int rn_token_fd_make(uint64_t hi, uint64_t lo, uint64_t size, uint32_t flags)
+{
+   struct rn_bo_token_blob blob;
+   memset(&blob, 0, sizeof(blob));
+   blob.magic = RN_BO_TOKEN_MAGIC;
+   blob.version = 1;
+   blob.token_hi = hi;
+   blob.token_lo = lo;
+   blob.size = size;
+   blob.flags = flags;
+
+   const char *force_pipe = getenv("RN_TOKEN_FORCE_PIPE");
+   if (!force_pipe || force_pipe[0] != '1') {
+      char cdir[1024];
+      cdir[0] = 0;
+#ifdef _CS_DARWIN_USER_TEMP_DIR
+      if (confstr(_CS_DARWIN_USER_TEMP_DIR, cdir, sizeof(cdir)) == 0)
+         cdir[0] = 0;
+#endif
+      const char *dirs[3] = { cdir, getenv("TMPDIR"), "/private/tmp" };
+      for (int i = 0; i < 3; i++) {
+         const char *d = dirs[i];
+         if (!d || !d[0])
+            continue;
+         size_t dlen = strlen(d);
+         while (dlen > 1 && d[dlen - 1] == '/')
+            dlen--;
+         char path[1024];
+         int n = snprintf(path, sizeof(path), "%.*s/rnbt.XXXXXX", (int)dlen, d);
+         if (n <= 0 || (size_t)n >= sizeof(path))
+            continue;
+         int fd = mkstemp(path);
+         if (fd >= 0) {
+            unlink(path);
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            if (pwrite(fd, &blob, sizeof(blob), 0) == (ssize_t)sizeof(blob))
+               return fd;
+            close(fd);
+         }
+      }
+   }
+
+   /* Strict Seatbelt GPU sandbox fallback (Firefox/Chrome/WebKit GPU helpers):
+    * pipe() requires zero filesystem permissions. XNU sets st_ino to the obfuscated
+    * kernel pipe pointer (which XNU recycles from pipe_garbage after close) and
+    * st_size to the unread buffered byte count; tagging pfd[1] with 41..167 bytes
+    * distinguishes live token pipes from recycled raw pipes across dup()/close(). */
+   int pfd[2] = {-1, -1};
+   if (pipe(pfd) != 0)
+      return -errno;
+   fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+
+   pthread_mutex_lock(&g_pipe_tok_mu);
+   uint64_t seq = ++g_pipe_tok_clock;
+   size_t tag_bytes = 41u + (size_t)(seq % 127u);
+   uint8_t tag_buf[168];
+   memset(tag_buf, 0, sizeof(tag_buf));
+   memcpy(tag_buf, &blob, sizeof(blob));
+   ssize_t tw = write(pfd[1], tag_buf, tag_bytes);
+   int werr = errno;
+   close(pfd[1]);
+   if (tw != (ssize_t)tag_bytes) {
+      pthread_mutex_unlock(&g_pipe_tok_mu);
+      close(pfd[0]);
+      return tw < 0 && werr ? -werr : -EIO;
+   }
+   struct stat st;
+   if (fstat(pfd[0], &st) != 0 || st.st_ino == 0 || st.st_size != (off_t)tag_bytes) {
+      int ferr = errno ? -errno : -EIO;
+      pthread_mutex_unlock(&g_pipe_tok_mu);
+      close(pfd[0]);
+      return ferr;
+   }
+
+   int slot = -1;
+   for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+      if (g_pipe_toks[i].ino == st.st_ino) {
+         if (slot < 0)
+            slot = (int)i;
+         else
+            memset(&g_pipe_toks[i], 0, sizeof(g_pipe_toks[i]));
+      }
+   }
+   if (slot < 0) {
+      for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+         if (g_pipe_toks[i].ino == 0) {
+            slot = (int)i;
+            break;
+         }
+      }
+   }
+   if (slot < 0) {
+      rn_pipe_tok_reclaim_closed_locked(pfd[0]);
+      for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+         if (g_pipe_toks[i].ino == 0) {
+            slot = (int)i;
+            break;
+         }
+      }
+   }
+   if (slot < 0) {
+      unsigned oldest = 0;
+      for (unsigned i = 1; i < RN_PIPE_TOK_SLOTS; i++) {
+         if (g_pipe_toks[i].seq < g_pipe_toks[oldest].seq)
+            oldest = i;
+      }
+      slot = (int)oldest;
+   }
+   g_pipe_toks[slot].ino = st.st_ino;
+   g_pipe_toks[slot].tag_len = st.st_size;
+   g_pipe_toks[slot].seq = seq;
+   g_pipe_toks[slot].blob = blob;
+   if (pfd[0] > g_pipe_tok_hi_fd)
+      g_pipe_tok_hi_fd = pfd[0];
+   pthread_mutex_unlock(&g_pipe_tok_mu);
+   return pfd[0];
+}
+
+static int rn_token_fd_read(int fd, struct rn_bo_token_blob *out)
+{
+   if (fd < 0 || !out)
+      return -EINVAL;
+   memset(out, 0, sizeof(*out));
+   ssize_t r = pread(fd, out, sizeof(*out), 0);
+   if (r < 0 && errno == ESPIPE) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_ino != 0) {
+         int found = 0;
+         pthread_mutex_lock(&g_pipe_tok_mu);
+         if (fd > g_pipe_tok_hi_fd)
+            g_pipe_tok_hi_fd = fd;
+         for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
+            if (g_pipe_toks[i].ino == st.st_ino && g_pipe_toks[i].tag_len == st.st_size) {
+               *out = g_pipe_toks[i].blob;
+               g_pipe_toks[i].seq = ++g_pipe_tok_clock;
+               found = 1;
+               break;
+            }
+         }
+         pthread_mutex_unlock(&g_pipe_tok_mu);
+         if (found)
+            r = (ssize_t)sizeof(*out);
+         else
+            errno = ENOENT;
+      }
+   }
+   if (r != (ssize_t)sizeof(*out))
+      return r < 0 ? -errno : -EINVAL;
+   if (out->magic != RN_BO_TOKEN_MAGIC || out->version != 1)
+      return -EINVAL;
+   return 0;
+}
+
 int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_type type, uint32_t *shared_handle)
 {
-   (void)dev;
-   if (type != amdgpu_bo_handle_type_kms)
-      return -EOPNOTSUPP;                                      /* no dma-buf or flink names on macOS */
-   *shared_handle = bo.abo->handle;
-   return 0;
+   if (!dev || !bo.abo || !shared_handle)
+      return -EINVAL;
+   const uint32_t handle = bo.abo->handle;
+   if (type == amdgpu_bo_handle_type_kms) {
+      *shared_handle = handle;
+      return 0;
+   }
+   if (type == amdgpu_bo_handle_type_dma_buf_fd) {
+      if (!dev->has_share)
+         return -EOPNOTSUPP;
+      struct rn_uc_bo_export in = {handle, 0};
+      struct rn_uc_bo_export_result out;
+      memset(&out, 0, sizeof(out));
+      int r = call(dev, RN_UC_BO_EXPORT, &in, sizeof(in), &out, sizeof(out));
+      if (r)
+         return r;
+      int fd = rn_token_fd_make(out.token_hi, out.token_lo, out.size, 0);
+      if (fd < 0)
+         return fd;
+      *shared_handle = (uint32_t)fd;
+      return 0;
+   }
+   return -EOPNOTSUPP;
 }
 
 int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32_t shared_handle, struct ac_drm_bo_import_result *output)
 {
    if (!dev || !output)
       return -EINVAL;
-   if (type != amdgpu_bo_handle_type_kms)
-      return -EOPNOTSUPP;
-   uint64_t size = 0;
-   pthread_mutex_lock(&dev->lock);
-   struct amdgpu_bo *b = (shared_handle > 0 && shared_handle < dev->nbos) ? dev->bos[shared_handle] : NULL;
-   if (b) {
-      b->refs++;
-      size = b->size;
+   if (type == amdgpu_bo_handle_type_kms) {
+      uint64_t size = 0;
+      pthread_mutex_lock(&dev->lock);
+      struct amdgpu_bo *b = (shared_handle > 0 && shared_handle < dev->nbos) ? dev->bos[shared_handle] : NULL;
+      if (b) {
+         b->refs++;
+         size = b->size;
+      }
+      pthread_mutex_unlock(&dev->lock);
+      if (!b)
+         return -EOPNOTSUPP;
+      output->bo.abo = b;
+      output->alloc_size = size;
+      return 0;
    }
-   pthread_mutex_unlock(&dev->lock);
-   if (!b)
-      return -EOPNOTSUPP;
-   output->bo.abo = b;
-   output->alloc_size = size;
-   return 0;
+   if (type == amdgpu_bo_handle_type_dma_buf_fd) {
+      if (!dev->has_share)
+         return -EOPNOTSUPP;
+      struct rn_bo_token_blob blob;
+      int r = rn_token_fd_read((int)shared_handle, &blob);
+      if (r)
+         return r;
+      struct rn_uc_bo_import in = {blob.token_hi, blob.token_lo, 0, 0};
+      struct rn_uc_bo_info out;
+      memset(&out, 0, sizeof(out));
+      r = call(dev, RN_UC_BO_IMPORT, &in, sizeof(in), &out, sizeof(out));
+      if (r)
+         return r;
+      struct amdgpu_bo *b = NULL;
+      r = rn_bo_register(dev, &out, &b);
+      if (r)
+         return r;
+      output->bo.abo = b;
+      output->alloc_size = b->size;
+      return 0;
+   }
+   return -EOPNOTSUPP;
 }
 
 /* A buffer that is the display surface: VRAM at a fixed place, the same memory whichever connection holds it. */
@@ -1003,50 +1301,121 @@ int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint3
    if (!dev)
       return -ENODEV;
    if (surface >= 3 && surface <= 5) {
-      if (!dev->scan1_pitch && query_head1_geometry(&dev->scan1_width, &dev->scan1_height, &dev->scan1_pitch) != 0)
-         return -ENODEV;
-      if (!dev->scan_cpu[surface]) {
-         struct amdgpu_bo *b;
+      uint32_t w = 0, h = 0, pitch = 0;
+      void *scpu = NULL;
+      size_t slen = 0;
+      pthread_mutex_lock(&dev->lock);
+      pitch = dev->scan1_pitch;
+      w = dev->scan1_width;
+      h = dev->scan1_height;
+      scpu = dev->scan_cpu[surface];
+      slen = dev->scan_len[surface];
+      pthread_mutex_unlock(&dev->lock);
+      if (!pitch) {
+         if (query_head1_geometry(&w, &h, &pitch) != 0)
+            return -ENODEV;
+         pthread_mutex_lock(&dev->lock);
+         if (!dev->scan1_pitch) {
+            dev->scan1_width = w;
+            dev->scan1_height = h;
+            dev->scan1_pitch = pitch;
+         } else {
+            w = dev->scan1_width;
+            h = dev->scan1_height;
+            pitch = dev->scan1_pitch;
+         }
+         scpu = dev->scan_cpu[surface];
+         slen = dev->scan_len[surface];
+         pthread_mutex_unlock(&dev->lock);
+      }
+      if (!scpu) {
+         struct amdgpu_bo *b = NULL;
          int r = scanout_bo_new(dev, surface, &b);
          if (r)
             return r;
          ac_drm_bo bo = {.abo = b};
-         void *p;
+         void *p = NULL;
          r = ac_drm_bo_cpu_map(dev, bo, &p);
-         if (r)
+         if (r) {
+            ac_drm_bo_free(dev, bo);
             return r;
-         dev->scan_cpu[surface] = p;
-         dev->scan_len[surface] = b->size;
-         dev->scan_index[surface] = (int)surface;
+         }
+         int dup_scan = 0;
+         pthread_mutex_lock(&dev->lock);
+         if (!dev->scan_cpu[surface]) {
+            dev->scan_cpu[surface] = p;
+            dev->scan_len[surface] = b->size;
+            dev->scan_index[surface] = (int)surface;
+            scpu = p;
+            slen = b->size;
+         } else {
+            scpu = dev->scan_cpu[surface];
+            slen = dev->scan_len[surface];
+            dup_scan = 1;
+         }
+         pthread_mutex_unlock(&dev->lock);
+         if (dup_scan)
+            ac_drm_bo_free(dev, bo);
       }
-      *width = dev->scan1_width;
-      *height = dev->scan1_height;
-      *pitch_bytes = dev->scan1_pitch;
-      *cpu = dev->scan_cpu[surface];
-      *len = dev->scan_len[surface];
+      *width = w;
+      *height = h;
+      *pitch_bytes = pitch;
+      *cpu = scpu;
+      *len = slen;
       return 0;
    }
-   if (!dev->info.fb_pitch || surface >= dev->info.fb_surfaces)
+   uint32_t w = 0, h = 0, pitch = 0, nsurf = 0;
+   void *scpu = NULL;
+   size_t slen = 0;
+   pthread_mutex_lock(&dev->lock);
+   w = dev->info.fb_width;
+   h = dev->info.fb_height;
+   pitch = dev->info.fb_pitch;
+   nsurf = dev->info.fb_surfaces;
+   if (surface < 6) {
+      scpu = dev->scan_cpu[surface];
+      slen = dev->scan_len[surface];
+   }
+   pthread_mutex_unlock(&dev->lock);
+   if (!pitch || surface >= nsurf || surface >= 6)
       return -ENODEV;
-   if (!dev->scan_cpu[surface]) {
-      struct amdgpu_bo *b;
+   if (!scpu) {
+      struct amdgpu_bo *b = NULL;
       int r = scanout_bo_new(dev, surface, &b);
       if (r)
          return r;
       ac_drm_bo bo = {.abo = b};
-      void *p;
+      void *p = NULL;
       r = ac_drm_bo_cpu_map(dev, bo, &p);
-      if (r)
+      if (r) {
+         ac_drm_bo_free(dev, bo);
          return r;
-      dev->scan_cpu[surface] = p;
-      dev->scan_len[surface] = b->size;
-      dev->scan_index[surface] = (int)surface;
+      }
+      int dup_scan = 0;
+      pthread_mutex_lock(&dev->lock);
+      if (!dev->scan_cpu[surface]) {
+         dev->scan_cpu[surface] = p;
+         dev->scan_len[surface] = b->size;
+         dev->scan_index[surface] = (int)surface;
+         scpu = p;
+         slen = b->size;
+      } else {
+         scpu = dev->scan_cpu[surface];
+         slen = dev->scan_len[surface];
+         dup_scan = 1;
+      }
+      w = dev->info.fb_width;
+      h = dev->info.fb_height;
+      pitch = dev->info.fb_pitch;
+      pthread_mutex_unlock(&dev->lock);
+      if (dup_scan)
+         ac_drm_bo_free(dev, bo);
    }
-   *width = dev->info.fb_width;
-   *height = dev->info.fb_height;
-   *pitch_bytes = dev->info.fb_pitch;
-   *cpu = dev->scan_cpu[surface];
-   *len = dev->scan_len[surface];
+   *width = w;
+   *height = h;
+   *pitch_bytes = pitch;
+   *cpu = scpu;
+   *len = slen;
    return 0;
 }
 
@@ -1092,6 +1461,62 @@ int rn_bridge_present(uint32_t surface, int wait)
    return r ? r : (int)out.status;
 }
 
+__attribute__((visibility("default")))
+int rn_bridge_bo_token_fd(uint64_t hi, uint64_t lo, uint64_t size);
+__attribute__((visibility("default")))
+int rn_bridge_bo_token_fd(uint64_t hi, uint64_t lo, uint64_t size)
+{
+   return rn_token_fd_make(hi, lo, size, 0);
+}
+
+__attribute__((visibility("default")))
+int rn_bridge_bo_token_from_fd(int fd, uint64_t *hi, uint64_t *lo, uint64_t *size);
+__attribute__((visibility("default")))
+int rn_bridge_bo_token_from_fd(int fd, uint64_t *hi, uint64_t *lo, uint64_t *size)
+{
+   struct rn_bo_token_blob blob;
+   int r = rn_token_fd_read(fd, &blob);
+   if (r)
+      return r;
+   if (hi) *hi = blob.token_hi;
+   if (lo) *lo = blob.token_lo;
+   if (size) *size = blob.size;
+   return 0;
+}
+
+__attribute__((visibility("default")))
+int rn_bridge_share_publish(const struct rn_uc_share_publish *in, struct rn_uc_share_publish_result *out);
+__attribute__((visibility("default")))
+int rn_bridge_share_publish(const struct rn_uc_share_publish *in, struct rn_uc_share_publish_result *out)
+{
+   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
+   if (!dev || !in)
+      return -ENODEV;
+   if (!dev->has_share)
+      return -EOPNOTSUPP;
+   struct rn_uc_share_publish_result tmp;
+   memset(&tmp, 0, sizeof(tmp));
+   int r = call(dev, RN_UC_SHARE_PUBLISH, in, sizeof(*in), &tmp, sizeof(tmp));
+   if (!r && out)
+      *out = tmp;
+   return r;
+}
+
+__attribute__((visibility("default")))
+int rn_bridge_share_lookup(uint32_t sid, struct rn_uc_share_lookup_result *out);
+__attribute__((visibility("default")))
+int rn_bridge_share_lookup(uint32_t sid, struct rn_uc_share_lookup_result *out)
+{
+   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
+   if (!dev || !out)
+      return -ENODEV;
+   if (!dev->has_share)
+      return -EOPNOTSUPP;
+   struct rn_uc_share_lookup in = {sid, 0};
+   memset(out, 0, sizeof(*out));
+   return call(dev, RN_UC_SHARE_LOOKUP, &in, sizeof(in), out, sizeof(*out));
+}
+
 int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
 {
    if (!dev || !bo)
@@ -1123,7 +1548,7 @@ int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size,
    if (r)
       return r;
    struct amdgpu_bo *b = NULL;
-   r = rn_bo_register(dev, &out, &b);                         /* 0: host memory; there is no kext mapping (b->cpu stays NULL: the caller has the memory) */
+   r = rn_bo_register(dev, &out, &b);                               /* 0: host memory; there is no kext mapping (b->cpu stays NULL: the caller has the memory) */
    if (r)
       return r;
    bo->abo = b;
@@ -1141,17 +1566,28 @@ int ac_drm_bo_query_info(ac_drm_device *dev, uint32_t bo_handle, struct amdgpu_b
    if (!dev || !info)
       return -EINVAL;
    uint64_t size = 0;
+   uint32_t placement = 0;
    pthread_mutex_lock(&dev->lock);
    struct amdgpu_bo *b = (bo_handle > 0 && bo_handle < dev->nbos) ? dev->bos[bo_handle] : NULL;
-   if (b)
+   if (b) {
       size = b->size;
+      placement = b->placement;
+   }
    pthread_mutex_unlock(&dev->lock);
    if (!b)
       return -EINVAL;
    memset(info, 0, sizeof(*info));
    info->alloc_size = size;
    info->phys_alignment = 4096;
-   info->preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+   if (placement == RN_BO_VRAM) {
+      info->preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
+      info->alloc_flags = AMDGPU_GEM_CREATE_NO_CPU_ACCESS;
+   } else if (placement == RN_BO_VRAM_VISIBLE) {
+      info->preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
+      info->alloc_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+   } else {
+      info->preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+   }
    return 0;
 }
 
@@ -1390,7 +1826,8 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
                                  uint64_t timeout_ns, uint64_t flags, uint32_t *expired)
 {
    (void)ctx_id; (void)ip_instance; (void)ring;
-   if ((ip_type != AMDGPU_HW_IP_COMPUTE && ip_type != AMDGPU_HW_IP_GFX && ip_type != AMDGPU_HW_IP_VCN_ENC && ip_type != AMDGPU_HW_IP_VCN_DEC) || fence_seq_no == 0 || fence_seq_no > 0xffffffffull)   /* the queue is in bit 31 of the number */
+   if ((ip_type != AMDGPU_HW_IP_COMPUTE && ip_type != AMDGPU_HW_IP_GFX && ip_type != AMDGPU_HW_IP_VCN_ENC && ip_type != AMDGPU_HW_IP_VCN_DEC) ||
+       fence_seq_no == 0 || fence_seq_no > 0xffffffffull)   /* the queue is in the top bits of the number */
       return -EINVAL;
    uint64_t deadline;                                          /* libdrm: relative unless AMDGPU_QUERY_FENCE_TIMEOUT_IS_ABSOLUTE, AMDGPU_TIMEOUT_INFINITE for ever */
    if (timeout_ns == AMDGPU_TIMEOUT_INFINITE)
@@ -1425,7 +1862,7 @@ int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t i
          }
       }
       if (!out.reached && !reset_done && have_signaled && out.signaled == last_signaled && now_ns() - last_progress >= (uint64_t)RN_HANG_RESET_MS * 1000000 &&
-          seq_ring((uint32_t)fence_seq_no) != 2) {
+          seq_ring((uint32_t)fence_seq_no) != 2) {             /* the kext has no reset for the VCN queue: the wait runs out instead */
          uint32_t which = seq_ring((uint32_t)fence_seq_no);    /* 1 graphics queue, 0 compute */
          struct rn_uc_reset_result rr;
          memset(&rr, 0, sizeof(rr));
@@ -1484,6 +1921,9 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
    (void)ctx_id; (void)bo_list_handle;
    const struct drm_amdgpu_cs_chunk_ib *ibs[8];
    unsigned n_ibs = 0, n_in = 0, n_out = 0;
+   /* The kext takes RN_UC_SUBMIT_SYNC_MAX of each per submit. FFmpeg's video decode signals one semaphore per reference picture (up to 16 for HEVC), so more are taken
+    * here: the waits beyond the limit are waited for on the CPU before the submit, the signals beyond it follow the first signal (RN_UC_SYNCOBJ_TRANSFER attaches the
+    * same sequence number). */
    enum { SYNC_MAX = 4 * RN_UC_SUBMIT_SYNC_MAX };
    rn_uc_sync_ref in[SYNC_MAX], out[SYNC_MAX];
 
@@ -1583,16 +2023,17 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       }
    }
    for (unsigned i = 0; i < n_ibs; i++) {
-      const int vcn = ibs[i]->ip_type == AMDGPU_HW_IP_VCN_ENC || ibs[i]->ip_type == AMDGPU_HW_IP_VCN_DEC;
+      const int vcn = ibs[i]->ip_type == AMDGPU_HW_IP_VCN_ENC || ibs[i]->ip_type == AMDGPU_HW_IP_VCN_DEC;   /* VCN 4.0: one unified queue */
       if ((ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX && !vcn) || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
          return -EINVAL;
+      /* The kext holds at most RN_UC_SUBMIT_SYNC_MAX = 8 of each per submit; more than that is split nowhere, it is refused. */
       struct rn_uc_submit sub;
       memset(&sub, 0, sizeof(sub));
       sub.ib_va = ibs[i]->va_start;
       sub.ib_dwords = ibs[i]->ib_bytes / 4;
       sub.flags = vcn ? RN_SUBMIT_VCN : ibs[i]->ip_type == AMDGPU_HW_IP_GFX ? RN_SUBMIT_GFX : 0;
       if (i == 0) {
-         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_in; k += RN_UC_SYNC_MAX) {
+         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_in; k += RN_UC_SYNC_MAX) {   /* the waits the kext has no room for */
             uint32_t h[RN_UC_SYNC_MAX];
             uint64_t pt[RN_UC_SYNC_MAX];
             unsigned m = n_in - k < RN_UC_SYNC_MAX ? n_in - k : RN_UC_SYNC_MAX;
@@ -1621,7 +2062,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       __atomic_store_n(&dev->submitted_at[seq_ring(res.seq)][res.seq % 64], now_ns(), __ATOMIC_RELAXED);
       __atomic_store_n(&dev->last_seq[seq_ring(res.seq)], res.seq, __ATOMIC_RELAXED);
       if (i == n_ibs - 1)
-         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_out; k++) {
+         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_out; k++) {         /* the signals the kext has no room for follow the first one */
             r = sp_transfer(&dev->sync, out[k].handle, out[k].point, out[0].handle, out[0].point, 0);
             if (r)
                return r;
