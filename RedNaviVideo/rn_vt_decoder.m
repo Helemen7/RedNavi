@@ -155,7 +155,7 @@ static void rn_emit(void *ref, void *frame, OSStatus status, VTDecodeInfoFlags f
         if (VTPixelTransferSessionTransferImage(dec->xfer, image, conv) == noErr) image = conv;
         else status = kVTVideoDecoderBadDataErr, image = NULL;
     }
-    if (image) {                                                    // the GPU writes do not bump the IOSurface seed: do it, so the compositor sees a new frame
+    if (conv && image == conv) {                                    // bump seed only on converted output; direct YCbCr outputs are already bumped
         IOSurfaceRef io = CVPixelBufferGetIOSurface(image);
         if (io && IOSurfaceLock(io, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(io, 0, NULL);
     }
@@ -206,7 +206,10 @@ static OSStatus rn_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocator
     return -12783;                                                  // kCMBaseObjectError_ValueNotAvailable
 }
 
+static Boolean rn_can_accept(VTVideoDecoderRef d, CMVideoFormatDescriptionRef f);
+
 static OSStatus rn_start_session(VTVideoDecoderRef d, VTVideoDecoderSession vt, CMVideoFormatDescriptionRef fmt) {
+    if (!rn_can_accept(d, fmt)) return kVTCouldNotFindVideoDecoderErr;
     rn_decoder *dec = rn_decoder_of(d);
     dec->vt = vt;
     rn_drop_session(dec);
@@ -255,10 +258,51 @@ static OSStatus rn_finish_delayed(VTVideoDecoderRef d) {
     return st;
 }
 
-static OSStatus rn_copy_supported(VTVideoDecoderRef d, CFDictionaryRef *out) { (void)d; if (out) *out = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); return noErr; }
+static OSStatus rn_copy_supported(VTVideoDecoderRef d, CFDictionaryRef *out) {
+    (void)d;
+    if (out) {
+        NSDictionary *props = @{
+            (__bridge NSString *)kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: @{
+                @"ReadWriteStatus": @"ReadOnly"
+            }
+        };
+        *out = (__bridge_retained CFDictionaryRef)props;
+    }
+    return noErr;
+}
 static OSStatus rn_set_properties(VTVideoDecoderRef d, CFDictionaryRef p) { (void)d; (void)p; return noErr; }
 static OSStatus rn_copy_serializable(VTVideoDecoderRef d, CFAllocatorRef a, CFDictionaryRef *out) { (void)d; (void)a; if (out) *out = NULL; return -12782; }
-static Boolean rn_can_accept(VTVideoDecoderRef d, CMVideoFormatDescriptionRef f) { (void)d; (void)f; return true; }
+static Boolean rn_can_accept(VTVideoDecoderRef d, CMVideoFormatDescriptionRef f) {
+    (void)d;
+    if (!f) return false;
+    const FourCharCode codec = CMFormatDescriptionGetMediaSubType(f);
+    NSDictionary *exts = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(f);
+    NSDictionary *atoms = [exts isKindOfClass:[NSDictionary class]]
+        ? exts[(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms]
+        : nil;
+    if (![atoms isKindOfClass:[NSDictionary class]]) return true;
+    if (codec == 'av01') {
+        NSData *av1c = atoms[@"av1C"];
+        if ([av1c isKindOfClass:[NSData class]] && av1c.length >= 3) {
+            const uint8_t *ab = (const uint8_t *)av1c.bytes;
+            // Main profile (seq_profile 0), 4:2:0 with chroma (monochrome=0, subsampling_x=1, subsampling_y=1), 8/10-bit only.
+            if ((ab[1] >> 5) != 0u || (ab[2] & 0x1cu) != 0x0cu || (ab[2] & 0x60u) == 0x60u) return false;
+        }
+    } else if (codec == 'vp09') {
+        NSData *vpcc = atoms[@"vpcC"];
+        if ([vpcc isKindOfClass:[NSData class]] && vpcc.length >= 12) {
+            const uint8_t *vp = (const uint8_t *)vpcc.bytes;
+            if (vp[0] == 1u) {
+                const uint8_t profile = vp[4];
+                const uint8_t bitDepth = vp[6] >> 4;
+                const uint8_t chroma = (vp[6] >> 1) & 0x07u;
+                // Profile 0 (8-bit 4:2:0) and profile 2 (10-bit 4:2:0) only; refuse profile 1/3, 4:2:2/4:4:4, and 12-bit.
+                if ((profile != 0u && profile != 2u) || chroma > 1u || (bitDepth != 8u && bitDepth != 10u)) return false;
+            }
+        }
+    }
+    return true;
+}
 
 static const rn_padded_base_class kBaseClass = {{0}, {1, sizeof(rn_decoder), NULL, rn_invalidate, rn_finalize, rn_describe, rn_copy_property, NULL, NULL, NULL}};
 static const rn_padded_decoder_class kDecoderClass = {{0}, {1, rn_start_session, rn_decode_frame, rn_copy_supported, rn_set_properties, rn_copy_serializable, rn_can_accept, rn_finish_delayed, {NULL, NULL, NULL}}};
@@ -268,7 +312,7 @@ static const rn_vt_decoder_vtable kVTable = {NULL, &kBaseClass.c, &kDecoderClass
 __attribute__((visibility("default"))) OSStatus RedNaviVTDecoder_CreateInstance(FourCharCode codec, CFAllocatorRef allocator, VTVideoDecoderRef *out) {
     if (!out) return kVTParameterErr;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ rn_vt_direct_enable(rn_no_shared_device, RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC); });
+    dispatch_once(&once, ^{ rn_vt_direct_enable(rn_no_shared_device, RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC | RN_VDEC_MASK_VP9 | RN_VDEC_MASK_AV1); });
     CMBaseObjectRef o = NULL;
     OSStatus st = CMDerivedObjectCreate(allocator, &kVTable, VTVideoDecoderGetClassID(), &o);
     if (st) return st;
@@ -308,8 +352,13 @@ static BOOL rn_vcn_ready(void) {
 __attribute__((constructor)) static void rn_vt_decoder_register(void) {
     if (strcmp(getprogname(), "WindowServer") == 0) return;
     if (access("/Users/Shared/rednavi-vtdec-off", F_OK) == 0 || !rn_vcn_ready()) return;
+    void (*regSupp)(FourCharCode) = (void (*)(FourCharCode))dlsym(RTLD_DEFAULT, "VTRegisterSupplementalVideoDecoderIfAvailable");
+    if (regSupp) regSupp('vp09');
     OSStatus h = rn_register('hvc1', CFSTR("hvc1"));
+    OSStatus h2 = rn_register('hev1', CFSTR("hev1"));
     OSStatus a = rn_register('avc1', CFSTR("avc1"));
-    rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, avc1 %d)", getprogname(), (int)h, (int)a);
+    OSStatus v = rn_register('vp09', CFSTR("vp09"));
+    OSStatus av = rn_register('av01', CFSTR("av01"));
+    rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, hev1 %d, avc1 %d, vp09 %d, av01 %d)", getprogname(), (int)h, (int)h2, (int)a, (int)v, (int)av);
 }
 #endif
