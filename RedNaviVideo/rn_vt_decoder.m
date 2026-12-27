@@ -206,7 +206,10 @@ static OSStatus rn_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocator
     return -12783;                                                  // kCMBaseObjectError_ValueNotAvailable
 }
 
+static Boolean rn_can_accept(VTVideoDecoderRef d, CMVideoFormatDescriptionRef f);
+
 static OSStatus rn_start_session(VTVideoDecoderRef d, VTVideoDecoderSession vt, CMVideoFormatDescriptionRef fmt) {
+    if (!rn_can_accept(d, fmt)) return kVTCouldNotFindVideoDecoderErr;
     rn_decoder *dec = rn_decoder_of(d);
     dec->vt = vt;
     rn_drop_session(dec);
@@ -258,7 +261,37 @@ static OSStatus rn_finish_delayed(VTVideoDecoderRef d) {
 static OSStatus rn_copy_supported(VTVideoDecoderRef d, CFDictionaryRef *out) { (void)d; if (out) *out = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); return noErr; }
 static OSStatus rn_set_properties(VTVideoDecoderRef d, CFDictionaryRef p) { (void)d; (void)p; return noErr; }
 static OSStatus rn_copy_serializable(VTVideoDecoderRef d, CFAllocatorRef a, CFDictionaryRef *out) { (void)d; (void)a; if (out) *out = NULL; return -12782; }
-static Boolean rn_can_accept(VTVideoDecoderRef d, CMVideoFormatDescriptionRef f) { (void)d; (void)f; return true; }
+static Boolean rn_can_accept(VTVideoDecoderRef d, CMVideoFormatDescriptionRef f) {
+    (void)d;
+    if (!f) return false;
+    const FourCharCode codec = CMFormatDescriptionGetMediaSubType(f);
+    NSDictionary *exts = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(f);
+    NSDictionary *atoms = [exts isKindOfClass:[NSDictionary class]]
+        ? exts[(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms]
+        : nil;
+    if (![atoms isKindOfClass:[NSDictionary class]]) return true;
+    if (codec == 'av01') {
+        NSData *av1c = atoms[@"av1C"];
+        if ([av1c isKindOfClass:[NSData class]] && av1c.length >= 3) {
+            const uint8_t *ab = (const uint8_t *)av1c.bytes;
+            // Main profile (seq_profile 0), 4:2:0 with chroma (monochrome=0, subsampling_x=1, subsampling_y=1), 8/10-bit only.
+            if ((ab[1] >> 5) != 0u || (ab[2] & 0x1cu) != 0x0cu || (ab[2] & 0x60u) == 0x60u) return false;
+        }
+    } else if (codec == 'vp09') {
+        NSData *vpcc = atoms[@"vpcC"];
+        if ([vpcc isKindOfClass:[NSData class]] && vpcc.length >= 12) {
+            const uint8_t *vp = (const uint8_t *)vpcc.bytes;
+            if (vp[0] == 1u) {
+                const uint8_t profile = vp[4];
+                const uint8_t bitDepth = vp[6] >> 4;
+                const uint8_t chroma = (vp[6] >> 1) & 0x07u;
+                // Profile 0 (8-bit 4:2:0) and profile 2 (10-bit 4:2:0) only; refuse profile 1/3, 4:2:2/4:4:4, and 12-bit.
+                if ((profile != 0u && profile != 2u) || chroma > 1u || (bitDepth != 8u && bitDepth != 10u)) return false;
+            }
+        }
+    }
+    return true;
+}
 
 static const rn_padded_base_class kBaseClass = {{0}, {1, sizeof(rn_decoder), NULL, rn_invalidate, rn_finalize, rn_describe, rn_copy_property, NULL, NULL, NULL}};
 static const rn_padded_decoder_class kDecoderClass = {{0}, {1, rn_start_session, rn_decode_frame, rn_copy_supported, rn_set_properties, rn_copy_serializable, rn_can_accept, rn_finish_delayed, {NULL, NULL, NULL}}};
