@@ -102,6 +102,11 @@ The types named here are in `compat/include/rn/core.h`, and a register wait that
 - **New code compiles without warnings, and an exception to that is local and says why.** The build does not enforce it yet.
   Why: the ninety-first warning is the bug, and nobody reads it.
 
+## Licence
+
+- **Respect the project's license.** New files are GPL-3.0-only with their author's name, existing headers stay as they are, and nothing is copied from code whose licence does not allow it. `CONTRIBUTING.md` has the details.
+  Why: code we had no right to use has to come out again, along with everything built on it.
+
 ## Deliberately not rules
 
 Two assertions per function, no allocation after start, no function pointers, a hard function length, full MISRA. They fit flight software; here they cost clarity and catch nothing. A function is too long when it cannot be reasoned about, not at line 61.
