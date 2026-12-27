@@ -391,11 +391,16 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
         return nil;
     }
     const rn_rt_compute_options o = {rn_u32(desc.maxTotalThreadsPerThreadgroup), desc.threadGroupSizeIsMultipleOfThreadExecutionWidth};
-    rn_rt_compute_pipeline *p = rn_rt_compute_pipeline_new(rn_rt(), &function, &o);
+    __block rn_rt_compute_pipeline *p = NULL;
+    __block NSError *compileErr = nil;
+    rn_on_big_stack(^{
+        p = rn_rt_compute_pipeline_new(rn_rt(), &function, &o);
+        if (!p) compileErr = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure,
+                                           [NSString stringWithFormat:@"compute pipeline %@", f->symbol]);
+    });
     if (!p) {
-        NSError *e = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, [NSString stringWithFormat:@"compute pipeline %@", f->symbol]);
-        rn_log("%s", e.localizedDescription.UTF8String);
-        if (error) *error = e;
+        rn_log("%s", compileErr.localizedDescription.UTF8String);
+        if (error) *error = compileErr;
         return nil;
     }
     RedNaviMTLComputePipelineState *s = [self new];

@@ -160,19 +160,25 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
 static RedNaviMTLRenderPipelineState *rn_pipeline(id<MTLDevice> dev, id desc, MTLRenderPipelineReflection *__strong *reflection, NSError **error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
-    RNRenderDescription *r = rn_describe(dev, desc, error);
-    if (!r) { rn_log("render pipeline %s: it cannot be described", [[desc label] UTF8String] ?: "-"); return nil; }
-    rn_rt_render_pipeline *p = rn_rt_render_pipeline_new(rn_rt(), &r->d);
-    if (!p) {
-        NSError *e = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported,
-                                   [NSString stringWithFormat:@"render pipeline %s/%s", r->d.mesh.name ?: r->d.vertex.name, r->d.fragment.name ?: "-"]);
-        rn_log("%s", e.localizedDescription.UTF8String);
-        if (error) *error = e;
-        return nil;
-    }
-    RedNaviMTLRenderPipelineState *s = [RedNaviMTLRenderPipelineState new];
-    s->p = p; s->description_ = r; s->dev = dev; s->label = [[desc label] copy];
-    if (reflection) *reflection = s.reflection;
+    __block RedNaviMTLRenderPipelineState *s = nil;
+    __block MTLRenderPipelineReflection *refl = nil;
+    __block NSError *err = nil;
+    rn_on_big_stack(^{
+        RNRenderDescription *r = rn_describe(dev, desc, &err);
+        if (!r) { rn_log("render pipeline %s: it cannot be described", [[desc label] UTF8String] ?: "-"); return; }
+        rn_rt_render_pipeline *p = rn_rt_render_pipeline_new(rn_rt(), &r->d);
+        if (!p) {
+            err = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported,
+                                [NSString stringWithFormat:@"render pipeline %s/%s", r->d.mesh.name ?: r->d.vertex.name, r->d.fragment.name ?: "-"]);
+            rn_log("%s", err.localizedDescription.UTF8String);
+            return;
+        }
+        s = [RedNaviMTLRenderPipelineState new];
+        s->p = p; s->description_ = r; s->dev = dev; s->label = [[desc label] copy];
+        if (reflection) refl = s.reflection;
+    });
+    if (error && !s) *error = err;
+    if (reflection && s) *reflection = refl;
     return s;
 }
 

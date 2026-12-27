@@ -7,14 +7,19 @@
 
 static const struct { const char *name; BOOL value; } caps[] = {
     {"supportsBufferlessClientStorageTexture", YES}, {"isHeadless", NO},   /* WindowServer composes the display with Metal only if some device is not headless (WSSystemCanCompositeWithMetal asks isHeadless of every device); this one drives a display */ {"supportsExtendedXR10Formats", NO}, {"supportsMemorylessRenderTargets", NO}, {"supportsNativeHardwareFP16", NO},
-    {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", NO}, {"supportsSIMDReduction", NO}, {"supportsSIMDShuffleAndFill", NO}, {"supportsTileShaders", NO},
+    {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", NO}, {"supportsSIMDReduction", NO}, {"supportsSIMDShuffleAndFill", NO}, {"supportsSIMDGroupMatrix", NO}, {"supportsTileShaders", NO},
     {"supportsUnalignedVertexFetch", YES},   /* Vulkan has no stride or offset alignment rule of 4 bytes for vertex buffers (RADV fetches 1-byte strides); with NO the OpenGL renderer repacks the attributes per vertex and splits instanced draws into one draw per instance with instance_id 0 (Kitty's cells, 2026-11-21) */
     {"isFramebufferReadSupported", YES}, {"supportsProgrammableBlending", YES}, {"supportsYCBCRFormats12", NO}, {"supportsYCBCRPackedFormats12", NO}, {"supportsExpectedWakeupBeforeCommitDeadline", NO},
     // what a real device answers and RADV on Navi 32 can do too (tools/mtl_limits.m lists them): QuartzCore chooses data formats and shader variants from these
     {"supports32BitFloatFiltering", YES}, {"supportsFloat16InfNanFiltering", YES}, {"supportsTextureSwizzle", YES}, {"supportsQueryTextureLOD", YES}, {"supportsInt64", YES},
     {"supportsBaseVertexInstanceDrawing", YES}, {"supportsFragmentBufferWrites", YES}, {"supportsRenderTextureWrites", YES}, {"supportsExtendedVertexFormats", YES},
     {"supportsInvariantVertexPosition", YES}, {"supportsNonUniformThreadgroupSize", YES}, {"supportsShaderMinLODClamp", YES}, {"supportsSamplerReductionMode", YES},
-    {"supportsSamplerCompareFunction", YES}, {"supportsMirrorClampToEdgeSamplerMode", YES}, {"supportsBlackOrWhiteSamplerBorderColors", YES}, {"supportsFastMathInfNaNPropagation", YES},
+    {"supportsSamplerCompareFunction", YES}, {"supportsMirrorClampToEdgeSamplerMode", YES}, {"supportsBlackOrWhiteSamplerBorderColors", YES},
+    {"supportsCustomBorderColor", NO}, {"isCustomBorderColorSupported", NO},   /* rn-m2rt/src/sampler.rs supports TransparentBlack/OpaqueBlack/OpaqueWhite (0..2), not MTLSamplerBorderColorCustom (3) */
+    {"supportsSRGBwrites", YES}, {"supportsRenderMemoryBarrier", YES}, {"supportsPartialRenderMemoryBarrier", YES}, {"supportsComputeMemoryBarrier", YES},
+    {"supportsCombinedMSAAStoreAndResolveAction", YES}, {"supportsMSAADepthResolve", YES}, {"supportsMSAADepthResolveFilter", YES},
+    {"supportsMSAAStencilResolve", YES}, {"supportsMSAAStencilResolveFilter", NO}, {"supports32BitMSAA", YES},
+    {"supportsFastMathInfNaNPropagation", YES},
     {"supportsFixedLinePointFillDepthGradient", YES}, {"supportsRelaxedTextureViewRequirements", YES}, {"supportsTextureOutOfBoundsReads", YES}, {"supportsLinearTextureFromSharedBuffer", YES},
     {"supportsPullModelInterpolation", YES}, {"supportsSharedTextureHandles", YES}, {"supportsDynamicAttributeStride", YES}, {"supportsCountingOcclusionQuery", YES}};
 
@@ -52,7 +57,9 @@ static void rn_answer(Class k, Class sup, const char *name, const char *enc, id 
 void rn_caps_install(Class k, Class sup) {
     rn_answer(k, sup, "supportsFamily:", "B24@0:8q16", ^BOOL(id self, NSInteger f) { return f == 2001 || f == 2002 || (f >= 3001 && f <= 3003) || (f == 5001 && rn_metal3()); });
     rn_answer(k, sup, "supportsFeatureSet:", "B24@0:8Q16", ^BOOL(id self, NSUInteger f) { return f >= 10000 && f <= 10005 && f != 10002; });
-    for (size_t i = 0; i < sizeof caps / sizeof caps[0]; i++) { const BOOL v = caps[i].value; rn_answer(k, sup, caps[i].name, "B16@0:8", ^BOOL(id self) { return v; }); }
+    for (size_t i = 0; i < sizeof caps / sizeof caps[0]; i++) { const BOOL v = caps[i].value; rn_answer(k, sup, caps[i].name, "c16@0:8", ^BOOL(id self) { return v; }); }
+    rn_answer(k, sup, "supportsPrimitiveRestartOverride", "c16@0:8", ^BOOL(id self) { return rn_supports_restart_index(); });
+    rn_answer(k, sup, "supportsSampleCount:", "c24@0:8Q16", ^BOOL(id self, NSUInteger n) { return rn_supports_sample_count(n); });
     for (size_t i = 0; i < sizeof limits / sizeof limits[0]; i++) {
         Method m = class_getInstanceMethod(sup, sel_registerName(limits[i].name));
         if (!m) continue;

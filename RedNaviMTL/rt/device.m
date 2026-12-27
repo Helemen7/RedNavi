@@ -3,6 +3,7 @@
 
 #import "rt.h"
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -65,6 +66,60 @@ void rn_refused(const char *what) {
         [told addObject:line];
     }
     rn_log("%s", line.UTF8String);
+}
+
+// Firefox's WebRender Renderer thread and macOS GCD worker queues use 512 KB stacks, which AIR->SPIR-V
+// structurization and RADV/LLVM compilation can overflow (SIGBUS). Hop to an 8 MB pthread when below 2 MB.
+static void *rn_big_stack_entry(void *ctx) {
+    void (^work)(void) = (__bridge void (^)(void))ctx;
+    @autoreleasepool { work(); }
+    return NULL;
+}
+void rn_on_big_stack(void (NS_NOESCAPE ^work)(void)) {
+    if (pthread_get_stacksize_np(pthread_self()) >= (2u << 20)) { work(); return; }
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) { work(); return; }
+    pthread_t th;
+    const int ok = pthread_attr_setstacksize(&attr, 8u << 20) == 0 &&
+                   pthread_create(&th, &attr, rn_big_stack_entry, (__bridge void *)work) == 0;
+    pthread_attr_destroy(&attr);
+    if (ok) pthread_join(th, NULL);
+    else work();
+}
+
+// Optional rn-m2rt capability queries resolved via dlsym so RedNavi builds cleanly against upstream rn-m2rt too.
+static struct {
+    int (*restart_index)(const rn_rt_device *);
+    int (*sample_count)(const rn_rt_device *, uint32_t);
+} rn_opt_caps;
+
+static void rn_opt_caps_resolve(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info info;
+        if (dladdr((const void *)rn_rt_abi, &info) && info.dli_fname) {
+            void *rtlib = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NOW);
+            if (rtlib) {
+                rn_opt_caps.restart_index = dlsym(rtlib, "rn_rt_supports_restart_index");
+                rn_opt_caps.sample_count = dlsym(rtlib, "rn_rt_supports_sample_count");
+            }
+        }
+    });
+}
+
+BOOL rn_supports_restart_index(void) {
+    rn_opt_caps_resolve();
+    rn_rt_device *d = rn_rt();
+    if (!d) return NO;
+    return rn_opt_caps.restart_index ? (rn_opt_caps.restart_index(d) != 0) : YES;
+}
+
+BOOL rn_supports_sample_count(NSUInteger count) {
+    rn_opt_caps_resolve();
+    rn_rt_device *d = rn_rt();
+    if (!d || count > UINT32_MAX) return NO;
+    if (rn_opt_caps.sample_count) return rn_opt_caps.sample_count(d, (uint32_t)count) != 0;
+    return count == 1 || count == 2 || count == 4 || count == 8;
 }
 
 void rn_make(Class k, Class sup, const char *name, const char *enc, id block) {
