@@ -294,7 +294,7 @@ void rn_texture_install(Class k, Class sup) {
             });
     rn_make(k, sup, "minimumLinearTextureAlignmentForPixelFormat:", "Q24@0:8Q16", ^NSUInteger(id self, NSUInteger f) { return rn_rt_linear_texture_alignment(rn_rt(), rn_u32(f)); });
     rn_make(k, sup, "minimumTextureBufferAlignmentForPixelFormat:", "Q24@0:8Q16", ^NSUInteger(id self, NSUInteger f) { return rn_rt_texture_buffer_alignment(rn_rt(), rn_u32(f)); });
-    rn_make(k, sup, "supportsTextureSampleCount:", "B24@0:8Q16", ^BOOL(id self, NSUInteger n) { return n == 1 || n == 2 || n == 4 || n == 8; });
+    rn_make(k, sup, "supportsTextureSampleCount:", "c24@0:8Q16", ^BOOL(id self, NSUInteger n) { return rn_supports_sample_count(n); });
     rn_make(k, sup, "readWriteTextureSupport", "Q16@0:8", ^NSUInteger(id self) { return MTLReadWriteTextureTier2; });
     rn_make(k, sup, "argumentBuffersSupport", "Q16@0:8", ^NSUInteger(id self) { return MTLArgumentBuffersTier2; });
     rn_make(k, sup, "supportsBCTextureCompression", "B16@0:8", ^BOOL(id self) { return YES; });

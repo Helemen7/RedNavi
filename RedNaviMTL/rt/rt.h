@@ -22,6 +22,9 @@ void rn_caps_install(Class k, Class sup);
 NSError *rn_rt_nserror(NSErrorDomain domain, NSInteger code, NSString *what);     // `what` and the reason of this thread's last failure
 uint32_t rn_u32(NSUInteger v);            // saturates: the runtime then refuses the value, where a cut one would pass
 void rn_refused(const char *what);
+void rn_on_big_stack(void (NS_NOESCAPE ^work)(void));
+BOOL rn_supports_restart_index(void);
+BOOL rn_supports_sample_count(NSUInteger count);
 extern _Atomic uint64_t rn_allocated;     // currentAllocatedSize: the bytes of the live buffers, textures and heaps that were made on the device (resource.m)        // an encoder call the runtime refused: Metal has no error to answer, so it is logged, once per place and reason
 // Installs a method on the device class. Each block returns what its selector's "new" says, retained, as an integer: ARC would not give it away.
 void rn_make(Class k, Class sup, const char *name, const char *enc, id block);

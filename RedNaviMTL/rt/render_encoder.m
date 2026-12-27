@@ -61,20 +61,128 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
     return rn_rt_render_begin(c, &pass);
 }
 
+// Attachments of the pass, kept so deferred MSAA resolves (AppleMetalOpenGLRenderer's set...ResolveTexture:...)
+// and draw-gated IOSurface write tracking know the targets after MTLRenderPassDescriptor returns.
+typedef struct {
+    __unsafe_unretained id<MTLTexture> tex;
+    __unsafe_unretained id<MTLTexture> initialResolve;
+    uint32_t level, slice, depthPlane, filter, initialStore;
+    BOOL cleared;
+} RNPassSlot;
+
+typedef struct {
+    id<MTLTexture> tex;
+    uint32_t level, slice, depthPlane, store;
+    BOOL hasStore, yInvert;
+} RNLateResolve;
+
+static void rn_clamp_scissor(uint64_t out[4], MTLScissorRect r, const NSUInteger size[2]) {
+    const uint64_t w = size[0], h = size[1];
+    const uint64_t x = r.x > w ? w : r.x;
+    const uint64_t y = r.y > h ? h : r.y;
+    out[0] = x;
+    out[1] = y;
+    out[2] = r.width > w - x ? w - x : r.width;
+    out[3] = r.height > h - y ? h - y : r.height;
+}
+
+static void rn_flip_y(RedNaviMTLCommandBuffer *cb, id<MTLTexture> src, id<MTLTexture> dst,
+                      uint32_t dstLevel, uint32_t dstSlice, uint32_t w, uint32_t h) {
+    rn_rt_blit_encoder *be = rn_rt_blit_begin(cb->c);
+    if (!be) return;
+    const uint32_t rowSize[3] = {w, 1, 1};
+    for (uint32_t y = 0; y < h; y++) {
+        const rn_rt_texture_place from = {0, 0, {0, y, 0}};
+        const rn_rt_texture_place to = {dstSlice, dstLevel, {0, h - 1u - y, 0}};
+        if (!rn_rt_blit_copy_texture(be, TEX(src), &from, rowSize, TEX(dst), &to)) break;
+    }
+    rn_rt_blit_end(be);
+}
+
+// Runs a 0-draw Load + MultisampleResolve pass on cb->c for any attachment whose resolveTexture was attached mid-pass.
+static void rn_run_late_resolves(RedNaviMTLCommandBuffer *cb, const RNPassSlot slots[10], RNLateResolve late[10], const NSUInteger size[2]) {
+    BOOL any = NO;
+    for (int i = 0; i < 10; i++) {
+        if (!late[i].tex || !slots[i].tex || slots[i].initialResolve) continue;
+        const uint32_t st = late[i].hasStore ? late[i].store : (uint32_t)MTLStoreActionStoreAndMultisampleResolve;
+        if (st == MTLStoreActionMultisampleResolve || st == MTLStoreActionStoreAndMultisampleResolve) { any = YES; break; }
+    }
+    if (!any) return;
+
+    id<MTLTexture> yFlipTmp[10] = {nil};
+    rn_rt_pass rpass = {0};
+    rpass.width = rn_u32(size[0]);
+    rpass.height = rn_u32(size[1]);
+    for (int i = 0; i < 10; i++) {
+        if (!late[i].tex || !slots[i].tex || slots[i].initialResolve) continue;
+        const uint32_t st = late[i].hasStore ? late[i].store : (uint32_t)MTLStoreActionStoreAndMultisampleResolve;
+        if (st != MTLStoreActionMultisampleResolve && st != MTLStoreActionStoreAndMultisampleResolve) continue;
+
+        id<MTLTexture> resolveTarget = late[i].tex;
+        uint32_t rLevel = late[i].level, rSlice = late[i].slice, rPlane = late[i].depthPlane;
+        if (late[i].yInvert) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:resolveTarget.pixelFormat
+                                                                                          width:size[0] height:size[1] mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> tmp = [cb.device newTextureWithDescriptor:td];
+            if (tmp) {
+                [cb keep:tmp];
+                yFlipTmp[i] = tmp;
+                resolveTarget = tmp;
+                rLevel = rSlice = rPlane = 0;
+            }
+        }
+        [cb use:late[i].tex write:YES];
+        rn_rt_attachment *a = i < 8 ? &rpass.color[i] : (i == 8 ? &rpass.depth : &rpass.stencil);
+        a->texture = TEX(slots[i].tex);
+        a->level = slots[i].level;
+        a->slice = slots[i].slice;
+        a->depth_plane = slots[i].depthPlane;
+        a->resolve = TEX(resolveTarget);
+        a->resolve_level = rLevel;
+        a->resolve_slice = rSlice;
+        a->resolve_depth_plane = rPlane;
+        a->resolve_filter = slots[i].filter;
+        a->load_action = MTLLoadActionLoad;
+        a->store_action = st;
+    }
+    rn_rt_render_encoder *re = rn_rt_render_begin(cb->c, &rpass);
+    if (re) rn_rt_render_end(re);
+    else rn_refused("deferred MSAA resolve");
+
+    for (int i = 0; i < 10; i++) {
+        if (yFlipTmp[i]) rn_flip_y(cb, yFlipTmp[i], late[i].tex, late[i].level, late[i].slice, rn_u32(size[0]), rn_u32(size[1]));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------------- the encoder
+@class RedNaviMTLParallelRenderCommandEncoder;
 @interface RedNaviMTLRenderCommandEncoder : RedNaviMTLCommandEncoder <MTLRenderCommandEncoder> {
 @public
     rn_rt_render_encoder *e;
     BOOL child;                 // of a parallel encoder: its calls are recorded, and made when the parent ends
+    __unsafe_unretained RedNaviMTLParallelRenderCommandEncoder *parentEnc;
+    NSUInteger size[2];
+    RNPassSlot slots[10];       // 0..7 color, 8 depth, 9 stencil
+    RNLateResolve late[10];
+    BOOL markedPassWrites;
     __unsafe_unretained id<MTLRenderPipelineState> pipeline;
     RNSurfaceBinds *surfaces[4];        // vertex, fragment, object, mesh
     BOOL anySurfaces, openGL;
     RNBound VertexBound[RN_BOUND], FragmentBound[RN_BOUND], ObjectBound[RN_BOUND], MeshBound[RN_BOUND];
 }
+- (void)markPassWrites;
 @end
 @implementation RedNaviMTLRenderCommandEncoder
 // A child's calls are made when its parent ends: its end marks it done alone.
-- (void)endEncoding { if (e && !child) { rn_rt_render_end(e); e = NULL; } }
+- (void)endEncoding {
+    if (e && !child) {
+        rn_rt_render_end(e);
+        e = NULL;
+        rn_run_late_resolves(cb, slots, late, size);
+    }
+}
 - (void)dealloc {
     [self endEncoding];
     if (e) rn_rt_render_end(e);
@@ -82,6 +190,16 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 - (NSUInteger)tileWidth { return 0; }
 - (NSUInteger)tileHeight { return 0; }
 - (void)keep:(id)x { [cb keep:x]; }
+
+- (void)markPassWrites {
+    if (markedPassWrites) return;
+    markedPassWrites = YES;
+    for (int i = 0; i < 8; i++) {
+        if (slots[i].tex && slots[i].initialStore != MTLStoreActionDontCare) [cb use:slots[i].tex write:YES];
+        if (slots[i].initialResolve) [cb use:slots[i].initialResolve write:YES];
+        if (late[i].tex) [cb use:late[i].tex write:YES];
+    }
+}
 
 - (void)bindSurface:(id<MTLTexture>)x at:(NSUInteger)i in:(uint32_t)stage {
     const int n = stage == RN_RT_VERTEX ? 0 : stage == RN_RT_FRAGMENT ? 1 : stage == RN_RT_OBJECT ? 2 : 3;
@@ -91,7 +209,7 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
 - (void)useSurfaces {
     for (int n = 0; n < 4; n++) if (surfaces[n]) rn_surface_use(surfaces[n], cb, [(RedNaviMTLRenderPipelineState *)pipeline textureWrites:n]);
 }
-#define SURFACES if (anySurfaces) [self useSurfaces]
+#define SURFACES do { [self markPassWrites]; if (anySurfaces) [self useSurfaces]; } while (0)
 // Private, for AppleMetalOpenGLRenderer (and setProvokingVertexMode: from anyone on Metal's SPI).
 - (void)setAlphaTestReferenceValue:(float)v { REFUSE(rn_rt_render_set_alpha_test_reference(e, v)); }
 - (void)setProvokingVertexMode:(NSUInteger)m { REFUSE(rn_rt_render_set_provoking_vertex(e, m != 0)); }
@@ -149,8 +267,14 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
     }
     REFUSE(rn_rt_render_set_viewports(e, (const double (*)[6])v, rn_u32(n)));
 }
-- (void)setScissorRect:(MTLScissorRect)r { REFUSE(rn_rt_render_set_scissors(e, (const uint64_t (*)[4])&r, 1)); }
-- (void)setScissorRects:(const MTLScissorRect [])r count:(NSUInteger)n { REFUSE(rn_rt_render_set_scissors(e, (const uint64_t (*)[4])r, rn_u32(n))); }
+- (void)setScissorRect:(MTLScissorRect)r { [self setScissorRects:&r count:1]; }
+- (void)setScissorRects:(const MTLScissorRect [])r count:(NSUInteger)n {
+    if (!r || !n) return;
+    uint64_t clamped[16][4];
+    const NSUInteger c = MIN(n, (NSUInteger)16);
+    for (NSUInteger i = 0; i < c; i++) rn_clamp_scissor(clamped[i], r[i], size);
+    REFUSE(rn_rt_render_set_scissors(e, clamped, rn_u32(c)));
+}
 - (void)setFrontFacingWinding:(MTLWinding)w { REFUSE(rn_rt_render_set_winding(e, rn_u32(w))); }
 - (void)setCullMode:(MTLCullMode)m { REFUSE(rn_rt_render_set_cull_mode(e, rn_u32(m))); }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)m { REFUSE(rn_rt_render_set_fill_mode(e, rn_u32(m))); }
@@ -161,9 +285,60 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back { REFUSE(rn_rt_render_set_stencil_reference(e, front, back)); }
 - (void)setLineWidth:(float)w { REFUSE(rn_rt_render_set_line_width(e, w)); }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o { REFUSE(rn_rt_render_set_visibility(e, rn_u32(m), o)); }
-- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_store_action(e, rn_u32(MIN(i, 7u)), rn_u32(a))); }
-- (void)setDepthStoreAction:(MTLStoreAction)a { REFUSE(rn_rt_render_set_store_action(e, 8, rn_u32(a))); }
-- (void)setStencilStoreAction:(MTLStoreAction)a { REFUSE(rn_rt_render_set_store_action(e, 9, rn_u32(a))); }
+
+- (void)applyStoreAction:(MTLStoreAction)a slot:(uint32_t)slot {
+    late[slot].store = rn_u32(a);
+    late[slot].hasStore = YES;
+    if (slot < 8 && a != MTLStoreActionDontCare && markedPassWrites && slots[slot].tex) [cb use:slots[slot].tex write:YES];
+    if (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve) {
+        if (slots[slot].initialResolve) [cb use:slots[slot].initialResolve write:YES];
+        if (late[slot].tex) [cb use:late[slot].tex write:YES];
+    }
+    // When a resolve texture was attached mid-pass (slots[slot].initialResolve == nil), keep the MSAA samples in the main pass
+    // and execute the hardware resolve in -endEncoding so the runtime does not refuse with Refusal::ResolveTexture.
+    uint32_t rtAction = rn_u32(a);
+    if (!slots[slot].initialResolve && (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve))
+        rtAction = MTLStoreActionStore;
+    REFUSE(rn_rt_render_set_store_action(e, slot, rtAction));
+}
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { if (i < 8) [self applyStoreAction:a slot:(uint32_t)i]; }
+- (void)setDepthStoreAction:(MTLStoreAction)a { [self applyStoreAction:a slot:8]; }
+- (void)setStencilStoreAction:(MTLStoreAction)a { [self applyStoreAction:a slot:9]; }
+
+- (void)recordLateResolve:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv yInvert:(BOOL)yInv slot:(uint32_t)slot {
+    if (t && slots[slot].initialResolve) {
+        rn_log("render_encoder: ignoring mid-pass resolve texture for slot %u (pass descriptor already set resolveTexture)", slot);
+        return;
+    }
+    late[slot].tex = t;
+    late[slot].slice = rn_u32(sl);
+    late[slot].depthPlane = rn_u32(dp);
+    late[slot].level = rn_u32(lv);
+    late[slot].yInvert = yInv;
+    if (t) {
+        [self keep:t];
+        [cb use:t write:YES];
+    }
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv yInvert:(BOOL)yInv atIndex:(NSUInteger)i {
+    if (i < 8) [self recordLateResolve:t slice:sl depthPlane:dp level:lv yInvert:yInv slot:(uint32_t)i];
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv atIndex:(NSUInteger)i {
+    [self setColorResolveTexture:t slice:sl depthPlane:dp level:lv yInvert:NO atIndex:i];
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv yInvert:(BOOL)yInv {
+    [self recordLateResolve:t slice:sl depthPlane:dp level:lv yInvert:yInv slot:8];
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv {
+    [self setDepthResolveTexture:t slice:sl depthPlane:dp level:lv yInvert:NO];
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv yInvert:(BOOL)yInv {
+    [self recordLateResolve:t slice:sl depthPlane:dp level:lv yInvert:yInv slot:9];
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv {
+    [self setStencilResolveTexture:t slice:sl depthPlane:dp level:lv yInvert:NO];
+}
+- (void)setPointSize:(float)s { (void)s; }
 // Options say how custom sample positions are resolved on a store: the runtime keeps them with the pass.
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)o atIndex:(NSUInteger)i {}
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)o {}
@@ -270,23 +445,36 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
     rn_rt_render_encoder *e;
     NSMutableArray<RedNaviMTLRenderCommandEncoder *> *children;
     NSUInteger size[2];
+    BOOL openGL;
+    RNPassSlot slots[10];
+    RNLateResolve late[10];
 }
 @end
 @implementation RedNaviMTLParallelRenderCommandEncoder
 - (id<MTLRenderCommandEncoder>)renderCommandEncoder {
     RedNaviMTLRenderCommandEncoder *x = [RedNaviMTLRenderCommandEncoder new];
-    x->cb = cb; x->e = rn_rt_render_recorder(); x->child = YES;
+    x->cb = cb; x->e = rn_rt_render_recorder(); x->child = YES; x->parentEnc = self;
+    x->size[0] = size[0]; x->size[1] = size[1]; x->openGL = openGL;
+    memcpy(x->slots, slots, sizeof slots);
     @synchronized (self) { [children addObject:x]; }
     return x;
 }
-- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { REFUSE(rn_rt_render_set_store_action(e, rn_u32(MIN(i, 7u)), rn_u32(a))); }
-- (void)setDepthStoreAction:(MTLStoreAction)a { REFUSE(rn_rt_render_set_store_action(e, 8, rn_u32(a))); }
-- (void)setStencilStoreAction:(MTLStoreAction)a { REFUSE(rn_rt_render_set_store_action(e, 9, rn_u32(a))); }
+- (void)applyParallelStore:(MTLStoreAction)a slot:(uint32_t)slot {
+    late[slot].store = rn_u32(a);
+    late[slot].hasStore = YES;
+    uint32_t rtAction = rn_u32(a);
+    if (!slots[slot].initialResolve && (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve))
+        rtAction = MTLStoreActionStore;
+    REFUSE(rn_rt_render_set_store_action(e, slot, rtAction));
+}
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { if (i < 8) [self applyParallelStore:a slot:(uint32_t)i]; }
+- (void)setDepthStoreAction:(MTLStoreAction)a { [self applyParallelStore:a slot:8]; }
+- (void)setStencilStoreAction:(MTLStoreAction)a { [self applyParallelStore:a slot:9]; }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)o atIndex:(NSUInteger)i {}
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)o {}
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)o {}
 - (void)defaults {
-    const double viewport[6] = {0, 0, size[0], size[1], 0, 1};
+    const double viewport[6] = {0, 0, (double)size[0], (double)size[1], openGL ? 0.5 : 0.0, 1.0};
     const uint64_t scissor[4] = {0, 0, size[0], size[1]};
     rn_rt_render_set_viewports(e, &viewport, 1);
     rn_rt_render_set_scissors(e, &scissor, 1);
@@ -300,6 +488,8 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
     rn_rt_render_set_blend_color(e, 0, 0, 0, 0);
     rn_rt_render_set_line_width(e, 1);
     rn_rt_render_set_visibility(e, MTLVisibilityResultModeDisabled, 0);
+    rn_rt_render_set_provoking_vertex(e, 0);
+    rn_rt_render_set_restart(e, openGL ? RN_RT_RESTART_ALL_ONES : RN_RT_RESTART_NEVER, 0, openGL);
 }
 - (void)endEncoding {
     if (!e) return;
@@ -307,10 +497,12 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
         [self defaults];
         if (x->e && !rn_rt_render_replay(e, x->e)) rn_refused("a call of a parallel encoder's child");      // the replay frees the recorder
         x->e = NULL;
+        for (int i = 0; i < 10; i++) if (x->late[i].tex) late[i] = x->late[i];
     }
     children = nil;
     rn_rt_render_end(e);
     e = NULL;
+    rn_run_late_resolves(cb, slots, late, size);
 }
 - (void)dealloc { [self endEncoding]; }
 @end
@@ -320,21 +512,46 @@ id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BO
     BOOL openGL = NO;
     rn_rt_render_encoder *e = rn_begin(cb->c, d, size, &openGL);
     if (!e) { rn_refused(parallel ? "parallelRenderCommandEncoder" : "renderCommandEncoder"); return nil; }
+    RNPassSlot slots[10] = {0};
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *color = d.colorAttachments[i];
-        [cb use:color.texture write:YES];
-        [cb use:color.resolveTexture write:YES];
+        slots[i] = (RNPassSlot){color.texture, color.resolveTexture, rn_u32(color.level), rn_u32(color.slice),
+                                rn_u32(color.depthPlane), 0, rn_u32(color.storeAction), color.loadAction == MTLLoadActionClear};
+        const BOOL writesOnEmpty = color.loadAction == MTLLoadActionClear && color.storeAction != MTLStoreActionDontCare;
+        [cb use:color.texture write:writesOnEmpty];
+        const BOOL resolvesColor = (color.storeAction == MTLStoreActionMultisampleResolve ||
+                                    color.storeAction == MTLStoreActionStoreAndMultisampleResolve ||
+                                    (color.loadAction == MTLLoadActionClear && color.storeAction == MTLStoreActionUnknown));
+        [cb use:color.resolveTexture write:resolvesColor];
+    }
+    if (d.depthAttachment.texture) {
+        MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment;
+        slots[8] = (RNPassSlot){da.texture, da.resolveTexture, rn_u32(da.level), rn_u32(da.slice),
+                                rn_u32(da.depthPlane), rn_u32(da.depthResolveFilter), rn_u32(da.storeAction), da.loadAction == MTLLoadActionClear};
+        const BOOL resolvesDepth = (da.storeAction == MTLStoreActionMultisampleResolve ||
+                                    da.storeAction == MTLStoreActionStoreAndMultisampleResolve);
+        if (da.resolveTexture) [cb use:da.resolveTexture write:resolvesDepth];
+    }
+    if (d.stencilAttachment.texture) {
+        MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
+        slots[9] = (RNPassSlot){sa.texture, sa.resolveTexture, rn_u32(sa.level), rn_u32(sa.slice),
+                                rn_u32(sa.depthPlane), rn_u32(sa.stencilResolveFilter), rn_u32(sa.storeAction), sa.loadAction == MTLLoadActionClear};
+        const BOOL resolvesStencil = (sa.storeAction == MTLStoreActionMultisampleResolve ||
+                                      sa.storeAction == MTLStoreActionStoreAndMultisampleResolve);
+        if (sa.resolveTexture) [cb use:sa.resolveTexture write:resolvesStencil];
     }
     [cb keep:d.depthAttachment.texture]; [cb keep:d.depthAttachment.resolveTexture];
     [cb keep:d.stencilAttachment.texture]; [cb keep:d.stencilAttachment.resolveTexture];
     [cb keep:d.visibilityResultBuffer];
     if (parallel) {
         RedNaviMTLParallelRenderCommandEncoder *x = [RedNaviMTLParallelRenderCommandEncoder new];
-        x->cb = cb; x->e = e; x->size[0] = size[0]; x->size[1] = size[1]; x->children = [NSMutableArray new];
+        x->cb = cb; x->e = e; x->size[0] = size[0]; x->size[1] = size[1]; x->openGL = openGL; x->children = [NSMutableArray new];
+        memcpy(x->slots, slots, sizeof slots);
         return x;
     }
     RedNaviMTLRenderCommandEncoder *x = [RedNaviMTLRenderCommandEncoder new];
-    x->cb = cb; x->e = e;
+    x->cb = cb; x->e = e; x->size[0] = size[0]; x->size[1] = size[1];
+    memcpy(x->slots, slots, sizeof slots);
     if (openGL) {
         x->openGL = YES;
         [x setViewport:(MTLViewport){0, 0, size[0], size[1], 0, 1}];
