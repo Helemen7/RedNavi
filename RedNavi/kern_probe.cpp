@@ -667,6 +667,7 @@ private:
     IOReturn presentStagedPipe1(uint32_t id);
     volatile uint32_t gpuDirect {0};   // 1 while the Metal plug-in puts the desktop into the scanout itself (RN_PRESENT_FRAME_DONE), cleared when its connection closes; the display pipe of RedNaviAccel2 reads it ("rednavi-gpu-frames")
     friend class RedNaviDisplayHead;
+    IOReturn nextVblank(uint64_t *ns);
     IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
     void applyMode(const rn_mode &m);
     void quiescePipe();
@@ -7063,7 +7064,24 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     }
     if (name && name->isEqualTo("rednavi-gpu-present")) return presentStaged(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     if (name && name->isEqualTo("rednavi-gpu-frames")) { if (p1) *static_cast<uint32_t *>(p1) = gpuDirect; return kIOReturnSuccess; }
+    if (name && name->isEqualTo("rednavi-vblank-time")) return p1 ? nextVblank(static_cast<uint64_t *>(p1)) : kIOReturnBadArgument;
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
+}
+
+// The uptime in ns of OTG0's next vertical blank, from the line it is scanning. The framebuffer's blank clock follows it. Never waits: during a flip or a mode change there is no answer.
+IOReturn RedNaviProbe::nextVblank(uint64_t *ns) {
+    uint32_t b2 = 0;
+    if (!modeLock || !fbReady || !selMode.refresh_hz || !ipBase(kRNHwIdDmu, &b2, 2) || !IOLockTryLock(modeLock)) return kIOReturnNotReady;
+    uint64_t delay = 0, now = 0;
+    if (!liveSwitch && (rd((b2 + 0x1b41) * 4) & 1u)) {
+        const uint32_t hTotal = (rd((b2 + 0x1b2a) * 4) & 0x7fffu) + 1, vTotal = (rd((b2 + 0x1b2f) * 4) & 0x7fffu) + 1, start = rd((b2 + 0x1b36) * 4) & 0x7fffu;
+        now = rn_now_ns();
+        delay = rn_navi33::dcn321::vblankDelayNs(rd((b2 + rn_navi33::dcn321::kOtg0Position) * 4), hTotal, vTotal, start, 1000000000ull / selMode.refresh_hz);
+    }
+    IOLockUnlock(modeLock);
+    if (!delay) return kIOReturnNotReady;
+    *ns = now + delay;
+    return kIOReturnSuccess;
 }
 
 // Interpret the EDID and publish the modes as "modes" (strings like "1920x1080@60 148500 kHz"), plus the monitor name.

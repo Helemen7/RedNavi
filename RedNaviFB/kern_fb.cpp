@@ -36,7 +36,7 @@ static bool bootArg(const char *name, void *value, int size) { return rn_boot_ar
 
 // Experiments that can be switched without reinstalling the kext: boot-arg rednavi_fb_exp=<bit mask> (the boot-args line has a 1024 character limit, one mask is shorter than one name
 // each). Bit 0: getTimingInfoForDisplayMode, bit 1: connectFlags, bit 2: IOFBDependentID/Index (also rednavi_fb_dependent=1), bit 3: the attribute answers of the reference
-// driver ('wsrv' 1, power through handleEvent, colour and display attributes of the connection), bit 4: vertical blank interrupts with a 60 Hz timer, bit 5: getVRAMRange gives the
+// driver ('wsrv' 1, power through handleEvent, colour and display attributes of the connection), bit 4: vertical blank interrupts from a clock at the mode's refresh rate, bit 5: getVRAMRange gives the
 // whole aperture and setApertureEnable succeeds.
 static uint32_t fbExp() {
     static uint32_t v, read;
@@ -69,10 +69,20 @@ class AMDRedNaviFB : public IOFramebuffer {
 
     // Diagnostics, published as the fb-diag property: what WindowServer asks and whether the surface changes.
     IOTimerEventSource *diagTimer {nullptr};
-    IOTimerEventSource *vblTimer {nullptr};                          // at the mode's refresh rate while a vertical blank procedure is registered (bit 4)
+    thread_call_t vblCall {nullptr};                                 // the vertical blank clock, at the mode's refresh rate (bit 4)
     uint64_t vblNext {0};                                            // absolute time of its next tick
     uint64_t vblPeriodNs {0};
+    // The panel's own blank, which the clock follows: the period in use, for which refresh rate, and the blank the period is measured from.
+    const OSSymbol *vblTimeSym {nullptr};
+    uint64_t vblPer {0}, vblRef {0};
+    uint32_t vblPerHz {0};
+    int32_t vblPhaseUs {0};                                          // the last distance to the panel's blank
+    uint32_t vblFollowed {0};
     uint32_t vblTicks {0};
+    volatile bool vblStop {false}, vblStopped {false}, vblBusy {false};      // stop asked, the last call has returned, the procedures are being called
+    IOThread volatile vblThread {nullptr};                           // the thread that calls them
+    volatile uint32_t vblLateMaxUs {0}, vblLate {0};                 // since the last publishDiag of diagTimer: the latest tick, and how many came more than 250 us late
+    volatile uint32_t vblWorkMaxUs {0};                              // the longest time the procedures took
     // Seqlock-protected (vblLast, vblPeriod) pair read by getVBLTime() without blocking or tearing.
     volatile uint32_t vblSeq {0};
     volatile uint64_t vblLast {0}, vblPeriod {0};                    // the last tick and the period, as getVBLTime reports them (WindowServer's display link paces on them)
@@ -92,7 +102,7 @@ class AMDRedNaviFB : public IOFramebuffer {
         attrLog[attrPos & 15] = kind;
         attrRaw[attrPos & 15] = sel;
         attrPos++;
-        // Defer BAR0 reads and IORegistry writes to the 1 Hz diagTimer so high-rate setCursorState() calls never stall vblTimer.
+        // Defer BAR0 reads and IORegistry writes to the 1 Hz diagTimer so high-rate setCursorState() calls stay short.
         diagDirty = true;
     }
 
@@ -434,7 +444,7 @@ public:
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
         if (headIndex == 0) __atomic_store_n(&head0Started, 0u, __ATOMIC_RELEASE);
         if (diagTimer) { diagTimer->cancelTimeout(); getWorkLoop()->removeEventSource(diagTimer); diagTimer->release(); diagTimer = nullptr; }
-        if (vblTimer) { vblTimer->cancelTimeout(); getWorkLoop()->removeEventSource(vblTimer); vblTimer->release(); vblTimer = nullptr; }
+        stopVbl();
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
         IOFramebuffer::stop(provider);
     }
@@ -677,6 +687,131 @@ public:
         return kIOReturnSuccess;
     }
 
+    // The vertical blank clock. The family stamps vblTime with the time at which its procedure runs, and WindowServer and every display link pace on those stamps, so a late call is an
+    // uneven clock. An IOTimerEventSource made it (until 2026-12-27) with intervals of 5 to 9 ms at 144 Hz: the kernel may run such a timer late by an eighth of the wait, up to 1 ms,
+    // twice that while the user is idle (timer_call_slop in xnu), and the callback then waits for the work loop's gate. The calls that take an urgency are private to Apple's kexts, so this one aims early instead: it asks for 3/4 of the time left,
+    // so that the latest moment the kernel may choose is still before the blank, again for what is left then, and spins the last 50 us. Three or four short wakes per blank.
+    // The procedures run without the gate: they are interrupt handlers by contract (IOFBInterruptProc), and real drivers call them from the interrupt.
+    static constexpr uint32_t kVblSpinNs = 50000;
+    static uint64_t toNs(uint64_t abs) { uint64_t ns = 0; absolutetime_to_nanoseconds(abs, &ns); return ns; }
+
+    void armVbl(uint64_t now) {
+        thread_call_enter_delayed(vblCall, vblNext > now ? now + (vblNext - now) * 3 / 4 : now);
+    }
+
+    void startVbl() {
+        if (vblCall) return;
+        vblCall = thread_call_allocate_with_options(vblTick, this, THREAD_CALL_PRIORITY_HIGH, static_cast<thread_call_options_t>(0));
+        if (!vblCall) return;
+        uint64_t per = 0, now = 0;
+        nanoseconds_to_absolutetime(1000000000ull / (fbRefresh ? fbRefresh : 60), &per);
+        clock_get_uptime(&now);
+        vblStop = vblStopped = false;
+        if (!vblTimeSym) vblTimeSym = OSSymbol::withCString("rednavi-vblank-time");
+        vblNext = now + per;
+        armVbl(now);
+    }
+
+    // The call is always either pending (the cancel succeeds) or running, and a running one sees vblStop and does not arm again.
+    void stopVbl() {
+        if (!vblCall) return;
+        __atomic_store_n(&vblStop, true, __ATOMIC_SEQ_CST);
+        while (!thread_call_cancel(vblCall) && !__atomic_load_n(&vblStopped, __ATOMIC_ACQUIRE)) IOSleep(1);
+        while (!thread_call_free(vblCall)) IOSleep(1);
+        vblCall = nullptr;
+        OSSafeReleaseNULL(vblTimeSym);
+    }
+
+    // The panel's blank comes from its own clock: at a nominal 144 Hz a free-running timer drifts through a whole frame in under a minute, and WindowServer, whose flips wait for the
+    // real blank, then misses frames for a part of that time. The probe tells when the panel's next blank is; the clock moves towards it by a sixteenth of the distance, at most 20 us,
+    // each tick, and takes over the period measured across 1024 blanks. The period changes only by more than 5 ns, because CoreVideo extrapolates with it. No answer: it runs free.
+    uint64_t followPanel(int64_t *slew) {
+        const uint32_t hz = fbRefresh ? fbRefresh : 60;
+        uint64_t nominal = 0, panelNs = 0, panel = 0, limit = 0;
+        nanoseconds_to_absolutetime(1000000000ull / hz, &nominal);
+        if (vblPerHz != hz) { vblPerHz = hz; vblPer = nominal; vblRef = 0; }
+        if (!vblTimeSym || getProvider()->callPlatformFunction(vblTimeSym, false, &panelNs, nullptr, nullptr, nullptr) != kIOReturnSuccess) return vblPer;
+        nanoseconds_to_absolutetime(panelNs, &panel);
+        const int64_t per = static_cast<int64_t>(vblPer);
+        int64_t err = static_cast<int64_t>(panel - vblNext) % per;
+        if (err > per / 2) err -= per;
+        if (err < -per / 2) err += per;
+        nanoseconds_to_absolutetime(20000, &limit);
+        const int64_t most = static_cast<int64_t>(limit);
+        *slew = err / 16 > most ? most : err / 16 < -most ? -most : err / 16;
+        vblPhaseUs = static_cast<int32_t>(err < 0 ? -static_cast<int64_t>(toNs(static_cast<uint64_t>(-err)) / 1000) : static_cast<int64_t>(toNs(static_cast<uint64_t>(err)) / 1000));
+        vblFollowed++;
+        const uint64_t blanks = vblRef ? (panel - vblRef + vblPer / 2) / vblPer : 0;
+        if (!vblRef || blanks > 4096) vblRef = panel;
+        else if (blanks >= 1024) {
+            const uint64_t measured = (panel - vblRef) / blanks, off = measured > vblPer ? measured - vblPer : vblPer - measured;
+            if (toNs(off) > 5 && off < nominal / 100) vblPer = measured;
+            vblRef = panel;
+        }
+        return vblPer;
+    }
+
+    static void vblTick(thread_call_param_t instance, thread_call_param_t) {
+        AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(instance);
+        if (__atomic_load_n(&self->vblStop, __ATOMIC_SEQ_CST)) { __atomic_store_n(&self->vblStopped, true, __ATOMIC_RELEASE); return; }
+        uint64_t now = 0;
+        clock_get_uptime(&now);
+        if (self->vblNext > now && toNs(self->vblNext - now) > kVblSpinNs) { self->armVbl(now); return; }
+        while (now < self->vblNext) { IODelay(1); clock_get_uptime(&now); }
+        const uint32_t lateUs = static_cast<uint32_t>(toNs(now - self->vblNext) / 1000);
+        if (lateUs > self->vblLateMaxUs) self->vblLateMaxUs = lateUs;
+        if (lateUs > 250) __atomic_fetch_add(&self->vblLate, 1u, __ATOMIC_RELAXED);
+
+        // Each tick is an absolute time (the previous one plus a period), so lateness does not add up.
+        uint64_t per = 0;
+        int64_t slew = 0;
+        per = self->followPanel(&slew);
+        const uint64_t periodNs = toNs(per);
+        __atomic_fetch_add(&self->vblSeq, 1u, __ATOMIC_ACQ_REL);
+        self->vblPeriod = per;
+        self->vblLast = self->vblNext;
+        __atomic_fetch_add(&self->vblSeq, 1u, __ATOMIC_RELEASE);
+        self->vblPeriodNs = periodNs;
+
+        self->vblThread = IOThreadSelf();
+        __atomic_store_n(&self->vblBusy, true, __ATOMIC_SEQ_CST);
+        bool any = false;
+        for (VblReg &r : self->vblRegs) {
+            const IOFBInterruptProc proc = __atomic_load_n(&r.proc, __ATOMIC_SEQ_CST);
+            if (proc && r.enabled) { any = true; proc(r.target, r.ref); }
+        }
+        // The family's procedure wrote the time of the call and its distance from the call before. CoreVideo takes that distance for the refresh period and multiplies it by the count of
+        // blanks: a few microseconds of noise became output times seconds off, and display links that skipped 14 to 28 ms. The clock's own time and period go there instead.
+        if (any && self->priv) {
+            AbsoluteTime_to_scalar(&self->priv->vblTime) = self->vblNext;
+            AbsoluteTime_to_scalar(&self->priv->vblDelta) = per;
+            AbsoluteTime_to_scalar(&self->priv->vblDeltaReal) = per;
+        }
+        __atomic_store_n(&self->vblBusy, false, __ATOMIC_SEQ_CST);
+        self->vblThread = nullptr;
+        uint64_t end = 0;
+        clock_get_uptime(&end);
+        const uint32_t workUs = static_cast<uint32_t>(toNs(end - now) / 1000);
+        if (workUs > self->vblWorkMaxUs) self->vblWorkMaxUs = workUs;
+        if (any) {
+            const uint32_t ticks = ++self->vblTicks;
+            if (ticks == 1 || ticks % 3600 == 0) IOLog("RedNaviFB: vertical blank tick %u\n", ticks);
+        }
+        self->vblNext += per + static_cast<uint64_t>(slew);
+        if (self->vblNext <= end) {      // fell behind: skip whole periods and count them, the phase stays
+            const uint64_t missed = (end - self->vblNext) / per + 1;
+            self->vblNext += missed * per;
+            if (any && self->priv) self->priv->vblCount += missed;
+        }
+        self->armVbl(end);
+    }
+
+    // A procedure and its target must not be used after the caller of unregisterInterrupt goes on. Bounded, because the procedure may itself wait for a lock the caller holds.
+    void waitVblProcs() {
+        if (vblThread == IOThreadSelf()) return;
+        for (int i = 0; i < 100 && __atomic_load_n(&vblBusy, __ATOMIC_SEQ_CST); i++) IOSleep(1);
+    }
+
     IOReturn enableController() APPLE_KEXT_OVERRIDE {
         calls[7]++;
         IOWorkLoop *wl = getWorkLoop();
@@ -693,6 +828,11 @@ public:
                     self->setProperty("vbl-ticks", self->vblTicks, 32);
                     self->setProperty("vbl-period-ns", self->vblPeriodNs, 64);
                     self->setProperty("fb-refresh", self->fbRefresh, 32);
+                    self->setProperty("vbl-late-max-us", __atomic_exchange_n(&self->vblLateMaxUs, 0u, __ATOMIC_RELAXED), 32);
+                    self->setProperty("vbl-late-250us", __atomic_exchange_n(&self->vblLate, 0u, __ATOMIC_RELAXED), 32);
+                    self->setProperty("vbl-panel-ticks", self->vblFollowed, 32);
+                    self->setProperty("vbl-panel-phase-us", static_cast<uint64_t>(static_cast<int64_t>(self->vblPhaseUs)), 32);
+                    self->setProperty("vbl-work-max-us", __atomic_exchange_n(&self->vblWorkMaxUs, 0u, __ATOMIC_RELAXED), 32);
                 }
                 // Power: a framebuffer at power state 0 never tells the accelerator's display machine it is on ("isFramebufferActive" false: the display pipe is inactive and
                 // WindowServer's request for it, client type 4, is refused). A real framebuffer sits at its top state (2). The state is published and, while it is not 2, raised
@@ -722,40 +862,7 @@ public:
                 }
                 t->setTimeoutMS(1000);
             });
-            if (fbExp() & 16) {
-                vblTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *t) {
-                    AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(o);
-                    // The period is the active mode's refresh rate and the next tick is an absolute time (the previous one plus a period), so the callback's own latency does not add up
-                    // (found by the code review of 2026-11-08: a fixed 16667 us timer made WindowServer pace a 120 Hz mode at 60).
-                    uint64_t per = 0, now = 0;
-                    const uint64_t periodNs = 1000000000ull / (self->fbRefresh ? self->fbRefresh : 60);
-                    nanoseconds_to_absolutetime(periodNs, &per);
-                    clock_get_uptime(&now);
-                    VblReg regs[4]; memcpy(regs, self->vblRegs, sizeof(regs));
-                    const uint64_t last = self->vblNext ? self->vblNext : now;
-                    __atomic_fetch_add(&self->vblSeq, 1u, __ATOMIC_ACQ_REL);
-                    self->vblPeriod = per;
-                    self->vblLast = last;
-                    __atomic_fetch_add(&self->vblSeq, 1u, __ATOMIC_RELEASE);
-                    self->vblPeriodNs = periodNs;
-                    bool any = false; for (const VblReg &r : regs) if (r.proc && r.enabled) { any = true; r.proc(r.target, r.ref); }
-                    if (any) {
-                        const uint32_t ticks = ++self->vblTicks;
-                        if (ticks == 1 || ticks % 3600 == 0) IOLog("RedNaviFB: vertical blank tick %u\n", ticks);
-                    }
-                    self->vblNext += per;
-                    if (self->vblNext <= now) self->vblNext = now + per;     // fell behind (or the rate changed): start again from now
-                    t->wakeAtTime(self->vblNext);
-                });
-                if (vblTimer) {
-                    wl->addEventSource(vblTimer);
-                    uint64_t per = 0, now = 0;
-                    nanoseconds_to_absolutetime(1000000000ull / (fbRefresh ? fbRefresh : 60), &per);
-                    clock_get_uptime(&now);
-                    vblNext = now + per;
-                    vblTimer->wakeAtTime(vblNext);
-                }
-            }
+            if (fbExp() & 16) startVbl();
             if (diagTimer && wl->addEventSource(diagTimer) == kIOReturnSuccess) diagTimer->setTimeoutMS(1000);
         }
         publishDiag();
@@ -763,13 +870,13 @@ public:
         return kIOReturnSuccess;
     }
 
-    // Interrupts (bit 4): the reference driver accepts the vertical blank and the connection-changed types and calls the vertical blank procedure from a 60 Hz timer; the other types are
+    // Interrupts (bit 4): the reference driver accepts the vertical blank and the connection-changed types and calls the vertical blank procedure from a timer; the other types are
     // unsupported. The reference it is a handle only, so is this one (not a pointer to anything).
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 16)) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
         IOLog("RedNaviFB: registerForInterruptType('%c%c%c%c')\n", (char)(type >> 24), (char)(type >> 16), (char)(type >> 8), (char)type);
         if (type == kIOFBVBLInterruptType) {
-            for (unsigned i = 0; i < 4; i++) if (!vblRegs[i].proc) { vblRegs[i] = {proc, target, ref, true}; if (interruptRef) *interruptRef = reinterpret_cast<void *>(static_cast<uintptr_t>(0x100 + i)); return kIOReturnSuccess; }
+            for (unsigned i = 0; i < 4; i++) if (!vblRegs[i].proc) { vblRegs[i].target = target; vblRegs[i].ref = ref; vblRegs[i].enabled = true; __atomic_store_n(&vblRegs[i].proc, proc, __ATOMIC_SEQ_CST); if (interruptRef) *interruptRef = reinterpret_cast<void *>(static_cast<uintptr_t>(0x100 + i)); return kIOReturnSuccess; }
             return kIOReturnNoResources;
         }
         if (type == kIOFBConnectInterruptType) { connProc = proc; connTarget = target; connRef = ref; if (interruptRef) *interruptRef = reinterpret_cast<void *>(static_cast<uintptr_t>(2)); return kIOReturnSuccess; }
@@ -796,7 +903,7 @@ public:
     IOReturn unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE {
         if (!(fbExp() & 16)) return IOFramebuffer::unregisterInterrupt(interruptRef);
         const uintptr_t h = reinterpret_cast<uintptr_t>(interruptRef);
-        if (h >= 0x100 && h < 0x104) vblRegs[h - 0x100] = {};
+        if (h >= 0x100 && h < 0x104) { __atomic_store_n(&vblRegs[h - 0x100].proc, static_cast<IOFBInterruptProc>(nullptr), __ATOMIC_SEQ_CST); waitVblProcs(); }
         else if (h == 2) { connProc = nullptr; connTarget = nullptr; connRef = nullptr; }
         return kIOReturnSuccess;
     }
