@@ -118,6 +118,28 @@ int rn_vk_video_transfer_picture(rn_vk_video_picture_t *picture,
                                  const rn_vk_video_frame_out_t *out,
                                  void *allocation, size_t allocation_bytes, void *owner,
                                  void (*retain)(void *), void (*release)(void *));
+
+typedef struct {
+    uint32_t surface_id;      // in: IOSurfaceGetID(io) (0 disables VRAM twin)
+    uint32_t fourcc;          // in: 'x420', 'xf20', '420v', '420f'
+    bool     force_host_copy; // in: true when caller requires valid CPU IOSurface bytes
+    bool     twin_written;    // out: true if VRAM twin holds this decoded frame
+    bool     host_skipped;    // out: true if Phase 2 skipped Copy #2 (RN_SHARE_HOST_STALE)
+    uint64_t token_hi;        // out
+    uint64_t token_lo;        // out
+} rn_vk_video_vram_share_t;
+
+int rn_vk_video_transfer_picture_vram(rn_vk_video_picture_t *picture,
+                                      const rn_vk_video_frame_out_t *out,
+                                      void *allocation, size_t allocation_bytes, void *owner,
+                                      void (*retain)(void *), void (*release)(void *),
+                                      rn_vk_video_vram_share_t *share_io);
+int rn_vk_video_publish_vram_twin(rn_vk_video_picture_t *picture,
+                                  const rn_vk_video_vram_share_t *share,
+                                  uint32_t post_unlock_seed);
+int rn_vk_video_materialize_vram_twin(rn_vk_video_session_t *session,
+                                      uint32_t surface_id,
+                                      rn_vk_video_frame_out_t *out);
 // Detach a picture inside picture_output so rn_vk_video_transfer_picture() can run
 // asynchronously on a dedicated transfer queue while decoding the next packet.
 // Release all detached pictures with rn_vk_video_picture_release() before destroying

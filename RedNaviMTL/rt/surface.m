@@ -23,6 +23,8 @@
 // RN_PARKED_SECONDS without use, so that a closed window's surface is let go. CoreDisplay's scanout surfaces have their own bound and do not expire.
 #import "rt.h"
 #import <IOSurface/IOSurface.h>
+#include "rn_uapi.h"
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -53,6 +55,9 @@ static pthread_mutex_t rn_state_mutex = PTHREAD_MUTEX_INITIALIZER;      // the f
     uint64_t used;                    // clock_gettime_nsec_np at the last texture made or command buffer committed
     RNRecord *last;                   // the last command buffer that used it, until it has completed
     RNRecord *holder;                 // the one that holds a display lease of it, until it has committed the lease
+    id zcFrom;                        // RNVcnImport backing the last VCN->VRAM zero-copy load (under rn_state_mutex)
+    uint32_t zcSeed;                  // IOSurface seed loaded from zcFrom
+    uint8_t zcLag;                    // consecutive frames tolerated when host pages are marked stale
 }
 @end
 @implementation RNSurface
@@ -296,12 +301,13 @@ static BOOL rn_copy_bgr10_to_bgra8(rn_rt_command_buffer *buffer, id<MTLDevice> d
 static void rn_record_completed(void *context);
 
 // For the diagnosis of a slow desktop: how much the command buffers with surfaces cost the card, and what the copies above move.
-static struct { _Atomic uint64_t buffers, card, loads, loaded, stores, stored, shown, handed, waits, waited, first, seed, order, other, kept; } rn_n;
+static struct { _Atomic uint64_t buffers, card, loads, loaded, stores, stored, shown, handed, waits, waited, first, seed, order, other, kept, zc, zcMiss, zcLayout, zcLag, zcImports, zcImportNs; } rn_n;
 void rn_surface_counts(double seconds) {
 #define TAKE(f) ((double)atomic_exchange(&rn_n.f, 0))
     const double buffers = TAKE(buffers), card = TAKE(card);
-    rn_log("surfaces: in %.1f s %.0f command buffers, %.2f ms of the card each; %.0f loads of %.0f MB (%.0f first, %.0f by the seed, %.0f enqueued before a load, %.0f pending on another queue), %.0f write backs of %.0f MB (%.0f kept on the card), %.0f copies to the display (%.0f leases handed on), %.0f waits of %.0f ms", seconds,
-           buffers, buffers ? card / buffers / 1e6 : 0, TAKE(loads), TAKE(loaded) / 1e6, TAKE(first), TAKE(seed), TAKE(order), TAKE(other), TAKE(stores), TAKE(stored) / 1e6, TAKE(kept), TAKE(shown), TAKE(handed), TAKE(waits), TAKE(waited) / 1e6);
+    rn_log("surfaces: in %.1f s %.0f command buffers, %.2f ms of the card each; %.0f loads of %.0f MB (%.0f first, %.0f by the seed, %.0f enqueued before a load, %.0f pending on another queue), %.0f write backs of %.0f MB (%.0f kept on the card), %.0f copies to the display (%.0f leases handed on), %.0f waits of %.0f ms; vcn-zc: %.0f hits, %.0f miss, %.0f layout, %.0f lag, %.0f imports (%.2f ms)", seconds,
+           buffers, buffers ? card / buffers / 1e6 : 0, TAKE(loads), TAKE(loaded) / 1e6, TAKE(first), TAKE(seed), TAKE(order), TAKE(other), TAKE(stores), TAKE(stored) / 1e6, TAKE(kept), TAKE(shown), TAKE(handed), TAKE(waits), TAKE(waited) / 1e6,
+           TAKE(zc), TAKE(zcMiss), TAKE(zcLayout), TAKE(zcLag), TAKE(zcImports), TAKE(zcImportNs) / 1e6);
 #undef TAKE
 }
 static BOOL rn_use_count_on(void) {
@@ -318,6 +324,183 @@ static void rn_bump(IOSurfaceRef io) {
     if (IOSurfaceLock(io, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(io, 0, NULL);
 }
 
+
+// ---- VCN->VRAM zero-copy consumer (Phase A: VRAM->VRAM blit into s->root, no ABI bump)
+#define RN_VCN_IMPORTS_CAP 32u
+#define RN_VCN_IMPORTS_BYTES (896ull << 20)
+#define RN_VCN_FAIL_LATCH 8u
+#define RN_VCN_DMA_BUF_DEVICE_LOCAL 1u
+
+@interface RNVcnImport : NSObject {
+@public
+    uint32_t sid;
+    uint64_t tokenHi, tokenLo;
+    uint64_t size;
+    rn_rt_buffer *b;
+    uint64_t used;
+}
+@end
+@implementation RNVcnImport
+- (void)dealloc { if (b) rn_rt_buffer_free(b); }
+@end
+
+static struct {
+    int (*lookup)(uint32_t, struct rn_uc_share_lookup_result *);
+    int (*token_fd)(uint64_t, uint64_t, uint64_t);
+    rn_rt_buffer *(*import_dma)(rn_rt_device *, int, uint64_t, uint32_t);
+    BOOL ready;
+} rn_vcn;
+
+static NSMutableArray<RNVcnImport *> *rn_vcn_imports;   // guarded by rn_commit_mutex
+static _Atomic uint32_t rn_vcn_fail_streak;             // consecutive import/blit/GPU failures
+static _Atomic BOOL rn_vcn_latched;                     // tripped at RN_VCN_FAIL_LATCH
+static BOOL rn_vcn_was_on;
+static void rn_vcn_sweep(uint64_t needBytes);
+
+static void rn_vcn_resolve(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *dp = rn_driver_path();
+        void *driver = dp ? dlopen(dp, RTLD_NOLOAD | RTLD_NOW) : NULL;
+        if (driver) {
+            rn_vcn.lookup = dlsym(driver, "rn_bridge_share_lookup");
+            rn_vcn.token_fd = dlsym(driver, "rn_bridge_bo_token_fd");
+        }
+        Dl_info info;
+        if (dladdr((const void *)rn_rt_abi, &info) && info.dli_fname) {
+            void *rtlib = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NOW);
+            if (rtlib) rn_vcn.import_dma = dlsym(rtlib, "rn_rt_buffer_new_dma_buf");
+        }
+        rn_vcn.ready = rn_vcn.lookup && rn_vcn.token_fd && rn_vcn.import_dma;
+        if (!rn_vcn.ready) rn_log("vcn-zc: disabled (missing bridge or runtime dma-buf symbols)");
+    });
+}
+
+static void rn_vcn_flush(void) {        // rn_commit_mutex held
+    [rn_vcn_imports removeAllObjects];
+    NSMutableArray *gone = [NSMutableArray new];
+    pthread_mutex_lock(&rn_state_mutex);
+    for (RNSurface *s in rn_all.objectEnumerator) {
+        if (s->zcFrom) {
+            s->pagesStale = NO;
+            [gone addObject:s->zcFrom];
+            s->zcFrom = nil;
+            s->zcSeed = 0;
+        }
+        s->zcLag = 0;
+    }
+    pthread_mutex_unlock(&rn_state_mutex);
+    gone = nil;   // release RNVcnImport/rn_rt_buffer outside rn_state_mutex
+}
+
+static BOOL rn_vcn_on(void) {           // rn_commit_mutex held
+    rn_vcn_resolve();
+    static uint64_t nextCheck;
+    static BOOL fileOn = YES;
+    const uint64_t now = rn_now();
+    if (now >= nextCheck) {
+        const char *env = getenv("RN_NO_VCN_ZC");
+        const BOOL envOff = env && env[0] != '\0' && strcmp(env, "0") != 0;
+        fileOn = !envOff && access("/Users/Shared/rednavi-novcnzc", F_OK) != 0;
+        if (rn_vcn_imports) rn_vcn_sweep(0);
+        nextCheck = now + 1000000000ull;
+    }
+    if (atomic_load(&rn_vcn_fail_streak) >= RN_VCN_FAIL_LATCH && !atomic_exchange(&rn_vcn_latched, YES)) {
+        rn_log("vcn-zc: latched off after %u consecutive failures (gpu)", atomic_load(&rn_vcn_fail_streak));
+    }
+    const BOOL on = rn_vcn.ready && fileOn && !atomic_load(&rn_vcn_latched);
+    if (rn_vcn_was_on && !on) rn_vcn_flush();
+    rn_vcn_was_on = on;
+    return on;
+}
+
+static void rn_vcn_fail(const char *why) {   // rn_commit_mutex held
+    const uint32_t n = atomic_fetch_add(&rn_vcn_fail_streak, 1) + 1;
+    if (n >= RN_VCN_FAIL_LATCH && !atomic_exchange(&rn_vcn_latched, YES)) {
+        rn_log("vcn-zc: latched off after %u consecutive failures (%s)", n, why);
+        rn_vcn_flush();
+    }
+}
+
+static uint64_t rn_vcn_total_bytes(void) {
+    uint64_t total = 0;
+    for (RNVcnImport *imp in rn_vcn_imports) total += imp->size;
+    return total;
+}
+
+static void rn_vcn_sweep(uint64_t needBytes) {   // rn_commit_mutex held
+    if (!rn_vcn_imports) return;
+    const uint64_t now = rn_now();
+    const uint64_t ttl = (uint64_t)RN_PARKED_SECONDS * 1000000000ull;
+    for (NSInteger i = (NSInteger)rn_vcn_imports.count - 1; i >= 0; i--) {
+        RNVcnImport *imp = rn_vcn_imports[(NSUInteger)i];
+        if (now > imp->used && now - imp->used > ttl) [rn_vcn_imports removeObjectAtIndex:(NSUInteger)i];
+    }
+    while (rn_vcn_imports.count && (rn_vcn_imports.count >= RN_VCN_IMPORTS_CAP || rn_vcn_total_bytes() + needBytes > RN_VCN_IMPORTS_BYTES)) {
+        NSUInteger oldestIdx = 0;
+        uint64_t oldestAt = UINT64_MAX;
+        for (NSUInteger i = 0; i < rn_vcn_imports.count; i++) {
+            if (rn_vcn_imports[i]->used < oldestAt) { oldestAt = rn_vcn_imports[i]->used; oldestIdx = i; }
+        }
+        [rn_vcn_imports removeObjectAtIndex:oldestIdx];
+    }
+}
+
+static size_t rn_vcn_texel(uint32_t pf) {
+    switch (pf) {
+    case 10: return 1;
+    case 20: case 30: return 2;
+    case 60: return 4;
+    default: return 0;
+    }
+}
+
+static RNVcnImport *rn_vcn_find(RNSurface *s, struct rn_uc_share_lookup_result *lk) {   // rn_commit_mutex held
+    if (!rn_vcn_on() || s->scanout || s->plane >= 2 || IOSurfaceGetPlaneCount(s->io) != 2 ||
+        (s->texel != 1 && s->texel != 2 && s->texel != 4)) return nil;
+    memset(lk, 0, sizeof(*lk));
+    if (rn_vcn.lookup(s->sid, lk) != 0) { rn_n.zcMiss++; return nil; }
+    const size_t pl = s->plane;
+    const uint64_t off = lk->layout.offset[pl];
+    const uint64_t bpr = lk->layout.bpr[pl];
+    const BOOL layoutOk =
+        lk->layout.planes == 2 &&
+        lk->layout.fourcc == IOSurfaceGetPixelFormat(s->io) &&
+        rn_vcn_texel(lk->layout.mtl_pf[pl]) == s->texel &&
+        lk->layout.width == IOSurfaceGetWidth(s->io) &&
+        lk->layout.height == IOSurfaceGetHeight(s->io) &&
+        bpr >= (uint64_t)s->w * s->texel &&
+        (bpr % s->texel) == 0 &&
+        (off % s->texel) == 0 &&
+        off <= lk->size &&
+        bpr * s->h <= lk->size - off;
+    if (!layoutOk) { rn_n.zcLayout++; return nil; }
+    if (!rn_vcn_imports) rn_vcn_imports = [NSMutableArray new];
+    for (RNVcnImport *imp in rn_vcn_imports) {
+        if (imp->sid == s->sid && imp->tokenHi == lk->token_hi && imp->tokenLo == lk->token_lo && imp->size == lk->size) {
+            imp->used = rn_now();
+            return imp;
+        }
+    }
+    rn_vcn_sweep(lk->size);
+    const uint64_t t0 = rn_now();
+    const int fd = rn_vcn.token_fd(lk->token_hi, lk->token_lo, lk->size);
+    if (fd < 0) { rn_vcn_fail("token_fd"); return nil; }
+    rn_rt_buffer *buf = rn_vcn.import_dma(rn_rt(), fd, lk->size, RN_VCN_DMA_BUF_DEVICE_LOCAL);   // consumes fd on Ok & Err
+    if (!buf) { rn_vcn_fail("buffer_new_dma_buf"); return nil; }
+    RNVcnImport *imp = [RNVcnImport new];
+    imp->sid = s->sid;
+    imp->tokenHi = lk->token_hi;
+    imp->tokenLo = lk->token_lo;
+    imp->size = lk->size;
+    imp->b = buf;
+    imp->used = rn_now();
+    [rn_vcn_imports addObject:imp];
+    rn_n.zcImports++;
+    rn_n.zcImportNs += imp->used - t0;
+    return imp;
+}
+
 // ---- a command buffer's surfaces, and what follows its completion
 @implementation RNRecord {
 @public
@@ -331,6 +514,7 @@ static void rn_bump(IOSurfaceRef io) {
     id keep;                                        // the command buffer, from its commit to its completion
     NSMutableArray<RNSurface *> *loads;             // loaded by the preamble
     NSArray<RNSurface *> *counted;                  // IOSurfaceIncrementUseCount held until finish or failed commit
+    NSMutableArray<RNVcnImport *> *zcHeld;          // imported VRAM twin buffers referenced by preamble blits
     RedNaviMTLBuffer *picture;                      // a copy of a shown frame, for diagnosis
     size_t pictureW, pictureH;
     uint64_t place;                                 // rn_order at an explicit enqueue
@@ -407,13 +591,22 @@ static void rn_bump(IOSurfaceRef io) {
             pthread_mutex_lock(&rn_state_mutex); knownHead = s->head; pthread_mutex_unlock(&rn_state_mutex);
             if (knownHead < 0) knownHead = rn_scanout_presents() ? rn_display_head(s->io, s->w, s->h) : 0;
         }
+        struct rn_uc_share_lookup_result lk;
+        RNVcnImport *zc = rn_vcn_find(s, &lk);
         pthread_mutex_lock(&rn_state_mutex);
         if (knownHead >= 0 && knownHead < RN_HEADS) s->head = knownHead;
         const uint32_t seed = IOSurfaceGetSeed(s->io);
-        const BOOL need = !s->pagesStale && ((enqueued && s->loadedAt > place) || !s->valid || seed != s->agreed || (s->loads && s->loadQueue != queue));
-        if (need) { if (!s->valid) rn_n.first++; else if (seed != s->agreed) rn_n.seed++; else if (enqueued && s->loadedAt > place) rn_n.order++; else rn_n.other++; }
+        const BOOL hit = zc && lk.seed == seed;
+        const BOOL order = (enqueued && s->loadedAt > place) || (s->loads && s->loadQueue != queue);
+        const BOOL lag = zc && !hit && zc == s->zcFrom && s->valid && !order && (lk.flags & RN_SHARE_HOST_STALE) && s->zcLag < 8;
+        const BOOL newer = s->zcFrom && seed != s->zcSeed && !hit && !lag;
+        BOOL need;
+        if (hit) need = !s->valid || s->zcFrom != zc || s->zcSeed != seed || order;
+        else if (lag) { need = NO; s->zcLag++; rn_n.zcLag++; }
+        else need = (!s->pagesStale || newer) && (order || !s->valid || seed != s->agreed || newer);
+        if (need && !hit) { if (!s->valid) rn_n.first++; else if (seed != s->agreed || newer) rn_n.seed++; else if (enqueued && s->loadedAt > place) rn_n.order++; else rn_n.other++; }
         RNSurface *from = nil;      // CoreDisplay draws only what changed: a new surface of the ring starts from the newest frame
-        if (need && !s->valid && s->scanout && s->head >= 0 && s->head < RN_HEADS) {
+        if (need && !hit && !s->valid && s->scanout && s->head >= 0 && s->head < RN_HEADS) {
             RNSurface *cand = rn_newest[s->head];
             if (cand && cand != s && cand->valid && cand->w == s->w && cand->h == s->h && cand->bgr10 == s->bgr10) from = cand;
         }
@@ -421,10 +614,34 @@ static void rn_bump(IOSurfaceRef io) {
         if (need) {
             if (!preamble) preamble = rn_rt_command_buffer_new(queue);
             if (preamble && !e) e = rn_rt_blit_begin(preamble);
-            if (e && (from ? rn_rt_blit_copy_texture_whole(e, from->root->t, s->root->t) : rn_copy(e, s, YES, s->pages, s->offset, s->row))) {
+            BOOL copied = NO;
+            if (e) {
+                if (hit) {
+                    const size_t pl = s->plane;
+                    const rn_rt_buffer_layout l = {lk.layout.offset[pl], lk.layout.bpr[pl], (uint64_t)lk.layout.bpr[pl] * s->h};
+                    const uint32_t sz[3] = {(uint32_t)s->w, (uint32_t)s->h, 1};
+                    const rn_rt_texture_place place0 = {0, 0, {0, 0, 0}};
+                    copied = rn_rt_blit_copy_buffer_to_texture(e, zc->b, &l, sz, s->root->t, &place0, 0) != 0;
+                    if (copied) {
+                        if (!zcHeld) zcHeld = [NSMutableArray new];
+                        [zcHeld addObject:zc];
+                        zc->used = rn_now();
+                        atomic_store(&rn_vcn_fail_streak, 0);
+                    } else {
+                        rn_vcn_fail("blit_copy_buffer_to_texture");
+                    }
+                } else {
+                    copied = from ? rn_rt_blit_copy_texture_whole(e, from->root->t, s->root->t) : rn_copy(e, s, YES, s->pages, s->offset, s->row);
+                }
+            }
+            if (copied) {
+                id oldZc = nil;
                 pthread_mutex_lock(&rn_state_mutex);
-                s->valid = YES; s->agreed = seed; s->loads++; s->loadQueue = queue; s->loadedAt = ++rn_order; s->pagesStale = from != nil;
+                s->valid = YES; s->agreed = seed; s->loads++; s->loadQueue = queue; s->loadedAt = ++rn_order; s->zcLag = 0;
+                if (hit) { oldZc = s->zcFrom; s->zcFrom = zc; s->zcSeed = seed; s->pagesStale = (lk.flags & RN_SHARE_HOST_STALE) != 0; rn_n.zc++; }
+                else { oldZc = s->zcFrom; s->zcFrom = nil; s->zcSeed = 0; s->pagesStale = from != nil; }
                 pthread_mutex_unlock(&rn_state_mutex);
+                oldZc = nil;
                 if (!loads) loads = [NSMutableArray new];
                 [loads addObject:s];
                 rn_n.loads++; rn_n.loaded += s->h * s->row;
@@ -498,13 +715,19 @@ static void rn_bump(IOSurfaceRef io) {
     ok = rn_rt_command_buffer_commit(buffer) && ok;
     if (!ok) {
         NSArray<RNSurface *> *undo = nil;
-        @synchronized (self) { committed = NO; undo = counted; counted = nil; }
+        @synchronized (self) { committed = NO; undo = counted; counted = nil; zcHeld = nil; }
         for (RNSurface *s in undo) IOSurfaceDecrementUseCount(s->io);
     }
+    NSMutableArray *goneZc = ok ? nil : [NSMutableArray new];
     pthread_mutex_lock(&rn_state_mutex);
     for (RNSurface *s in used) { s->used = rn_now(); if (ok) s->last = self; }
-    if (!ok) for (RNSurface *s in used) { s->valid = NO; if (s->holder == self) s->holder = nil; }
+    if (!ok) for (RNSurface *s in used) {
+        s->valid = NO;
+        if (s->holder == self) s->holder = nil;
+        if (s->zcFrom) { [goneZc addObject:s->zcFrom]; s->zcFrom = nil; s->zcSeed = 0; s->pagesStale = NO; }
+    }
     pthread_mutex_unlock(&rn_state_mutex);
+    goneZc = nil;
     if (surfaces) pthread_mutex_unlock(&rn_commit_mutex);
     if (!ok) keep = nil;
     return ok;
@@ -552,18 +775,27 @@ static void rn_record_completed(void *context) {
         finished = YES;
         const BOOL bad = failed || rn_rt_command_buffer_status(c) == MTLCommandBufferStatusError ||
                          (preamble && rn_rt_command_buffer_status(preamble) == MTLCommandBufferStatusError);
+        if (bad && zcHeld.count > 0) atomic_fetch_add(&rn_vcn_fail_streak, 1);
+        NSMutableArray *goneZc = bad ? [NSMutableArray new] : nil;
         pthread_mutex_lock(&rn_state_mutex);
         for (RNSurface *s in loads) s->loads--;
-        if (bad) { for (RNSurface *s in used) if (!s->pagesStale) s->valid = NO; }      // a shown surface keeps its private picture: the pages are older still
+        if (bad) {
+            for (RNSurface *s in used) {
+                if (s->zcFrom) { [goneZc addObject:s->zcFrom]; s->zcFrom = nil; s->zcSeed = 0; s->valid = NO; s->pagesStale = NO; }
+                else if (!s->pagesStale) s->valid = NO;
+            }
+        }      // a shown surface keeps its private picture: the pages are older still
         else for (RNSurface *s in stored) {
             const uint32_t before = IOSurfaceGetSeed(s->io);
             rn_bump(s->io);
             if (before == s->agreed && IOSurfaceGetSeed(s->io) == before + 1) s->agreed = before + 1;
         }
         pthread_mutex_unlock(&rn_state_mutex);
+        goneZc = nil;
         // Release IOSurface use-counts AFTER the written-surface seed bump so producers never recycle before bump completes.
         for (RNSurface *s in counted) IOSurfaceDecrementUseCount(s->io);
         counted = nil;
+        zcHeld = nil;
         // A lease of a failed command buffer is not committed: the kext gives the same display surface at the next lease of this surface, or takes it back for another.
         if (!bad) for (unsigned i = 0; i < nframes; i++) rn_display_commit(&frames[i]);
         if (picture) { rn_picture_write(picture, pictureW, pictureH); picture = nil; }

@@ -99,6 +99,9 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <sys/random.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
 #include "gfx11.h"
 #include "rn_uapi.h"
 #include "vram_pool.h"
@@ -325,7 +328,7 @@ class RedNaviProbe : public IOService {
     // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
     // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
     // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
-    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; IOMemoryDescriptor *umd; uint32_t mapRefs; bool dying; };   // umd: a buffer over a caller's memory (RN_UC_BO_USERPTR), wired by prepare(); md is then null
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; IOMemoryDescriptor *umd; uint32_t mapRefs; bool dying; uint32_t holders; };   // umd: a buffer over a caller's memory (RN_UC_BO_USERPTR), wired by prepare(); md is then null
     VramPool devPool, visPool;
     IODeviceMemory *bar0Mem {nullptr};                    // the PCI aperture of VRAM (BAR0), whose first visPool.. bytes the CPU reaches
     int createVramBo(uint32_t size, bool visible);
@@ -409,7 +412,24 @@ class RedNaviProbe : public IOService {
     int present(uint32_t surface, bool wait);      // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
     static constexpr uint32_t kBoMaxBytes = 1u << 30;     // one buffer
+    struct RNShare {
+        bool used;
+        uint64_t tokHi, tokLo;
+        int boIdx;
+        uint32_t boGen;
+        class IOAccelRedNaviClient *owner;
+        task_t ownerTask;
+        uint32_t ownerUid;
+        uint32_t surfaceId, seed, pflags, generation;
+        struct rn_uc_share_layout layout;
+        uint32_t importers, lookups;
+    };
+    static constexpr uint32_t kShareCap = 1024;
+    static constexpr uint32_t kSharePerConn = 64;
+    static constexpr uint32_t kImportsPerConn = 512;
     RNBo *bos {nullptr};
+    uint32_t *slotGen {nullptr};                   // survives bos[idx] = {} in destroyBo (ABA guard for exported tokens)
+    RNShare *shares {nullptr};                     // cross-process VRAM token & IOSurface registry (guarded by boLock)
     uint64_t boBytes {0};                                 // host memory wired for buffers now
     uint64_t boBudget {4096ull << 20};                    // wired host memory cap across all clients (boot-arg rednavi_bo_budget_mb); 512 MB reserved for compositor
     uint32_t boCount {0};
@@ -460,7 +480,7 @@ class RedNaviProbe : public IOService {
     int vmGrab(int space, uint32_t waited);   // a VMID bound to the space, held (pinned) until vmUnpin; -1: ask again in a millisecond. waited: how many times it was asked before
     void vmGiveUp(int space);                 // the space stops asking
     void vmUnpin(int vmid);
-    bool vmMap(int space, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);   // copies the buffer's GART PTEs into the VMID's tables; false: the pool ran out (nothing stays mapped)
+    bool vmMap(int space, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages, bool readOnly = false);   // copies the buffer's PTEs into the VMID's tables; false: the pool ran out (nothing stays mapped)
     void vmUnmap(int space, uint64_t vaPage, uint32_t pages);
     IOLock *queueLock {nullptr};                   // sequence numbers, submits and resets of the compute queue, in that order
     uint32_t queueResets {0};
@@ -475,6 +495,7 @@ class RedNaviProbe : public IOService {
     IOLock *vmPtLock {nullptr};                    // VM page-table pool & PTE MMIO writes (never nested with boLock)
     int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true, IOMemoryDescriptor *umd = nullptr, bool privileged = true);   // umd: caller's memory; privileged: compositor/kernel may use the reserved headroom
     void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
+    void releaseBo(int idx, class IOAccelRedNaviClient *by); // revokes by's shares, decrements holders, destroys outside boLock when last
     friend class IOAccelRedNaviClient;
 public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
@@ -885,7 +906,8 @@ void RedNaviProbe::publishSecondaryHead(bool queuesReady) {
     }
     h->setProperty("display-mode", "inherit-gop");
     h->setProperty("display-fixed-mode", kOSBooleanTrue);
-    h->setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
+    // RedNaviFB and RedNaviAccel2 require IORegistry uapi-version == 11 (display_policy.h kExpectedUapiVersion) for ordered-inherit bring-up; RN_UC_INFO.version reports 12 for UAPI v12 VRAM sharing.
+    h->setProperty("uapi-version", 11ull, 32);
     h->setProperty("gfx-queue-ready", queuesReady ? kOSBooleanTrue : kOSBooleanFalse);
     h->setProperty("rednavi-fb-ready", kOSBooleanTrue);
     headNub1 = h;
@@ -7881,6 +7903,12 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 // several per frame), then in 1 ms sleeps as before. `ms` counts only the sleeps.
 #define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
 
+struct RNLockGuard {
+    IOLock *l;
+    explicit RNLockGuard(IOLock *lk) : l(lk) { if (l) IOLockLock(l); }
+    ~RNLockGuard() { if (l) IOLockUnlock(l); }
+};
+
 class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
     static constexpr uint32_t kMaxHandles = 32768;
@@ -7891,8 +7919,14 @@ class IOAccelRedNaviClient : public IOUserClient {
     IOLock *lock {nullptr};
     bool closing {false};
     uint32_t waiters {0};
+    static constexpr uint8_t HF_IMPORTED = 1u;
+    static constexpr uint8_t HF_RO = 2u;
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
+    uint8_t *hflags {nullptr};                     // per-handle flags (HF_IMPORTED, HF_RO)
     uint32_t boUsed {0};
+    uint32_t imports {0};
+    uint32_t ownerUid {0};
+    bool wsTrusted {false};                        // uid 88 && proc_selfname == "WindowServer"
     struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; };
     static constexpr uint32_t kMaxMaps = 65536;
     Map *maps {nullptr};                           // what is mapped in this connection's address space
@@ -8028,9 +8062,18 @@ class IOAccelRedNaviClient : public IOUserClient {
             gpuOwner->vmFree(space);
             space = 0;
         }
-        for (uint32_t i = 0; i < kMaxHandles; i++)
-            if (boIdx[i] >= 0) { gpuOwner->destroyBo(boIdx[i]); boIdx[i] = -1; }
+        if (gpuOwner->boLock && gpuOwner->shares) {
+            IOLockLock(gpuOwner->boLock);
+            for (uint32_t i = 0; i < RedNaviProbe::kShareCap; i++)
+                if (gpuOwner->shares[i].used && gpuOwner->shares[i].owner == this) gpuOwner->shares[i] = {};
+            IOLockUnlock(gpuOwner->boLock);
+        }
+        for (uint32_t i = 0; i < kMaxHandles; i++) {
+            if (boIdx[i] >= 0) { gpuOwner->releaseBo(boIdx[i], nullptr); boIdx[i] = -1; }
+            if (hflags) hflags[i] = 0;
+        }
         boUsed = 0;
+        imports = 0;
         if (fenceIdx >= 0) { gpuOwner->destroyBo(fenceIdx); fenceIdx = -1; }
     }
     uint32_t fenceNow() const {
@@ -8275,10 +8318,12 @@ public:
         gpuOwner = OSDynamicCast(RedNaviProbe, provider);
         lock = IOLockAlloc();
         boIdx = static_cast<int *>(IOMalloc(sizeof(int) * kMaxHandles));
+        hflags = static_cast<uint8_t *>(IOMalloc(sizeof(uint8_t) * kMaxHandles));
         maps = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
         sync = static_cast<Syncobj *>(IOMalloc(sizeof(Syncobj) * kMaxSync));
-        if (!boIdx || !maps || !sync) return false;
+        if (!boIdx || !hflags || !maps || !sync) return false;
         for (uint32_t i = 0; i < kMaxHandles; i++) boIdx[i] = -1;
+        memset(hflags, 0, sizeof(uint8_t) * kMaxHandles);
         if (!gpuOwner || !lock) return false;
         memset(maps, 0, sizeof(Map) * kMaxMaps);
         memset(sync, 0, sizeof(Syncobj) * kMaxSync);
@@ -8295,6 +8340,7 @@ public:
         if (lock && gpuOwner && boIdx && maps) freeAll();                // normally clientClose did it already
         if (lock) { IOLockFree(lock); lock = nullptr; }
         if (boIdx) { IOFree(boIdx, sizeof(int) * kMaxHandles); boIdx = nullptr; }
+        if (hflags) { IOFree(hflags, sizeof(uint8_t) * kMaxHandles); hflags = nullptr; }
         if (maps) { IOFree(maps, sizeof(Map) * kMaxMaps); maps = nullptr; }
         if (sync) { IOFree(sync, sizeof(Syncobj) * kMaxSync); sync = nullptr; }
         IOUserClient::free();
@@ -8318,7 +8364,8 @@ public:
         if (!gpuOwner || !lock) return kIOReturnBadArgument;
         IOLockLock(lock);
         const int idx = boOf(type);
-        IOMemoryDescriptor *md = idx < 0 ? nullptr : gpuOwner->bos[idx].dom ? gpuOwner->bos[idx].vmd : static_cast<IOMemoryDescriptor *>(gpuOwner->bos[idx].md);
+        const bool isImported = idx >= 0 && hflags && (hflags[type - 1] & HF_IMPORTED) != 0;
+        IOMemoryDescriptor *md = (idx < 0 || isImported) ? nullptr : gpuOwner->bos[idx].dom ? gpuOwner->bos[idx].vmd : static_cast<IOMemoryDescriptor *>(gpuOwner->bos[idx].md);
         const bool vis = idx >= 0 && gpuOwner->bos[idx].dom == RN_BO_VRAM_VISIBLE;
         if (md) md->retain();
         IOLockUnlock(lock);
@@ -8376,6 +8423,7 @@ public:
                                           : gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false, nullptr, isCompositor || setDirect);   // not in the GART window: the address spaces map it from its page list
                 if (idx < 0) { rc = kIOReturnNoResources; break; }
                 boIdx[h] = idx;
+                if (hflags) hflags[h] = 0;
                 boUsed++;
                 rn_uc_bo_info *o = static_cast<rn_uc_bo_info *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
@@ -8400,6 +8448,7 @@ public:
                 const int idx = gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false, umd, isCompositor || setDirect);   // like any host buffer: the address spaces map it from its page list
                 if (idx < 0) { umd->release(); rc = kIOReturnNoResources; break; }
                 boIdx[h] = idx;
+                if (hflags) hflags[h] = 0;
                 boUsed++;
                 rn_uc_bo_info *o = static_cast<rn_uc_bo_info *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
@@ -8414,7 +8463,12 @@ public:
                 const int idx = boOf(handle);
                 if (idx < 0) break;
                 for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used && maps[i].handle == handle) unmapSlot(i);
-                gpuOwner->destroyBo(idx);
+                const bool imported = hflags && (hflags[handle - 1] & HF_IMPORTED) != 0;
+                gpuOwner->releaseBo(idx, imported ? nullptr : this);
+                if (hflags) {
+                    if ((hflags[handle - 1] & HF_IMPORTED) && imports > 0) imports--;
+                    hflags[handle - 1] = 0;
+                }
                 boIdx[handle - 1] = -1;
                 boUsed--;
                 rc = kIOReturnSuccess;
@@ -8646,7 +8700,8 @@ public:
                 }
                 if (clash) break;
                 if (slot == kMaxMaps) { rc = kIOReturnNoResources; break; }
-                if (!gpuOwner->vmMap(space, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096))) { rc = kIOReturnNoResources; break; }
+                const bool readOnly = hflags && (hflags[in->handle - 1] & HF_RO) != 0;
+                if (!gpuOwner->vmMap(space, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096), readOnly)) { rc = kIOReturnNoResources; break; }
                 maps[slot] = {va, in->size, in->handle, true};
                 rc = kIOReturnSuccess;
             }
@@ -8840,6 +8895,220 @@ public:
                 rc = kIOReturnSuccess;
             }
             break;
+        case RN_UC_BO_EXPORT:
+            if (sized(args, sizeof(rn_uc_bo_export), sizeof(rn_uc_bo_export_result))) {
+                const rn_uc_bo_export *in = static_cast<const rn_uc_bo_export *>(args->structureInput);
+                const int idx = boOf(in->handle);
+                if (idx < 0 || in->flags != 0) break;
+                if (hflags && (hflags[in->handle - 1] & HF_IMPORTED)) { rc = kIOReturnNotPrivileged; break; }
+                uint64_t tokHi = 0, tokLo = 0, boSize = 0;
+                uint32_t boGen = 0;
+                {
+                    RNLockGuard g(gpuOwner->boLock);
+                    if (!gpuOwner->shares || !gpuOwner->slotGen || idx >= static_cast<int>(RedNaviProbe::kBoCap)) { rc = kIOReturnNoResources; break; }
+                    const RedNaviProbe::RNBo &b = gpuOwner->bos[idx];
+                    if (!b.size || b.dying) { rc = kIOReturnNotFound; break; }
+                    if (b.dom != RN_BO_VRAM || b.fixed || b.umd) { rc = kIOReturnUnsupported; break; }
+                    const uint32_t curGen = gpuOwner->slotGen[idx];
+                    int existing = -1, freeSlot = -1;
+                    uint32_t myShares = 0;
+                    for (uint32_t i = 0; i < RedNaviProbe::kShareCap; i++) {
+                        const RedNaviProbe::RNShare &sh = gpuOwner->shares[i];
+                        if (!sh.used) { if (freeSlot < 0) freeSlot = static_cast<int>(i); continue; }
+                        if (sh.owner == this) {
+                            myShares++;
+                            if (sh.boIdx == idx && sh.boGen == curGen) existing = static_cast<int>(i);
+                        }
+                    }
+                    if (existing >= 0) {
+                        const RedNaviProbe::RNShare &sh = gpuOwner->shares[existing];
+                        tokHi = sh.tokHi; tokLo = sh.tokLo; boGen = sh.boGen; boSize = b.size;
+                    } else {
+                        if (myShares >= RedNaviProbe::kSharePerConn || freeSlot < 0) { rc = kIOReturnNoResources; break; }
+                        uint64_t tok[2] = {0, 0};
+                        do { read_random(tok, sizeof(tok)); } while (tok[0] == 0 && tok[1] == 0);
+                        RedNaviProbe::RNShare &sh = gpuOwner->shares[freeSlot];
+                        sh = {};
+                        sh.used = true;
+                        sh.tokHi = tok[0];
+                        sh.tokLo = tok[1];
+                        sh.boIdx = idx;
+                        sh.boGen = curGen;
+                        sh.owner = this;
+                        sh.ownerTask = ownerTask;
+                        sh.ownerUid = ownerUid;
+                        tokHi = sh.tokHi; tokLo = sh.tokLo; boGen = sh.boGen; boSize = b.size;
+                    }
+                }
+                rn_uc_bo_export_result *o = static_cast<rn_uc_bo_export_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->token_hi = tokHi;
+                o->token_lo = tokLo;
+                o->size = boSize;
+                o->gen = boGen;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_BO_IMPORT:
+            if (sized(args, sizeof(rn_uc_bo_import), sizeof(rn_uc_bo_info))) {
+                const rn_uc_bo_import *in = static_cast<const rn_uc_bo_import *>(args->structureInput);
+                if ((in->flags & ~RN_IMPORT_RW) != 0) break;
+                if (in->token_hi == 0 && in->token_lo == 0) { rc = kIOReturnNotFound; break; }
+                if (imports >= RedNaviProbe::kImportsPerConn) { rc = kIOReturnNoResources; break; }
+                uint32_t h = 0;
+                while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
+                int outIdx = -1;
+                uint64_t outOff = 0, outSize = 0;
+                uint32_t outDom = 0;
+                bool outRw = false;
+                {
+                    RNLockGuard g(gpuOwner->boLock);
+                    if (!gpuOwner->shares || !gpuOwner->slotGen) { rc = kIOReturnNoResources; break; }
+                    int found = -1;
+                    for (uint32_t i = 0; i < RedNaviProbe::kShareCap; i++) {
+                        const RedNaviProbe::RNShare &sh = gpuOwner->shares[i];
+                        const uint64_t diff = (sh.tokHi ^ in->token_hi) | (sh.tokLo ^ in->token_lo);
+                        const int match = (sh.used && diff == 0);
+                        found = match ? static_cast<int>(i) : found;
+                    }
+                    if (found < 0) { rc = kIOReturnNotFound; break; }
+                    RedNaviProbe::RNShare &sh = gpuOwner->shares[found];
+                    if (sh.boIdx < 0 || sh.boIdx >= static_cast<int>(RedNaviProbe::kBoCap)) { rc = kIOReturnNotFound; break; }
+                    RedNaviProbe::RNBo &b = gpuOwner->bos[sh.boIdx];
+                    if (!b.size || b.dying || gpuOwner->slotGen[sh.boIdx] != sh.boGen || b.dom != RN_BO_VRAM || b.fixed || b.umd) {
+                        rc = kIOReturnNotFound;
+                        break;
+                    }
+                    outRw = (in->flags & RN_IMPORT_RW) != 0 && ownerUid == sh.ownerUid;
+                    b.holders++;
+                    sh.importers++;
+                    outIdx = sh.boIdx;
+                    outOff = b.vramOff;
+                    outSize = b.size;
+                    outDom = b.dom;
+                }
+                boIdx[h] = outIdx;
+                if (hflags) hflags[h] = HF_IMPORTED | (outRw ? 0 : HF_RO);
+                imports++;
+                boUsed++;
+                rn_uc_bo_info *o = static_cast<rn_uc_bo_info *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->handle = h + 1;
+                o->flags = outDom;
+                o->gpu_va = outOff;
+                o->size = outSize;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_SHARE_PUBLISH:
+            if (sized(args, sizeof(rn_uc_share_publish), sizeof(rn_uc_share_publish_result))) {
+                const rn_uc_share_publish *in = static_cast<const rn_uc_share_publish *>(args->structureInput);
+                if (in->surface_id == 0 || (in->flags & ~(RN_SHARE_UNPUBLISH | RN_SHARE_HOST_STALE)) != 0) break;
+                if (in->token_hi == 0 && in->token_lo == 0) { rc = kIOReturnNotFound; break; }
+                uint32_t outImp = 0, outLook = 0, outOk = 0;
+                {
+                    RNLockGuard g(gpuOwner->boLock);
+                    if (!gpuOwner->shares || !gpuOwner->slotGen) { rc = kIOReturnNoResources; break; }
+                    int found = -1;
+                    for (uint32_t i = 0; i < RedNaviProbe::kShareCap; i++) {
+                        const RedNaviProbe::RNShare &sh = gpuOwner->shares[i];
+                        const uint64_t diff = (sh.tokHi ^ in->token_hi) | (sh.tokLo ^ in->token_lo);
+                        const int match = (sh.used && diff == 0);
+                        found = match ? static_cast<int>(i) : found;
+                    }
+                    if (found < 0) { rc = kIOReturnNotFound; break; }
+                    RedNaviProbe::RNShare &sh = gpuOwner->shares[found];
+                    if (sh.ownerTask != ownerTask) { rc = kIOReturnNotPrivileged; break; }
+                    if (sh.boIdx < 0 || sh.boIdx >= static_cast<int>(RedNaviProbe::kBoCap)) { rc = kIOReturnNotFound; break; }
+                    const RedNaviProbe::RNBo &b = gpuOwner->bos[sh.boIdx];
+                    if (!b.size || b.dying || gpuOwner->slotGen[sh.boIdx] != sh.boGen) { rc = kIOReturnNotFound; break; }
+                    if (in->flags & RN_SHARE_UNPUBLISH) {
+                        if (sh.surfaceId == in->surface_id) {
+                            sh.surfaceId = 0;
+                            sh.seed = 0;
+                            sh.pflags = 0;
+                            sh.layout = {};
+                            sh.generation++;
+                        }
+                    } else {
+                        const struct rn_uc_share_layout &l = in->layout;
+                        if (l.planes != 2 || l.width == 0 || l.height == 0) { rc = kIOReturnBadArgument; break; }
+                        bool bad = false;
+                        for (uint32_t pl = 0; pl < 2; pl++) {
+                            const uint64_t rows = (pl == 0) ? static_cast<uint64_t>(l.height) : (static_cast<uint64_t>(l.height) + 1ull) / 2ull;
+                            if (l.bpr[pl] == 0 || (l.bpr[pl] % 256u) != 0 || (l.offset[pl] & 4095ull) != 0 ||
+                                l.offset[pl] > b.size || static_cast<uint64_t>(l.bpr[pl]) > (b.size - l.offset[pl]) / rows) {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        if (bad) { rc = kIOReturnBadArgument; break; }
+                        bool conflict = false;
+                        for (uint32_t i = 0; i < RedNaviProbe::kShareCap; i++) {
+                            RedNaviProbe::RNShare &o = gpuOwner->shares[i];
+                            if (!o.used || static_cast<int>(i) == found || o.surfaceId != in->surface_id) continue;
+                            if (o.ownerTask != ownerTask) { conflict = true; break; }
+                        }
+                        if (conflict) { rc = kIOReturnExclusiveAccess; break; }
+                        for (uint32_t i = 0; i < RedNaviProbe::kShareCap; i++) {
+                            RedNaviProbe::RNShare &o = gpuOwner->shares[i];
+                            if (!o.used || static_cast<int>(i) == found || o.surfaceId != in->surface_id) continue;
+                            o.surfaceId = 0;
+                        }
+                        sh.surfaceId = in->surface_id;
+                        sh.seed = in->seed;
+                        sh.pflags = in->flags;
+                        sh.layout = l;
+                        sh.generation++;
+                    }
+                    outImp = (b.holders > 1) ? (b.holders - 1) : 0u;
+                    outLook = sh.lookups;
+                    outOk = (outImp > 0 && sh.lookups > 0) ? 1u : 0u;
+                }
+                rn_uc_share_publish_result *o = static_cast<rn_uc_share_publish_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->importers = outImp;
+                o->lookups = outLook;
+                o->consumer_ok = outOk;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_SHARE_LOOKUP:
+            if (sized(args, sizeof(rn_uc_share_lookup), sizeof(rn_uc_share_lookup_result))) {
+                const rn_uc_share_lookup *in = static_cast<const rn_uc_share_lookup *>(args->structureInput);
+                if (in->surface_id == 0 || in->flags != 0) break;
+                rn_uc_share_lookup_result out {};
+                {
+                    RNLockGuard g(gpuOwner->boLock);
+                    if (!gpuOwner->shares || !gpuOwner->slotGen) { rc = kIOReturnNoResources; break; }
+                    int found = -1;
+                    for (uint32_t i = 0; i < RedNaviProbe::kShareCap; i++) {
+                        if (gpuOwner->shares[i].used && gpuOwner->shares[i].surfaceId == in->surface_id) {
+                            found = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    if (found < 0) { rc = kIOReturnNotFound; break; }
+                    RedNaviProbe::RNShare &sh = gpuOwner->shares[found];
+                    if (!(wsTrusted || ownerUid == 0 || ownerUid == sh.ownerUid)) { rc = kIOReturnNotPrivileged; break; }
+                    if (sh.boIdx < 0 || sh.boIdx >= static_cast<int>(RedNaviProbe::kBoCap)) { rc = kIOReturnNotFound; break; }
+                    const RedNaviProbe::RNBo &b = gpuOwner->bos[sh.boIdx];
+                    if (!b.size || b.dying || gpuOwner->slotGen[sh.boIdx] != sh.boGen) { rc = kIOReturnNotFound; break; }
+                    sh.lookups++;
+                    out.token_hi = sh.tokHi;
+                    out.token_lo = sh.tokLo;
+                    out.size = b.size;
+                    out.seed = sh.seed;
+                    out.flags = sh.pflags;
+                    out.generation = sh.generation;
+                    out.layout = sh.layout;
+                }
+                rn_uc_share_lookup_result *o = static_cast<rn_uc_share_lookup_result *>(args->structureOutput);
+                *o = out;
+                rc = kIOReturnSuccess;
+            }
+            break;
         }
         IOLockUnlock(lock);
         return rc;
@@ -9009,6 +9278,10 @@ IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32
     IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);
     if (!c) return kIOReturnNoMemory;
     c->ownerTask = owningTask;
+    c->ownerUid = kauth_cred_getuid(kauth_cred_get());
+    char procName[32] = {};
+    proc_selfname(procName, sizeof(procName));
+    c->wsTrusted = (c->ownerUid == 88 && strcmp(procName, "WindowServer") == 0);
     if (!c->initWithTask(owningTask, securityID, type) || !c->attach(this) || !c->start(this)) {
         c->detach(this);
         c->release();
@@ -9017,12 +9290,6 @@ IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32
     *handler = c;
     return kIOReturnSuccess;
 }
-
-struct RNLockGuard {
-    IOLock *l;
-    explicit RNLockGuard(IOLock *lk) : l(lk) { if (l) IOLockLock(l); }
-    ~RNLockGuard() { if (l) IOLockUnlock(l); }
-};
 
 void RedNaviProbe::destroyBo(int idx) {
     RNBo dying {};
@@ -9057,6 +9324,22 @@ void RedNaviProbe::destroyBo(int idx) {
     if (dying.bus) IOFree(dying.bus, sizeof(uint64_t) * (dying.size / 4096));
     if (dying.dma) { dying.dma->complete(); dying.dma->clearMemoryDescriptor(); dying.dma->release(); }
     if (dying.umd) { dying.umd->complete(); dying.umd->release(); } else if (dying.md) dying.md->release();
+}
+
+void RedNaviProbe::releaseBo(int idx, IOAccelRedNaviClient *by) {
+    bool last = false;
+    {
+        RNLockGuard g(boLock);
+        if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size) return;
+        if (shares && by) {
+            for (uint32_t i = 0; i < kShareCap; i++)
+                if (shares[i].used && shares[i].boIdx == idx && shares[i].owner == by) shares[i] = {};
+        }
+        if (bos[idx].holders > 1) { bos[idx].holders--; return; }
+        bos[idx].dying = true;
+        last = true;
+    }
+    if (last) destroyBo(idx);
 }
 
 static inline uint64_t rnRd64(struct rn_device *adev, uint64_t off) {
@@ -9200,7 +9483,7 @@ void RedNaviProbe::vmUnpin(int vmid) {
     if (vmid >= 1 && vmid <= static_cast<int>(kVmHw) && vmSlot[vmid].pins) vmSlot[vmid].pins--;
 }
 
-bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages) {
+bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages, bool readOnly) {
     const uint64_t *bus = nullptr;
     bool vram = false;
     uint64_t vramPa = 0;
@@ -9236,7 +9519,9 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
             if (run > 64u) run = 64u;
             for (uint32_t j = 0; j < run; j++) {
                 const uint32_t bp = boPage + done + j;
-                ptes[j] = vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(bp) * 4096) : ncData ? rn_system_pte_nc(bus[bp]) : rn_system_pte(bus[bp]);
+                uint64_t pte = vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(bp) * 4096) : ncData ? rn_system_pte_nc(bus[bp]) : rn_system_pte(bus[bp]);
+                if (vram && readOnly) pte &= ~0x50ull;
+                ptes[j] = pte;
             }
             rn_vram_wr_ptes(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, ptes, run);
             done += run;
@@ -9344,7 +9629,8 @@ int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart, IOMe
             }
             const int idx = slot;
             if (static_cast<uint32_t>(slot) == boCount) boCount++;
-            bos[idx] = {md, dma, gart ? 0x2000000000ull + static_cast<uint64_t>(gartNextPage) * 4096 : 0, size, bus, gart, nullptr, 0, 0, false, umd};
+            bos[idx] = {md, dma, gart ? 0x2000000000ull + static_cast<uint64_t>(gartNextPage) * 4096 : 0, size, bus, gart, nullptr, 0, 0, false, umd, 0, false, 1};
+            if (slotGen && ++slotGen[idx] == 0) slotGen[idx] = 1;
             if (gart) gartNextPage += pages;
             boBytes += size;
             return idx;
@@ -9373,7 +9659,8 @@ int RedNaviProbe::createVramBo(uint32_t size, bool visible) {
         if (static_cast<uint32_t>(slot) == boCount) boCount++;
         // Reserve the slot and VRAM range under boLock, then map and zero visible BAR0 outside boLock so
         // another process allocating a visible VRAM slab never stalls WindowServer's vmGrab/RN_UC_SUBMIT.
-        bos[slot] = {nullptr, nullptr, 0, size, nullptr, false, nullptr, off, visible ? RN_BO_VRAM_VISIBLE : RN_BO_VRAM};
+        bos[slot] = {nullptr, nullptr, 0, size, nullptr, false, nullptr, off, visible ? RN_BO_VRAM_VISIBLE : RN_BO_VRAM, false, nullptr, 0, false, 1};
+        if (slotGen && ++slotGen[slot] == 0) slotGen[slot] = 1;
     }
     if (!visible) return slot;
     IOMemoryDescriptor *vmd = bar0Mem ? IODeviceMemory::withSubRange(bar0Mem, off, size) : nullptr;
@@ -9472,7 +9759,8 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
     IOMemoryDescriptor *vmd = IODeviceMemory::withSubRange(bar0Mem, off, bytes);
     if (!vmd) return -1;
     if (static_cast<uint32_t>(slot) == boCount) boCount++;
-    bos[slot] = {nullptr, nullptr, 0, static_cast<uint32_t>(bytes), nullptr, false, vmd, off, RN_BO_VRAM_VISIBLE, true};
+    bos[slot] = {nullptr, nullptr, 0, static_cast<uint32_t>(bytes), nullptr, false, vmd, off, RN_BO_VRAM_VISIBLE, true, nullptr, 0, false, 1};
+    if (slotGen && ++slotGen[slot] == 0) slotGen[slot] = 1;
     return slot;
 }
 
@@ -10828,8 +11116,12 @@ bool RedNaviProbe::start(IOService *provider) {
     boLock = IOLockAlloc();
     vmPtLock = IOLockAlloc();
     bos = static_cast<RNBo *>(IOMalloc(sizeof(RNBo) * kBoCap));
-    if (!bos) return false;
+    slotGen = static_cast<uint32_t *>(IOMalloc(sizeof(uint32_t) * kBoCap));
+    shares = static_cast<RNShare *>(IOMalloc(sizeof(RNShare) * kShareCap));
+    if (!bos || !slotGen || !shares) return false;
     memset(bos, 0, sizeof(RNBo) * kBoCap);
+    memset(slotGen, 0, sizeof(uint32_t) * kBoCap);
+    memset(shares, 0, sizeof(RNShare) * kShareCap);
     {
         uint32_t mb = 0;
         if (bootArg("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 16384) boBudget = static_cast<uint64_t>(mb) << 20;
@@ -10942,7 +11234,8 @@ bool RedNaviProbe::start(IOService *provider) {
         }
         // Publish observed readiness separately from framebuffer ownership and service registration.
         if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
-        setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
+        // RedNaviFB and RedNaviAccel2 require IORegistry uapi-version == 11 (display_policy.h kExpectedUapiVersion) for ordered-inherit bring-up; RN_UC_INFO.version reports 12 for UAPI v12 VRAM sharing.
+        setProperty("uapi-version", 11ull, 32);
         setProperty("gfx-queue-ready", queuesReady ? kOSBooleanTrue : kOSBooleanFalse);
         // Keep UCLK locked on GOP-inherit (GOP static watermarks glitch on UCLK P-state switches).
         if (dcn321DmubUp) {
@@ -11074,7 +11367,8 @@ bool RedNaviProbe::start(IOService *provider) {
     trace("start: memory clock");
     if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(uclkMustLock(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
     if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
-    setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
+    // RedNaviFB and RedNaviAccel2 require IORegistry uapi-version == 11 (display_policy.h kExpectedUapiVersion) for ordered-inherit bring-up; RN_UC_INFO.version reports 12 for UAPI v12 VRAM sharing.
+    setProperty("uapi-version", 11ull, 32);
     setProperty("gfx-queue-ready", (gpuLive && doorbellKeep && gfxQueueOk) ? kOSBooleanTrue : kOSBooleanFalse);
     trace("start: register service");
     registerService();
@@ -11225,6 +11519,8 @@ void RedNaviProbe::stop(IOService *provider) {
     VramPool *const pools[] = {&devPool, &visPool};
     for (VramPool *p : pools) { if (p->seg) IOFree(p->seg, sizeof(VramPool::Seg) * VramPool::kMax); *p = {}; }
     if (bos) { IOFree(bos, sizeof(RNBo) * kBoCap); bos = nullptr; }
+    if (slotGen) { IOFree(slotGen, sizeof(uint32_t) * kBoCap); slotGen = nullptr; }
+    if (shares) { IOFree(shares, sizeof(RNShare) * kShareCap); shares = nullptr; }
     if (boLock) { IOLockFree(boLock); boLock = nullptr; }
     if (vmPtLock) { IOLockFree(vmPtLock); vmPtLock = nullptr; }
     if (queueLock) { IOLockFree(queueLock); queueLock = nullptr; }

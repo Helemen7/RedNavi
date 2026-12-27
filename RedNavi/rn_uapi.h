@@ -12,7 +12,7 @@
 
 #include "rn_drm_uapi.h"
 
-#define RN_UAPI_VERSION 11
+#define RN_UAPI_VERSION 12
 
 enum {
     RN_UC_INFO = 0,        // out rn_uc_info
@@ -37,6 +37,10 @@ enum {
     RN_UC_VRAM_PEEK = 18,        // in rn_uc_vram_peek, out rn_uc_vram_peek_result (debugging: reads VRAM through the index/data registers, any offset)
     RN_UC_BO_USERPTR = 21,       // in rn_uc_bo_userptr, out rn_uc_bo_info: a buffer over a page-aligned range of the caller's own memory (an IOSurface's), wired for the buffer's life
     RN_UC_FB_OVERRIDE = 20,      // in: n x 24 bytes (kind, selector, result, unused, value), 0 to 16 entries: the answers RedNaviFB gives to framebuffer attributes (experiments; an empty input clears them)
+    RN_UC_BO_EXPORT = 22,        // in rn_uc_bo_export, out rn_uc_bo_export_result
+    RN_UC_BO_IMPORT = 23,        // in rn_uc_bo_import, out rn_uc_bo_info (handle local to the importer)
+    RN_UC_SHARE_PUBLISH = 24,    // in rn_uc_share_publish, out rn_uc_share_publish_result
+    RN_UC_SHARE_LOOKUP = 25,     // in rn_uc_share_lookup, out rn_uc_share_lookup_result
     RN_UC_COUNT
 };
 
@@ -290,6 +294,76 @@ struct rn_uc_diag {
     uint32_t flush_failures, flush_last_ack;  // TLB flushes (engine 17) whose acknowledge never came, and the last acknowledge register read
     uint32_t queue_resets, gfx_queue_resets;  // resets of the compute and of the graphics queue since boot (all connections)
     uint32_t gfx_rptr, gfx_wptr;              // the graphics ring's read pointer word and the dwords written to it (modulo 2^32)
+};
+
+
+// UAPI v12: cross-process sharing of device-local VRAM buffers (RN_BO_VRAM from RN_UC_BO_CREATE).
+// Tokens are 128-bit random capabilities; only the owner can export/publish and foreign imports
+// are mapped read-only unless uid matches and RN_IMPORT_RW is requested.
+struct rn_uc_bo_export {
+    uint32_t handle;
+    uint32_t flags;            // reserved, must be 0
+};
+
+struct rn_uc_bo_export_result {
+    uint64_t token_hi, token_lo;
+    uint64_t size;
+    uint32_t gen;
+    uint32_t pad;
+};
+
+#define RN_IMPORT_RW 1u
+struct rn_uc_bo_import {
+    uint64_t token_hi, token_lo;
+    uint32_t flags;            // 0 or RN_IMPORT_RW (same uid only)
+    uint32_t pad;
+};
+
+struct rn_uc_share_layout {
+    uint32_t fourcc;           // 'x420', 'xf20', '420v', '420f'
+    uint32_t width, height;
+    uint32_t planes;           // 2
+    uint64_t offset[2];        // byte offset of each plane in the buffer (4 KiB-aligned)
+    uint32_t bpr[2];           // row pitch in bytes (multiple of 256)
+    uint32_t mtl_pf[2];        // MTLPixelFormat per plane: 20/60 (R16/RG16) or 10/30 (R8/RG8)
+};
+
+#define RN_SHARE_UNPUBLISH  1u
+#define RN_SHARE_HOST_STALE 2u
+struct rn_uc_share_publish {
+    uint32_t surface_id;       // IOSurfaceGetID
+    uint32_t seed;             // IOSurfaceGetSeed after writer unlock
+    uint64_t token_hi, token_lo;
+    uint32_t flags, pad;
+    struct rn_uc_share_layout layout;
+};
+
+struct rn_uc_share_publish_result {
+    uint32_t importers;
+    uint32_t lookups;
+    uint32_t consumer_ok;
+    uint32_t pad;
+};
+
+struct rn_uc_share_lookup {
+    uint32_t surface_id;
+    uint32_t flags;            // reserved, must be 0
+};
+
+struct rn_uc_share_lookup_result {
+    uint64_t token_hi, token_lo;
+    uint64_t size;
+    uint32_t seed, flags, generation, pad;
+    struct rn_uc_share_layout layout;
+};
+
+// Unlinked temp-file payload used as the dma-buf fd passed between RADV and the bridge.
+#define RN_BO_TOKEN_MAGIC 0x54424E52u
+struct rn_bo_token_blob {
+    uint32_t magic, version;
+    uint64_t token_hi, token_lo;
+    uint64_t size;
+    uint32_t flags, pad;
 };
 
 #endif

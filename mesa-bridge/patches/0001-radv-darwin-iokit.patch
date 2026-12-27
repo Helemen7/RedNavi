@@ -44,7 +44,7 @@ new file mode 100644
 index 0000000..a82a8d2
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1599 @@
+@@ -0,0 +1,1973 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -65,11 +65,16 @@ index 0000000..a82a8d2
 +#include <dlfcn.h>
 +#include <errno.h>
 +#include <execinfo.h>
++#include <fcntl.h>
++#include <libproc.h>
++#include <unistd.h>
 +#include <mach/mach.h>
 +#include <pthread.h>
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
 +#include <time.h>
 +
 +#define RN_HANG_RESET_MS 7000u                                /* no progress of a queue for this long inside one wait: reset it (the kext's own hang time is 8 s) */
@@ -133,6 +138,7 @@ index 0000000..a82a8d2
 +   uint32_t last_seq[3];                                      /* the last sequence this device submitted to the compute (0), graphics (1) and VCN (2) queue, for the hang check */
 +   uint64_t submitted_at[3][64];                              /* when sequence n of a queue was submitted, at n % 64 */
 +   int trace;                                                 /* RN_BRIDGE_TRACE */
++   int has_share;                                             /* UAPI v12 BO export/import and share registry */
 +};
 +
 +/* The display geometry as the last opened device saw it. RADV opens a device to probe the physical device and closes it again before the logical device exists, but the surface
@@ -562,8 +568,10 @@ index 0000000..a82a8d2
 +   pthread_mutex_init(&dev->lock, NULL);
 +   dev->trace = getenv("RN_BRIDGE_TRACE") != NULL;
 +   int r = call(dev, RN_UC_INFO, NULL, 0, &dev->info, sizeof(dev->info));
-+   if (r == 0 && dev->info.version != RN_UAPI_VERSION)
++   if (r == 0 && (dev->info.version < 11 || dev->info.version > RN_UAPI_VERSION))
 +      r = -EPROTO;                                            /* the kext and the bridge were built for different interfaces */
++   if (r == 0)
++      dev->has_share = (dev->info.version >= 12);
 +   if (r == 0)
 +      r = info_query(dev, AMDGPU_INFO_DEV_INFO, sizeof(dev->dev_info), &dev->dev_info, NULL);
 +   if (r == 0) {
@@ -582,8 +590,8 @@ index 0000000..a82a8d2
 +   vamgr_init(&dev->high32, dev->dev_info.high_va_offset, dev->dev_info.high_va_offset + (1ull << 32));
 +   dev->next_ctx = 1;
 +   dev->refs = 1;
-+   last_dev = dev;
 +   display_info.width = dev->info.fb_width; display_info.height = dev->info.fb_height; display_info.pitch = dev->info.fb_pitch; display_info.surfaces = dev->info.fb_surfaces;
++   __atomic_store_n(&last_dev, dev, __ATOMIC_RELEASE);
 +   dev->sync = (struct util_sync_provider) {
 +      .create = sp_create, .destroy = sp_destroy, .handle_to_fd = sp_unsupported_fd, .fd_to_handle = sp_unsupported_fd_to_handle,
 +      .import_sync_file = sp_unsupported_import, .export_sync_file = sp_unsupported_fd, .wait = sp_wait, .reset = sp_reset, .signal = sp_signal,
@@ -893,9 +901,9 @@ index 0000000..a82a8d2
 +   uint32_t handle = 0;
 +   void *mapped = NULL;
 +   /* Clear dev->bos[handle] under dev->lock BEFORE sending RN_UC_BO_FREE to the kext:
-+    * the kext recycles freed handle slots immediately on the next RN_UC_BO_CREATE
-+    * from another thread, so touching dev->bos[handle] after RN_UC_BO_FREE would
-+    * clobber a newly created BO in that slot. */
++    * the kext recycles freed handle slots immediately on the next RN_UC_BO_CREATE or
++    * RN_UC_BO_IMPORT from another thread, so touching dev->bos[handle] after RN_UC_BO_FREE
++    * would clobber a newly imported/created BO in that slot. */
 +   pthread_mutex_lock(&dev->lock);
 +   if (b->refs > 1) {
 +      b->refs--;
@@ -977,34 +985,300 @@ index 0000000..a82a8d2
 +   return r;
 +}
 +
++#define RN_PIPE_TOK_SLOTS 64u
++
++struct rn_pipe_token_entry {
++   ino_t ino;
++   off_t tag_len;
++   uint64_t seq;
++   struct rn_bo_token_blob blob;
++};
++
++static pthread_mutex_t g_pipe_tok_mu = PTHREAD_MUTEX_INITIALIZER;
++static struct rn_pipe_token_entry g_pipe_toks[RN_PIPE_TOK_SLOTS];
++static uint64_t g_pipe_tok_clock;
++static int g_pipe_tok_hi_fd;
++
++static void rn_pipe_tok_reclaim_closed_locked(int skip_fd)
++{
++   uint64_t live = 0;
++   int listed = 0;
++   int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
++   if (bytes > 0) {
++      size_t alloc = (size_t)bytes + 64u * sizeof(struct proc_fdinfo);
++      struct proc_fdinfo *fds = malloc(alloc);
++      if (fds) {
++         int got = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, (int)alloc);
++         if (got > 0) {
++            listed = 1;
++            int nfds = got / (int)sizeof(struct proc_fdinfo);
++            for (int k = 0; k < nfds; k++) {
++               if (fds[k].proc_fd == skip_fd || fds[k].proc_fdtype != PROX_FDTYPE_PIPE)
++                  continue;
++               struct stat st;
++               if (fstat(fds[k].proc_fd, &st) == 0 && st.st_ino != 0) {
++                  for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
++                     if (g_pipe_toks[i].ino == st.st_ino && g_pipe_toks[i].tag_len == st.st_size) {
++                        live |= ((uint64_t)1u << i);
++                        break;
++                     }
++                  }
++               }
++            }
++         }
++         free(fds);
++      }
++   }
++   if (!listed) {
++      int limit = g_pipe_tok_hi_fd + 256;
++      if (limit < 1024)
++         limit = 1024;
++      struct rlimit rl;
++      if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (rlim_t)limit > rl.rlim_cur)
++         limit = (int)rl.rlim_cur;
++      if (limit > 8192)
++         limit = 8192;
++      for (int fd = 0; fd < limit; fd++) {
++         if (fd == skip_fd)
++            continue;
++         struct stat st;
++         if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_ino != 0) {
++            for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
++               if (g_pipe_toks[i].ino == st.st_ino && g_pipe_toks[i].tag_len == st.st_size) {
++                  live |= ((uint64_t)1u << i);
++                  break;
++               }
++            }
++         }
++      }
++   }
++   for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
++      if ((live & ((uint64_t)1u << i)) == 0)
++         memset(&g_pipe_toks[i], 0, sizeof(g_pipe_toks[i]));
++   }
++}
++
++static int rn_token_fd_make(uint64_t hi, uint64_t lo, uint64_t size, uint32_t flags)
++{
++   struct rn_bo_token_blob blob;
++   memset(&blob, 0, sizeof(blob));
++   blob.magic = RN_BO_TOKEN_MAGIC;
++   blob.version = 1;
++   blob.token_hi = hi;
++   blob.token_lo = lo;
++   blob.size = size;
++   blob.flags = flags;
++
++   const char *force_pipe = getenv("RN_TOKEN_FORCE_PIPE");
++   if (!force_pipe || force_pipe[0] != '1') {
++      char cdir[1024];
++      cdir[0] = 0;
++#ifdef _CS_DARWIN_USER_TEMP_DIR
++      if (confstr(_CS_DARWIN_USER_TEMP_DIR, cdir, sizeof(cdir)) == 0)
++         cdir[0] = 0;
++#endif
++      const char *dirs[3] = { cdir, getenv("TMPDIR"), "/private/tmp" };
++      for (int i = 0; i < 3; i++) {
++         const char *d = dirs[i];
++         if (!d || !d[0])
++            continue;
++         size_t dlen = strlen(d);
++         while (dlen > 1 && d[dlen - 1] == '/')
++            dlen--;
++         char path[1024];
++         int n = snprintf(path, sizeof(path), "%.*s/rnbt.XXXXXX", (int)dlen, d);
++         if (n <= 0 || (size_t)n >= sizeof(path))
++            continue;
++         int fd = mkstemp(path);
++         if (fd >= 0) {
++            unlink(path);
++            fcntl(fd, F_SETFD, FD_CLOEXEC);
++            if (pwrite(fd, &blob, sizeof(blob), 0) == (ssize_t)sizeof(blob))
++               return fd;
++            close(fd);
++         }
++      }
++   }
++
++   /* Strict Seatbelt GPU sandbox fallback (Firefox/Chrome/WebKit GPU helpers):
++    * pipe() requires zero filesystem permissions. XNU sets st_ino to the obfuscated
++    * kernel pipe pointer (which XNU recycles from pipe_garbage after close) and
++    * st_size to the unread buffered byte count; tagging pfd[1] with 41..167 bytes
++    * distinguishes live token pipes from recycled raw pipes across dup()/close(). */
++   int pfd[2] = {-1, -1};
++   if (pipe(pfd) != 0)
++      return -errno;
++   fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
++
++   pthread_mutex_lock(&g_pipe_tok_mu);
++   uint64_t seq = ++g_pipe_tok_clock;
++   size_t tag_bytes = 41u + (size_t)(seq % 127u);
++   uint8_t tag_buf[168];
++   memset(tag_buf, 0, sizeof(tag_buf));
++   memcpy(tag_buf, &blob, sizeof(blob));
++   ssize_t tw = write(pfd[1], tag_buf, tag_bytes);
++   int werr = errno;
++   close(pfd[1]);
++   if (tw != (ssize_t)tag_bytes) {
++      pthread_mutex_unlock(&g_pipe_tok_mu);
++      close(pfd[0]);
++      return tw < 0 && werr ? -werr : -EIO;
++   }
++   struct stat st;
++   if (fstat(pfd[0], &st) != 0 || st.st_ino == 0 || st.st_size != (off_t)tag_bytes) {
++      int ferr = errno ? -errno : -EIO;
++      pthread_mutex_unlock(&g_pipe_tok_mu);
++      close(pfd[0]);
++      return ferr;
++   }
++
++   int slot = -1;
++   for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
++      if (g_pipe_toks[i].ino == st.st_ino) {
++         if (slot < 0)
++            slot = (int)i;
++         else
++            memset(&g_pipe_toks[i], 0, sizeof(g_pipe_toks[i]));
++      }
++   }
++   if (slot < 0) {
++      for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
++         if (g_pipe_toks[i].ino == 0) {
++            slot = (int)i;
++            break;
++         }
++      }
++   }
++   if (slot < 0) {
++      rn_pipe_tok_reclaim_closed_locked(pfd[0]);
++      for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
++         if (g_pipe_toks[i].ino == 0) {
++            slot = (int)i;
++            break;
++         }
++      }
++   }
++   if (slot < 0) {
++      unsigned oldest = 0;
++      for (unsigned i = 1; i < RN_PIPE_TOK_SLOTS; i++) {
++         if (g_pipe_toks[i].seq < g_pipe_toks[oldest].seq)
++            oldest = i;
++      }
++      slot = (int)oldest;
++   }
++   g_pipe_toks[slot].ino = st.st_ino;
++   g_pipe_toks[slot].tag_len = st.st_size;
++   g_pipe_toks[slot].seq = seq;
++   g_pipe_toks[slot].blob = blob;
++   if (pfd[0] > g_pipe_tok_hi_fd)
++      g_pipe_tok_hi_fd = pfd[0];
++   pthread_mutex_unlock(&g_pipe_tok_mu);
++   return pfd[0];
++}
++
++static int rn_token_fd_read(int fd, struct rn_bo_token_blob *out)
++{
++   if (fd < 0 || !out)
++      return -EINVAL;
++   memset(out, 0, sizeof(*out));
++   ssize_t r = pread(fd, out, sizeof(*out), 0);
++   if (r < 0 && errno == ESPIPE) {
++      struct stat st;
++      if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_ino != 0) {
++         int found = 0;
++         pthread_mutex_lock(&g_pipe_tok_mu);
++         if (fd > g_pipe_tok_hi_fd)
++            g_pipe_tok_hi_fd = fd;
++         for (unsigned i = 0; i < RN_PIPE_TOK_SLOTS; i++) {
++            if (g_pipe_toks[i].ino == st.st_ino && g_pipe_toks[i].tag_len == st.st_size) {
++               *out = g_pipe_toks[i].blob;
++               g_pipe_toks[i].seq = ++g_pipe_tok_clock;
++               found = 1;
++               break;
++            }
++         }
++         pthread_mutex_unlock(&g_pipe_tok_mu);
++         if (found)
++            r = (ssize_t)sizeof(*out);
++         else
++            errno = ENOENT;
++      }
++   }
++   if (r != (ssize_t)sizeof(*out))
++      return r < 0 ? -errno : -EINVAL;
++   if (out->magic != RN_BO_TOKEN_MAGIC || out->version != 1)
++      return -EINVAL;
++   return 0;
++}
++
 +int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_type type, uint32_t *shared_handle)
 +{
-+   (void)dev;
-+   if (type != amdgpu_bo_handle_type_kms)
-+      return -EOPNOTSUPP;                                      /* no dma-buf or flink names on macOS */
-+   *shared_handle = bo.abo->handle;
-+   return 0;
++   if (!dev || !bo.abo || !shared_handle)
++      return -EINVAL;
++   const uint32_t handle = bo.abo->handle;
++   if (type == amdgpu_bo_handle_type_kms) {
++      *shared_handle = handle;
++      return 0;
++   }
++   if (type == amdgpu_bo_handle_type_dma_buf_fd) {
++      if (!dev->has_share)
++         return -EOPNOTSUPP;
++      struct rn_uc_bo_export in = {handle, 0};
++      struct rn_uc_bo_export_result out;
++      memset(&out, 0, sizeof(out));
++      int r = call(dev, RN_UC_BO_EXPORT, &in, sizeof(in), &out, sizeof(out));
++      if (r)
++         return r;
++      int fd = rn_token_fd_make(out.token_hi, out.token_lo, out.size, 0);
++      if (fd < 0)
++         return fd;
++      *shared_handle = (uint32_t)fd;
++      return 0;
++   }
++   return -EOPNOTSUPP;
 +}
 +
 +int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32_t shared_handle, struct ac_drm_bo_import_result *output)
 +{
 +   if (!dev || !output)
 +      return -EINVAL;
-+   if (type != amdgpu_bo_handle_type_kms)
-+      return -EOPNOTSUPP;
-+   uint64_t size = 0;
-+   pthread_mutex_lock(&dev->lock);
-+   struct amdgpu_bo *b = (shared_handle > 0 && shared_handle < dev->nbos) ? dev->bos[shared_handle] : NULL;
-+   if (b) {
-+      b->refs++;
-+      size = b->size;
++   if (type == amdgpu_bo_handle_type_kms) {
++      uint64_t size = 0;
++      pthread_mutex_lock(&dev->lock);
++      struct amdgpu_bo *b = (shared_handle > 0 && shared_handle < dev->nbos) ? dev->bos[shared_handle] : NULL;
++      if (b) {
++         b->refs++;
++         size = b->size;
++      }
++      pthread_mutex_unlock(&dev->lock);
++      if (!b)
++         return -EOPNOTSUPP;
++      output->bo.abo = b;
++      output->alloc_size = size;
++      return 0;
 +   }
-+   pthread_mutex_unlock(&dev->lock);
-+   if (!b)
-+      return -EOPNOTSUPP;
-+   output->bo.abo = b;
-+   output->alloc_size = size;
-+   return 0;
++   if (type == amdgpu_bo_handle_type_dma_buf_fd) {
++      if (!dev->has_share)
++         return -EOPNOTSUPP;
++      struct rn_bo_token_blob blob;
++      int r = rn_token_fd_read((int)shared_handle, &blob);
++      if (r)
++         return r;
++      struct rn_uc_bo_import in = {blob.token_hi, blob.token_lo, 0, 0};
++      struct rn_uc_bo_info out;
++      memset(&out, 0, sizeof(out));
++      r = call(dev, RN_UC_BO_IMPORT, &in, sizeof(in), &out, sizeof(out));
++      if (r)
++         return r;
++      struct amdgpu_bo *b = NULL;
++      r = rn_bo_register(dev, &out, &b);
++      if (r)
++         return r;
++      output->bo.abo = b;
++      output->alloc_size = b->size;
++      return 0;
++   }
++   return -EOPNOTSUPP;
 +}
 +
 +/* A buffer that is the display surface: VRAM at a fixed place, the same memory whichever connection holds it. */
@@ -1028,27 +1302,60 @@ index 0000000..a82a8d2
 +int rn_bridge_scanout(uint32_t surface, uint32_t *width, uint32_t *height, uint32_t *pitch_bytes, void **cpu, size_t *len)
 +{
 +   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
-+   if (!dev || !dev->info.fb_pitch || surface >= dev->info.fb_surfaces)
++   if (!dev)
 +      return -ENODEV;
-+   if (!dev->scan_cpu[surface]) {
-+      struct amdgpu_bo *b;
++   uint32_t w = 0, h = 0, pitch = 0, nsurf = 0;
++   void *scpu = NULL;
++   size_t slen = 0;
++   pthread_mutex_lock(&dev->lock);
++   w = dev->info.fb_width;
++   h = dev->info.fb_height;
++   pitch = dev->info.fb_pitch;
++   nsurf = dev->info.fb_surfaces;
++   if (surface < 3) {
++      scpu = dev->scan_cpu[surface];
++      slen = dev->scan_len[surface];
++   }
++   pthread_mutex_unlock(&dev->lock);
++   if (!pitch || surface >= nsurf || surface >= 3)
++      return -ENODEV;
++   if (!scpu) {
++      struct amdgpu_bo *b = NULL;
 +      int r = scanout_bo_new(dev, surface, &b);
 +      if (r)
 +         return r;
 +      ac_drm_bo bo = {.abo = b};
-+      void *p;
++      void *p = NULL;
 +      r = ac_drm_bo_cpu_map(dev, bo, &p);
-+      if (r)
++      if (r) {
++         ac_drm_bo_free(dev, bo);
 +         return r;
-+      dev->scan_cpu[surface] = p;
-+      dev->scan_len[surface] = b->size;
-+      dev->scan_index[surface] = (int)surface;
++      }
++      int dup_scan = 0;
++      pthread_mutex_lock(&dev->lock);
++      if (!dev->scan_cpu[surface]) {
++         dev->scan_cpu[surface] = p;
++         dev->scan_len[surface] = b->size;
++         dev->scan_index[surface] = (int)surface;
++         scpu = p;
++         slen = b->size;
++      } else {
++         scpu = dev->scan_cpu[surface];
++         slen = dev->scan_len[surface];
++         dup_scan = 1;
++      }
++      w = dev->info.fb_width;
++      h = dev->info.fb_height;
++      pitch = dev->info.fb_pitch;
++      pthread_mutex_unlock(&dev->lock);
++      if (dup_scan)
++         ac_drm_bo_free(dev, bo);
 +   }
-+   *width = dev->info.fb_width;
-+   *height = dev->info.fb_height;
-+   *pitch_bytes = dev->info.fb_pitch;
-+   *cpu = dev->scan_cpu[surface];
-+   *len = dev->scan_len[surface];
++   *width = w;
++   *height = h;
++   *pitch_bytes = pitch;
++   *cpu = scpu;
++   *len = slen;
 +   return 0;
 +}
 +
@@ -1094,6 +1401,62 @@ index 0000000..a82a8d2
 +   return r ? r : (int)out.status;
 +}
 +
++__attribute__((visibility("default")))
++int rn_bridge_bo_token_fd(uint64_t hi, uint64_t lo, uint64_t size);
++__attribute__((visibility("default")))
++int rn_bridge_bo_token_fd(uint64_t hi, uint64_t lo, uint64_t size)
++{
++   return rn_token_fd_make(hi, lo, size, 0);
++}
++
++__attribute__((visibility("default")))
++int rn_bridge_bo_token_from_fd(int fd, uint64_t *hi, uint64_t *lo, uint64_t *size);
++__attribute__((visibility("default")))
++int rn_bridge_bo_token_from_fd(int fd, uint64_t *hi, uint64_t *lo, uint64_t *size)
++{
++   struct rn_bo_token_blob blob;
++   int r = rn_token_fd_read(fd, &blob);
++   if (r)
++      return r;
++   if (hi) *hi = blob.token_hi;
++   if (lo) *lo = blob.token_lo;
++   if (size) *size = blob.size;
++   return 0;
++}
++
++__attribute__((visibility("default")))
++int rn_bridge_share_publish(const struct rn_uc_share_publish *in, struct rn_uc_share_publish_result *out);
++__attribute__((visibility("default")))
++int rn_bridge_share_publish(const struct rn_uc_share_publish *in, struct rn_uc_share_publish_result *out)
++{
++   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
++   if (!dev || !in)
++      return -ENODEV;
++   if (!dev->has_share)
++      return -EOPNOTSUPP;
++   struct rn_uc_share_publish_result tmp;
++   memset(&tmp, 0, sizeof(tmp));
++   int r = call(dev, RN_UC_SHARE_PUBLISH, in, sizeof(*in), &tmp, sizeof(tmp));
++   if (!r && out)
++      *out = tmp;
++   return r;
++}
++
++__attribute__((visibility("default")))
++int rn_bridge_share_lookup(uint32_t sid, struct rn_uc_share_lookup_result *out);
++__attribute__((visibility("default")))
++int rn_bridge_share_lookup(uint32_t sid, struct rn_uc_share_lookup_result *out)
++{
++   struct ac_drm_device *dev = __atomic_load_n(&last_dev, __ATOMIC_ACQUIRE);
++   if (!dev || !out)
++      return -ENODEV;
++   if (!dev->has_share)
++      return -EOPNOTSUPP;
++   struct rn_uc_share_lookup in = {sid, 0};
++   memset(out, 0, sizeof(*out));
++   return call(dev, RN_UC_SHARE_LOOKUP, &in, sizeof(in), out, sizeof(*out));
++}
++
 +int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
 +{
 +   /* The display surfaces the program got from rn_bridge_scanout are the kext's own memory and keep their special buffer; any other range goes through RN_UC_BO_USERPTR below. */
@@ -1123,7 +1486,7 @@ index 0000000..a82a8d2
 +   if (r)
 +      return r;
 +   struct amdgpu_bo *b = NULL;
-+   r = rn_bo_register(dev, &out, &b);                         /* 0: host memory; there is no kext mapping (b->cpu stays NULL: the caller has the memory) */
++   r = rn_bo_register(dev, &out, &b);                               /* 0: host memory; there is no kext mapping (b->cpu stays NULL: the caller has the memory) */
 +   if (r)
 +      return r;
 +   bo->abo = b;
@@ -1141,17 +1504,28 @@ index 0000000..a82a8d2
 +   if (!dev || !info)
 +      return -EINVAL;
 +   uint64_t size = 0;
++   uint32_t placement = 0;
 +   pthread_mutex_lock(&dev->lock);
 +   struct amdgpu_bo *b = (bo_handle > 0 && bo_handle < dev->nbos) ? dev->bos[bo_handle] : NULL;
-+   if (b)
++   if (b) {
 +      size = b->size;
++      placement = b->placement;
++   }
 +   pthread_mutex_unlock(&dev->lock);
 +   if (!b)
 +      return -EINVAL;
 +   memset(info, 0, sizeof(*info));
 +   info->alloc_size = size;
 +   info->phys_alignment = 4096;
-+   info->preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
++   if (placement == RN_BO_VRAM) {
++      info->preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
++      info->alloc_flags = AMDGPU_GEM_CREATE_NO_CPU_ACCESS;
++   } else if (placement == RN_BO_VRAM_VISIBLE) {
++      info->preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
++      info->alloc_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
++   } else {
++      info->preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
++   }
 +   return 0;
 +}
 +
@@ -1891,7 +2265,7 @@ new file mode 100644
 index 0000000..1e8f613
 --- /dev/null
 +++ b/src/amd/common/apple/rn_uapi.h
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,355 @@
 +// The user client interface of RedNaviProbe, shared by the kext and user space programs (tools/rn_test.c, later the Mesa backend).
 +// Every method takes and returns one struct through IOConnectCallStructMethod; the sizes are checked exactly, so a layout change
 +// means a new RN_UAPI_VERSION. Plain C, fixed-width types only. The method set mirrors the DRM_AMDGPU_* commands RADV uses
@@ -1903,7 +2277,7 @@ index 0000000..1e8f613
 +
 +#include "rn_drm_uapi.h"
 +
-+#define RN_UAPI_VERSION 11
++#define RN_UAPI_VERSION 12
 +
 +enum {
 +    RN_UC_INFO = 0,        // out rn_uc_info
@@ -1928,6 +2302,10 @@ index 0000000..1e8f613
 +    RN_UC_VRAM_PEEK = 18,        // in rn_uc_vram_peek, out rn_uc_vram_peek_result (debugging: reads VRAM through the index/data registers, any offset)
 +    RN_UC_BO_USERPTR = 21,       // in rn_uc_bo_userptr, out rn_uc_bo_info: a buffer over a page-aligned range of the caller's own memory (an IOSurface's), wired for the buffer's life
 +    RN_UC_FB_OVERRIDE = 20,      // in: n x 24 bytes (kind, selector, result, unused, value), 0 to 16 entries: the answers RedNaviFB gives to framebuffer attributes (experiments; an empty input clears them)
++    RN_UC_BO_EXPORT = 22,        // in rn_uc_bo_export, out rn_uc_bo_export_result
++    RN_UC_BO_IMPORT = 23,        // in rn_uc_bo_import, out rn_uc_bo_info (handle local to the importer)
++    RN_UC_SHARE_PUBLISH = 24,    // in rn_uc_share_publish, out rn_uc_share_publish_result
++    RN_UC_SHARE_LOOKUP = 25,     // in rn_uc_share_lookup, out rn_uc_share_lookup_result
 +    RN_UC_COUNT
 +};
 +
@@ -2170,6 +2548,76 @@ index 0000000..1e8f613
 +    uint32_t flush_failures, flush_last_ack;  // TLB flushes (engine 17) whose acknowledge never came, and the last acknowledge register read
 +    uint32_t queue_resets, gfx_queue_resets;  // resets of the compute and of the graphics queue since boot (all connections)
 +    uint32_t gfx_rptr, gfx_wptr;              // the graphics ring's read pointer word and the dwords written to it (modulo 2^32)
++};
++
++
++// UAPI v12: cross-process sharing of device-local VRAM buffers (RN_BO_VRAM from RN_UC_BO_CREATE).
++// Tokens are 128-bit random capabilities; only the owner can export/publish and foreign imports
++// are mapped read-only unless uid matches and RN_IMPORT_RW is requested.
++struct rn_uc_bo_export {
++    uint32_t handle;
++    uint32_t flags;            // reserved, must be 0
++};
++
++struct rn_uc_bo_export_result {
++    uint64_t token_hi, token_lo;
++    uint64_t size;
++    uint32_t gen;
++    uint32_t pad;
++};
++
++#define RN_IMPORT_RW 1u
++struct rn_uc_bo_import {
++    uint64_t token_hi, token_lo;
++    uint32_t flags;            // 0 or RN_IMPORT_RW (same uid only)
++    uint32_t pad;
++};
++
++struct rn_uc_share_layout {
++    uint32_t fourcc;           // 'x420', 'xf20', '420v', '420f'
++    uint32_t width, height;
++    uint32_t planes;           // 2
++    uint64_t offset[2];        // byte offset of each plane in the buffer (4 KiB-aligned)
++    uint32_t bpr[2];           // row pitch in bytes (multiple of 256)
++    uint32_t mtl_pf[2];        // MTLPixelFormat per plane: 20/60 (R16/RG16) or 10/30 (R8/RG8)
++};
++
++#define RN_SHARE_UNPUBLISH  1u
++#define RN_SHARE_HOST_STALE 2u
++struct rn_uc_share_publish {
++    uint32_t surface_id;       // IOSurfaceGetID
++    uint32_t seed;             // IOSurfaceGetSeed after writer unlock
++    uint64_t token_hi, token_lo;
++    uint32_t flags, pad;
++    struct rn_uc_share_layout layout;
++};
++
++struct rn_uc_share_publish_result {
++    uint32_t importers;
++    uint32_t lookups;
++    uint32_t consumer_ok;
++    uint32_t pad;
++};
++
++struct rn_uc_share_lookup {
++    uint32_t surface_id;
++    uint32_t flags;            // reserved, must be 0
++};
++
++struct rn_uc_share_lookup_result {
++    uint64_t token_hi, token_lo;
++    uint64_t size;
++    uint32_t seed, flags, generation, pad;
++    struct rn_uc_share_layout layout;
++};
++
++// Unlinked temp-file payload used as the dma-buf fd passed between RADV and the bridge.
++#define RN_BO_TOKEN_MAGIC 0x54424E52u
++struct rn_bo_token_blob {
++    uint32_t magic, version;
++    uint64_t token_hi, token_lo;
++    uint64_t size;
++    uint32_t flags, pad;
 +};
 +
 +#endif
