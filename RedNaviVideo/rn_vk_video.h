@@ -184,6 +184,9 @@ typedef struct {
     uint8_t  profile_idc;
     uint8_t  level_idc;
     size_t   annexb_header_bytes;
+    uint8_t  chroma_format_idc;                   // H.264 (first SPS) and HEVC: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4
+    uint8_t  bit_depth_luma;                      // H.264 and HEVC; 0 when unknown (an avcC with no readable SPS)
+    uint8_t  bit_depth_chroma;
 } rn_vk_video_extradata_info_t;
 
 // Parse MP4 avcC (H.264) or hvcC (HEVC) extradata and optionally emit Annex-B parameter sets.
@@ -191,6 +194,10 @@ int rn_vk_video_parse_extradata(rn_vk_video_codec_t codec,
                                 const uint8_t *extradata, size_t extradata_size,
                                 uint8_t *annexb_out, size_t annexb_cap,
                                 rn_vk_video_extradata_info_t *info_out);
+
+// Whether the decoder takes an H.264 or HEVC stream with this extradata: 4:2:0, 8 bits, and for HEVC also 10. True for the other codecs, and where
+// the format is not known.
+bool rn_vk_video_format_decodable(rn_vk_video_codec_t codec, const rn_vk_video_extradata_info_t *info);
 
 // Convert length-prefixed AVCC/HVCC sample data into Annex-B (00 00 00 01 prefixed) stream,
 // recording slice offsets if slice_offsets_out is provided. Returns bytes written or < 0.

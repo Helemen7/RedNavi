@@ -281,7 +281,14 @@ static Boolean rn_can_accept(VTVideoDecoderRef d, CMVideoFormatDescriptionRef f)
         ? exts[(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms]
         : nil;
     if (![atoms isKindOfClass:[NSDictionary class]]) return true;
-    if (codec == 'av01') {
+    if (codec == 'avc1' || codec == 'hvc1' || codec == 'hev1') {
+        // Refused here, the stream goes to Apple's decoders: HEVC 4:4:4 decodes in software; H.264 4:2:2 and 4:4:4 fail there too, as on any Mac.
+        const rn_vk_video_codec_t rc = codec == 'avc1' ? RN_VDEC_H264 : RN_VDEC_HEVC;
+        NSData *cfg = atoms[codec == 'avc1' ? @"avcC" : @"hvcC"];
+        rn_vk_video_extradata_info_t info;
+        if ([cfg isKindOfClass:[NSData class]] && rn_vk_video_parse_extradata(rc, cfg.bytes, cfg.length, NULL, 0, &info) == 0 &&
+            !rn_vk_video_format_decodable(rc, &info)) return false;
+    } else if (codec == 'av01') {
         NSData *av1c = atoms[@"av1C"];
         if ([av1c isKindOfClass:[NSData class]] && av1c.length >= 3) {
             const uint8_t *ab = (const uint8_t *)av1c.bytes;

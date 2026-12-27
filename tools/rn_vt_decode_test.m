@@ -3,7 +3,7 @@
 //
 // Decodes the first N frames of a movie through a public VTDecompressionSession and reports the speed, the CPU time spent and the output pixel format. With the
 // RedNaviVideo VideoToolbox bridge armed (RN_VT_BRIDGE=1 or /Users/Shared/rednavi-video) the frames come from the VCN; otherwise from Apple's software decoder.
-// Build: clang -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Metal tools/rn_vt_decode_test.m -o rn_vt_decode_test
+// Build: clang -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Metal -framework IOSurface tools/rn_vt_decode_test.m -o rn_vt_decode_test
 // Run:   RN_VT_BRIDGE=1 RN_DIAG=1 ./rn_vt_decode_test movie.mov [frames]
 //        RN_VT_REGISTER=RedNaviVTDecoder.bundle/Contents/MacOS/RedNaviVTDecoder RN_REQUIRE_HW=1 ./rn_vt_decode_test movie.mov   (the registered VideoToolbox decoder)
 #import <AVFoundation/AVFoundation.h>

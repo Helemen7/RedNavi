@@ -66,6 +66,74 @@ static int rn_append_annexb_nalu(const uint8_t *nalu, size_t nalu_len,
     return 0;
 }
 
+// Bits of a NAL unit's payload, with the emulation prevention bytes (00 00 03) skipped. A read past the end sets `bad`.
+typedef struct {
+    const uint8_t *p;
+    size_t size, byte;
+    unsigned bit, zeros;
+    bool bad;
+} rn_rbsp_t;
+
+static uint32_t rn_rbsp_bit(rn_rbsp_t *r) {
+    if (r->bit == 0 && r->zeros >= 2 && r->byte < r->size && r->p[r->byte] == 3) {
+        r->byte++;
+        r->zeros = 0;
+    }
+    if (r->byte >= r->size) {
+        r->bad = true;
+        return 0;
+    }
+    const uint8_t v = r->p[r->byte];
+    const uint32_t b = (v >> (7u - r->bit)) & 1u;
+    if (++r->bit == 8) {
+        r->bit = 0;
+        r->byte++;
+        r->zeros = v ? 0 : r->zeros + 1;
+    }
+    return b;
+}
+
+static uint32_t rn_rbsp_ue(rn_rbsp_t *r) {
+    unsigned zeros = 0;
+    while (!rn_rbsp_bit(r)) {
+        if (r->bad || ++zeros > 31) {
+            r->bad = true;
+            return 0;
+        }
+    }
+    uint32_t v = 0;
+    for (unsigned i = 0; i < zeros; i++) v = (v << 1) | rn_rbsp_bit(r);
+    return v + ((1u << zeros) - 1u);
+}
+
+// Chroma format and bit depths of an H.264 sequence parameter set (ITU-T H.264, 7.3.2.1.1). `nalu` starts at the NAL header.
+static void rn_h264_sps_format(const uint8_t *nalu, size_t len, rn_vk_video_extradata_info_t *info) {
+    if (len < 5 || (nalu[0] & 0x1fu) != 7) return;
+    uint32_t chroma = 1, luma_bits = 8, chroma_bits = 8;
+    switch (nalu[1]) {
+        case 100: case 110: case 122: case 244: case 44: case 83: case 86: case 118: case 128: case 134: case 135: case 138: case 139: {
+            rn_rbsp_t r = {nalu + 4, len - 4, 0, 0, 0, false};
+            (void)rn_rbsp_ue(&r);                                   // seq_parameter_set_id
+            chroma = rn_rbsp_ue(&r);
+            if (chroma == 3) (void)rn_rbsp_bit(&r);                 // separate_colour_plane_flag
+            luma_bits = 8 + rn_rbsp_ue(&r);
+            chroma_bits = 8 + rn_rbsp_ue(&r);
+            if (r.bad || chroma > 3 || luma_bits > 14 || chroma_bits > 14) return;
+            break;
+        }
+        default: break;                                             // the other profiles are 4:2:0 in 8 bits and do not say it
+    }
+    info->chroma_format_idc = (uint8_t)chroma;
+    info->bit_depth_luma = (uint8_t)luma_bits;
+    info->bit_depth_chroma = (uint8_t)chroma_bits;
+}
+
+bool rn_vk_video_format_decodable(rn_vk_video_codec_t codec, const rn_vk_video_extradata_info_t *info) {
+    if ((codec != RN_VDEC_H264 && codec != RN_VDEC_HEVC) || info->bit_depth_luma == 0) return true;
+    if (info->chroma_format_idc != 1 || info->bit_depth_luma != info->bit_depth_chroma) return false;
+    return info->bit_depth_luma == 8 || (codec == RN_VDEC_HEVC && info->bit_depth_luma == 10);
+}
+
 int rn_vk_video_parse_extradata(rn_vk_video_codec_t codec,
                                 const uint8_t *extradata, size_t extradata_size,
                                 uint8_t *annexb_out, size_t annexb_cap,
@@ -90,6 +158,7 @@ int rn_vk_video_parse_extradata(rn_vk_video_codec_t codec,
             uint16_t len = rn_read_be16(extradata + pos);
             pos += 2;
             if (len == 0 || pos + len > extradata_size) return -EINVAL;
+            if (i == 0) rn_h264_sps_format(extradata + pos, len, &info);         // left unknown (0 bits) if the SPS cannot be read
             int rc = rn_append_annexb_nalu(extradata + pos, len, annexb_out, annexb_cap, &out_pos);
             if (rc < 0) return rc;
             pos += len;
@@ -116,6 +185,9 @@ int rn_vk_video_parse_extradata(rn_vk_video_codec_t codec,
         info.profile_idc = (uint8_t)(extradata[1] & 0x1fu);
         info.level_idc = extradata[12];
         info.nal_length_size = (uint8_t)((extradata[21] & 0x03u) + 1u);
+        info.chroma_format_idc = (uint8_t)(extradata[16] & 0x03u);
+        info.bit_depth_luma = (uint8_t)(8u + (extradata[17] & 0x07u));
+        info.bit_depth_chroma = (uint8_t)(8u + (extradata[18] & 0x07u));
         uint8_t num_arrays = extradata[22];
 
         size_t pos = 23;

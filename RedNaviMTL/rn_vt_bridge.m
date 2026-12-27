@@ -855,13 +855,15 @@ static OSStatus hook_VTDecompressionSessionCreate(
     uint8_t nalLen = (rnCodec == RN_VDEC_H264 || rnCodec == RN_VDEC_HEVC) ? 4u : 0u;
     if (extradata.length > 0 && (rnCodec == RN_VDEC_H264 || rnCodec == RN_VDEC_HEVC)) {
         rn_vk_video_extradata_info_t info;
-        if (rn_vk_video_parse_extradata(rnCodec, extradata.bytes, extradata.length, NULL, 0, &info) == 0 &&
-            info.nal_length_size >= 1 && info.nal_length_size <= 4) {
+        if (rn_vk_video_parse_extradata(rnCodec, extradata.bytes, extradata.length, NULL, 0, &info) == 0) {
             nalLen = info.nal_length_size;
-        }
-        if (rnCodec == RN_VDEC_HEVC && extradata.length >= 18) {
-            const uint8_t *hb = (const uint8_t *)extradata.bytes;
-            bitDepth = 8u + (hb[17] & 0x07u);
+            if (!rn_vk_video_format_decodable(rnCodec, &info)) {
+                rn_log("rn_vt_bridge: %s stream is not 4:2:0 in a depth the VCN decodes (chroma format %u, %u/%u bits), falling back",
+                       rnCodec == RN_VDEC_H264 ? "H.264" : "HEVC", info.chroma_format_idc, info.bit_depth_luma, info.bit_depth_chroma);
+                return rn_vt_create_fallback(allocator, videoFormatDescription, videoDecoderSpecification,
+                                             destinationImageBufferAttributes, outputCallback, decompressionSessionOut);
+            }
+            if (info.bit_depth_luma) bitDepth = info.bit_depth_luma;
         }
     } else if (rnCodec == RN_VDEC_AV1 && extradata.length >= 3) {
         const uint8_t *ab = (const uint8_t *)extradata.bytes;

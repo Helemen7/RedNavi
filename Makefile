@@ -274,6 +274,8 @@ test:
 	@mkdir -p build
 	clang -std=gnu11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/air_abi_test.c -o build/air_abi_test
 	./build/air_abi_test
+	clang -std=gnu11 -Wall -Wextra -fsanitize=address,undefined -IRedNaviVideo tests/host/video_format_test.c RedNaviVideo/rn_vk_video.c -o build/video_format_test
+	./build/video_format_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wold-style-cast -fsanitize=address,undefined -Icompat/include tests/host/core_test.cpp -pthread -o build/core_test
 	./build/core_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wold-style-cast -fsanitize=address,undefined -Icompat/include tests/host/wait_test.cpp -pthread -o build/wait_test
