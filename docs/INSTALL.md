@@ -12,7 +12,7 @@ What each card has seen:
 | RX 7700 XT | Earlier builds run on one tester's card. The driver waits 30 seconds before it starts the accelerator, because the start hung there without the wait. Until you log in and run `sudo killall -9 WindowServer` once, the CPU draws the desktop. That command ends the session, so save your work first. |
 | RX 7600 | Earlier builds, made for this card alone, run on testers' cards. No hardware video decoding. |
 
-**The common folder has run only on the RX 7800 XT so far.** On the other two it is untested. On the development machine the kexts were approved over SSH (see [Without the Allow button](#without-the-allow-button)), so the Allow button of step 3 is **not tested** either.
+**The common folder has run only on the RX 7800 XT so far** (2026-12-27: installed with `install.sh`, one restart, desktop at 1920x1080 and 144 Hz with the new plug-in). On the other two it is untested. On the development machine the kexts were approved over SSH (see [Without the Allow button](#without-the-allow-button)), so the Allow button of step 3 is **not tested** either.
 
 You need the release folder. It contains `RedNavi.kext`, `RedNaviFB.kext`, `RedNaviAccel2.kext`, `RedNaviMTLDriver.bundle` and `install.sh`. To make it yourself, see [Building the release folder](#building-the-release-folder).
 
