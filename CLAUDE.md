@@ -25,6 +25,12 @@ make test                   # host tests: compiles no kext
 
 `docs/CODING_RULES.md` has the rules for the code. These are the ones for the work:
 
+- **Issues and the GitHub Project come first.** Before starting any task:
+  - Check for an existing issue; create one if none exists.
+  - If it is unassigned or assigned to you, set its status in the GitHub Project.
+  - If it is assigned to someone else, leave it alone. If it has been stale for a while, or you want to help, ask the user to ping the assignee(s) on Discord first.
+  - Keep the Project status current as you work, and never leave it behind.
+  Why: the Project is the one place that shows who is on what, and a silent overlap wastes work.
 - **Work is batched by risk.** What the host can prove (pure logic, headers, warnings, refactors with identical code) is done in one pass and proven with `make test` and a Debug and a Release build, with the firmware headers where the change touches those stages.
   Why: a round trip per step costs more than the step.
 - **A refactor is safe when the generated code is the same, not when it compiles.** Everything else that touches locks, teardown, MMIO or timeouts is a hardware change.
