@@ -256,7 +256,9 @@ static void rn_let_go(void *context) {
 - (MTLCommandBufferStatus)status { return (MTLCommandBufferStatus)rn_rt_command_buffer_status(c); }
 - (NSError *)error {
     @synchronized (self) {
-        if (!error && rn_rt_command_buffer_error(c)) error = rn_rt_nserror(MTLCommandBufferErrorDomain, MTLCommandBufferErrorInternal, @"the command buffer failed");
+        const int why = error ? 0 : rn_rt_command_buffer_error(c);
+        // 2: the GPU hung and the kext dropped the work after rednavi_hang_ms, which is Metal's timeout.
+        if (why) error = rn_rt_nserror(MTLCommandBufferErrorDomain, why == 2 ? MTLCommandBufferErrorTimeout : MTLCommandBufferErrorInternal, @"the command buffer failed");
         return error;
     }
 }

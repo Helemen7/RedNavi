@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Helemen7
 //
 // Hangs the graphics queue on purpose: a compute shader that never ends. The kext must drop it after rednavi_hang_ms (8 s), and the queue must work again for this program
-// and for the others. The command buffer should end with an error; it ends as completed for now (issue #73). It stops the whole desktop until the reset, and a card that does not recover needs a reboot: do not run it on a machine that is in use.
+// and for the others. The command buffer must end with an error. It stops the whole desktop until the reset, and a card that does not recover needs a reboot: do not run it on a machine that is in use.
 // The loop ends when a[0] is not 0, so after 60 s without a reset the program ends it from the CPU.
 // Build: clang -fobjc-arc -framework Foundation -framework Metal tools/gpu_hang_test.m -o gpu_hang_test
 #import <Foundation/Foundation.h>
@@ -56,8 +56,9 @@ int main(int argc, char **argv) {
         printf("endless shader: %s after %.1f s, status %lu, %u turns, error: %s\n", dropped ? "ended" : "STILL RUNNING", now() - t, (unsigned long)c.status, a[1],
                c.error ? c.error.description.UTF8String : "none");
         a[0] = 1;
-        if (dropped && c.status != MTLCommandBufferStatusError) printf("the dropped command buffer reports no error (known)\n");
-        const int bad = !dropped;
+        const BOOL told = c.status == MTLCommandBufferStatusError && c.error.code == MTLCommandBufferErrorTimeout;
+        if (dropped && !told) printf("the dropped command buffer does not end with a timeout error\n");
+        const int bad = !dropped || !told;
         const int after = check("after, same device", d, count);
         printf("%s\n", bad || after ? "NOT OK" : "ok");
         return bad || after;
