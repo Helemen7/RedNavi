@@ -139,4 +139,13 @@ public:
 
 }
 
+#ifdef KERNEL
+class IOService;
+// kern_monitor.cpp. Asks the monitor for its brightness, and starts the HID device under `probe` when it answers. An error of rn_ddc.h when it does not; kIOReturnUnsupported when the
+// IOHIDDevice of the running system is not the one this kext was built for.
+rn::Result<void> rn_monitor_start(IOService &probe, const rn_monitor::Display &display, const char *name);
+// kern_probe.cpp. One AUX request (rn_ddc.h) to the monitor on the DisplayPort connector in use. kIOReturnNoDevice without a DisplayPort stream. Takes modeLock.
+rn::Result<rn_ddc::Reply> rn_display_ddc(IOService &probe, uint8_t code, rn::Span<uint8_t> data);
+#endif
+
 #endif
