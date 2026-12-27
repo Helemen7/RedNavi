@@ -35,8 +35,10 @@ class RedNaviAudio : public IOService {
     void w8(uint32_t o, uint8_t v) { bar[o] = v; }
     void w16(uint32_t o, uint16_t v) { *reinterpret_cast<volatile uint16_t *>(bar + o) = v; }
     void w32(uint32_t o, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(bar + o) = v; }
+    // Half a millisecond without letting go of the processor, because most answers are faster, then asleep.
     template <typename F> bool wait(F done, unsigned ms) {
-        for (unsigned i = 0; i < ms * 10; i++) { if (done()) return true; IODelay(100); }
+        for (unsigned i = 0; i < 5; i++) { if (done()) return true; IODelay(100); }
+        for (unsigned i = 0; i < ms; i++) { if (done()) return true; IOSleep(1); }
         return done();
     }
     uint32_t sd() const { return 0x80 + stream * 0x20; }
@@ -153,7 +155,7 @@ bool RedNaviAudio::verb(uint32_t v, uint32_t *answer) {
     corb[wp] = (codec << 28) | (v & 0x0fffffffu);
     OSSynchronizeIO();
     w16(0x48, static_cast<uint16_t>(wp));
-    for (unsigned i = 0; i < 1000; i++) {
+    for (unsigned i = 0; i < 70; i++) {                                      // 1 ms on the processor, then about 50 ms asleep
         while (rirbRead != (r16(0x58) & 0xffu)) {
             rirbRead = (rirbRead + 1) & 0xffu;
             const uint32_t value = rirb[rirbRead * 2], extra = rirb[rirbRead * 2 + 1];
@@ -161,7 +163,7 @@ bool RedNaviAudio::verb(uint32_t v, uint32_t *answer) {
             if (answer) *answer = value;
             return true;
         }
-        IODelay(50);
+        if (i < 20) IODelay(50); else IOSleep(1);
     }
     return false;
 }
