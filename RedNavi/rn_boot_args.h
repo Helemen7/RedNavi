@@ -4,10 +4,9 @@
 // Every rednavi_* boot-arg is read through rn_boot_arg(), by the three kexts (RedNavi, RedNaviFB, RedNaviAccel2). The table below is what they do when a boot-arg
 // is not given. docs/BOOT_ARGS.md describes every boot-arg; tests/host/boot_args_doc_test.py keeps the two in step.
 //
-// A build carries the firmware of one die (RN_FW_ASIC, Makefile), and the table is that die's: kRNBootDefaults in a Navi 32 build, kRNBootDefaultsNavi33 in a Navi 33 one.
-// The defaults hold only on a board of that die that the kext may drive (write_ok in the ASIC table; on Navi 33 the RX 7600, whose display is inherited from the GOP) and in a build
-// with all its firmware: RedNaviProbe::probe decides and publishes the answer as the boolean property kRNDefaultsKey of the PCI device and of the probe. Anywhere else a boot-arg
-// that is not given is unset, as before.
+// The table is that of the card's die: kRNBootDefaults on Navi 32, kRNBootDefaultsNavi33 on Navi 33. The defaults hold only on a board the kext may drive (write_ok in the ASIC
+// table; on Navi 33 the RX 7600, whose display is inherited from the GOP) and in a build with all the firmware of that die: RedNaviProbe::probe decides and publishes the answer on
+// the PCI device and on the probe, as the boolean kRNDefaultsKey and as the number of the table, kRNBootSetKey. Anywhere else a boot-arg that is not given is unset.
 #ifndef RN_BOOT_ARGS_H
 #define RN_BOOT_ARGS_H
 
@@ -20,8 +19,11 @@ extern "C" int PE_parse_boot_argn(const char *name, void *value, int size);     
 #endif
 
 #define kRNDefaultsKey "rednavi-defaults"
+#define kRNBootSetKey "rednavi-defaults-set"            // enum rn_boot_set, set before kRNDefaultsKey
 // The one default that depends on the board: rednavi_accel2_delay in seconds, from accel2_delay_s of the ASIC table. A number on the PCI device, set before kRNDefaultsKey.
 #define kRNAccel2DelayKey "rednavi-accel2-delay"
+
+enum rn_boot_set : uint32_t { RN_BOOT_NONE = 0, RN_BOOT_NAVI32 = 1, RN_BOOT_NAVI33 = 2 };
 
 struct rn_boot_default { const char *name; uint32_t value; };
 
@@ -45,7 +47,7 @@ static const struct rn_boot_default kRNBootDefaults[] = {
     {"rednavi_accel2", 3}, {"rednavi_accel2_exp", 127}, {"rednavi_accel2_pipe_class", 1}, {"rednavi_accel2_pipe_hand", 1}, {"rednavi_accel2_earlyreg", 1},
 };
 
-// The RX 7600 (Navi 33 build), from release/rx7600 (4c22a22a). Up to rednavi_accel2 this is the set darrenintr's RX 7600 has booted with since the bring-up ladder. The last three
+// The RX 7600 (Navi 33), from release/rx7600 (4c22a22a). Up to rednavi_accel2 this is the set darrenintr's RX 7600 has booted with since the bring-up ladder. The last three
 // lines came with the ordered bring-up and the DCN 3.2.1 mode changes and are read off the code. Left out on purpose: rednavi_fb=1 (it forces the legacy bring-up; the inherited GOP
 // pipe does not need it), rednavi_accel2_exp=127 of the RX 7800 XT (bit 5 keeps the display pipe's capabilities unpublished in the ordered bring-up), rednavi_mmhub, and every fan,
 // voltage, overdrive and power-saving option. Not booted on hardware in this tree.
@@ -71,30 +73,23 @@ static const struct rn_boot_default kRNBootDefaultsNavi33[] = {
     {"rednavi_dcn321_edid", 1}, {"rednavi_dcn321_modeset", 2},
 };
 
-#ifndef RN_FW_ASIC
-#define RN_FW_ASIC "Navi 32"
-#endif
-// The table of this build's die.
-static inline bool rn_boot_navi33_build() { return !strcmp(RN_FW_ASIC, "Navi 33"); }
-
 // rednavi_safe=1: the kexts read no boot-arg and take no default, so nothing is written to the card and the firmware's framebuffer stays. For recovery.
 static inline bool rn_boot_safe() {
     uint32_t v = 0;
     return PE_parse_boot_argn("rednavi_safe", &v, sizeof(v)) && v != 0;
 }
 
-// PE_parse_boot_argn for a rednavi_* name: what the user gave wins (0 turns a stage off), then the table when `defaults`. False, with *value untouched, when there is neither.
-// `navi33` picks the table; rn_boot_arg passes the build's.
-static inline bool rn_boot_arg_in(bool navi33, bool defaults, const char *name, void *value, int size) {
+// PE_parse_boot_argn for a rednavi_* name: what the user gave wins (0 turns a stage off), then the table `set`. False, with *value untouched, when there is neither.
+static inline bool rn_boot_arg(enum rn_boot_set set, const char *name, void *value, int size) {
     if (rn_boot_safe()) return false;
     if (PE_parse_boot_argn(name, value, size)) return true;
-    if (!defaults || size != static_cast<int>(sizeof(uint32_t))) return false;
+    if ((set != RN_BOOT_NAVI32 && set != RN_BOOT_NAVI33) || size != static_cast<int>(sizeof(uint32_t))) return false;
+    const bool navi33 = set == RN_BOOT_NAVI33;
     const struct rn_boot_default *t = navi33 ? kRNBootDefaultsNavi33 : kRNBootDefaults;
     const size_t n = navi33 ? sizeof(kRNBootDefaultsNavi33) / sizeof(kRNBootDefaultsNavi33[0]) : sizeof(kRNBootDefaults) / sizeof(kRNBootDefaults[0]);
     for (size_t i = 0; i < n; i++)
         if (!strcmp(t[i].name, name)) { memcpy(value, &t[i].value, sizeof(t[i].value)); return true; }
     return false;
 }
-static inline bool rn_boot_arg(bool defaults, const char *name, void *value, int size) { return rn_boot_arg_in(rn_boot_navi33_build(), defaults, name, value, size); }
 
 #endif

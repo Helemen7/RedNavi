@@ -30,6 +30,12 @@ inline bool propU32(IOService *svc, const char *key, uint32_t *out) {
     return ok;
 }
 
+// The table of boot-arg defaults the probe chose for this card (rn_boot_args.h), from the PCI device or the probe.
+inline enum rn_boot_set bootSet(IOService *svc) {
+    uint32_t set = RN_BOOT_NONE;
+    return propBool(svc, kRNDefaultsKey) && propU32(svc, kRNBootSetKey, &set) ? static_cast<enum rn_boot_set>(set) : RN_BOOT_NONE;
+}
+
 inline bool propStringEq(IOService *svc, const char *key, const char *expected) {
     if (!svc || !key || !expected) return false;
     OSObject *obj = svc->copyProperty(key);
@@ -61,7 +67,7 @@ inline IOService *findSiblingService(IOService *pci, const char *className) {
 
 inline bool orderedInheritStart(IOService *probe, uint32_t stage) {
     uint32_t requested = 0, uapi = 0;
-    rn_boot_arg(propBool(probe, kRNDefaultsKey), "rednavi_gop_ordered", &requested, sizeof(requested));   // the probe's defaults (rn_boot_args.h)
+    rn_boot_arg(bootSet(probe), "rednavi_gop_ordered", &requested, sizeof(requested));   // the probe's defaults (rn_boot_args.h)
     if (!probe || requested != 1) return false;
     propU32(probe, "uapi-version", &uapi);
     return orderedInheritStart(true, stage,
@@ -74,7 +80,7 @@ inline bool orderedInheritStart(IOService *probe, uint32_t stage) {
 
 inline bool orderedInheritStartFromBootArgs(IOService *probe) {
     uint32_t stage = 0;
-    rn_boot_arg(propBool(probe, kRNDefaultsKey), "rednavi_accel2", &stage, sizeof(stage));
+    rn_boot_arg(bootSet(probe), "rednavi_accel2", &stage, sizeof(stage));
     return orderedInheritStart(probe, stage);
 }
 

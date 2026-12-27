@@ -16,3 +16,6 @@ RedNavi/vcn_fw.h
 
 # Local downloaded AMD firmware blobs (never commit)
 fw/
+
+# The headers of the other die (RN_FW33_DIR in the Makefile)
+RedNavi/navi33/

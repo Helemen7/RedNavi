@@ -28,17 +28,17 @@ Not checked: that the PSP chain load of the 13.0.7 bootloader takes the same reg
 
 ## Build
 
-The firmware is fetched from linux-firmware and turned into headers outside the repository tree, so the 7800 XT build is not touched:
+The firmware is fetched from linux-firmware and turned into headers outside the repository tree, so they are not committed by mistake:
 
 ```
 mkdir ~/fw33 && cd ~/fw33
 # psp_13_0_7_sos.bin and smu_13_0_7.bin from linux-firmware, amdgpu/
 python3 tools/gen_psp_fw_header.py psp_13_0_7_sos.bin ~/fw33/psp_fw.h      # prints KDB, SYS_DRV, SOS, TOC
 python3 tools/gen_smu_fw_header.py smu_13_0_7.bin ~/fw33/smu_fw.h          # prints "header v2.1, ip 13.0, ucode version 0x526100"
-make RN_FW_DIR=$HOME/fw33 RN_FW_ASIC="Navi 33" RN_OUT_SUFFIX=-navi33 build/Release-navi33/RedNavi.kext
+make RN_FW33_DIR=$HOME/fw33
 ```
 
-`RN_FW_ASIC` is compiled into the kext. If the card's die is another one, `start()` refuses every write stage and sets the property `fw-die-mismatch`. A kext with firmware inside is vendor firmware redistribution (`LICENSE.amdgpu`: allowed as binary with the notice, no reverse engineering): it is handed to a tester as a file, never committed.
+The kext carries one firmware set for each die (`RedNavi/firmware.h`) and takes the one of the card it finds; the properties `firmware-navi32` and `firmware-navi33` say what a build holds. Without the set of its card it only reads. A kext with firmware inside is vendor firmware redistribution (`LICENSE.amdgpu`: allowed as binary with the notice, no reverse engineering): it is handed to a tester as a file, never committed.
 
 ## Boot-args (tester)
 

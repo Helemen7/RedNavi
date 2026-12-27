@@ -12,7 +12,7 @@ OPT := -Os
 endif
 
 SDK := MacKernelSDK
-# RN_OUT_SUFFIX keeps a build for another die (see RN_FW_DIR below) out of build/<Config>: make RN_OUT_SUFFIX=-navi33 ...
+# RN_OUT_SUFFIX keeps a second build (other firmware, other flags) out of build/<Config>: make RN_OUT_SUFFIX=-test ...
 RN_OUT_SUFFIX ?=
 OUT := build/$(CONFIG)$(RN_OUT_SUFFIX)
 # Every kext is signed at build time (ad hoc by default, no Team ID: an ad hoc signature is all the test machines need with SIP and AMFI relaxed), so nothing has to be signed
@@ -29,30 +29,12 @@ ARCH := -arch x86_64
 CXXFLAGS := $(ARCH) $(OPT) -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -mkernel \
 	-nostdinc -isystem $(SDK)/Headers -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE \
 	-DAPPLE -DNeXT -mmacosx-version-min=12.0 -Wall -Icompat/include -MMD -MP
-# Optional local firmware component (python3 tools/gen_psp_fw_header.py ... RedNavi/psp_fw.h).
-# A build for another die takes its generated headers from another directory and goes to its own output directory, so the headers of the first die are never touched:
-#   make RN_FW_DIR=/path/to/fw33 RN_FW_ASIC="Navi 33" RN_OUT_SUFFIX=-navi33        (docs/NAVI33_LADDER.md)
+# AMD's firmware, one directory of generated headers for each die (tools/gen_*_fw_header.py, docs/INSTALL.md). A die whose headers are missing is built without its firmware, and the
+# kext then only reads that card.
 RN_FW_DIR ?= RedNavi
-RN_FW_ASIC ?= Navi 32
-ifneq ($(RN_FW_DIR),RedNavi)
-CXXFLAGS += -DRN_PSP_FW_H='"$(abspath $(RN_FW_DIR))/psp_fw.h"' -DRN_SMU_FW_H='"$(abspath $(RN_FW_DIR))/smu_fw.h"' -DRN_GC_FW_H='"$(abspath $(RN_FW_DIR))/gc_fw.h"' -DRN_DMUB_FW_H='"$(abspath $(RN_FW_DIR))/dmub_fw.h"' -DRN_VCN_FW_H='"$(abspath $(RN_FW_DIR))/vcn_fw.h"'
-endif
-CXXFLAGS += -DRN_FW_ASIC='"$(RN_FW_ASIC)"'
-ifneq ($(wildcard $(RN_FW_DIR)/psp_fw.h),)
-CXXFLAGS += -DRN_HAVE_PSP_FW
-endif
-ifneq ($(wildcard $(RN_FW_DIR)/smu_fw.h),)
-CXXFLAGS += -DRN_HAVE_SMU_FW
-endif
-ifneq ($(wildcard $(RN_FW_DIR)/gc_fw.h),)
-CXXFLAGS += -DRN_HAVE_GC_FW
-endif
-ifneq ($(wildcard $(RN_FW_DIR)/dmub_fw.h),)
-CXXFLAGS += -DRN_HAVE_DMUB_FW
-endif
-ifneq ($(wildcard $(RN_FW_DIR)/vcn_fw.h),)
-CXXFLAGS += -DRN_HAVE_VCN_FW
-endif
+RN_FW33_DIR ?= RedNavi/navi33
+# $(call FWFLAGS,DIR): RN_PSP_FW_H and so on, for the headers that exist in DIR
+FWFLAGS = $(foreach p,psp smu gc dmub vcn,$(if $(wildcard $(1)/$(p)_fw.h),-DRN_$(shell echo $(p) | tr a-z A-Z)_FW_H='"$(abspath $(1))/$(p)_fw.h"'))
 LDFLAGS := $(ARCH) -Xlinker -kext -nostdlib -lkmod -L$(SDK)/Library -lkmodc++ -lcc_kext \
 	-Xlinker -object_path_lto -Xlinker /dev/null -mmacosx-version-min=12.0
 
@@ -88,6 +70,18 @@ $(OUT)/asic.o: RedNavi/asic.cpp RedNavi/asic.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+# The flags name the headers there are, so a header that appears or goes away needs this file to notice.
+$(OUT)/fw_navi32.o: RedNavi/firmware.cpp RedNavi/firmware.h $(wildcard $(RN_FW_DIR)/*_fw.h) $(OUT)/fw.flags
+	$(CXX) $(CXXFLAGS) -std=c++20 -DRN_FW_SET=kRNFirmwareNavi32 '-DRN_FW_ASIC="Navi 32"' $(call FWFLAGS,$(RN_FW_DIR)) -c $< -o $@
+
+$(OUT)/fw_navi33.o: RedNavi/firmware.cpp RedNavi/firmware.h $(wildcard $(RN_FW33_DIR)/*_fw.h) $(OUT)/fw.flags
+	$(CXX) $(CXXFLAGS) -std=c++20 -DRN_FW_SET=kRNFirmwareNavi33 '-DRN_FW_ASIC="Navi 33"' $(call FWFLAGS,$(RN_FW33_DIR)) -c $< -o $@
+
+$(OUT)/fw.flags: FORCE
+	@mkdir -p $(OUT)
+	@echo '$(subst ','"'"',$(call FWFLAGS,$(RN_FW_DIR)) $(call FWFLAGS,$(RN_FW33_DIR)))' | cmp -s - $@ || echo '$(subst ','"'"',$(call FWFLAGS,$(RN_FW_DIR)) $(call FWFLAGS,$(RN_FW33_DIR)))' > $@
+FORCE:
+
 $(OUT)/asic_navi32.o: RedNavi/asic_navi32.cpp RedNavi/asic.h RedNavi/dcn_replay.h RedNavi/dcn_replay_navi32_747e_7700xt.h RedNavi/linux_info_navi32.h RedNavi/linux_info_rx7700xt.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -116,9 +110,9 @@ $(OUT)/kern_info.o: RedNavi/kern_info.c
 	@mkdir -p $(OUT)
 	clang $(ARCH) $(OPT) -mkernel -nostdinc -isystem $(SDK)/Headers -DKERNEL -mmacosx-version-min=12.0 -c $< -o $@
 
-$(KEXT): $(OUT)/kern_probe.o $(OUT)/kern_audio.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o RedNavi/Info.plist.in
+$(KEXT): $(OUT)/kern_probe.o $(OUT)/kern_audio.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(OUT)/fw_navi32.o $(OUT)/fw_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o RedNavi/Info.plist.in
 	@mkdir -p $(KEXT)/Contents/MacOS
-	$(CXX) $(LDFLAGS) $(OUT)/kern_probe.o $(OUT)/kern_audio.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o -o $(KEXT)/Contents/MacOS/RedNavi
+	$(CXX) $(LDFLAGS) $(OUT)/kern_probe.o $(OUT)/kern_audio.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(OUT)/fw_navi32.o $(OUT)/fw_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o -o $(KEXT)/Contents/MacOS/RedNavi
 	@if nm -u $(KEXT)/Contents/MacOS/RedNavi | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi symbols in the kext"; exit 1; fi
 	cp RedNavi/Info.plist.in $(KEXT)/Contents/Info.plist
 	$(call SIGN,$(KEXT))
@@ -243,15 +237,22 @@ endif
 	@echo "built $(RTBUNDLE)"
 mtl-rt: $(RTBUNDLE)
 
-# Both plug-ins in one bundle, chosen for each process by RedNaviMTL/rt/loader.c. RN_OLDBUNDLE: a complete bundle of the plug-in of compute.m.
-RN_OLDBUNDLE ?= $(MTLBUNDLE)
+# Both plug-ins in one bundle, chosen for each process by RedNaviMTL/rt/loader.c: what a release holds (scripts/package_release.sh). The old one (compute.m) is built here too;
+# RN_OLDVK is the folder with its libraries: librn_air2spirv.dylib (rn-air2spirv, branch legacy), libLLVM.dylib and what they need, rn_icd.json, the FFmpeg pair. Both get the RADV of
+# RN_RADV, so that a release has one.
+RN_OLDVK ?= build/oldvk
 BOTHBUNDLE := $(OUT)/both/RedNaviMTLDriver.bundle
-mtl-both: $(RTBUNDLE) RedNaviMTL/rt/loader.c
+mtl-both: $(RTBUNDLE) $(MTLBUNDLE) RedNaviMTL/rt/loader.c
+	@test -f $(RN_OLDVK)/librn_air2spirv.dylib || { echo "RN_OLDVK=$(RN_OLDVK) has no librn_air2spirv.dylib"; exit 1; }
 	rm -rf $(BOTHBUNDLE)
 	@mkdir -p $(OUT)/both
-	cp -R $(RN_OLDBUNDLE) $(BOTHBUNDLE)
+	cp -R $(MTLBUNDLE) $(BOTHBUNDLE)
+	mkdir -p $(BOTHBUNDLE)/Contents/Resources
+	cp -R $(RN_OLDVK) $(BOTHBUNDLE)/Contents/Resources/vk
 	mv $(BOTHBUNDLE)/Contents/MacOS/RedNaviMTLDriver $(BOTHBUNDLE)/Contents/MacOS/RedNaviMTLDriver.old
 	cp -R $(RTBUNDLE) $(BOTHBUNDLE)/Contents/Resources/rt.bundle
+	$(if $(RN_RADV),cp $(RN_RADV) $(BOTHBUNDLE)/Contents/Resources/vk/libvulkan_radeon.dylib)
+	sh scripts/vk_relocate.sh $(BOTHBUNDLE)/Contents/Resources/vk
 	clang -bundle -arch x86_64 -mmacosx-version-min=12.0 -O2 -Wall RedNaviMTL/rt/loader.c -o $(BOTHBUNDLE)/Contents/MacOS/RedNaviMTLDriver
 	$(call SIGN,$(BOTHBUNDLE)/Contents/MacOS/RedNaviMTLDriver.old)
 	$(call SIGN,$(BOTHBUNDLE))
@@ -340,4 +341,4 @@ test:
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
 
-.PHONY: all clean test mtl mtl-rt audio
+.PHONY: all clean test mtl mtl-rt mtl-both audio FORCE

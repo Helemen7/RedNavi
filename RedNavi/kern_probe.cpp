@@ -122,33 +122,7 @@
 #include "smu13_policy.h"
 #include "rn/hooks.h"
 
-// The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
-// second die does not touch the headers of the first; start() refuses the write stages when the card's die is not the one the headers were made for.
-#ifndef RN_PSP_FW_H
-#define RN_PSP_FW_H "psp_fw.h"
-#define RN_SMU_FW_H "smu_fw.h"
-#define RN_GC_FW_H "gc_fw.h"
-#define RN_DMUB_FW_H "dmub_fw.h"
-#define RN_VCN_FW_H "vcn_fw.h"
-#endif
-#ifndef RN_FW_ASIC
-#define RN_FW_ASIC "Navi 32"
-#endif
-#ifdef RN_HAVE_PSP_FW
-#include RN_PSP_FW_H
-#endif
-#ifdef RN_HAVE_SMU_FW
-#include RN_SMU_FW_H
-#endif
-#ifdef RN_HAVE_GC_FW
-#include RN_GC_FW_H
-#endif
-#ifdef RN_HAVE_VCN_FW
-#include RN_VCN_FW_H
-#endif
-#ifdef RN_HAVE_DMUB_FW
-#include RN_DMUB_FW_H
-#endif
+#include "firmware.h"
 extern const struct rn_asic kRNAsicNavi33;
 
 // Log a step and give the console time to print it, so a hang shows the last step reached on screen.
@@ -452,7 +426,8 @@ class RedNaviProbe : public IOService {
     uint64_t vmPageAlloc(int space);                 // a zeroed pool page (VRAM offset) that belongs to the space, 0 when the pool is empty
     const struct rn_asic *asic {nullptr};            // the card's row of the ASIC table (RedNavi/asic.cpp); NULL: read-only
     const struct rn_asic_board *board {nullptr};
-    bool bootDefaults {false};                       // a boot-arg that is not given takes its value from kRNBootDefaults (set in probe(), rn_boot_args.h)
+    const struct rn_firmware *fw {nullptr};          // the firmware of the card's die (firmware.h), set in start() before the first write stage
+    enum rn_boot_set bootDefaults {RN_BOOT_NONE};    // a boot-arg that is not given takes its value from this table (set in probe(), rn_boot_args.h)
     bool bootArg(const char *name, void *value, int size) const { return rn_boot_arg(bootDefaults, name, value, size); }
     uint32_t vramMbytes {16384};                     // RCC_CONFIG_MEMSIZE (the INFO queries answer with it)
     bool vmReady {false};
@@ -946,21 +921,18 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
     const uint16_t deviceId = dev->configRead16(kIOPCIConfigDeviceID);
     const bool verified = rn_board_drives_display(deviceId, vramMB);
     const enum rn_display_path path = rn_board_display(deviceId, vramMB);
-    // The defaults are those of the build's die (rn_boot_args.h). Navi 32: a board verified for writing, in a build with every firmware image (a build without them, the CI
-    // artifacts, keeps the read-only behaviour). Navi 33: the RX 7600, whose display is the GOP's pipe, in a build with the PSP, SMU and GC firmware (release/rx7600).
-    const bool navi33Build = rn_boot_navi33_build();
+    // The defaults are those of the card's die (rn_boot_args.h). Navi 32: a board verified for writing, when the build has its PSP, SMU, GC and DMCUB firmware (a build without, the
+    // CI artifacts, keeps the read-only behaviour). Navi 33: the RX 7600, whose display is the GOP's pipe and which takes no DMCUB of ours, with its PSP, SMU and GC firmware.
     const bool rx7600 = deviceId == 0x7480 && path == RN_DISPLAY_INHERIT;
-#if defined(RN_HAVE_PSP_FW) && defined(RN_HAVE_SMU_FW) && defined(RN_HAVE_GC_FW) && defined(RN_HAVE_DMUB_FW)
-    const bool complete = navi33Build || !strcmp(RN_FW_ASIC, "Navi 32");
-#elif defined(RN_HAVE_PSP_FW) && defined(RN_HAVE_SMU_FW) && defined(RN_HAVE_GC_FW)
-    const bool complete = navi33Build;                          // the RX 7600 bring-up takes no DMCUB of ours
-#else
-    const bool complete = false;
-#endif
-    const bool defaultsBoard = navi33Build ? rx7600 : verified;
-    bootDefaults = defaultsBoard && complete && !rn_boot_safe();
+    const struct rn_firmware &set = rx7600 ? kRNFirmwareNavi33 : kRNFirmwareNavi32;
+    const bool complete = set.psp && set.smu && set.gc && (rx7600 || set.dmub_signed);
+    if ((rx7600 || verified) && complete && !rn_boot_safe()) bootDefaults = rx7600 ? RN_BOOT_NAVI33 : RN_BOOT_NAVI32;
+    else bootDefaults = RN_BOOT_NONE;
+    setProperty(kRNBootSetKey, static_cast<uint64_t>(bootDefaults), 32);
     setProperty(kRNDefaultsKey, bootDefaults ? kOSBooleanTrue : kOSBooleanFalse);
-    setProperty("rednavi-defaults-why", bootDefaults ? "on" : rn_boot_safe() ? "off: rednavi_safe=1" : !defaultsBoard ? (navi33Build ? "off: not an RX 7600 (Navi 33 build)" : "off: this board is not verified for writing") : "off: built without all the firmware headers");
+    setProperty("rednavi-defaults-why", bootDefaults ? "on" : rn_boot_safe() ? "off: rednavi_safe=1" : !(rx7600 || verified) ? "off: this board is not verified for writing" : "off: built without all the firmware of this card");
+    setProperty("firmware-navi32", kRNFirmwareNavi32.parts);
+    setProperty("firmware-navi33", kRNFirmwareNavi33.parts);
     // Take the framebuffer slot only when a framebuffer will be published: otherwise (rednavi_safe=1, rednavi_fb=0) the firmware's one must stay, or the machine has no picture.
     uint32_t fb = 0;
     // A board that inherits the GOP's pipe (inherit_gop in its row, the RX 7600) takes the slot too when the boot console is on this card, unless rednavi_fb=0.
@@ -973,6 +945,7 @@ IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
     // RedNaviAccel2 matches the same device and reads this before the bring-up is over; it is false, not missing, when the defaults do not hold. Only the instance that takes the
     // card writes it: the other one may be probed after start() has withdrawn the defaults (release/rx7600).
     dev->setProperty(kRNAccel2DelayKey, bootDefaults ? rn_board_accel2_delay(deviceId, vramMB) : 0ull, 32);
+    dev->setProperty(kRNBootSetKey, static_cast<uint64_t>(bootDefaults), 32);
     dev->setProperty(kRNDefaultsKey, bootDefaults ? kOSBooleanTrue : kOSBooleanFalse);
     return this;
 }
@@ -7339,7 +7312,7 @@ bool RedNaviProbe::loadComponent(uint32_t mp0, const char *name, uint32_t cmd, c
 }
 
 void RedNaviProbe::loadPspChain() {
-#ifdef RN_HAVE_PSP_FW
+    if (!fw->psp) { IOLog("RedNavi: built without psp_fw.h of this die, PSP load not available\n"); return; }
     uint32_t arg = 0;
     if (!bootArg("rednavi_psp_load", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: PSP load not requested (boot-arg rednavi_psp_load=1)\n");
@@ -7351,18 +7324,16 @@ void RedNaviProbe::loadPspChain() {
     if (rd((mp0 + kRNMp0C2pmsg81) * 4) != 0) { IOLog("RedNavi: PSP: sOS already alive, nothing to do\n"); return; }
 
     uint32_t done = 0;
-    for (const auto &c : kRNPspChain) {
+    for (uint32_t i = 0; i < fw->psp_count; i++) {
+        const struct rn_psp_part &c = fw->psp[i];
         if (!loadComponent(mp0, c.name, c.cmd, c.data, c.size, c.version)) { IOLog("RedNavi: PSP chain stopped at %s\n", c.name); break; }
         done++;
     }
-    IOLog("RedNavi: PSP chain: %u of %u components accepted\n", done, (uint32_t)(sizeof(kRNPspChain) / sizeof(kRNPspChain[0])));
+    IOLog("RedNavi: PSP chain: %u of %u components accepted\n", done, fw->psp_count);
     OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(done), 64);
     if (n) { setProperty("psp-chain-done", n); n->release(); }
     OSNumber *s81 = OSNumber::withNumber(static_cast<uint64_t>(rd((mp0 + kRNMp0C2pmsg81) * 4)), 64);
     if (s81) { setProperty("psp-c2pmsg81-after", s81); s81->release(); }
-#else
-    IOLog("RedNavi: built without psp_fw.h, PSP load not available\n");
-#endif
 }
 
 bool RedNaviProbe::createPspRing() {
@@ -7484,18 +7455,18 @@ void RedNaviProbe::sendPspSetupTmr() {
 }
 
 void RedNaviProbe::sendPspLoadToc() {
-#ifdef RN_HAVE_PSP_FW
+    if (!fw->toc) { IOLog("RedNavi: built without psp_fw.h of this die, LOAD_TOC not available\n"); return; }
     uint32_t arg = 0;
     if (!bootArg("rednavi_psp_toc", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: PSP LOAD_TOC not requested (boot-arg rednavi_psp_toc=1)\n");
         return;
     }
     // psp_copy_fw: zero the staging buffer, copy the TOC, then point the command at it.
-    uint32_t len = sizeof(kRNPspToc);
+    uint32_t len = fw->toc_size;
     for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
     for (uint32_t off = 0; off < len; off += 4) {
         uint32_t v = 0;
-        for (uint32_t k = 0; k < 4 && off + k < len; k++) v |= static_cast<uint32_t>(kRNPspToc[off + k]) << (8 * k);
+        for (uint32_t k = 0; k < 4 && off + k < len; k++) v |= static_cast<uint32_t>(fw->toc[off + k]) << (8 * k);
         vramWrite(kRNPspBufVramOffset + off, v);
     }
     uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
@@ -7508,9 +7479,6 @@ void RedNaviProbe::sendPspLoadToc() {
     uint32_t vals[3] = {ok, resp[0], resp[4]};
     rnPublish(this, "psp-cmd-load-toc", names, vals, 3);
     if (ok && resp[0] == 0) pspTmrSize = resp[4];
-#else
-    IOLog("RedNavi: built without psp_fw.h, LOAD_TOC not available\n");
-#endif
 }
 
 // Dump the DMCUB window, security and control registers into one property (all at DMU base index 2).
@@ -7546,31 +7514,28 @@ void RedNaviProbe::dmcubSnapshot(const char *property) {
 // boot-arg rednavi_smu_load=1, needs RedNavi/smu_fw.h (tools/gen_smu_fw_header.py). Linux does this after SETUP_TMR and
 // before the other firmware; its SMU only answers messages afterwards.
 void RedNaviProbe::loadSmuFw() {
-#ifdef RN_HAVE_SMU_FW
+    if (!fw->smu) { IOLog("RedNavi: built without smu_fw.h of this die, SMU firmware load unavailable\n"); return; }
     uint32_t arg = 0;
     if (!bootArg("rednavi_smu_load", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: SMU firmware load not requested (boot-arg rednavi_smu_load=1)\n");
         return;
     }
-    if (kRNSmuFwSize > kRNPspBufSize) { IOLog("RedNavi: SMU firmware does not fit the staging buffer\n"); return; }
+    if (fw->smu_size > kRNPspBufSize) { IOLog("RedNavi: SMU firmware does not fit the staging buffer\n"); return; }
     for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
-    for (uint32_t off = 0; off < kRNSmuFwSize; off += 4) {
+    for (uint32_t off = 0; off < fw->smu_size; off += 4) {
         uint32_t v = 0;
-        for (uint32_t k = 0; k < 4 && off + k < kRNSmuFwSize; k++) v |= static_cast<uint32_t>(kRNSmuFw[off + k]) << (8 * k);
+        for (uint32_t k = 0; k < 4 && off + k < fw->smu_size; k++) v |= static_cast<uint32_t>(fw->smu[off + k]) << (8 * k);
         vramWrite(kRNPspBufVramOffset + off, v);
     }
     uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
-    uint32_t args[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), kRNSmuFwSize, kRNPspFwTypeSmu};
+    uint32_t args[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), fw->smu_size, kRNPspFwTypeSmu};
     uint32_t resp[4] = {};
     bool ok = pspSubmit(kRNPspCmdLoadIpFw, args, 4, resp, 4);
-    IOLog("RedNavi: PSP LOAD_IP_FW SMU (%u bytes, version 0x%x): fence %s, status = 0x%08x, fw_addr = 0x%08x%08x\n", kRNSmuFwSize, kRNSmuFwVersion, ok ? "ok" : "missing", resp[0], resp[3], resp[2]);
+    IOLog("RedNavi: PSP LOAD_IP_FW SMU (%u bytes, version 0x%x): fence %s, status = 0x%08x, fw_addr = 0x%08x%08x\n", fw->smu_size, fw->smu_version, ok ? "ok" : "missing", resp[0], resp[3], resp[2]);
     const char *pn[5] = {"fence_ok", "status", "fw_addr_lo", "fw_addr_hi", "fw_version"};
-    uint32_t pv[5] = {ok, resp[0], resp[2], resp[3], kRNSmuFwVersion};
+    uint32_t pv[5] = {ok, resp[0], resp[2], resp[3], fw->smu_version};
     rnPublish(this, "psp-load-smu", pn, pv, 5);
     IOSleep(100);                                                           // let the SMU firmware come up
-#else
-    IOLog("RedNavi: built without RedNavi/smu_fw.h, SMU firmware load unavailable\n");
-#endif
 }
 
 // psp_load_non_psp_fw for the graphics block: every GC, SDMA, MES, IMU and RLC image goes to the sOS with LOAD_IP_FW in the order of
@@ -7612,19 +7577,19 @@ void RedNaviProbe::gcStatus(OSDictionary *out, const char *prefix, uint32_t time
 }
 
 void RedNaviProbe::loadGcFw() {
-#ifdef RN_HAVE_GC_FW
+    if (!fw->gc) { IOLog("RedNavi: built without gc_fw.h of this die, GC firmware load unavailable\n"); return; }
     uint32_t arg = 0;
     if (!bootArg("rednavi_gc_load", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: GC firmware load not requested (boot-arg rednavi_gc_load=1)\n");
         return;
     }
     uint32_t okCount = 0, failIndex = 0xFFFFFFFFu, failStatus = 0, autoload = 0xFFFFFFFFu;
-    for (uint32_t i = 0; i < kRNGcFwCount; i++) {
-        const RNGcFw &f = kRNGcFw[i];
+    for (uint32_t i = 0; i < fw->gc_count; i++) {
+        const struct rn_gc_part &f = fw->gc[i];
         if (f.size > kRNPspBufSize) { IOLog("RedNavi: GC firmware %s does not fit the staging buffer\n", f.name); failIndex = i; break; }
         for (uint32_t off = 0; off < f.size; off += 4) {
             uint32_t v = 0;
-            for (uint32_t k = 0; k < 4 && off + k < f.size; k++) v |= static_cast<uint32_t>(kRNGcFwBlob[f.offset + off + k]) << (8 * k);
+            for (uint32_t k = 0; k < 4 && off + k < f.size; k++) v |= static_cast<uint32_t>(fw->gc_blob[f.offset + off + k]) << (8 * k);
             vramWrite(kRNPspBufVramOffset + off, v);
         }
         uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
@@ -7644,7 +7609,7 @@ void RedNaviProbe::loadGcFw() {
     }
     OSDictionary *out = OSDictionary::withCapacity(16);
     if (!out) return;
-    rnPublishOne(out, "images", kRNGcFwCount);
+    rnPublishOne(out, "images", fw->gc_count);
     rnPublishOne(out, "loaded", okCount);
     rnPublishOne(out, "fail_index", failIndex);
     rnPublishOne(out, "fail_status", failStatus);
@@ -7652,9 +7617,6 @@ void RedNaviProbe::loadGcFw() {
     if (autoload == 0) gcStatus(out, "", 2000);                              // only touch GC registers once the autoload was accepted
     setProperty("gc-load", out);
     out->release();
-#else
-    IOLog("RedNavi: built without RedNavi/gc_fw.h, GC firmware load unavailable\n");
-#endif
 }
 
 // VCN 4.0 bring-up, stage 1 (docs/VCN_BRINGUP.md). rednavi_vcn=3 (the default where the defaults hold) is the mode that works; needs RedNavi/vcn_fw.h (tools/gen_vcn_fw_header.py) and the SMU features enabled
@@ -7663,7 +7625,7 @@ void RedNaviProbe::loadGcFw() {
 // and waits for the read pointer to move. Linux runs this card in DPG mode; the plain mode is a Linux path too (pg_flags without VCN_DPG) but has not run on this card.
 // The ring is driven through UVD_RB_WPTR, without a doorbell. Everything read is published in the vcn-init property.
 void RedNaviProbe::vcnInit() {
-#ifdef RN_HAVE_VCN_FW
+    if (!fw->vcn) { setProperty("vcn-skip", "built without vcn_fw.h of this die"); return; }
     uint32_t arg = 0;
     if (!bootArg("rednavi_vcn", &arg, sizeof(arg)) || arg == 0) return;
     if (!smuEnabled) { setProperty("vcn-skip", "the SMU features are not enabled (rednavi_smu_enable=1)"); return; }
@@ -7711,14 +7673,14 @@ void RedNaviProbe::vcnInit() {
     }
     // 2. The firmware to the PSP. Its answer holds the address the PSP put it at (the TMR), which cache window 0 points at.
     trace("vcn: firmware");
-    if (kRNVcnFwSize > kRNPspBufSize) { setProperty("vcn-skip", "the firmware does not fit the PSP staging buffer"); out->release(); return; }
-    for (uint32_t off = 0; off < kRNVcnFwSize; off += 4) {
+    if (fw->vcn_size > kRNPspBufSize) { setProperty("vcn-skip", "the firmware does not fit the PSP staging buffer"); out->release(); return; }
+    for (uint32_t off = 0; off < fw->vcn_size; off += 4) {
         uint32_t v = 0;
-        for (uint32_t k = 0; k < 4 && off + k < kRNVcnFwSize; k++) v |= static_cast<uint32_t>(kRNVcnFw[off + k]) << (8 * k);
+        for (uint32_t k = 0; k < 4 && off + k < fw->vcn_size; k++) v |= static_cast<uint32_t>(fw->vcn[off + k]) << (8 * k);
         vramWrite(kRNPspBufVramOffset + off, v);
     }
     const uint64_t stage = kRNVramMcBase + kRNPspBufVramOffset;
-    uint32_t args[4] = {static_cast<uint32_t>(stage), static_cast<uint32_t>(stage >> 32), kRNVcnFwSize, 13u};      // GFX_FW_TYPE_VCN
+    uint32_t args[4] = {static_cast<uint32_t>(stage), static_cast<uint32_t>(stage >> 32), fw->vcn_size, 13u};      // GFX_FW_TYPE_VCN
     uint32_t resp[4] = {};
     const bool fenced = pspSubmit(kRNPspCmdLoadIpFw, args, 4, resp, 4);
     rnPublishOne(out, "psp_fence", fenced);
@@ -7728,7 +7690,7 @@ void RedNaviProbe::vcnInit() {
     IOLog("RedNavi: VCN firmware to the PSP: fence %d, status 0x%x, at 0x%08x%08x\n", fenced, resp[0], resp[3], resp[2]);
     if (!fenced || resp[0] != 0) { setProperty("vcn-init", out); out->release(); return; }
     if (hasSecondVcn) {   // the same image for instance 1 (GFX_FW_TYPE_VCN1, 58), as Linux loads AMDGPU_UCODE_ID_VCN1 for a second instance
-        uint32_t a1[4] = {static_cast<uint32_t>(stage), static_cast<uint32_t>(stage >> 32), kRNVcnFwSize, 58u}, r1[4] = {};
+        uint32_t a1[4] = {static_cast<uint32_t>(stage), static_cast<uint32_t>(stage >> 32), fw->vcn_size, 58u}, r1[4] = {};
         const bool f1 = pspSubmit(kRNPspCmdLoadIpFw, a1, 4, r1, 4);
         rnPublishOne(out, "psp1_fence", f1);
         rnPublishOne(out, "psp1_status", r1[0]);
@@ -7773,7 +7735,7 @@ void RedNaviProbe::vcnInit() {
     vramWrite(sharedOff + 32, 1); vramWrite(sharedOff + 36, static_cast<uint32_t>(logMc)); vramWrite(sharedOff + 40, static_cast<uint32_t>(logMc >> 32)); vramWrite(sharedOff + 44, 0x8000);
     vramWrite(logOff + 0, 20); vramWrite(logOff + 4, 20); vramWrite(logOff + 8, 0x8000); vramWrite(logOff + 12, 20);
 
-    const uint32_t fwWin = (kRNVcnFwSize + 8 + 4095) & ~4095u;
+    const uint32_t fwWin = (fw->vcn_size + 8 + 4095) & ~4095u;
     trace("vcn: start");
     if (arg == 2 || arg == 3) {
         // 4. vcn_v4_0_start_dpg_mode, the mode Linux runs this card in, with direct writes (indirect = false): each register goes through UVD_DPG_LMA_DATA and
@@ -8023,9 +7985,6 @@ void RedNaviProbe::vcnInit() {
     }
     setProperty("vcn-init", out);
     out->release();
-#else
-    setProperty("vcn-skip", "built without vcn_fw.h");
-#endif
 }
 
 // One job on the VCN unified queue, as Linux's ring of vcn_v4_0 has it (tools/linux_vcn_capture.sh): VCN_ENC_CMD_IB with the VMID, the IB's
@@ -10114,7 +10073,7 @@ void RedNaviProbe::sdmaTest() {
         }
     }
 
-#ifdef RN_HAVE_GC_FW
+    if (!fw->gc) return;
     uint32_t gcInit = 0, gfx = 0;
     const bool init = bootArg("rednavi_gc_init", &gcInit, sizeof(gcInit)) && gcInit == 1;
     const bool test = bootArg("rednavi_gfx_test", &gfx, sizeof(gfx)) && gfx == 1;
@@ -10129,7 +10088,7 @@ void RedNaviProbe::sdmaTest() {
     this->trace("sdma: gfx test");
     // Opt-in (rednavi_gfx_test=1, on top of rednavi_sdma_test=1, which turns the memory hub on): a first command on the graphics ring.
     if (test) {
-        struct rn_cp_start pc = {kRNGcPfpStartLo, kRNGcPfpStartHi, kRNGcMeStartLo, kRNGcMeStartHi, kRNGcMecStartLo, kRNGcMecStartHi};
+        struct rn_cp_start pc = {fw->pfp_start[0], fw->pfp_start[1], fw->me_start[0], fw->me_start[1], fw->mec_start[0], fw->mec_start[1]};
         static struct rn_gfx_result gr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
         rn_gfx_ring_test(&gpu, kRNVramMcBase, 0x0C010000, 4096, &pc, &gr, init33);
         if (init33) {
@@ -10276,7 +10235,7 @@ void RedNaviProbe::sdmaTest() {
             uint32_t mesStep = 0;
             if (bootArg("rednavi_mes_step", &mesStep, sizeof(mesStep)) && mesStep >= 1) {
                 static struct rn_mes_result mr;      // static: the kernel stack of sdmaTest is nearly full
-                const uint32_t start[4] = {kRNMes0StartLo, kRNMes0StartHi, kRNMes1StartLo, kRNMes1StartHi};
+                const uint32_t start[4] = {fw->mes0_start[0], fw->mes0_start[1], fw->mes1_start[0], fw->mes1_start[1]};
                 uint64_t mesBase = 0x0C400000;   // VRAM mode: above the SMU tables (0x0C300000) and well clear of the GART page table at 0x0C100000
                 gMesHostMem = nullptr; gMesHostSize = 0; gMesHostLogBase = 0;
                 {   // The MES working memory lives in host memory behind the GART, as in Linux (see gfx11.cpp); rednavi_mes_host=0 puts it in VRAM instead.
@@ -10435,7 +10394,6 @@ void RedNaviProbe::sdmaTest() {
             if (doorbellMap) { rn_set_doorbell(nullptr, 0); doorbellMap->release(); }
         }
     }
-#endif
 }
 
 void RedNaviProbe::hpdStart() {
@@ -10973,7 +10931,6 @@ void RedNaviProbe::hpdStep() {
     if (hpdTimer) hpdTimer->setTimeoutMS(500);
 }
 
-#ifdef RN_HAVE_DMUB_FW
 // One load of the driver's DMCUB. 0: it runs (dmubUp, its mailbox); 1: it failed before the running firmware was touched (with
 // rednavi_hdmi=1 the firmware's DMCUB and its mailbox are still in use); 2: it failed after the running firmware was stopped, so no DMCUB runs;
 // 3: rednavi_dmub_min=1: released and running, but with no mailbox (a debugging stage; not usable for mode sets).
@@ -10983,8 +10940,8 @@ int RedNaviProbe::loadDmcubOnce() {
     uint32_t viaPsp = 0;
     bootArg("rednavi_dmub_psp", &viaPsp, sizeof(viaPsp));
     // Checked before the PSP is asked for anything: the firmware's DMCUB must keep running when this image cannot take over.
-    if (!vbiosCopy || vbiosCopy->getLength() != kRNDmubVbiosSize) {
-        IOLog("RedNavi: DMUB: VBIOS size %u does not match the firmware header (%u)\n", vbiosCopy ? vbiosCopy->getLength() : 0, kRNDmubVbiosSize);
+    if (!vbiosCopy || vbiosCopy->getLength() != fw->dmub_vbios_size) {
+        IOLog("RedNavi: DMUB: VBIOS size %u does not match the firmware header (%u)\n", vbiosCopy ? vbiosCopy->getLength() : 0, fw->dmub_vbios_size);
         setProperty("dmub-skip", "the VBIOS size is not the one dmub_fw.h was generated for");
         setProperty("dmub-vbios-size", static_cast<uint64_t>(vbiosCopy ? vbiosCopy->getLength() : 0), 32);
         return 1;
@@ -10992,16 +10949,16 @@ int RedNaviProbe::loadDmcubOnce() {
     if (viaPsp) {
         // psp_load_non_psp_fw: stage the signed image in the 1 MB buffer and ask the sOS to load it.
         for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
-        for (uint32_t off = 0; off < kRNDmubSignedSize; off += 4) {
+        for (uint32_t off = 0; off < fw->dmub_signed_size; off += 4) {
             uint32_t v = 0;
-            for (uint32_t k = 0; k < 4 && off + k < kRNDmubSignedSize; k++) v |= static_cast<uint32_t>(kRNDmubSigned[off + k]) << (8 * k);
+            for (uint32_t k = 0; k < 4 && off + k < fw->dmub_signed_size; k++) v |= static_cast<uint32_t>(fw->dmub_signed[off + k]) << (8 * k);
             vramWrite(kRNPspBufVramOffset + off, v);
         }
         uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
-        uint32_t args[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), kRNDmubSignedSize, kRNPspFwTypeDmub};
+        uint32_t args[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), fw->dmub_signed_size, kRNPspFwTypeDmub};
         uint32_t resp[4] = {};
         bool ok = pspSubmit(kRNPspCmdLoadIpFw, args, 4, resp, 4);
-        IOLog("RedNavi: PSP LOAD_IP_FW DMUB (%u bytes): fence %s, status = 0x%08x, fw_addr = 0x%08x%08x\n", kRNDmubSignedSize, ok ? "ok" : "missing", resp[0], resp[3], resp[2]);
+        IOLog("RedNavi: PSP LOAD_IP_FW DMUB (%u bytes): fence %s, status = 0x%08x, fw_addr = 0x%08x%08x\n", fw->dmub_signed_size, ok ? "ok" : "missing", resp[0], resp[3], resp[2]);
         const char *pn[4] = {"fence_ok", "status", "fw_addr_lo", "fw_addr_hi"};
         uint32_t pv[4] = {ok, resp[0], resp[2], resp[3]};
         rnPublish(this, "psp-load-dmub", pn, pv, 4);
@@ -11066,31 +11023,31 @@ int RedNaviProbe::loadDmcubOnce() {
     W(IN_RP, 0); W(IN_WP, 0); W(O1_RP, 0); W(O1_WP, 0); W(O0_RP, 0); W(O0_WP, 0);
     W(S0, 0);
     W(GPINT1, 0);
-    RN_STEP("RedNavi: DMUB step: building the block in VRAM (zeroing %u bytes)\n", kRNDmubBlockSize);
+    RN_STEP("RedNavi: DMUB step: building the block in VRAM (zeroing %u bytes)\n", fw->dmub_block_size);
 
     // Build the memory block (the windows of tools/dmub_layout.py) in VRAM.
     const uint64_t blockOff = kRNDmubBlockVramOff;
-    for (uint32_t off = 0; off < kRNDmubBlockSize; off += 4) vramWrite(blockOff + off, 0);
-    for (uint32_t off = 0; off < kRNDmubInstSize; off += 4) {
+    for (uint32_t off = 0; off < fw->dmub_block_size; off += 4) vramWrite(blockOff + off, 0);
+    for (uint32_t off = 0; off < fw->dmub_inst_size; off += 4) {
         uint32_t v = 0;
-        for (uint32_t k = 0; k < 4 && off + k < kRNDmubInstSize; k++) v |= static_cast<uint32_t>(kRNDmubInst[off + k]) << (8 * k);
-        vramWrite(blockOff + kRNDmubWin_INST_CONST_Off + off, v);
+        for (uint32_t k = 0; k < 4 && off + k < fw->dmub_inst_size; k++) v |= static_cast<uint32_t>(fw->dmub_inst[off + k]) << (8 * k);
+        vramWrite(blockOff + fw->dmub_win[RN_DMUB_INST_CONST].off + off, v);
     }
-    RN_STEP("RedNavi: DMUB step: zeroed, copying code (%u bytes)\n", kRNDmubInstSize);
+    RN_STEP("RedNavi: DMUB step: zeroed, copying code (%u bytes)\n", fw->dmub_inst_size);
     const uint8_t *vb = static_cast<const uint8_t *>(vbiosCopy->getBytesNoCopy());
-    for (uint32_t off = 0; off < kRNDmubVbiosSize; off += 4) {
+    for (uint32_t off = 0; off < fw->dmub_vbios_size; off += 4) {
         uint32_t v = 0;
-        for (uint32_t k = 0; k < 4 && off + k < kRNDmubVbiosSize; k++) v |= static_cast<uint32_t>(vb[off + k]) << (8 * k);
-        vramWrite(blockOff + kRNDmubWin_VBIOS_Off + off, v);
+        for (uint32_t k = 0; k < 4 && off + k < fw->dmub_vbios_size; k++) v |= static_cast<uint32_t>(vb[off + k]) << (8 * k);
+        vramWrite(blockOff + fw->dmub_win[RN_DMUB_VBIOS].off + off, v);
     }
     RN_STEP("RedNavi: DMUB step: copied VBIOS, verifying code\n");
     uint32_t bad = 0;
-    for (uint32_t off = 0; off < kRNDmubInstSize; off += 4) {
+    for (uint32_t off = 0; off < fw->dmub_inst_size; off += 4) {
         uint32_t v = 0;
-        for (uint32_t k = 0; k < 4 && off + k < kRNDmubInstSize; k++) v |= static_cast<uint32_t>(kRNDmubInst[off + k]) << (8 * k);
-        if (vramRead(blockOff + kRNDmubWin_INST_CONST_Off + off) != v) bad++;
+        for (uint32_t k = 0; k < 4 && off + k < fw->dmub_inst_size; k++) v |= static_cast<uint32_t>(fw->dmub_inst[off + k]) << (8 * k);
+        if (vramRead(blockOff + fw->dmub_win[RN_DMUB_INST_CONST].off + off) != v) bad++;
     }
-    IOLog("RedNavi: DMUB: block of %u bytes built at VRAM +0x%llx, %u mismatching code dwords\n", kRNDmubBlockSize, blockOff, bad);
+    IOLog("RedNavi: DMUB: block of %u bytes built at VRAM +0x%llx, %u mismatching code dwords\n", fw->dmub_block_size, blockOff, bad);
     if (bad) return 2;
 
     auto addr = [&](uint32_t winOff) -> uint64_t { return mode ? blockOff + winOff : kRNVramMcBase + blockOff + winOff; };
@@ -11105,24 +11062,24 @@ int RedNaviProbe::loadDmcubOnce() {
     if (!viaPsp) {
     U(SEC, 1u << 16, 1u << 16);                 // DMCUB_SEC_RESET = 1
     U(CNTL, 1u << 16, 0);
-    window(0, blockOff + kRNDmubWin_INST_CONST_Off, kRNDmubCw0Base, kRNDmubCw0Base + kRNDmubWin_INST_CONST_Size - 1);
-    window(1, blockOff + kRNDmubWin_STACK_Off, kRNDmubCw1Base, kRNDmubCw1Base + kRNDmubWin_STACK_Size - 1);
+    window(0, blockOff + fw->dmub_win[RN_DMUB_INST_CONST].off, kRNDmubCw0Base, kRNDmubCw0Base + fw->dmub_win[RN_DMUB_INST_CONST].size - 1);
+    window(1, blockOff + fw->dmub_win[RN_DMUB_STACK].off, kRNDmubCw1Base, kRNDmubCw1Base + fw->dmub_win[RN_DMUB_STACK].size - 1);
     U(SEC, (1u << 16) | (0xFFu << 8), 0x20u << 8);   // DMCUB_SEC_RESET = 0, DMCUB_MEM_UNIT_ID = 0x20
     }
 
     RN_STEP("RedNavi: DMUB step: block verified, programming windows\n");
     // dmub_dcn32_enable_dmub_boot_options and setup_windows: VBIOS, mailbox, trace, firmware state.
     W(S14, 0);
-    window(3, addr(kRNDmubWin_VBIOS_Off), kRNDmubCw3Base, kRNDmubCw3Base + kRNDmubWin_VBIOS_Size);
-    window(4, addr(kRNDmubWin_MAILBOX_Off), kRNDmubCw4Base, kRNDmubCw4Base + kRNDmubWin_MAILBOX_Size);
-    window(5, addr(kRNDmubWin_TRACEBUFF_Off), kRNDmubCw5Base, kRNDmubCw5Base + kRNDmubWin_TRACEBUFF_Size);
-    uint64_t t = addr(kRNDmubWin_TRACEBUFF_Off);   // REGION5 aliases the trace buffer
+    window(3, addr(fw->dmub_win[RN_DMUB_VBIOS].off), kRNDmubCw3Base, kRNDmubCw3Base + fw->dmub_win[RN_DMUB_VBIOS].size);
+    window(4, addr(fw->dmub_win[RN_DMUB_MAILBOX].off), kRNDmubCw4Base, kRNDmubCw4Base + fw->dmub_win[RN_DMUB_MAILBOX].size);
+    window(5, addr(fw->dmub_win[RN_DMUB_TRACEBUFF].off), kRNDmubCw5Base, kRNDmubCw5Base + fw->dmub_win[RN_DMUB_TRACEBUFF].size);
+    uint64_t t = addr(fw->dmub_win[RN_DMUB_TRACEBUFF].off);   // REGION5 aliases the trace buffer
     W(0x198, static_cast<uint32_t>(t));
     W(0x199, static_cast<uint32_t>(t >> 32));
-    W(0x1a2, ((kRNDmubWin_TRACEBUFF_Size - 1) & ADDR_MASK) | EN);
-    window(6, addr(kRNDmubWin_FW_STATE_Off), kRNDmubCw6Base, kRNDmubCw6Base + kRNDmubWin_FW_STATE_Size);
+    W(0x1a2, ((fw->dmub_win[RN_DMUB_TRACEBUFF].size - 1) & ADDR_MASK) | EN);
+    window(6, addr(fw->dmub_win[RN_DMUB_FW_STATE].off), kRNDmubCw6Base, kRNDmubCw6Base + fw->dmub_win[RN_DMUB_FW_STATE].size);
     W(O0_BASE, kRNDmubRegion5Base + kRNDmubTraceEntryOff);
-    W(O0_SIZE, kRNDmubWin_TRACEBUFF_Size - kRNDmubTraceEntryOff);
+    W(O0_SIZE, fw->dmub_win[RN_DMUB_TRACEBUFF].size - kRNDmubTraceEntryOff);
     W(IN_BASE, kRNDmubCw4Base);
     W(IN_SIZE, kRNDmubRbSize);
     W(O1_BASE, kRNDmubCw4Base + kRNDmubRbSize);
@@ -11139,14 +11096,14 @@ int RedNaviProbe::loadDmcubOnce() {
     for (; ms < 3000; ms++) { st = R(S0); if ((st & 3) == 3) break; IOSleep(1); }
     IOLog("RedNavi: DMUB: after %u ms SCRATCH0=0x%08x (bit0 dal_fw, bit1 mailbox_rdy) CNTL=0x%08x CNTL2=0x%08x SEC=0x%08x\n", ms, st, R(CNTL), R(CNTL2), R(SEC));
     if ((st & 3) == 3) {
-        dmubUp = true; dmubDmu = dmu; dmubMailbox = blockOff + kRNDmubWin_MAILBOX_Off;
+        dmubUp = true; dmubDmu = dmu; dmubMailbox = blockOff + fw->dmub_win[RN_DMUB_MAILBOX].off;
         uint32_t cmdArg = 0;
         bootArg("rednavi_dmub_cmd", &cmdArg, sizeof(cmdArg));
         if (cmdArg == 1) {
             // dmub_srv_fb_cmd_queue + dmub_srv_fb_cmd_execute: copy the command into the ring at the
             // write pointer, then move the write pointer; the firmware advances the read pointer.
             uint32_t wp = R(IN_WP), slot = wp % kRNDmubRbSize;
-            uint64_t slotAddr = blockOff + kRNDmubWin_MAILBOX_Off + slot;
+            uint64_t slotAddr = blockOff + fw->dmub_win[RN_DMUB_MAILBOX].off + slot;
             for (uint32_t i = 0; i < 64; i += 4) vramWrite(slotAddr + i, 0);
             vramWrite(slotAddr, 6u | (14u << 24));    // header: type QUERY_FEATURE_CAPS (6), payload 14 bytes
             uint32_t newWp = (wp + 64) % kRNDmubRbSize;
@@ -11167,13 +11124,12 @@ int RedNaviProbe::loadDmcubOnce() {
     dmcubSnapshot("dmcub-snap-end");
     return (st & 3) == 3 ? 0 : 2;
 }
-#endif
 
 // The driver's DMCUB, tried twice: once it has stopped the firmware's, a load that does not come up leaves the card with no DMCUB at all
 // (every mode set and transmitter command then fails). The result of each try is the NVRAM variable rednavi-trace-dmcub. Whether a second
 // PSP LOAD_IP_FW in the same boot works is not verified on hardware.
 void RedNaviProbe::loadDmcub() {
-#ifdef RN_HAVE_DMUB_FW
+    if (!fw->dmub_signed) { IOLog("RedNavi: built without dmub_fw.h of this die, DMUB load not available\n"); return; }
     uint32_t arg = 0;
     if (!bootArg("rednavi_dmub_load", &arg, sizeof(arg)) || arg != 1) {
         IOLog("RedNavi: DMUB load not requested (boot-arg rednavi_dmub_load=1)\n");
@@ -11195,9 +11151,6 @@ void RedNaviProbe::loadDmcub() {
         IOLog("RedNavi: DMUB load %s\n", t);
         if (rc == 0 || rc == 3) return;
     }
-#else
-    IOLog("RedNavi: built without dmub_fw.h, DMUB load not available\n");
-#endif
 }
 
 bool RedNaviProbe::start(IOService *provider) {
@@ -11282,9 +11235,9 @@ bool RedNaviProbe::start(IOService *provider) {
     // first and about 12272 MB on the second. A card whose size matches no board of its ID is not in the table.
     asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(), pciDevice, &board, vramMbytes) : nullptr;
     if (!asic) board = nullptr;
-    // probe() went by the PCI ID and the memory size; the IP versions have the last word. The RX 7600 has no write_ok, and its defaults (a Navi 33 build) run its bring-up ladder.
-    if (!board || (!board->write_ok && !(rn_boot_navi33_build() && asic == &kRNAsicNavi33 && board->inherit_gop))) {
-        bootDefaults = false;
+    // probe() went by the PCI ID and the memory size; the IP versions have the last word. The RX 7600 has no write_ok, and its defaults run its bring-up ladder.
+    if (!board || (!board->write_ok && !(bootDefaults == RN_BOOT_NAVI33 && asic == &kRNAsicNavi33 && board->inherit_gop))) {
+        bootDefaults = RN_BOOT_NONE;
         pci->setProperty(kRNDefaultsKey, kOSBooleanFalse);
         setProperty(kRNDefaultsKey, kOSBooleanFalse);
     }
@@ -11324,11 +11277,12 @@ bool RedNaviProbe::start(IOService *provider) {
         if (v) { pci->setProperty("VRAM,totalMB", v); v->release(); }
     }
 
-    if (strcmp(asic->name, RN_FW_ASIC) != 0) {      // the firmware headers compiled into this build are those of another die
-        IOLog("RedNavi: this build carries the firmware of %s, the card is a %s: no write stages\n", RN_FW_ASIC, asic->name);
+    fw = !strcmp(asic->name, kRNFirmwareNavi32.asic) ? &kRNFirmwareNavi32 : !strcmp(asic->name, kRNFirmwareNavi33.asic) ? &kRNFirmwareNavi33 : nullptr;
+    if (!fw || (!fw->psp && !board->write_ok)) {
+        IOLog("RedNavi: this build has no firmware for a %s: no write stages\n", asic->name);
         setProperty("fw-die-mismatch", asic->name);
         if (inheritFbPending) {
-            pci->setProperty("rednavi-fb-inherit", "firmware die mismatch: keeping boot framebuffer");
+            pci->setProperty("rednavi-fb-inherit", "no firmware for this die: keeping boot framebuffer");
             stop(provider);
             return false;
         }

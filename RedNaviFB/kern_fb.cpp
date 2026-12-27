@@ -31,7 +31,7 @@
 
 #define kRNFbMaxModes 64
 
-static bool gDefaults;       // the probe's kRNDefaultsKey, read at the top of start()
+static enum rn_boot_set gDefaults;       // the probe's table of defaults, read at the top of start()
 static bool bootArg(const char *name, void *value, int size) { return rn_boot_arg(gDefaults, name, value, size); }
 
 // Experiments that can be switched without reinstalling the kext: boot-arg rednavi_fb_exp=<bit mask> (the boot-args line has a 1024 character limit, one mask is shorter than one name
@@ -337,7 +337,7 @@ public:
     }
 
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
-        gDefaults = provider->getProperty(kRNDefaultsKey) == kOSBooleanTrue;
+        gDefaults = rn_display::bootSet(provider);
         if (!readNumber(provider, "fb-scanout-phys", &scanoutPhys)) {
             IOLog("RedNaviFB: provider has no fb-scanout-phys\n");
             return false;

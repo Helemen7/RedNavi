@@ -58,7 +58,7 @@ static IOFramebuffer *gFb;    // the framebuffer createDisplayPipe was given fir
 static IOFramebuffer *gFbs[kRNMaxPipes];   // the heads of our framebuffers, by head index (Navi 33 dual-head; one head on the boards that program their own pipe)
 static uint32_t gFbCount;
 static uint32_t gExpectedHeads = 1;
-static bool gDefaults;       // kRNDefaultsKey of the PCI device, read in probe()
+static enum rn_boot_set gDefaults;       // the table of defaults of the PCI device, read in probe()
 static bool bootArg(const char *name, void *value, int size) { return rn_boot_arg(gDefaults, name, value, size); }
 static uint32_t gBoardDelay; // kRNAccel2DelayKey of the PCI device, read in probe()
 // Seconds to wait before the display bring-up: rednavi_accel2_delay when given (0 turns the wait off), else the board's own.
@@ -970,7 +970,7 @@ IOService *RedNaviAccel2::probe(IOService *provider, SInt32 *score) {
     if (!provider) return nullptr;
     // RedNaviProbe::probe leaves on the PCI device whether the defaults of rn_boot_args.h hold. Not there yet: only explicit boot-args count, and without them this looks again later.
     OSObject *defaults = provider->copyProperty(kRNDefaultsKey);
-    gDefaults = defaults == kOSBooleanTrue;
+    gDefaults = rn_display::bootSet(provider);
     OSObject *wait = provider->copyProperty(kRNAccel2DelayKey);
     if (OSNumber *n = OSDynamicCast(OSNumber, wait)) gBoardDelay = gDefaults ? n->unsigned32BitValue() : 0;
     if (wait) wait->release();
