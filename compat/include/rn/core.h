@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// Copyright (c) 2026 szaaamerik and RedNavi contributors
 
 // The vocabulary types of docs/CODING_RULES.md: Result, Span, Ref, Buffer, Defer and Locked. Header-only, so every kext can use them without linking the compat layer.
 // A wrong index of our own panics in every build; a number from user space, firmware or hardware goes through at() or slice(), which answer with an error.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Copyright (c) 2026 Helemen7 and RedNavi contributors
+# Copyright (c) 2026 szaaamerik and RedNavi contributors
 """What compat/include/rn/core.h must refuse to compile, each case with the diagnostic that proves it was refused for the right reason."""
 import pathlib
 import subprocess

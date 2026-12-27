@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// Copyright (c) 2026 szaaamerik and RedNavi contributors
 
 // Host tests for compat/include/rn/wait.h: a register that never answers, one that answers late, and a card that is gone.
 #include <rn/wait.h>

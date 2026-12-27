@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// Copyright (c) 2026 szaaamerik and RedNavi contributors
 
 // Waiting for a register: docs/CODING_RULES.md, "Every wait ends at a point in time" and "0xffffffff is a missing device".
 // The clock and the pause come in as a type, so the paths a healthy card never takes run in tests/host/wait_test.cpp.

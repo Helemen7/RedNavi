@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// Copyright (c) 2026 szaaamerik and RedNavi contributors
 
 // Host tests for compat/include/rn/core.h. Run with `make test`. What must not compile is in core_misuse_test.py.
 #include <rn/core.h>

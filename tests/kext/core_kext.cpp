@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// Copyright (c) 2026 szaaamerik and RedNavi contributors
 
 // Compiled with the flags of the kexts and linked into none: core.h and wait.h of compat/include/rn have to build against the kernel headers, not only on the host.
 #include <libkern/c++/OSString.h>
