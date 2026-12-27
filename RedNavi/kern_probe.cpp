@@ -7999,23 +7999,27 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
     // Copies up to count dwords from an address of this connection's space (for recordGfxHang): how many were readable.
     uint32_t readVa(uint64_t va, uint32_t count, uint32_t *out) {
-        for (uint32_t i = 0; maps && i < kMaxMaps; i++) {
-            if (!maps[i].used || va < maps[i].va || va >= maps[i].va + maps[i].size) continue;
-            const int idx = boOf(maps[i].handle);
-            if (idx < 0) return 0;
-            const uint64_t off = va - maps[i].va;
-            uint32_t n = 0;
-            IOLockLock(gpuOwner->boLock);
-            const auto &b = gpuOwner->bos[idx];
-            for (; b.size && !b.dying && n < count && off + n * 4ull + 4 <= b.size; n++) {
-                if (b.dom) out[n] = rn_vram_rd32(&gpuOwner->gpu, b.vramOff + off + n * 4ull);
-                else if (b.md && b.md->getBytesNoCopy()) out[n] = *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(b.md->getBytesNoCopy()) + off + n * 4ull);
-                else break;
+        if (!lock || !IOLockTryLock(lock)) return 0;
+        uint32_t n = 0;
+        if (!closing && gpuOwner && maps && boIdx) {
+            for (uint32_t i = 0; i < kMaxMaps; i++) {
+                if (!maps[i].used || va < maps[i].va || va >= maps[i].va + maps[i].size) continue;
+                const int idx = boOf(maps[i].handle);
+                if (idx < 0) break;
+                const uint64_t off = va - maps[i].va;
+                IOLockLock(gpuOwner->boLock);
+                const auto &b = gpuOwner->bos[idx];
+                for (; b.size && !b.dying && n < count && off + n * 4ull + 4 <= b.size; n++) {
+                    if (b.dom) out[n] = rn_vram_rd32(&gpuOwner->gpu, b.vramOff + off + n * 4ull);
+                    else if (b.md && b.md->getBytesNoCopy()) out[n] = *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(b.md->getBytesNoCopy()) + off + n * 4ull);
+                    else break;
+                }
+                IOLockUnlock(gpuOwner->boLock);
+                break;
             }
-            IOLockUnlock(gpuOwner->boLock);
-            return n;
         }
-        return 0;
+        IOLockUnlock(lock);
+        return n;
     }
     // Sequence numbers are 31-bit counters (bit 31 names the queue) compared modulo 2^31 against the fence of their queue.
     uint32_t fenceWord(uint32_t ring) const {
