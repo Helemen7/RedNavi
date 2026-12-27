@@ -23,4 +23,4 @@ To remove it, delete that folder and restart `coreaudiod` the same way.
 
 ## When there is no sound
 
-`ioreg -rc RedNaviAudio` has the state in `audio-state`: "not used yet", "the monitor takes no sound" (no linear PCM in the EDID), "the display side is not up", or what is playing. The user client has four methods for finding faults that only root may call: codec verbs, controller registers, and a fixed list of display registers (`rn_audio.h`).
+`ioreg -rc RedNaviAudio` has the state in `audio-state`: "not used yet", "no monitor on DisplayPort that takes sound" (also when the EDID has no linear PCM), "the display side is not up", or what is playing. The user client has four methods for finding faults that only root may call: codec verbs, controller registers, and a fixed list of display registers (`rn_audio.h`).

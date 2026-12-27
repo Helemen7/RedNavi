@@ -10,7 +10,7 @@
 
 // Methods of RedNaviAudioClient. Scalars only.
 enum {
-    kRNAudioInfo = 0,        // out: version, ring bytes, sample rate, bytes per frame, monitor's audio (rn_audio::Sink: channels | rates << 8 | sizes << 16), playing
+    kRNAudioInfo = 0,        // out: version, ring bytes, sample rate, bytes per frame, monitor's audio (rn_audio::Sink: channels | rates << 8 | sizes << 16; 0: no DisplayPort monitor that takes sound), playing
     kRNAudioStart = 1,       // in: bits per sample (16, or 24 in 32)
     kRNAudioStop = 2,
     kRNAudioPosition = 3,    // out: byte offset in the ring the controller reads at, mach_absolute_time of it, playing, display side on
@@ -60,11 +60,13 @@ inline uint32_t descriptor(const Sink &s) {
 }
 
 #ifdef KERNEL
-// kern_probe.cpp. on: the sound of endpoint 0 goes into the DisplayPort stream, now and after every mode change; the answer says whether it does now.
-bool rn_audio_display(bool on);
-bool rn_audio_display_live();
-rn_audio::Sink rn_audio_display_sink();
-bool rn_audio_display_register(uint32_t which, uint32_t *value, bool write);
+// kern_probe.cpp. audio: the PCI function that plays; the display is that of the same card. The caller may hold its own lock, but not a lock of RedNaviProbe.
+// on: the sound of endpoint 0 goes into the DisplayPort stream, now and after every mode change. The answer says whether it does; if not, nothing is remembered.
+class IOPCIDevice;
+bool rn_audio_display(IOPCIDevice *audio, bool on);
+bool rn_audio_display_live(IOPCIDevice *audio);
+rn_audio::Sink rn_audio_display_sink(IOPCIDevice *audio);       // no channels: no monitor on DisplayPort, or one that takes no sound
+bool rn_audio_display_register(IOPCIDevice *audio, uint32_t which, uint32_t *value, bool write);
 #endif
 
 #endif

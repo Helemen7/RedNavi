@@ -624,10 +624,15 @@ private:
     bool audioLive {false};        // the packets were turned on
     void audioPipe(bool on);
     bool audioReg(uint32_t which, uint32_t *off);
-    friend bool rn_audio_display(bool on);
-    friend bool rn_audio_display_live();
-    friend rn_audio::Sink rn_audio_display_sink();
-    friend bool rn_audio_display_register(uint32_t which, uint32_t *value, bool write);
+    rn_audio::Sink audioSink();
+    void displayAdd();
+    void displayRemove();
+    static RedNaviProbe *displayOf(IOPCIDevice *function);
+    void free() APPLE_KEXT_OVERRIDE { displayRemove(); IOService::free(); }                  // a start that failed has no stop
+    friend bool rn_audio_display(IOPCIDevice *audio, bool on);
+    friend bool rn_audio_display_live(IOPCIDevice *audio);
+    friend rn_audio::Sink rn_audio_display_sink(IOPCIDevice *audio);
+    friend bool rn_audio_display_register(IOPCIDevice *audio, uint32_t which, uint32_t *value, bool write);
     bool dpSinkSync {false};       // the monitor reported a valid stream after the last dpEnter (DPCD 205h bit 0)
     void dispclkRaise(const rn_mode &m);
     void pipeTiming(const rn_hdmi::PipeRegs &r);
@@ -2742,7 +2747,44 @@ IOReturn RedNaviProbe::powerChange(void *target, void *, UInt32 message, IOServi
     return kIOReturnSuccess;
 }
 
-static RedNaviProbe *displayProbe;       // the display of kern_audio.cpp
+// The cards, for the driver of another PCI function of the same card (kern_audio.cpp). A card is used with the lock held, so displayRemove, the first thing
+// stop() does, waits for the last user. Order of the locks: this one, then modeLock.
+static struct Displays {
+    IOLock *lock;
+    RedNaviProbe *card[4];
+    Displays() : lock(IOLockAlloc()), card() {}
+    ~Displays() { if (lock) IOLockFree(lock); }
+} displays;
+
+void RedNaviProbe::displayAdd() {
+    if (!displays.lock || !modeLock) return;
+    IOLockLock(displays.lock);
+    for (RedNaviProbe *&c : displays.card) if (!c) { c = this; break; }
+    IOLockUnlock(displays.lock);
+}
+
+void RedNaviProbe::displayRemove() {
+    if (!displays.lock) return;
+    IOLockLock(displays.lock);
+    for (RedNaviProbe *&c : displays.card) if (c == this) c = nullptr;
+    IOLockUnlock(displays.lock);
+}
+
+// displays.lock held. The functions of one PCI device have the same bridge and the same device number.
+RedNaviProbe *RedNaviProbe::displayOf(IOPCIDevice *function) {
+    for (RedNaviProbe *c : displays.card)
+        if (c && c->pci && function && c->pci->getProvider() == function->getProvider() && c->pci->getDeviceNumber() == function->getDeviceNumber()) return c;
+    return nullptr;
+}
+
+rn_audio::Sink RedNaviProbe::audioSink() {
+    rn_audio::Sink s {};
+    if (OSObject *o = copyProperty("edid")) {
+        if (OSData *e = OSDynamicCast(OSData, o)) s = rn_audio::sink(static_cast<const uint8_t *>(e->getBytesNoCopy()), e->getLength());
+        o->release();
+    }
+    return s;
+}
 
 // Sound of the audio endpoint 0 in the DisplayPort stream, modeLock held, with the link up. The order of Linux: dce_aud_hw_init, dce_aud_az_configure,
 // dce_aud_wall_dto_setup, afmt3_se_audio_setup, dce_aud_az_enable, enc1_se_dp_audio_enable, afmt3_audio_mute_control. The picture's registers are not
@@ -2765,7 +2807,7 @@ void RedNaviProbe::audioPipe(bool on) {
         audioLive = false;
         return;
     }
-    const rn_audio::Sink s = rn_audio_display_sink();
+    const rn_audio::Sink s = audioSink();
     if (!s.channels) return;
     // Endpoint: its clock kept on while it is written, capabilities, the monitor's formats.
     azW(0x54, azR(0x54) | 1u);
@@ -2801,25 +2843,37 @@ void RedNaviProbe::audioPipe(bool on) {
     audioLive = true;
 }
 
-bool rn_audio_display(bool on) {
-    RedNaviProbe *const p = displayProbe;
-    if (!p || !p->modeLock) return false;
-    IOLockLock(p->modeLock);
-    p->audioWant = on;
-    if (p->dpActive && !p->liveSwitch) p->audioPipe(on);
-    const bool live = p->audioLive;
-    IOLockUnlock(p->modeLock);
-    return live == on;
+bool rn_audio_display(IOPCIDevice *audio, bool on) {
+    if (!displays.lock) return false;
+    bool ok = false;
+    IOLockLock(displays.lock);
+    if (RedNaviProbe *const p = RedNaviProbe::displayOf(audio)) {
+        IOLockLock(p->modeLock);
+        if (p->dpActive && !p->liveSwitch) p->audioPipe(on);
+        ok = p->audioLive == on;
+        p->audioWant = on && ok;
+        IOLockUnlock(p->modeLock);
+    }
+    IOLockUnlock(displays.lock);
+    return ok;
 }
 
-bool rn_audio_display_live() { return displayProbe && displayProbe->audioLive; }
+bool rn_audio_display_live(IOPCIDevice *audio) {
+    if (!displays.lock) return false;
+    IOLockLock(displays.lock);
+    RedNaviProbe *const p = RedNaviProbe::displayOf(audio);
+    const bool live = p && p->audioLive;
+    IOLockUnlock(displays.lock);
+    return live;
+}
 
-rn_audio::Sink rn_audio_display_sink() {
+rn_audio::Sink rn_audio_display_sink(IOPCIDevice *audio) {
     rn_audio::Sink s {};
-    if (OSObject *o = displayProbe ? displayProbe->copyProperty("edid") : nullptr) {
-        if (OSData *e = OSDynamicCast(OSData, o)) s = rn_audio::sink(static_cast<const uint8_t *>(e->getBytesNoCopy()), e->getLength());
-        o->release();
-    }
+    if (!displays.lock) return s;
+    IOLockLock(displays.lock);
+    RedNaviProbe *const p = RedNaviProbe::displayOf(audio);
+    if (p && p->dpActive) s = p->audioSink();
+    IOLockUnlock(displays.lock);
     return s;
 }
 
@@ -2838,10 +2892,12 @@ bool RedNaviProbe::audioReg(uint32_t which, uint32_t *off) {
 }
 
 // For finding faults without a restart, administrators only (kern_audio.cpp). 20000h + n: register n of the endpoint.
-bool rn_audio_display_register(uint32_t which, uint32_t *value, bool write) {
-    RedNaviProbe *const p = displayProbe;
+bool rn_audio_display_register(IOPCIDevice *audio, uint32_t which, uint32_t *value, bool write) {
+    if (!displays.lock) return false;
+    IOLockLock(displays.lock);
+    RedNaviProbe *const p = RedNaviProbe::displayOf(audio);
     uint32_t b2 = 0, off = 0;
-    if (!p || !p->modeLock || !p->ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    if (!p || !p->ipBase(kRNHwIdDmu, &b2, 2)) { IOLockUnlock(displays.lock); return false; }
     IOLockLock(p->modeLock);
     bool ok = p->dpActive && !p->liveSwitch && p->dpClocked();
     if (ok && which >= 0x20000 && which < 0x20070) {
@@ -2851,6 +2907,7 @@ bool rn_audio_display_register(uint32_t which, uint32_t *value, bool write) {
     if (ok && write) p->wr(off, *value);
     else if (ok) *value = p->rd(off);
     IOLockUnlock(p->modeLock);
+    IOLockUnlock(displays.lock);
     return ok;
 }
 
@@ -3083,6 +3140,7 @@ void RedNaviProbe::dpLeave() {
     const uint8_t dig = dpNow().dig;
     const uint32_t fifoReg = rn_dig_off(0x2491, dig), vidReg = rn_dig_off(0x250c, dig), beReg = rn_dig_off(0x24b1, dig);
     liveSwitch = true;
+    audioPipe(false);                                       // audioWant stays: the sound comes back with the next DisplayPort mode
     dpStep("dp leave: stream off");
     W(vidReg, R(vidReg) & ~1u);
     for (int i = 0; i < 100 && (R(vidReg) & (1u << 16)); i++) IOSleep(1);
@@ -10929,7 +10987,7 @@ bool RedNaviProbe::start(IOService *provider) {
     trace("start: enter");
 
     modeLock = IOLockAlloc();
-    displayProbe = this;
+    displayAdd();
     powerNote = registerPrioritySleepWakeInterest(&RedNaviProbe::powerChange, this, nullptr);
     smuLock = IOLockAlloc();
     boLock = IOLockAlloc();
@@ -11298,8 +11356,8 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
 }
 
 void RedNaviProbe::stop(IOService *provider) {
+    displayRemove();
     if (powerNote) { powerNote->remove(); powerNote = nullptr; }
-    if (displayProbe == this) displayProbe = nullptr;
     progressStop = true;
     if (progressCall) { thread_call_cancel_wait(progressCall); thread_call_cancel(progressCall); thread_call_free(progressCall); progressCall = nullptr; }
     if (bootBeatCall) { bootBeats = 36; thread_call_cancel_wait(bootBeatCall); }

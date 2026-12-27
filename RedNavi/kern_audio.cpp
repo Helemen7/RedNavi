@@ -249,8 +249,8 @@ void RedNaviAudio::streamStop() {
 IOReturn RedNaviAudio::play(IOUserClient *who, uint32_t bits) {
     if (bits != 16 && bits != 24) return kIOReturnBadArgument;
     if (playing) return owner == who ? kIOReturnSuccess : kIOReturnBusy;
-    if (!rn_audio_display_sink().channels) { note("the monitor takes no sound"); return kIOReturnNoDevice; }
-    if (!rn_audio_display(true)) { note("the display side is not up"); return kIOReturnNotReady; }     // first: the codec is a part of the display block
+    if (!rn_audio_display_sink(pci).channels) { note("no monitor on DisplayPort that takes sound"); return kIOReturnNoDevice; }
+    if (!rn_audio_display(pci, true)) { note("the display side is not up"); return kIOReturnNotReady; }     // first: the codec is a part of the display block
     if (!bringUp()) return kIOReturnIOError;
     const uint32_t s = sd();
     const uint16_t format = rn_audio::streamFormat(bits);
@@ -327,20 +327,20 @@ IOReturn RedNaviAudio::method(IOUserClient *who, uint32_t selector, bool admin, 
     if (selector >= kRNAudioVerb && !admin) return kIOReturnNotPrivileged;
     if (selector == kRNAudioStop) { halt(who); return kIOReturnSuccess; }
     if (selector == kRNAudioInfo) {
-        const rn_audio::Sink s = rn_audio_display_sink();
+        const rn_audio::Sink s = rn_audio_display_sink(pci);
         const uint64_t v[] = {kRNAudioVersion, kRNAudioRing, kRNAudioRate, rn_audio::frameBytes(24), static_cast<uint64_t>(s.channels | (s.rates << 8) | (s.sizes << 16)), playing};
         for (uint32_t i = 0; i < 6; i++) out[i] = v[i];
         return kIOReturnSuccess;
     }
     if (selector == kRNAudioDisplay) {
         uint32_t v = 0;
-        const bool ok = rn_audio_display_register(static_cast<uint32_t>(in[0]), &v, false);
+        const bool ok = rn_audio_display_register(pci, static_cast<uint32_t>(in[0]), &v, false);
         out[0] = v;
         return ok ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     if (selector == kRNAudioDisplaySet) {
         uint32_t v = static_cast<uint32_t>(in[1]);
-        return rn_audio_display_register(static_cast<uint32_t>(in[0]), &v, true) ? kIOReturnSuccess : kIOReturnBadArgument;
+        return rn_audio_display_register(pci, static_cast<uint32_t>(in[0]), &v, true) ? kIOReturnSuccess : kIOReturnBadArgument;
     }
     IOReturn rc = kIOReturnSuccess;
     IOLockLock(lock);
@@ -351,7 +351,7 @@ IOReturn RedNaviAudio::method(IOUserClient *who, uint32_t selector, bool admin, 
         clock_get_uptime(&now);                                              // the clock of mach_absolute_time
         out[1] = now;
         out[2] = playing;
-        out[3] = rn_audio_display_live();
+        out[3] = rn_audio_display_live(pci);
     } else if (!ready) rc = kIOReturnNotReady;
     else if (selector == kRNAudioVerb) {
         uint32_t v = 0;
