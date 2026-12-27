@@ -516,7 +516,7 @@ private:
     volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
     uint64_t utilBusyNs {0}, utilAtNs {0};
     void publishUtilization();
-    // The firmware's fan curve, changed from user space while the machine runs (setProperties "fan", root only; rn_fan.h). Nothing here is done at the start.
+    // The firmware's fan curve: from the boot-arg rednavi_fan at the start, and from user space while the machine runs (setProperties "fan", root only; rn_fan.h).
     rn_fan::table fanBoot {};               // the overdrive table before the first change; with smuLock, as everything below
     rn_fan::limits fanLow {}, fanHigh {};
     bool fanKnown {false}, fanChanged {false}, fanZeroChanged {false};
@@ -527,6 +527,7 @@ private:
     int fanTableSend(const rn_fan::table &t);
     int fanLearn(const char **why);
     IOReturn fanCommand(const char *what);
+    void fanStart();
     void fanEnd();
     void fanPublish(const char *state, int rc, const rn_fan::table &now);
     void hpdStep();
@@ -11037,6 +11038,16 @@ IOReturn RedNaviProbe::fanCommand(const char *what) {
     return ret;
 }
 
+// rednavi_fan=<curve>: sent before the framebuffer is published, because the memory clock dips for a moment with every table and the picture can flash. Without it nothing is sent.
+void RedNaviProbe::fanStart() {
+    char text[rn_fan::kBootTextBytes] = {};
+    if (!bootArg("rednavi_fan", text, sizeof(text))) return;
+    text[sizeof(text) - 1] = 0;
+    if (!rn_fan::bootText(text)) { setProperty("fan-boot", "rednavi_fan is not a curve, factory rules"); return; }
+    const IOReturn ret = fanCommand(text);
+    setProperty("fan-boot", ret == kIOReturnSuccess ? "curve sent" : "curve refused, see fan");
+}
+
 // Before the machine goes down and when the kext stops: the factory rules again.
 void RedNaviProbe::fanEnd() {
     if (!fanChanged || !smuLock) return;
@@ -11613,6 +11624,8 @@ bool RedNaviProbe::start(IOService *provider) {
     sdmaTest();
     trace("start: vcn");
     vcnInit();
+    trace("start: fan curve");
+    fanStart();
     trace("start: publish fb");
     publishFramebuffer();
     trace("start: hpd");
