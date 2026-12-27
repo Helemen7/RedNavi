@@ -5,6 +5,9 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -28,6 +31,71 @@ BOOL rn_gate(void) {
 
 static NSString *rn_driver;
 const char *rn_driver_path(void) { return rn_driver.fileSystemRepresentation; }
+
+static BOOL rn_ensure_private_dir(const char *path) {
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) return NO;
+    struct stat st;
+    if (lstat(path, &st) != 0) return NO;
+    if (!S_ISDIR(st.st_mode)) return NO;     // reject symlinks and non-directories
+    if (st.st_uid != geteuid()) return NO;   // reject directories owned by another user
+    if ((st.st_mode & 0022) != 0) return NO; // reject group/other write access
+    return YES;
+}
+
+static BOOL rn_cache_usable(NSString *dir, BOOL sharedFallback) {
+    if (!dir.length) return NO;
+    const char *cdir = dir.fileSystemRepresentation;
+    if (sharedFallback) {
+        char parent[PATH_MAX];
+        if (strlcpy(parent, cdir, sizeof parent) >= sizeof parent) return NO;
+        char *slash = strrchr(parent, '/');
+        if (!slash || slash == parent) return NO;
+        *slash = '\0';
+        if (mkdir(parent, 0777) == 0) {
+            (void)chmod(parent, 01777); // sticky bit so each UID owns its private 0700 u<uid> dir
+        } else if (errno != EEXIST) {
+            return NO;
+        }
+        struct stat pst;
+        if (lstat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode)) return NO;
+        if (!rn_ensure_private_dir(cdir)) return NO;
+    } else {
+        if (![NSFileManager.defaultManager createDirectoryAtPath:dir
+                                   withIntermediateDirectories:YES
+                                                    attributes:@{NSFilePosixPermissions: @0700}
+                                                         error:nil]) {
+            return NO;
+        }
+        struct stat st;
+        if (lstat(cdir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return NO;
+    }
+    char probe[PATH_MAX];
+    if (snprintf(probe, sizeof probe, "%s/.probe-%d", cdir, (int)getpid()) >= (int)sizeof probe) return NO;
+    unlink(probe);
+    const int fd = open(probe, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return NO;
+    close(fd);
+    unlink(probe);
+    return YES;
+}
+
+static NSString *rn_choose_cache(void) {
+    const unsigned uid = (unsigned)geteuid();
+    NSString *ident = NSBundle.mainBundle.bundleIdentifier;
+    if (!ident.length) ident = @(getprogname() ?: "default");
+    ident = [ident stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+
+    NSString *userCaches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (userCaches.length) {
+        NSString *tier1 = [[userCaches stringByAppendingPathComponent:ident] stringByAppendingPathComponent:@"org.rednavi.m2rt"];
+        if (rn_cache_usable(tier1, NO)) return tier1;
+    }
+    NSString *tier2 = [NSString stringWithFormat:@"/Users/Shared/rednavi-m2v-cache/u%u", uid];
+    if (rn_cache_usable(tier2, YES)) return tier2;
+    NSString *tier3 = [NSString stringWithFormat:@"/private/var/tmp/rednavi-m2v-cache/u%u", uid];
+    if (rn_cache_usable(tier3, YES)) return tier3;
+    return nil;
+}
 rn_rt_device *rn_rt(void) {
     static rn_rt_device *d;
     static dispatch_once_t once;
@@ -37,9 +105,7 @@ rn_rt_device *rn_rt(void) {
         NSString *folder = nil;
         if (getenv("RN_RT_VK")) folder = @(getenv("RN_RT_VK"));
         else if (dladdr((const void *)rn_rt, &info)) folder = [@(info.dli_fname).stringByDeletingLastPathComponent.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Resources/vk"];
-        NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-        cache = [cache stringByAppendingPathComponent:@"org.rednavi.m2rt"];      // inside its container for a sandboxed process
-        if (cache && ![NSFileManager.defaultManager createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:nil]) cache = nil;
+        NSString *cache = rn_choose_cache();
         const BOOL own = folder.length != 0;
         // RADV's settings of rn_vk.c, for the same reasons: its disk cache returned wrong code for a pipeline seen before, and DCC and fast clears stay off until somebody clears them.
         setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
