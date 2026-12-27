@@ -14,7 +14,9 @@
 //  - a written surface is copied back to the pages at the end of the command buffer (and before an event it signals);
 //  - at completion the seed is moved with an empty lock and unlock. `agreed` follows it only if the seed was still `agreed` before the move, that is, if nobody else wrote the surface
 //    meanwhile; else the two differ and the next commit loads the pages again. A failed command buffer makes the surfaces it used never loaded (but not one whose pages are behind).
-// A surface leased to the display is the one case where the pages fall behind (pagesStale): the private texture is then the only truth and is not loaded from the pages.
+// A surface leased to the display is one case where the pages fall behind (pagesStale): the private texture is then the only truth and is not loaded from the pages.
+// The other is a protected surface (`sealed`), which has no pages here at all: CoreDisplay's scanout surfaces while a film with copy protection is on the screen. Its private texture
+// starts black (or, in a scanout ring, from the newest frame), goes to the display like any other, and nothing else leaves it: no write back, no access by the CPU.
 // Known limit: a texture with ShaderWrite usage bound to a shader counts as written even if that shader only reads it (the access in the pipeline's reflection is not looked at), so its
 // old picture goes back to the pages and can overwrite what another process wrote there while the command buffer ran.
 // The other process's and the program's own writes are seen by the seed, which only a lock moves: a write without a lock is not seen (compute.m has the same limit).
@@ -41,10 +43,11 @@ static pthread_mutex_t rn_state_mutex = PTHREAD_MUTEX_INITIALIZER;      // the f
     uint32_t sid;
     size_t plane, offset, row, w, h, texel;
     RedNaviMTLTexture *root;          // the private texture; nil: not cached, textures lie over the pages
-    RedNaviMTLBuffer *pages;
+    RedNaviMTLBuffer *pages;          // nil: sealed
     RedNaviMTLBuffer *staging;        // device memory between the pages and the texture, made at the first copy of a large surface
     rn_rt_texture *bgr10View;         // BGR10A2Unorm view of `root` for 10-bit scanout conversion, made lazily
     BOOL scanout, bgr10, valid, pagesStale;
+    BOOL sealed;                      // protected (IOSurfaceProtectionOptions): no process has an address for its memory
     int head;                         // -1 until known on display head 0 or 1
     uint32_t agreed, loads;
     uint64_t loadedAt;                // rn_order at the last load
@@ -161,6 +164,15 @@ static RedNaviMTLBuffer *rn_pages_of(id<MTLDevice> d, IOSurfaceRef io) {
     return rn_surface_pages(d, io, IOSurfaceGetBaseAddress(io), length);
 }
 
+// A protected surface locks without an error and has no address.
+static BOOL rn_is_sealed(IOSurfaceRef io) {
+    if (IOSurfaceGetBaseAddress(io)) return NO;
+    if (IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return NO;
+    const BOOL none = !IOSurfaceGetBaseAddress(io);
+    IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
+    return none;
+}
+
 // The view of `root` a texture described by `x` is, or null where the format has none.
 static rn_rt_texture *rn_view_of(RedNaviMTLTexture *root, MTLTextureDescriptor *x) {
     const MTLTextureSwizzleChannels w = x.swizzle;
@@ -197,8 +209,10 @@ RNSurface *rn_surface(id<MTLDevice> d, MTLTextureDescriptor *x, IOSurfaceRef io,
             s->bgr10 = x.pixelFormat == MTLPixelFormatBGR10A2Unorm || IOSurfaceGetPixelFormat(io) == 0x6c313072u; /* 'l10r' */
             s->head = -1;
             s->root = (RedNaviMTLTexture *)[d newTextureWithDescriptor:own];
-            s->pages = rn_pages_of(d, io);
-            if (s->root && s->pages) *view = rn_view_of(s->root, x);
+            s->sealed = rn_is_sealed(io);
+            s->pages = s->sealed ? nil : rn_pages_of(d, io);
+            if (s->root && (s->pages || s->sealed)) *view = rn_view_of(s->root, x);
+            if (*view && s->sealed) rn_log("IOSurface %u, %zux%zu: protected, kept in its private texture only%s", s->sid, w, h, s->scanout ? " (scanout)" : "");
         }
         if (*view) {
             s->textures++; s->used = rn_now();
@@ -240,6 +254,18 @@ static BOOL rn_copy(rn_rt_blit_encoder *e, RNSurface *s, BOOL load, const RedNav
     else ok = through ? rn_rt_blit_copy_texture_to_buffer(e, s->root->t, &place, size, through->b, &inside, 0) && rn_rt_blit_copy_buffer(e, through->b, 0, to->b, offset, length)
                       : rn_rt_blit_copy_texture_to_buffer(e, s->root->t, &place, size, to->b, &layout, 0);
     if (!ok) rn_log("surface %u %s: %s", s->sid, load ? "load" : "write back", rn_rt_error());
+    return ok;
+}
+
+// The first picture of a protected surface: new device memory still has what another program left in it.
+static BOOL rn_blacken(rn_rt_blit_encoder *e, RNSurface *s) {
+    const rn_rt_texture_place place = {0, 0, {0, 0, 0}};
+    const uint32_t size[3] = {(uint32_t)s->w, (uint32_t)s->h, 1};
+    const size_t row = s->w * s->texel, length = row * s->h;
+    const rn_rt_buffer_layout layout = {0, row, length};
+    RedNaviMTLBuffer *zeros = [[RedNaviMTLBuffer alloc] initWithDevice:s->root.device length:length options:MTLResourceStorageModePrivate bytes:NULL];
+    const BOOL ok = zeros && rn_rt_blit_fill_buffer(e, zeros->b, 0, length, 0) && rn_rt_blit_copy_buffer_to_texture(e, zeros->b, &layout, size, s->root->t, &place, 0);
+    if (!ok) rn_log("surface %u: not cleared: %s", s->sid, rn_rt_error());
     return ok;
 }
 
@@ -359,16 +385,18 @@ static void rn_bump(IOSurfaceRef io) {
     preamble = rn_rt_command_buffer_new(q);
     if (preamble) rn_rt_command_buffer_enqueue(preamble);
 }
-// What was written so far goes to the pages at this place of the command buffer (before an event it signals).
+// What was written so far goes to the pages at this place of the command buffer (before an event it signals). A sealed surface has none and stays written: its frame goes to the display
+// at the commit.
 - (void)storeIn:(rn_rt_command_buffer *)buffer {
     @synchronized (self) {
         rn_rt_blit_encoder *e = NULL;
         for (RNSurface *s in written) {
+            if (s->sealed) continue;
             if (s->root && ((!e && !(e = rn_rt_blit_begin(buffer))) || !rn_copy(e, s, NO, s->pages, s->offset, s->row))) continue;
             [stored addObject:s];
         }
         if (e) rn_rt_blit_end(e);
-        [written removeAllObjects];
+        [written setSet:[written objectsPassingTest:^BOOL(RNSurface *s, BOOL *stop) { return s->sealed; }]];
     }
 }
 
@@ -421,9 +449,9 @@ static void rn_bump(IOSurfaceRef io) {
         if (need) {
             if (!preamble) preamble = rn_rt_command_buffer_new(queue);
             if (preamble && !e) e = rn_rt_blit_begin(preamble);
-            if (e && (from ? rn_rt_blit_copy_texture_whole(e, from->root->t, s->root->t) : rn_copy(e, s, YES, s->pages, s->offset, s->row))) {
+            if (e && (from ? rn_rt_blit_copy_texture_whole(e, from->root->t, s->root->t) : s->sealed ? rn_blacken(e, s) : rn_copy(e, s, YES, s->pages, s->offset, s->row))) {
                 pthread_mutex_lock(&rn_state_mutex);
-                s->valid = YES; s->agreed = seed; s->loads++; s->loadQueue = queue; s->loadedAt = ++rn_order; s->pagesStale = from != nil;
+                s->valid = YES; s->agreed = seed; s->loads++; s->loadQueue = queue; s->loadedAt = ++rn_order; s->pagesStale = from != nil || s->sealed;
                 pthread_mutex_unlock(&rn_state_mutex);
                 if (!loads) loads = [NSMutableArray new];
                 [loads addObject:s];
@@ -454,7 +482,7 @@ static void rn_bump(IOSurfaceRef io) {
             pthread_mutex_lock(&rn_state_mutex); s->head = 0; rn_newest[0] = s; pthread_mutex_unlock(&rn_state_mutex);
         }
         // CoreDisplay composes in surfaces of the same name that it never shows: once the frames go through leases, nobody reads their pages.
-        const BOOL kept = s->root && s->scanout && !shown && rn_scanout_direct();
+        const BOOL kept = s->root && !shown && (s->sealed || (s->scanout && rn_scanout_direct()));
         if (s->root && !kept) {
             if (shown && s->bgr10) {
                 if (e) { rn_rt_blit_end(e); e = NULL; }
@@ -466,7 +494,7 @@ static void rn_bump(IOSurfaceRef io) {
         if (kept) rn_n.kept++;
         else if (shown) rn_n.shown++;
         else if (s->root) { rn_n.stores++; rn_n.stored += s->h * s->row; }
-        if (shown && s->root && !picture && rn_picture_due()) {
+        if (shown && s->root && !s->sealed && !picture && rn_picture_due()) {
             RedNaviMTLBuffer *b = [[RedNaviMTLBuffer alloc] initWithDevice:d length:s->w * s->h * 4 options:MTLResourceStorageModeShared bytes:NULL];
             const BOOL dumped = b && (s->bgr10 ? rn_copy_bgr10_to_bgra8(buffer, d, s, b, (uint32_t)(s->w * 4))
                                                : ((e || (e = rn_rt_blit_begin(buffer))) && rn_copy(e, s, NO, b, 0, s->w * 4)));
@@ -598,7 +626,7 @@ BOOL rn_surface_cached(RNSurface *s) { return s->root != nil; }
 BOOL rn_surface_is_scanout(RNSurface *s) { return s && s->scanout; }
 BOOL rn_surface_access(RNSurface *s, BOOL write, MTLRegion r, void *bytes, NSUInteger bpr) {
     if (r.origin.z || r.size.depth != 1 || r.origin.x > s->w || r.size.width > s->w - r.origin.x || r.origin.y > s->h || r.size.height > s->h - r.origin.y ||
-        !bytes || (r.size.height > 1 && bpr < r.size.width * s->texel)) return NO;
+        !bytes || (r.size.height > 1 && bpr < r.size.width * s->texel) || s->sealed) return NO;
     pthread_mutex_lock(&rn_state_mutex); RNRecord *last = s->last; pthread_mutex_unlock(&rn_state_mutex);
     [last waitFor:2000];      // a committed command buffer sees the texture as it was at its commit, and a read sees what it wrote
     pthread_mutex_lock(&rn_state_mutex); const BOOL stale = s->pagesStale; pthread_mutex_unlock(&rn_state_mutex);
