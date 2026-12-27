@@ -16,10 +16,29 @@ Native macOS display driver for the AMD Radeon RX 7800 XT (Navi 32, RDNA 3, PCI 
 ```
 sh scripts/bootstrap.sh     # fetches MacKernelSDK
 make DEBUG=1                # or: make
-make test                   # host tests for the compat layer
+make test                   # host tests: compiles no kext
 ```
 
 `make` builds `RedNavi.kext` and `RedNaviFB.kext` under `build/<Config>/`. Firmware headers (`RedNavi/psp_*.h`, `RedNavi/dmub_*.h`) are generated locally from linux-firmware with `tools/gen_*_fw_header.py` and are git-ignored; without them the corresponding stages are compiled out.
+
+## How to work
+
+`docs/CODING_RULES.md` has the rules for the code. These are the ones for the work:
+
+- **Work is batched by risk.** What the host can prove (pure logic, headers, warnings, refactors with identical code) is done in one pass and proven with `make test` and a Debug and a Release build, with the firmware headers where the change touches those stages.
+  Why: a round trip per step costs more than the step.
+- **A refactor is safe when the generated code is the same, not when it compiles.** Everything else that touches locks, teardown, MMIO or timeouts is a hardware change.
+  Why: a conversion that holds a lock for longer builds without a warning.
+- **One reboot tests one milestone: many small changes, at most one that could stop the boot, and that one behind a boot-arg where possible.** Every commit boots on its own.
+  Why: five risky changes and one hang cost more reboots than they saved.
+- **A healthy boot proves only what it ran.** Timeouts, teardown and error paths are proven on the host or called unverified.
+  Why: they do not run until the day they are needed.
+- **An agreed batch runs to its end.** It stops for a hardware ambiguity, a design conflict, a change to `rn_uapi.h`, a failure nobody can explain, or work that outgrows what was agreed. Pushing, installing and rebooting are agreed separately.
+  Why: a question that the code can answer wastes a person, and a guess about hardware wastes a boot.
+- **The fastest tool that can prove it.** Python for masks, offsets and dumps, with every result cut to 32 bits; the compiler for layouts, templates and generated code.
+  Why: Python integers do not wrap, and only the compiler knows the padding.
+- **Files split where state splits.**
+  Why: moving code without its state spreads the coupling over more files.
 
 ## Conventions
 
