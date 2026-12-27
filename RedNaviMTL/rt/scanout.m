@@ -64,7 +64,8 @@ static RedNaviMTLBuffer *rn_slot_buffer(id<MTLDevice> d, uint32_t slot, size_t w
 
 // ---- which surfaces, and where their frames go
 BOOL rn_scanout_is(MTLTextureDescriptor *x, IOSurfaceRef io) {
-    if ((x.pixelFormat != MTLPixelFormatBGRA8Unorm && x.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB) || IOSurfaceGetPlaneCount(io)) return NO;      // what the display scans
+    const MTLPixelFormat pf = x.pixelFormat;
+    if ((pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatBGRA8Unorm_sRGB && pf != MTLPixelFormatBGR10A2Unorm) || IOSurfaceGetPlaneCount(io)) return NO;
     NSString *name = CFBridgingRelease(IOSurfaceCopyValue(io, CFSTR("IOSurfaceName")));
     return [name isKindOfClass:[NSString class]] && [name isEqualToString:@"CoreDisplay Scanout"];
 }
@@ -73,8 +74,30 @@ BOOL rn_scanout_presents(void) { return rn_display_usable(); }
 static _Atomic BOOL rn_direct;      // a frame was shown through a lease: the accelerator copies no surface pages from then on
 BOOL rn_scanout_direct(void) { return rn_direct; }
 
-RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, size_t h, uint32_t *misses, uint32_t *pitch, RNFrame *frame) {
-    if (!rn_display_usable()) return nil;
+static int rn_known_head_locked(uint32_t id, BOOL first, BOOL second) {
+    rn_name_surface(id);
+    const int known = rn_scan_present(RN_PRESENT_QUERY_HEAD, 0);
+    if (known == 0 && first) return 0;
+    if (known == 1 && second) return 1;
+    return -1;
+}
+
+int rn_display_head(IOSurfaceRef io, size_t w, size_t h) {
+    if (!rn_display_usable() || !io) return -1;
+    uint32_t w0 = 0, h0 = 0, p0 = 0, surfaces = 0, w1 = 0, h1 = 0, p1 = 0;
+    void *cpu = NULL;
+    size_t length = 0;
+    const BOOL first = !rn_scan_info(&w0, &h0, &p0, &surfaces) && surfaces >= 3 && w0 == w && h0 == h;
+    const BOOL second = !rn_scan_map(3, &w1, &h1, &p1, &cpu, &length) && cpu && w1 == w && h1 == h;
+    if (!first && !second) return -1;
+    pthread_mutex_lock(&rn_present_mutex);
+    const int head = rn_known_head_locked(IOSurfaceGetID(io), first, second);
+    pthread_mutex_unlock(&rn_present_mutex);
+    return head;
+}
+
+RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, size_t h, uint32_t *pitch, RNFrame *frame) {
+    if (!rn_display_usable() || !io) return nil;
     uint32_t w0 = 0, h0 = 0, p0 = 0, surfaces = 0, w1 = 0, h1 = 0, p1 = 0;
     void *cpu = NULL;
     size_t length = 0;
@@ -83,22 +106,13 @@ RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, 
     if (!first && !second) return nil;
     const uint32_t id = IOSurfaceGetID(io);
     pthread_mutex_lock(&rn_present_mutex);
-    rn_name_surface(id);
-    const int known = rn_scan_present(RN_PRESENT_QUERY_HEAD, 0);
-    int head = first && !second ? 0 : second && !first ? 1 : known;
+    const int head = rn_known_head_locked(id, first, second);
     int slot = -1;
-    if (head == 0 || head == 1) {
-        if (known == head) *misses = 0;
-        else if (*misses < 8) ++*misses;
-        if (*misses <= 2) slot = rn_scan_present(head ? RN_PRESENT_LEASE_P1 : RN_PRESENT_LEASE, 0);
-        else head = -1;
-    }
+    if (head == 0 || head == 1) slot = rn_scan_present(head ? RN_PRESENT_LEASE_P1 : RN_PRESENT_LEASE, 0);
     pthread_mutex_unlock(&rn_present_mutex);
-    if (head != 0 && head != 1) return nil;
-    const BOOL leased = slot >= 0 && slot <= 2;
-    if (!leased && !rn_direct) return nil;
-    RedNaviMTLBuffer *b = rn_slot_buffer(d, (uint32_t)head * 3 + (leased ? (uint32_t)slot : 0), w, h, pitch);
-    if (b) *frame = (RNFrame){id, leased ? (uint32_t)slot : 0, (uint32_t)head, 0, leased};
+    if ((head != 0 && head != 1) || slot < 0 || slot > 2) return nil;
+    RedNaviMTLBuffer *b = rn_slot_buffer(d, (uint32_t)head * 3 + (uint32_t)slot, w, h, pitch);
+    if (b) *frame = (RNFrame){id, (uint32_t)slot, (uint32_t)head, 0, YES};
     return b;
 }
 RedNaviMTLBuffer *rn_display_again(id<MTLDevice> d, const RNFrame *f, size_t w, size_t h, uint32_t *pitch) { return rn_slot_buffer(d, f->head * 3 + f->slot, w, h, pitch); }
