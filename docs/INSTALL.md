@@ -80,6 +80,7 @@ If a boot stops at the splash or stays black:
 | `"rednavi-defaults" = No` | The line `rednavi-defaults-why` says why: another card, a build without firmware, or `rednavi_safe=1`. |
 | The desktop is drawn wrongly, or a program crashes that worked before | Try the old Metal plug-in ([below](#the-two-metal-plug-ins)) and say in the report which of the two is wrong. |
 | RX 7600: black screen or flicker after changing the resolution | Add `rednavi_dcn321_modeset=0` to `boot-args`: the driver then stays at the resolution the BIOS started. |
+| A fast mode of a DisplayPort monitor is missing in System Settings (for example 3440x1440 at 120 or 240 Hz) | Modes above 340 MHz pixel clock are off by default. Add `rednavi_dp_modes=1` to `boot-args` and restart. Tested on one RX 7700 XT with one monitor. macOS applies the chosen mode again at every start, before the login: if the screen then stays black, remove the boot-arg with the USB stick. |
 | No `RedNaviProbe` at all | OpenCore did not load the kext: check step 4. |
 | The second DisplayPort connector does not work | Look for `dmub-skip` in the first command's full output: this build was made for a card with another VBIOS size. Use another connector, or rebuild (below). |
 

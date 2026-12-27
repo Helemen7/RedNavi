@@ -22,7 +22,7 @@ One download, `RedNavi`, for all three cards, with one guide: [INSTALL.md](INSTA
 
 ## Differences on the other cards
 
-- **RX 7700 XT:** the accelerator starts 30 seconds after the kext, because the start hung on the tester's card without the wait. Until you restart WindowServer once, the desktop is drawn by the CPU ([INSTALL.md](INSTALL.md)). The tester ran DisplayPort up to 3440x1440 at 240 Hz. HDMI, moving the cable and video decoding have not been reported there.
+- **RX 7700 XT:** the accelerator starts 30 seconds after the kext, because the start hung on the tester's card without the wait. Until you restart WindowServer once, the desktop is drawn by the CPU ([INSTALL.md](INSTALL.md)). The tester ran DisplayPort up to 3440x1440 at 240 Hz; modes above 340 MHz pixel clock, that one included, need the boot-arg `rednavi_dp_modes=1`. HDMI, moving the cable and video decoding have not been reported there.
 - **RX 7600:** no video decoding.
 - On the RX 7600 only earlier builds have run, not the common one.
 
