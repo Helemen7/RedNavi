@@ -42,7 +42,27 @@ machine that boots with that boot-arg gets no curve from here.
 
 ## What was measured
 
-RX 7700 XT (Gigabyte, SMU 13.0.10), 3440x1440 at 240 Hz unless it says otherwise, curve `50:25,65:35,75:45,85:60,95:100,zero=0`:
+RX 7700 XT (Gigabyte, SMU 13.0.10), 3440x1440 at 240 Hz, curve `50:25,65:35,75:45,85:60,95:100,zero=0`, 2026-12-27, with the driver of this code and the rest from `main`
+(0beeb62):
+
+| | Hotspot | Memory | Fan | Board power |
+|---|---|---|---|---|
+| Factory rules, desktop two minutes after a start | 59 C | 65 C | 0 rpm | 65 W |
+| Curve, desktop | 54 C | 62 C | 722 rpm | 58 W |
+| Curve, ten minutes of WebGL Aquarium (10,000 fish, 6880x2880) | 71 C | 78 C | 1479 rpm | 192 W |
+
+- Under the load the fan went from 963 to 1479 rpm as the hotspot rose from 62 to 71 C. The temperatures were steady after about four minutes.
+- **The fan does not follow the memory temperature.** With a curve that is flat up to 79 C (`50:35 65:35 79:35 85:55 95:100 zero=0`) the memory went from 61 to 82 C and the
+  hotspot from 52 to 75 C, and the fan stayed at 1162 to 1174 rpm. Memory above 82 C was not measured. In these runs the memory was 5 to 10 C hotter than the hotspot, so choose
+  the speeds with that in mind.
+- `rn_fan factory` under load: the card shows its factory rules, and the fan slowed from 1479 to 1201 rpm in about ten seconds.
+- With the boot-arg `fan-boot` is `curve sent` and `rn_fan read` shows the curve. After the next start, without it, the card has its factory rules.
+- The memory clock for five tables: 2238 MHz before and right after the table, 1999 to 2167 MHz 20 ms after the limits were given again, and 2238 MHz three seconds later. From
+  the boot-arg, before macOS has the screen: 2133, 2238 and 687 MHz, and 2238 MHz later.
+- The picture at 240 Hz did not flicker, apart from the short flash that a table can cause. On an older build that did not give the clock limits again it flickered from the table
+  until the restart.
+
+Older builds of the same curve, for comparison with the factory rules:
 
 | | Factory rules | Curve |
 |---|---|---|
@@ -52,10 +72,4 @@ RX 7700 XT (Gigabyte, SMU 13.0.10), 3440x1440 at 240 Hz unless it says otherwise
 The two light loads are not the same program, so that row shows what the rules do, not a gain in degrees. In Geekbench the rise is 8 C both times: the curve starts from a cooler
 card.
 
-- The card takes the curve and follows it: with `45:30 60:45 72:60 80:75 90:100` 1750 rpm at 59 C and 1540 rpm at 55 C.
-- Without the clock limits given again the picture flickered from the table until the restart. With them it flashes once when a table is sent and stays good. The memory clock was
-  read 20 ms after the table each time: 2052 to 2211 MHz, and back at 2238 MHz within five seconds. That the table drops the soft limits fits both runs; the clock was not recorded
-  in the first one.
-- The boot-arg was in use on this card from 2026-12-27 01:32 to 21:22. `fan-boot` was read after two of the starts, on two builds: `curve sent`.
-
-These runs were on trees from before 2026-12-27 17:41. Not run yet: this code on the current `main`, an RX 7800 XT, and Navi 31.
+Not run yet: an RX 7800 XT, and Navi 31.
