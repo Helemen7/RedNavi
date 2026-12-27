@@ -36,9 +36,14 @@ clean() { grep -viE '"vbios[^"]*" = |edid|serial|DisplayAttributes|IODisplayPref
 ioreg -rn RedNaviProbe -l -x -w 0 2>/dev/null | clean > "$W/probe.txt"
 ioreg -rc IOFramebuffer -l -x -w 0 2>/dev/null | clean > "$W/framebuffer.txt"
 ioreg -rc IOAccelerator -l -x -w 0 2>/dev/null | clean > "$W/accelerator.txt"
-for f in /tmp/rednavi-metal-*.log /private/var/tmp/rednavi-metal-*.log; do [ -r "$f" ] && tail -c 2000000 "$f" > "$W/$(basename "$f")"; done
-# Panics and WindowServer crashes of the last two days.
-find /Library/Logs/DiagnosticReports "$HOME/Library/Logs/DiagnosticReports" -type f -mtime -2 \( -name '[!.]*.panic' -o -name 'WindowServer*.ips' \) 2>/dev/null |
+# Logs and crash reports from before this version was installed would mislead: only what is newer than the installed plug-in, or of the last two days without one.
+P=/Library/GPUBundles/RedNaviMTLDriver.bundle
+if [ -d "$P" ]; then SINCE="-newer $P"; else SINCE="-mtime -2"; fi
+# shellcheck disable=SC2086
+for f in $(find /private/tmp /private/var/tmp -maxdepth 1 -name 'rednavi-metal-*.log' $SINCE 2>/dev/null); do [ -r "$f" ] && tail -c 2000000 "$f" > "$W/$(basename "$f")"; done
+# Panics and WindowServer crashes.
+# shellcheck disable=SC2086
+find /Library/Logs/DiagnosticReports "$HOME/Library/Logs/DiagnosticReports" -type f $SINCE \( -name '[!.]*.panic' -o -name 'WindowServer*.ips' \) 2>/dev/null |
     while read -r f; do cp -X "$f" "$W/" 2>/dev/null; done
 
 # The report is packed before the tests run, and again after them: a test that hangs the machine must not cost the report.

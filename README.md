@@ -100,7 +100,7 @@ make DEBUG=1
 
 ## Installing
 
-**Follow [docs/INSTALL.md](docs/INSTALL.md): one build and one guide for the three cards.** The common build has run only on the RX 7800 XT so far. No `rednavi_*` boot-arg is needed; every one of them, with its default, is in [docs/BOOT_ARGS.md](docs/BOOT_ARGS.md). `rednavi_safe=1` turns the driver off for recovery.
+**Follow [docs/INSTALL.md](docs/INSTALL.md): one build and one guide for the three cards.** The common build has run on the RX 7800 XT and the RX 7700 XT, not yet on the RX 7600. No `rednavi_*` boot-arg is needed; every one of them, with its default, is in [docs/BOOT_ARGS.md](docs/BOOT_ARGS.md). `rednavi_safe=1` turns the driver off for recovery.
 
 A build with the firmware headers of a card writes to that card (RX 7800 XT, RX 7700 XT, RX 7600) **without being asked**. On any other card, and in a build without firmware (the CI artifacts), the probe only reads:
 

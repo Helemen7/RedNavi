@@ -9,7 +9,7 @@ One download, `RedNavi`, for all three cards, with one guide: [INSTALL.md](INSTA
 | Card | Tested by |
 |---|---|
 | RX 7800 XT | me, on one machine, macOS 26.7.3 |
-| RX 7700 XT | one tester, macOS 26.7.5, with earlier builds |
+| RX 7700 XT | one tester, macOS 26.7.5, with the common build |
 | RX 7600 | testers, with earlier builds made for that card alone |
 
 ## What works on the RX 7800 XT
@@ -24,7 +24,7 @@ One download, `RedNavi`, for all three cards, with one guide: [INSTALL.md](INSTA
 
 - **RX 7700 XT:** the accelerator starts 30 seconds after the kext, because the start hung on the tester's card without the wait. Until you restart WindowServer once, the desktop is drawn by the CPU ([INSTALL.md](INSTALL.md)). The tester ran DisplayPort up to 3440x1440 at 240 Hz. HDMI, moving the cable and video decoding have not been reported there.
 - **RX 7600:** no video decoding.
-- On both cards only earlier builds have run. The common build has run on the RX 7800 XT alone.
+- On the RX 7600 only earlier builds have run, not the common one.
 
 ## What does not work
 
