@@ -611,6 +611,7 @@ static void rn_zc_park(IOSurfaceRef io, size_t plane, size_t w, size_t h, int fm
     uint32_t surfSeed;                            // the surface's seed when the image and the surface last agreed: an unchanged surface is not copied again
     BOOL displayScan;                             // one of CoreDisplay's scanout surfaces (IOSurfaceName "CoreDisplay Scanout"): its render passes go straight into the display's own memory
     BOOL zeroCopy;                                // the image is the IOSurface's own memory (rn_vk_image_from_host): no copy in either direction
+    BOOL sealed;                                  // a protected IOSurface: the process has no address for its memory, so its rows are never copied (rn_surface_sealed)
     int zfmt_;                                    // zero copy: what the image was made with, to park it when the texture goes (rn_zc_park)
     uint8_t *zbase_;
     size_t zbytes_;
@@ -696,6 +697,16 @@ static BOOL rn_zc_gpucopy_for(size_t w, size_t h) {
     return rn_zc_gpucopy_any() && (ws == 2 || (ws == 1 && w * h >= 800000));
 }
 static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
+// A protected surface (IOSurfaceProtectionOptions) locks without an error and has no address in any process. CoreDisplay's scanout surfaces are protected while a film with copy protection is on
+// the screen; copying their rows read address 0 and ended WindowServer with the whole session (a film on Netflix, 2026-12-27). A scanout surface does not need the address: its passes are
+// drawn into the card's own copy and the kext flips to that by the surface's id. Any other protected surface reads as black here and what is drawn into it is not handed on.
+static BOOL rn_surface_sealed(IOSurfaceRef io) {
+    if (IOSurfaceGetBaseAddress(io)) return NO;
+    if (IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return NO;       // the copies lock for themselves and report it
+    const BOOL none = IOSurfaceGetBaseAddress(io) == NULL;
+    IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
+    return none;
+}
 @implementation RedNaviMTLTexture
 + (void)load { class_addProtocol(self, @protocol(MTLTexture)); class_addProtocol(self, @protocol(MTLResource)); }
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)desc {
@@ -760,6 +771,7 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
         }
         surfPlane = planes ? plane : 0;
         surf = (IOSurfaceRef)CFRetain(io);
+        sealed = rn_surface_sealed(io);
         if (!planes) { CFTypeRef nm = IOSurfaceCopyValue(io, CFSTR("IOSurfaceName")); displayScan = nm && CFGetTypeID(nm) == CFStringGetTypeID() && CFStringCompare((CFStringRef)nm, CFSTR("CoreDisplay Scanout"), 0) == kCFCompareEqualTo; if (nm) CFRelease(nm); }
         // Zero copy when the surface (or the plane of a planar one) is linear and the card can use it as it is: the image is made over the surface's own pages (the kext wires them, RADV
         // imports them as host memory). A plane needs a page-aligned start. The planes of the video frames VideoToolbox decodes ('420v', 'x420', 4K for the wallpapers) were copied on the
@@ -783,25 +795,27 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
             else if (w >= 128 && said++ < 30) rn_log("iosurface %u %lux%lu: copies (%s)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, rn_vk_image_last_error());
         }
         if (!hbuf) [self syncFromSurface];
+        if (sealed) { static atomic_uint said; if (atomic_fetch_add(&said, 1) < 12) rn_log("iosurface %u %lux%lu: protected, no address for the processor (%s)", (unsigned)IOSurfaceGetID(io), (unsigned long)w, (unsigned long)h, displayScan ? "a scanout surface, drawn on the card" : "reads as black, what is drawn into it is not handed on"); }
     }
     return self;
 }
 // The host copy is written under the batch lock, like replaceRegion and syncFromBuffer: a batch that records the upload of this image on another thread must not read the rows half written (torn
 // rows) or clear the dirty flag after the new rows are in but before the flag is set (a lost update that leaves the old picture). The lock comes before the IOSurface lock, as everywhere.
 - (void)syncFromSurface {
-    if (!surf || zeroCopy) return;
+    if (!surf || zeroCopy || sealed) return;
     rn_vk_host_lock();
     [self syncFromSurfaceLocked];
     rn_vk_host_unlock();
 }
 - (void)syncFromSurfaceLocked {
-    if (!surf || zeroCopy) return;
+    if (!surf || zeroCopy || sealed) return;
     // The seed only changes for writes made under IOSurfaceLock; surfaces are also written by other means (WindowServer's own compositor, the GPU of other processes), so every use copies
     // the surface again. A seed shortcut for small surfaces left stale titlebars and small rectangles in the picture.
     { const IOReturn lr = IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
       if (lr != kIOReturnSuccess) { static unsigned said; if (said++ < 40) rn_log("iosurface %u plane %lu: lock failed (0x%x), the texture keeps its old pixels", (unsigned)IOSurfaceGetID(surf), (unsigned long)surfPlane, (unsigned)lr); return; } }
     const bool planar = IOSurfaceGetPlaneCount(surf) > 0;
     const uint8_t *src = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
+    if (!IOSurfaceGetBaseAddress(surf)) { IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL); return; }
     const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surf, surfPlane) : IOSurfaceGetBytesPerRow(surf);
     uint8_t *dst = rn_vk_image_staging(img);
     {   // Experiment switch /Users/Shared/rednavi-yuvgrey: the planes of a planar surface are mid grey (luma and neutral chroma) instead of the surface's contents
@@ -839,11 +853,12 @@ static BOOL rn_zc_gpucopy(void) { return rn_zc_gpucopy_any() && !rn_is_ws(); }
     }
 }
 - (void)syncToSurface {
-    if (!surf || zeroCopy) return;
+    if (!surf || zeroCopy || sealed) return;
     const uint8_t *src = rn_vk_image_staging(img);      // before the IOSurface lock: it can take the batch lock, and syncFromSurface takes the batch lock first
     if (IOSurfaceLock(surf, 0, NULL) != kIOReturnSuccess) return;
     const bool planar = IOSurfaceGetPlaneCount(surf) > 0;
     uint8_t *dst = planar ? IOSurfaceGetBaseAddressOfPlane(surf, surfPlane) : IOSurfaceGetBaseAddress(surf);
+    if (!IOSurfaceGetBaseAddress(surf)) { IOSurfaceUnlock(surf, 0, NULL); return; }
     const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surf, surfPlane) : IOSurfaceGetBytesPerRow(surf);
     for (NSUInteger y = 0; y < h; y++) memcpy(dst + y * pitch, src + y * w * texel, w * texel);
     {   // measurement: how much of what the GPU wrote is not black (4096 sampled texels of a 4-byte format), for the first writes and then every 400th
@@ -1014,6 +1029,7 @@ static const uint8_t *rn_buf_bytes_for_host(rn_vk *vk, RedNaviMTLBuffer *bf, NSU
     t->levels_ = lv.length; t->samples_ = samples_;
     t->parent = parent ? parent : self;
     t->zeroCopy = t->parent->zeroCopy;
+    t->sealed = t->parent->sealed;
     t->displayScan = t->parent->displayScan;
     t->surf = t->parent->surf ? (IOSurfaceRef)CFRetain(t->parent->surf) : NULL;
     t->swz = sw ? *sw : (MTLTextureSwizzleChannels){MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha};
@@ -2618,7 +2634,7 @@ static void rn_passdump(RNRenderPass *rp, rn_vk_image *img, NSUInteger nd) {
                         const uint8_t *hp = rn_vk_image_staging(tx->img);
                         char tp[256]; snprintf(tp, sizeof(tp), "%s/%03u_d%lu_t%c%d_%lux%lu_pf%lu.raw", g_pd_dir, g_pd_seq, (unsigned long)k, st ? 'f' : 'v', i, (unsigned long)tx->w, (unsigned long)tx->h, (unsigned long)tx->pf);
                         if (hp) { FILE *tf = fopen(tp, "w"); if (tf) { fwrite(hp, 1, nbt, tf); fclose(tf); chmod(tp, 0644); } }
-                        if (tx->surf && IOSurfaceGetPlaneCount(tx->surf) == 0 && IOSurfaceLock(tx->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+                        if (tx->surf && !tx->sealed && IOSurfaceGetPlaneCount(tx->surf) == 0 && IOSurfaceLock(tx->surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
                             const size_t pitch = IOSurfaceGetBytesPerRow(tx->surf), sh = IOSurfaceGetHeight(tx->surf);
                             snprintf(tp, sizeof(tp), "%s/%03u_d%lu_t%c%d_%lux%lu_pf%lu_pitch%lu_surf.raw", g_pd_dir, g_pd_seq, (unsigned long)k, st ? 'f' : 'v', i, (unsigned long)tx->w, (unsigned long)tx->h, (unsigned long)tx->pf, (unsigned long)pitch);
                             if (pitch * sh <= (1u << 20)) { FILE *tf = fopen(tp, "w"); if (tf) { fwrite(IOSurfaceGetBaseAddress(tx->surf), 1, pitch * sh, tf); fclose(tf); chmod(tp, 0644); } }
@@ -2799,7 +2815,7 @@ static void rn_trace_dump(RedNaviMTLTexture *t, unsigned draws) {
     if (last && (now - last) * tb.numer / tb.denom < 3000000000ull) return;
     if (!t->surf || draws < 20 || t->pf != MTLPixelFormatBGRA8Unorm) return;
     last = now;
-    if (IOSurfaceLock(t->surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return;
+    if (t->sealed || IOSurfaceLock(t->surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return;
     const size_t pitch = IOSurfaceGetBytesPerRow(t->surf);
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef cg = CGBitmapContextCreate(IOSurfaceGetBaseAddress(t->surf), t->w, t->h, 8, pitch, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
