@@ -25,6 +25,7 @@ What the driver checks before it sends anything (`RedNavi/rn_fan.h`, host test `
 
 - the limits come from the card's own power table, and limits that make no sense stop the command;
 - temperatures rise, speeds do not fall, and the last point is at least 80 % at 100 C or less;
+- the fan does at least 30 % at 75 C and 50 % at 85 C, also where these lie between two points; below the first point the card's lowest speed is counted;
 - the table names only the fan settings, not clocks, voltage or the power limit.
 
 Right after the table the driver gives the SMU its soft limits of the memory and graphics clocks again, as Linux does (`AMD_PP_TASK_READJUST_POWER_STATE` in `amdgpu_pm.c`). The

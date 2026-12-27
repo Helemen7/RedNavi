@@ -62,7 +62,22 @@ inline const char *limitsWrong(const limits &lo, const limits &hi) {
     return nullptr;
 }
 
-// Rising temperatures, no speed below the one before, inside the card's limits, and nearly full speed while the card is still under the 110 C where it throttles.
+// The slowest the fan may turn on the way up. Checked on the curve between the points, so that points close together at the top cannot leave the fan at its minimum below them.
+struct least { uint8_t temp, pwm; };
+constexpr least kLeast[] = {{75, 30}, {85, 50}};
+
+// The speed that the curve gives at a temperature, rounded down. Below the first point the card's lowest speed is counted: what the firmware does there was not measured.
+inline uint32_t speedAt(const curve &c, uint32_t temp, uint32_t lowest) {
+    if (temp < c.temp[0]) return lowest;
+    for (uint32_t i = 1; i < kPoints; i++) {
+        const uint32_t t = c.temp[i - 1], p = c.pwm[i - 1];
+        if (temp < c.temp[i]) return p + (c.pwm[i] - p) * (temp - t) / (c.temp[i] - t);
+    }
+    return c.pwm[kPoints - 1];
+}
+
+// Rising temperatures, no speed below the one before, inside the card's limits, fast enough on the way up, and nearly full speed while the card is still under the 110 C where it
+// throttles.
 inline const char *curveWrong(const curve &c, const limits &lo, const limits &hi) {
     for (uint32_t i = 0; i < kPoints; i++) {
         if (c.temp[i] < lo.temp || c.temp[i] > hi.temp) return "a temperature is outside the card's limits";
@@ -71,6 +86,7 @@ inline const char *curveWrong(const curve &c, const limits &lo, const limits &hi
         if (i && c.pwm[i] < c.pwm[i - 1]) return "speeds must not fall";
     }
     if (c.temp[kPoints - 1] > 100 || c.pwm[kPoints - 1] < 80) return "the last point must be at least 80 % at 100 C or less";
+    for (const least &l : kLeast) if (speedAt(c, l.temp, lo.pwm) < l.pwm) return "the fan must do at least 30 % at 75 C and 50 % at 85 C";
     if (c.zeroRpm >= 0 && !(hi.features & kFeatureZeroRpm)) return "the card does not offer the zero speed setting";
     return nullptr;
 }

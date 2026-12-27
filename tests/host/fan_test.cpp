@@ -45,6 +45,18 @@ int main() {
     CHECK(refused("50:30 65:28 75:38 85:55 95:100"));
     CHECK(refused("50:20 65:28 75:38 85:55 95:60"));       // too slow at the end
     CHECK(refused("50:20 65:28 75:38 85:55 101:100"));
+
+    // A fan that stays slow until the card is hot: refused for that reason, and by the curve between the points, not only at them
+    const auto slow = [&](const char *s) { if (!parse(s, c)) return false; const char *why = curveWrong(c, lo, hi); return why && strstr(why, "30 % at 75 C") != nullptr; };
+    CHECK(slow("96:15 97:15 98:15 99:15 100:80 zero=1") && slow("50:15 65:15 75:15 85:15 100:80"));
+    CHECK(slow("50:20 65:25 75:29 85:55 95:100") && slow("50:20 65:25 75:30 85:49 95:100"));
+    CHECK(slow("50:20 70:28 90:45 95:80 100:100"));        // 40 % at 85 C, with no point there
+    CHECK(slow("50:20 65:25 80:32 85:55 95:100"));         // 29.67 % at 75 C is not 30 %
+    CHECK(slow("76:60 80:70 85:80 90:90 95:100"));         // nothing is known below the first point
+    CHECK(!refused("50:20 65:25 75:30 85:50 95:100") && !refused("50:20 70:30 90:60 95:80 100:100") && !refused("25:15 30:30 60:50 70:60 90:80"));
+    CHECK(parse("50:20 70:30 90:60 95:80 100:100", c));
+    CHECK(speedAt(c, 49, 15) == 15 && speedAt(c, 50, 15) == 20 && speedAt(c, 75, 15) == 37 && speedAt(c, 85, 15) == 52 && speedAt(c, 100, 15) == 100 && speedAt(c, 110, 15) == 100);
+
     { limits x = hi; x.features = kFeatureCurve; CHECK(parse("50:20 65:28 75:38 85:55 95:100 zero=0", c) && curveWrong(c, lo, x)); }
 
     // The boot-arg form
