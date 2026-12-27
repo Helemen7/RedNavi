@@ -82,10 +82,9 @@ RX 7800 XT, private runs of one process, old plug-in against the runtime one, 20
 | Arithmetic (TFLOP/s), private copies (GB/s) | 15.9, 489 | 15.2 to 15.6, 503 |
 | Render into a 2560x1440 surface, GPU time (ms) | 1.16 | 1.15 (2.06 before the copies went through device memory) |
 | Compose 20 surfaces at 1920x1080, all changed, wall (ms) | 8.23 | 7.99 (12.6 before) |
-| Device atomics, Managed buffer (million/s) | 18150 | 571 |
-| Device atomics, Shared buffer (million/s) | 21876 | 7 |
+| Device atomics, Private / Managed / Shared buffer (million/s) | not measured the same way | 140000 / 131000 / 129000 |
 
-The last two are not fixed: the runtime keeps a Shared buffer in host memory, where an atomic crosses PCIe; the old plug-in keeps the card's own copy.
+The atomics were 571 (Managed) and 7 (Shared) before 2026-12-27. The Managed figure was the benchmark's: it timed the first use of a storage mode, which costs 5 ms once. The Shared one was the kext's: it mapped host memory uncached, so that each atomic crossed PCIe, and those PCIe does not have (SUB, AND, OR, XOR, MIN, MAX) were lost. `tools/atomic_ops_test.m` checks all of them.
 
 ## Known from reading the code, not yet tried
 

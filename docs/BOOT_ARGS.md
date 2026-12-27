@@ -112,7 +112,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 | `rednavi_hwcursor` | 0: cursor drawn by software. | hardware cursor |
 | `rednavi_hang_ms` | Time before a GPU job counts as hung, 100 to 9000 ms. | 8000 |
 | `rednavi_power_watch` | 0: no `smu-power` readings (watts, clocks, temperatures) once a second. | on |
-| `rednavi_userptr_uc` | 1: host memory mapped uncached for the GPU. 0: cached. | 1 where the PCIe path supports atomics, else 0 |
+| `rednavi_userptr_uc` | 1: host memory mapped uncached for the GPU; atomics other than add, exchange and compare-exchange are then lost. 0: cached. | 0 |
 | `rednavi_hdmi_modes` | 0: keep the mode the firmware chose. | modes from the EDID |
 | `rednavi_hdmi_switch` | 0: do not follow the cable to the other HDMI connector. | on |
 | `rednavi_kill_boot_fb` | What to do with a leftover firmware framebuffer (a second, nameless display). 0: keep it. **1 and 3 panic.** | 4, remove it |

@@ -65,8 +65,9 @@ int main(void) {
             }
         for (int m = 0; m < 3; m++) {
             id<MTLBuffer> c = [dev newBufferWithLength:1024 options:opts[m]];
-            const double s = run(add, @[c], T, 0, 4);
-            printf("atomic add, %s: %.1f million/s\n", names[m], 4.0 * T / s / 1e6);
+            run(add, @[c], T, 0, 1);                      // the first use of a storage mode in a process has a cost of its own (5 ms for Managed)
+            const double s = run(add, @[c], T, 0, 64);
+            printf("atomic add, %s: %.1f million/s\n", names[m], 64.0 * T / s / 1e6);
         }
     }
     return 0;

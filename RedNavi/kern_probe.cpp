@@ -438,7 +438,6 @@ class RedNaviProbe : public IOService {
     const struct rn_asic *asic {nullptr};            // the card's row of the ASIC table (RedNavi/asic.cpp); NULL: read-only
     const struct rn_asic_board *board {nullptr};
     bool bootDefaults {false};                       // a boot-arg that is not given takes its value from kRNBootDefaults (set in probe(), rn_boot_args.h)
-    bool atomicsOn {false};                          // the GPU may send PCIe AtomicOps to host memory (enableAtomicOps)
     bool bootArg(const char *name, void *value, int size) const { return rn_boot_arg(bootDefaults, name, value, size); }
     uint32_t vramMbytes {16384};                     // RCC_CONFIG_MEMSIZE (the INFO queries answer with it)
     bool vmReady {false};
@@ -978,7 +977,6 @@ void RedNaviProbe::enableAtomicOps() {
     uint16_t ctl2 = pci->configRead16(cap + 0x28);
     if (ok) { pci->configWrite16(cap + 0x28, ctl2 | (1u << 6)); ctl2 = pci->configRead16(cap + 0x28); }
     add("GPU ctl2 0x%x: %s", ctl2, ok ? ((ctl2 & (1u << 6)) ? "requester enabled" : "requester bit did not stick") : why);
-    atomicsOn = ok && (ctl2 & (1u << 6));
     setProperty("pcie-atomics", text);
 }
 
@@ -9137,13 +9135,12 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
         if (!vram && !bus) { bos[boIdx].mapRefs--; return false; }
     }
     // System pages of a program's address space are mapped MTYPE_NC, as Linux maps GTT buffers (gmc_v11_0_get_vm_pte): the GL2 caches them and does device-scope atomics
-    // itself. With MTYPE_UC (all buffers but userptr ones until 2026-11-23) an atomic on host memory goes out as a PCIe AtomicOp, which macOS never enables on the GPU
-    // (Linux does, pci_enable_atomic_ops_to_root): every atomic was dropped, and Geekbench's histograms, counters and min/max came out empty. Coherence: each job starts with
-    // an ACQUIRE_MEM that invalidates the GL2 and ends with a RELEASE_MEM that writes it back (gfx11.cpp). The GART keeps MTYPE_UC.
-    // Since enableAtomicOps() turns the requester on, MTYPE_UC keeps the atomics where the PCIe path supports them, and it is what the RX 7800 XT machine has run with since
-    // 2026-11-23: with the defaults on it is used there, and MTYPE_NC on a path without AtomicOps. Boot-arg rednavi_userptr_uc=1 forces MTYPE_UC, 0 MTYPE_NC.
+    // itself. With MTYPE_UC an atomic on host memory goes out as a PCIe AtomicOp. PCIe has only FetchAdd, Swap and CAS: SUB, AND, OR, XOR, MIN and MAX were dropped without an
+    // error, and the others took a round trip each (measured on the RX 7800 XT, 2026-12-27: 65536 adds 7.96 ms, with MTYPE_NC 0.01 ms and every operation right). Coherence: each
+    // job starts with an ACQUIRE_MEM that invalidates the GL2 and ends with a RELEASE_MEM that writes it back (gfx11.cpp). The GART keeps MTYPE_UC. Boot-arg
+    // rednavi_userptr_uc=1 forces MTYPE_UC.
     static int ucUserptr = -1;
-    if (ucUserptr < 0) { uint32_t v = bootDefaults && atomicsOn; bootArg("rednavi_userptr_uc", &v, sizeof(v)); ucUserptr = v == 1; }
+    if (ucUserptr < 0) { uint32_t v = 0; bootArg("rednavi_userptr_uc", &v, sizeof(v)); ucUserptr = v == 1; }
     const bool ncData = !ucUserptr;
     bool ok = true;
     {
