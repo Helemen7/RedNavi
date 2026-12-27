@@ -106,6 +106,7 @@ void rn_surface_wrote_by_cpu(RNSurface *s);
 @end
 
 // ---- the display (scanout.m)
+#define RN_HEADS 2
 typedef struct {
     uint32_t id, slot, head;
     unsigned handed;                         // times the lease went from a command buffer to a later one
@@ -114,8 +115,9 @@ typedef struct {
 BOOL rn_scanout_is(MTLTextureDescriptor *x, IOSurfaceRef io);      // one of CoreDisplay's scanout surfaces
 BOOL rn_scanout_direct(void);                                      // whether frames go through leases, so that nothing reads the pages of a scanout surface any more
 BOOL rn_scanout_presents(void);                                    // whether this process owns the display (WindowServer)
+int rn_display_head(IOSurfaceRef io, size_t w, size_t h);          // 0 or 1 where the kext knows the surface on a matching head, else -1
 // The display surface a frame of `io` goes into, with its pitch, or nil: into the surface's pages.
-RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, size_t h, uint32_t *misses, uint32_t *pitch, RNFrame *frame);
+RedNaviMTLBuffer *rn_display_target(id<MTLDevice> d, IOSurfaceRef io, size_t w, size_t h, uint32_t *pitch, RNFrame *frame);
 // The same display surface again, for a later command buffer that has taken `frame` over.
 RedNaviMTLBuffer *rn_display_again(id<MTLDevice> d, const RNFrame *frame, size_t w, size_t h, uint32_t *pitch);
 void rn_display_commit(const RNFrame *frame);
