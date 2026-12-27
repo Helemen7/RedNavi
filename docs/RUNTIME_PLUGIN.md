@@ -8,6 +8,8 @@ The Metal plug-in in `RedNaviMTL/rt/` (GPL-3.0-only) runs on `rn-m2rt` in the tr
 
 On the test desktop (RX 7800 XT, macOS 26.7.3) the window server and every application run on it since 2026-12-26. Two switches, both files, choose it (`RedNaviMTL/rt/loader.c`): `/Library/GPUBundles/rednavi-rt-on` for the window server (a change needs a restart) and `/Library/GPUBundles/rednavi-rt-apps` for everything else (a change counts from an application's next start). `RN_RT_USE=1` or `0` decides for one process.
 
+metal2vulkan follows upstream: the translator repository builds its newest commit every day and keeps a pull request open with it (branch `bot/metal2vulkan`). `scripts/test_metal2vulkan.sh TRANSLATOR HOST` builds the plug-in with that checkout and runs the test programs on a machine with the card, without installing anything; merge the pull request when it says `ALL PASSED`. For what only the window server uses, install the bundle and look at the desktop as well. Last move: `64c5ee64` (2026-12-27), 158 commits after `1c0a4de8`; the test programs give the same results at the same speed, and the WebGL Aquarium stays at 88 fps with 10,000 fish.
+
 Seen in applications that day, old plug-in against this one:
 
 | | Old | Runtime |

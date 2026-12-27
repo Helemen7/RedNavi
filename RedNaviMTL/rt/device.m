@@ -45,19 +45,7 @@ static BOOL rn_ensure_private_dir(const char *path) {
 static BOOL rn_cache_usable(NSString *dir, BOOL sharedFallback) {
     if (!dir.length) return NO;
     const char *cdir = dir.fileSystemRepresentation;
-    if (sharedFallback) {
-        char parent[PATH_MAX];
-        if (strlcpy(parent, cdir, sizeof parent) >= sizeof parent) return NO;
-        char *slash = strrchr(parent, '/');
-        if (!slash || slash == parent) return NO;
-        *slash = '\0';
-        if (mkdir(parent, 0777) == 0) {
-            (void)chmod(parent, 01777); // sticky bit so each UID owns its private 0700 u<uid> dir
-        } else if (errno != EEXIST) {
-            return NO;
-        }
-        struct stat pst;
-        if (lstat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode)) return NO;
+    if (sharedFallback) {      // directly under a sticky system folder: with a parent of our own, the user who made that parent could swap the others' folders
         if (!rn_ensure_private_dir(cdir)) return NO;
     } else {
         if (![NSFileManager.defaultManager createDirectoryAtPath:dir
@@ -90,9 +78,9 @@ static NSString *rn_choose_cache(void) {
         NSString *tier1 = [[userCaches stringByAppendingPathComponent:ident] stringByAppendingPathComponent:@"org.rednavi.m2rt"];
         if (rn_cache_usable(tier1, NO)) return tier1;
     }
-    NSString *tier2 = [NSString stringWithFormat:@"/Users/Shared/rednavi-m2v-cache/u%u", uid];
+    NSString *tier2 = [NSString stringWithFormat:@"/Users/Shared/rednavi-m2v-cache-u%u", uid];
     if (rn_cache_usable(tier2, YES)) return tier2;
-    NSString *tier3 = [NSString stringWithFormat:@"/private/var/tmp/rednavi-m2v-cache/u%u", uid];
+    NSString *tier3 = [NSString stringWithFormat:@"/private/var/tmp/rednavi-m2v-cache-u%u", uid];
     if (rn_cache_usable(tier3, YES)) return tier3;
     return nil;
 }

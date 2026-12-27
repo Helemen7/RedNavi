@@ -1,6 +1,6 @@
 # Sound over DisplayPort
 
-The speakers of a DisplayPort monitor as an output of macOS: two channels, 48 kHz, 24 bits. Heard on a Gigabyte RX 7700 XT with an iiyama PL3486WQ on DP-1 (2026-12-23, `docs/logs/navi32/rx7700xt-gigabyte/macOS/displayport-modes/sound.txt`), at 3440x1440 at 60 Hz and at 240 Hz with DSC. Nothing else was tested: no other monitor, no HDMI, no hot plug, no sleep.
+The speakers of a DisplayPort monitor as an output of macOS: two channels, 48 kHz, 24 bits. Heard on a Gigabyte RX 7700 XT with an iiyama PL3486WQ on DP-1 (2026-12-23, `docs/logs/navi32/rx7700xt-gigabyte/macOS/displayport-modes/sound.txt`), at 3440x1440 at 60 Hz and at 240 Hz with DSC. On an RX 7800 XT (2026-12-27, DisplayPort, 1920x1080 at 144 Hz) the output appears in macOS, a system sound plays to its end and the card reads the ring at 47,999 frames a second, but nobody has listened to it yet. Nothing else was tested: no HDMI, no hot plug, no sleep.
 
 macOS has no driver for the HD Audio function of the card (`1002:AB30`), and IOAudioFamily is not in the boot kernel collection, so OpenCore cannot inject a kext that needs it. The work is split in three:
 
