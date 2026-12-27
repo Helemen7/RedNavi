@@ -317,6 +317,8 @@ test:
 	./build/dp_stream_test
 	clang++ -std=c++17 -Wall -Wextra tests/host/audio_test.cpp -o build/audio_test
 	build/audio_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wold-style-cast -fsanitize=address,undefined -Icompat/include -IRedNavi tests/host/monitor_test.cpp -o build/monitor_test
+	./build/monitor_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
