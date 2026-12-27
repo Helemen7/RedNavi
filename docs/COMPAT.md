@@ -11,6 +11,8 @@ State (2026-10-28): the layer builds into `RedNavi.kext` and its pure parts have
 | `compat/include/linux/*.h` | Linux headers: `types`, `errno`, `bits`, `kernel` (container_of, min/max, ERR_PTR, READ_ONCE), `printk`, `device`, `list`, `atomic` (+ kref), `spinlock`, `mutex`, `completion`, `delay`, `jiffies`, `ktime`, `slab`, `io`, `byteorder`, `firmware`, `workqueue`, `dma-mapping` |
 | `compat/include/amd/rn_device.h` | Minimal stand-in for `struct amdgpu_device`: `RREG32`, `WREG32`, `RREG32_SOC15`, `SOC15_REG_OFFSET`, `REG_SET_FIELD` |
 | `compat/include/rn/hooks.h` | The few functions the pure headers need from their environment (log, alloc, sleep, clock, yield) |
+| `compat/include/rn/core.h` | `Result`, `Span`, `Ref`, `Buffer`, `Defer`, `Locked`: the types of `docs/CODING_RULES.md`. Header-only, usable in every kext; no driver code uses them yet |
+| `compat/include/rn/wait.h` | `waitUntil`, `waitBits`: a register wait that ends at a deadline and tells a timeout from a card that is gone; no driver code uses them yet |
 | `compat/src/rn_hooks.cpp` | Kernel implementation of the hooks (`IOLogv`, `IOMalloc`, `IOSleep`, `clock_get_uptime`, `panic`) |
 | `compat/src/rn_slab.cpp` | `kmalloc` family with a size header, so `kfree` and `krealloc` need no size |
 | `compat/src/rn_firmware.cpp` | `request_firmware` from a registry of blobs (`rn_firmware_register("amdgpu/smu_13_0_10.bin", ...)`); nothing is read from disk |

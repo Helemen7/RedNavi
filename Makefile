@@ -56,7 +56,12 @@ endif
 LDFLAGS := $(ARCH) -Xlinker -kext -nostdlib -lkmod -L$(SDK)/Library -lkmodc++ -lcc_kext \
 	-Xlinker -object_path_lto -Xlinker /dev/null -mmacosx-version-min=12.0
 
-all: $(KEXT) $(FBKEXT) $(ACCELKEXT) $(ACCEL2KEXT)
+all: $(KEXT) $(FBKEXT) $(ACCELKEXT) $(ACCEL2KEXT) $(OUT)/core_kext.o
+
+# In no kext: it keeps core.h and wait.h building against the kernel headers.
+$(OUT)/core_kext.o: tests/kext/core_kext.cpp compat/include/rn/core.h compat/include/rn/wait.h
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # Every header of the kext: gfx11.h, rn_uapi.h, the generated splash and register headers changed behind a stale object once (a new splash that never reached the build).
 $(OUT)/kern_probe.o: RedNavi/kern_probe.cpp $(wildcard RedNavi/*.h compat/include/*/*.h)
@@ -269,6 +274,11 @@ test:
 	@mkdir -p build
 	clang -std=gnu11 -Wall -Wextra -Werror -IRedNaviMTL tests/host/air_abi_test.c -o build/air_abi_test
 	./build/air_abi_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wold-style-cast -fsanitize=address,undefined -Icompat/include tests/host/core_test.cpp -pthread -o build/core_test
+	./build/core_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wold-style-cast -fsanitize=address,undefined -Icompat/include tests/host/wait_test.cpp -pthread -o build/wait_test
+	./build/wait_test
+	python3 -I tests/host/core_misuse_test.py
 	clang++ -std=c++17 -Wall -DRN_HOST_TEST -Icompat/include tests/host/compat_test.cpp tests/host/host_hooks.cpp \
 		compat/src/rn_slab.cpp compat/src/rn_firmware.cpp compat/src/rn_reg.cpp -o build/compat_test
 	./build/compat_test
