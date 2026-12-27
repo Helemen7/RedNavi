@@ -242,6 +242,16 @@ void rn_surface_counts(double seconds) {
            buffers, buffers ? card / buffers / 1e6 : 0, TAKE(loads), TAKE(loaded) / 1e6, TAKE(first), TAKE(seed), TAKE(order), TAKE(other), TAKE(stores), TAKE(stored) / 1e6, TAKE(kept), TAKE(shown), TAKE(handed), TAKE(waits), TAKE(waited) / 1e6);
 #undef TAKE
 }
+static BOOL rn_use_count_on(void) {
+    static _Atomic uint64_t nextCheck;
+    static _Atomic int cached = 1;
+    const uint64_t now = rn_now();
+    if (now >= atomic_load_explicit(&nextCheck, memory_order_relaxed)) {
+        atomic_store_explicit(&cached, access("/Users/Shared/rednavi-nousecount", F_OK) != 0 ? 1 : 0, memory_order_relaxed);
+        atomic_store_explicit(&nextCheck, now + 1000000000ull, memory_order_relaxed);
+    }
+    return atomic_load_explicit(&cached, memory_order_relaxed) != 0;
+}
 static void rn_bump(IOSurfaceRef io) {
     if (IOSurfaceLock(io, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(io, 0, NULL);
 }
@@ -258,6 +268,7 @@ static void rn_bump(IOSurfaceRef io) {
     rn_rt_queue *queue;
     id keep;                                        // the command buffer, from its commit to its completion
     NSMutableArray<RNSurface *> *loads;             // loaded by the preamble
+    NSArray<RNSurface *> *counted;                  // IOSurfaceIncrementUseCount held until finish or failed commit
     RedNaviMTLBuffer *picture;                      // a copy of a shown frame, for diagnosis
     size_t pictureW, pictureH;
     uint64_t place;                                 // rn_order at an explicit enqueue
@@ -269,7 +280,10 @@ static void rn_bump(IOSurfaceRef io) {
     after = [NSMutableArray new]; presents = [NSMutableArray new]; handlers = [NSMutableArray new];
     return self;
 }
-- (void)dealloc { if (preamble) rn_rt_command_buffer_free(preamble); }
+- (void)dealloc {
+    for (RNSurface *s in counted) IOSurfaceDecrementUseCount(s->io);
+    if (preamble) rn_rt_command_buffer_free(preamble);
+}
 - (void)use:(RNSurface *)s write:(BOOL)w {
     @synchronized (self) { [used addObject:s]; if (w) [written addObject:s]; }
 }
@@ -386,15 +400,23 @@ static void rn_bump(IOSurfaceRef io) {
     c = buffer; queue = q; keep = owner; failed = fail;
     const BOOL surfaces = used.count != 0 || preamble != NULL;
     if (surfaces) pthread_mutex_lock(&rn_commit_mutex);
+    if (surfaces && rn_use_count_on()) {
+        counted = used.allObjects;
+        for (RNSurface *s in counted) IOSurfaceIncrementUseCount(s->io);
+    }
     if (surfaces) [self prepare:buffer device:d];
     void *context = (void *)CFBridgingRetain(self);
     int ok = rn_rt_command_buffer_on_completed(buffer, rn_record_completed, context);
     if (!ok) CFRelease(context);
     if (preamble) rn_rt_command_buffer_commit(preamble);
     ok = rn_rt_command_buffer_commit(buffer) && ok;
+    if (!ok) {
+        for (RNSurface *s in counted) IOSurfaceDecrementUseCount(s->io);
+        counted = nil;
+    }
     pthread_mutex_lock(&rn_state_mutex);
     committed = ok;
-    for (RNSurface *s in used) { s->used = rn_now(); s->last = self; }
+    for (RNSurface *s in used) { s->used = rn_now(); if (ok) s->last = self; }
     if (!ok) for (RNSurface *s in used) { s->valid = NO; if (s->holder == self) s->holder = nil; }
     pthread_mutex_unlock(&rn_state_mutex);
     if (surfaces) pthread_mutex_unlock(&rn_commit_mutex);
@@ -453,6 +475,9 @@ static void rn_record_completed(void *context) {
             if (before == s->agreed && IOSurfaceGetSeed(s->io) == before + 1) s->agreed = before + 1;
         }
         pthread_mutex_unlock(&rn_state_mutex);
+        // Release IOSurface use-counts AFTER the written-surface seed bump so producers never recycle before bump completes.
+        for (RNSurface *s in counted) IOSurfaceDecrementUseCount(s->io);
+        counted = nil;
         // A lease of a failed command buffer is not committed: the kext gives the same display surface at the next lease of this surface, or takes it back for another.
         if (!bad) for (unsigned i = 0; i < nframes; i++) rn_display_commit(&frames[i]);
         if (picture) { rn_picture_write(picture, pictureW, pictureH); picture = nil; }
