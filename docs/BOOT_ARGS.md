@@ -107,6 +107,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 | Boot-arg | Effect | If absent |
 |---|---|---|
 | `rednavi_gfxclk` | Fixes the graphics clock, 500 to 2800 MHz. | automatic |
+| `rednavi_fan` | The card's fan curve from the start on: five points, hotspot in C and speed in percent, with commas, for example `50:25,65:35,75:45,85:60,95:100,zero=0` ([FAN_CURVE.md](FAN_CURVE.md)). Not on the RX 7600, which has `rednavi_fan_mode`. State: `fan-boot` and `fan` on the `RedNaviProbe` node. | factory rules |
 | `rednavi_uclk` | Fixes the memory clock, 96 to 1300 MHz. Too low for the display mode gives black flashes. | follows the display mode |
 | `rednavi_uclk_lock` | 1: memory clock always at the top. 0: never raised. | 2, follows the display mode |
 | `rednavi_hwcursor` | 0: cursor drawn by software. | hardware cursor |
