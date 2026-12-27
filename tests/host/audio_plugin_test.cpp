@@ -9,11 +9,12 @@
 #include <stdlib.h>
 #include <vector>
 #include "../../RedNavi/rn_audio.h"
-extern int32_t gFakeRing[]; extern double gFakeNow, gFakeRate; extern bool gFakeStarted;
+extern int32_t gFakeRing[]; extern double gFakeNow, gFakeRate; extern bool gFakeStarted, gFakeMonitor; void gFakeLook();
 extern "C" void *RedNaviAudioFactory(CFAllocatorRef, CFUUIDRef);
 static int bad;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); bad++; } } while (0)
-static OSStatus changed(AudioServerPlugInHostRef, AudioObjectID, UInt32, const AudioObjectPropertyAddress *) { return 0; }
+static int listChanged;
+static OSStatus changed(AudioServerPlugInHostRef, AudioObjectID o, UInt32, const AudioObjectPropertyAddress *a) { if (o == kAudioObjectPlugInObject && a->mSelector == kAudioPlugInPropertyDeviceList) listChanged++; return 0; }
 static OSStatus copyS(AudioServerPlugInHostRef, CFStringRef, CFPropertyListRef *o) { *o = nullptr; return 0; }
 static OSStatus writeS(AudioServerPlugInHostRef, CFStringRef, CFPropertyListRef) { return 0; }
 static OSStatus delS(AudioServerPlugInHostRef, CFStringRef) { return 0; }
@@ -43,6 +44,20 @@ int main() {
     }
     AudioObjectPropertyAddress x = {'xxxx', kAudioObjectPropertyScopeGlobal, 0};
     CHECK(!(*d)->HasProperty(d, 2, 0, &x) && !(*d)->HasProperty(d, 9, 0, &x));
+    // no monitor on DisplayPort: the output goes after the third check and comes back with the first
+    AudioObjectPropertyAddress dev = {kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0};
+    const auto outputs = [&] { UInt32 b = 99; CHECK(!(*d)->GetPropertyDataSize(d, 1, 0, &dev, 0, nullptr, &b)); return b / 4; };
+    CHECK(outputs() == 1);
+    gFakeMonitor = false;
+    gFakeLook(); gFakeLook(); CHECK(outputs() == 1 && !listChanged);
+    gFakeLook(); CHECK(!outputs() && listChanged == 1);
+    gFakeLook(); CHECK(!outputs() && listChanged == 1);
+    AudioObjectPropertyAddress byUid = {kAudioPlugInPropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, 0};
+    CFStringRef uid = CFSTR("RedNaviDisplayPortAudio"); AudioObjectID found = 9; UInt32 n4 = 0;
+    CHECK(!(*d)->GetPropertyData(d, 1, 0, &byUid, sizeof(uid), &uid, 4, &n4, &found) && found == kAudioObjectUnknown);
+    gFakeMonitor = true;
+    gFakeLook(); CHECK(outputs() == 1 && listChanged == 2);
+    CHECK(!(*d)->GetPropertyData(d, 1, 0, &byUid, sizeof(uid), &uid, 4, &n4, &found) && found == 2);
     AudioObjectPropertyAddress vol = {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0};
     Float32 full = 1; CHECK(!(*d)->SetPropertyData(d, 4, 0, &vol, 0, nullptr, 4, &full));
     UInt32 got; Float32 back = 0; CHECK(!(*d)->GetPropertyData(d, 4, 0, &vol, 0, nullptr, 4, &got, &back) && back == 1);

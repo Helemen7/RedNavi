@@ -4,6 +4,7 @@
 // CoreAudio plug-in (AudioServerPlugIn) for the speakers of a DisplayPort monitor: one output, two channels, 48 kHz. It writes the mixed sound
 // into the ring buffer of RedNaviAudio (RedNavi.kext, kern_audio.cpp) and takes the time from the position the controller reads at.
 #include <CoreAudio/AudioServerPlugIn.h>
+#include <dispatch/dispatch.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -23,6 +24,8 @@ static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static std::atomic<UInt32> gRunning {0};
 static std::atomic<float> gVolume {0.5f};        // the slider, 0 to 1
 static std::atomic<bool> gMuted {false};
+static std::atomic<bool> gShown {false};         // the output is in the list: a monitor on DisplayPort takes sound
+static unsigned gMissing;                        // checks in a row without one
 static float gGain = 0;                          // what the last sample was multiplied with (IO thread)
 static RingClock gClock;
 static UInt64 gSeed = 1;
@@ -31,8 +34,9 @@ static UInt64 gSeed = 1;
 #ifdef RN_FAKE
 int32_t gFakeRing[kRNAudioRing / 4];
 double gFakeNow, gFakeRate = 48000;              // seconds, frames a second
-bool gFakeStarted;
+bool gFakeStarted, gFakeMonitor = true;
 static int32_t *gRing = gFakeRing;
+static bool driverMonitor() { return gFakeMonitor; }
 static bool driverOpen() { return true; }
 static bool driverStart() { gFakeStarted = true; return true; }
 static void driverStop() { gFakeStarted = false; }
@@ -45,16 +49,31 @@ static bool driverPosition(uint64_t *bytes, uint64_t *ticks) {
 #else
 static io_connect_t gConnect;
 static int32_t *gRing;
-static bool driverOpen() {
-    if (gConnect && gRing) return true;
+// gLock held.
+static bool driverConnect() {
+    if (gConnect) return true;
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviAudio"));
-    if (!s) { os_log_error(gLog, "RedNavi audio: no driver"); return false; }
-    kern_return_t rc = gConnect ? KERN_SUCCESS : IOServiceOpen(s, mach_task_self(), 0, &gConnect);
+    if (!s) return false;
+    const kern_return_t rc = IOServiceOpen(s, mach_task_self(), 0, &gConnect);
     IOObjectRelease(s);
-    if (rc) { os_log_error(gLog, "RedNavi audio: IOServiceOpen %x", rc); gConnect = 0; return false; }
+    if (rc) gConnect = 0;
+    return !rc;
+}
+// Asked every two seconds, so nothing is logged and nothing of the card is touched: the driver looks into the EDID it has.
+static bool driverMonitor() {
     uint64_t info[6] = {};
     uint32_t n = 6;
-    rc = IOConnectCallScalarMethod(gConnect, kRNAudioInfo, nullptr, 0, info, &n);
+    pthread_mutex_lock(&gLock);
+    const bool ok = driverConnect() && !IOConnectCallScalarMethod(gConnect, kRNAudioInfo, nullptr, 0, info, &n) && info[0] == kRNAudioVersion && (info[4] & 0xff);
+    pthread_mutex_unlock(&gLock);
+    return ok;
+}
+static bool driverOpen() {
+    if (gConnect && gRing) return true;
+    if (!driverConnect()) { os_log_error(gLog, "RedNavi audio: no driver"); return false; }
+    uint64_t info[6] = {};
+    uint32_t n = 6;
+    kern_return_t rc = IOConnectCallScalarMethod(gConnect, kRNAudioInfo, nullptr, 0, info, &n);
     if (rc || info[0] != kRNAudioVersion || info[1] != kRNAudioRing) { os_log_error(gLog, "RedNavi audio: info %x, version %llu", rc, info[0]); return false; }
     mach_vm_address_t at = 0;
     mach_vm_size_t size = 0;
@@ -106,13 +125,13 @@ static OSStatus answer(AudioObjectID o, const AudioObjectPropertyAddress &a, UIn
     if (o == kPlugIn) switch (a.mSelector) {
         case kAudioObjectPropertyManufacturer: return r.text(CFSTR("RedNavi"));
         case kAudioObjectPropertyOwnedObjects:
-        case kAudioPlugInPropertyDeviceList: return r.put<AudioObjectID>(kDevice);
+        case kAudioPlugInPropertyDeviceList: return gShown ? r.put<AudioObjectID>(kDevice) : 0;
         case kAudioPlugInPropertyBoxList: return 0;
         case kAudioPlugInPropertyTranslateUIDToBox: return r.put<AudioObjectID>(kAudioObjectUnknown);
         case kAudioPlugInPropertyTranslateUIDToDevice: {
             CFStringRef uid = nullptr;
             if (qsize == sizeof(uid) && q) memcpy(&uid, q, sizeof(uid));
-            return r.put<AudioObjectID>(uid && CFEqual(uid, CFSTR("RedNaviDisplayPortAudio")) ? static_cast<AudioObjectID>(kDevice) : kAudioObjectUnknown);
+            return r.put<AudioObjectID>(gShown && uid && CFEqual(uid, CFSTR("RedNaviDisplayPortAudio")) ? static_cast<AudioObjectID>(kDevice) : kAudioObjectUnknown);
         }
         case kAudioPlugInPropertyResourceBundle: return r.text(CFSTR(""));
         default: return kAudioHardwareUnknownPropertyError;
@@ -199,9 +218,31 @@ static HRESULT queryInterface(void *, REFIID, LPVOID *);
 static ULONG addRef(void *) { return 1; }                    // one object for the life of the host process
 static ULONG release(void *) { return 1; }
 
+// The output comes at once and goes after three checks without a monitor.
+static void look() {
+    const bool there = driverMonitor();
+    gMissing = there ? 0 : gMissing + 1;
+    const bool show = there || (gShown && gMissing < 3);
+    if (gShown.exchange(show) == show || !gHost) return;
+    os_log(gLog, "RedNavi audio: %{public}s", show ? "a monitor on DisplayPort takes sound" : "no monitor on DisplayPort");
+    const AudioObjectPropertyAddress changed[2] = {{kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0}, {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0}};
+    gHost->PropertiesChanged(gHost, kPlugIn, 2, changed);
+}
+#ifdef RN_FAKE
+void gFakeLook() { look(); }
+#endif
+
 static OSStatus initialize(AudioServerPlugInDriverRef, AudioServerPlugInHostRef host) {
     gLog = os_log_create("org.rednavi.audio", "plugin");
+    look();                                                  // before gHost is set: CoreAudio asks for the list after this call
     gHost = host;
+#ifndef RN_FAKE
+    if (dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0))) {
+        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+        dispatch_source_set_event_handler_f(t, [](void *) { look(); });
+        dispatch_resume(t);
+    }
+#endif
     CFPropertyListRef v = nullptr;
     if (!host->CopyFromStorage(host, CFSTR("volume"), &v) && v) {
         float f = 0;

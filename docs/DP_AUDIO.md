@@ -8,7 +8,7 @@ macOS has no driver for the HD Audio function of the card (`1002:AB30`), and IOA
 2. `RedNaviProbe::audioPipe`: the sound's clock, endpoint 0 and the audio packets in the DisplayPort stream. It is set again after every mode change while something plays.
 3. `RedNaviAudio/`: a CoreAudio plug-in (AudioServerPlugIn). It maps the ring buffer, writes the mixed sound into it, and derives the clock from the position the controller reports. Volume and mute are done in the plug-in.
 
-The device in the list of outputs is called "Monitor DisplayPort".
+The device in the list of outputs is called "Monitor DisplayPort". It is there while a monitor on DisplayPort takes sound: the plug-in asks the driver every two seconds, shows the output at once and takes it away after three answers without such a monitor, for example with the monitor on HDMI.
 
 ## Build and install
 
