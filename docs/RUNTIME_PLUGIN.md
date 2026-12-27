@@ -30,6 +30,7 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 |---|---|---|
 | Compute, render, textures, samplers, heaps, fences, events | works | works (`rt_compute_test`, `rt_texture_test`, `rt_render_test`) |
 | IOSurface textures, presentation, Core Animation, WindowServer | works | works; WindowServer runs on it on the test desktop |
+| Textures over protected IOSurfaces (a film with copy protection on the screen) | ends WindowServer | works in a program of its own (`rt_protected_test`, RX 7700 XT, 2026-12-27); a film with WindowServer on this plug-in was not tried |
 | Argument buffers written by hand (`gpuAddress`, `gpuResourceID`) | works | works |
 | Argument encoder from a function | works | works |
 | Argument encoder from `MTLArgumentDescriptor`s | crashes | works |
