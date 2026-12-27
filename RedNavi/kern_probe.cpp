@@ -310,6 +310,8 @@ class IOAccelRedNaviClient;
 
 class RedNaviDisplayHead;
 
+static uint64_t uptimeNs() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns; }
+
 class RedNaviProbe : public IOService {
     OSDeclareDefaultStructors(RedNaviProbe)
 
@@ -433,6 +435,18 @@ class RedNaviProbe : public IOService {
     uint64_t vmTick {0};
     uint32_t vmPool[kVmPoolTotal / 32];              // bit set: pool page in use
     uint32_t resetBefore[kVmSpaces + 1];              // resetQueue / resetGfxQueue, under queueLock
+    uint64_t resetDoneNs[2] {};                       // when the last reset of the compute (0) and graphics (1) queue worked
+    // The jobs on the shared compute (0) and graphics (1) queue in the order they went in, under queueLock. The oldest one that has not ended is the one a stuck queue is stuck on:
+    // the CP's read pointer can be past it. The time it has been the oldest is counted here, across all waits: a program that waits in short slices never saw a hang.
+    static constexpr uint32_t kJobs = 256;            // more than fit in the graphics ring (a job is at least 40 dwords of 8192)
+    struct Job { int space; uint32_t seq, vmid; } jobs[2][kJobs] {};
+    uint32_t jobHead[2] {}, jobTail[2] {};
+    Job oldest[2] {};
+    uint64_t oldestSince[2] {};
+    void noteJob(bool gfx, int space, uint32_t seq, uint32_t vmid);
+    const Job *oldestJob(bool gfx);
+    void checkHang(bool gfx, uint64_t limitMs, int space = 0);   // resets the queue when the same job has been the oldest for limitMs (space: only when it is this program's)
+    bool justReset(bool gfx) const { return resetDoneNs[gfx] && uptimeNs() - resetDoneNs[gfx] < 1500000000ull; }   // several programs ask for the same hang: only the first may reset, a second reset would drop healthy jobs
     bool vmPtb(int space, uint64_t vaPage, bool create, uint64_t *ptbOff);
     uint64_t vmPageAlloc(int space);                 // a zeroed pool page (VRAM offset) that belongs to the space, 0 when the pool is empty
     const struct rn_asic *asic {nullptr};            // the card's row of the ASIC table (RedNavi/asic.cpp); NULL: read-only
@@ -452,7 +466,7 @@ class RedNaviProbe : public IOService {
     uint32_t queueResets {0};
     uint32_t gfxQueueResets {0};
     void publishReset(bool gfx, int result, const uint32_t info[4], const uint32_t state[11]);
-    uint32_t hangMs {8000};                        // a wait this long without the fence moving resets the queue (rednavi_hang_ms)
+    uint32_t hangMs {8000};                        // the oldest job of a queue did not end for this long: the queue is reset (rednavi_hang_ms)
     IOAccelRedNaviClient *vmClient[kVmSpaces + 1] {};     // the connection of each address space
     int resetQueue(uint32_t info[4]);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
     void recordGfxHang();                          // the first graphics hang of the boot as properties; with queueLock held
@@ -7893,7 +7907,6 @@ class IOAccelRedNaviClient : public IOUserClient {
     static constexpr uint32_t kTsOff = 0x100, kTsSlots = 64;
     uint32_t tsSeq[2][kTsSlots] {};                // the sequence number whose pair is still to be added, 0: none
     uint64_t gpuBusyNs {0}, lastSubmitNs {0}, gpuPublishedNs {0}, gpuPushedNs {0};
-    static uint64_t uptimeNs() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns; }
     void harvestGpuTime() {
         if (fenceIdx < 0) return;
         const uint8_t *page = static_cast<const uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy());
@@ -7975,14 +7988,23 @@ class IOAccelRedNaviClient : public IOUserClient {
         // with a VM fault on an RX 7800 XT when 8 programs were killed while they drew and computed, and its reset failed; with this wait 1600 kills passed (2026-12-24,
         // tools/rn_kill_test.sh). An RX 7700 XT hung the same way when four drawing browser windows closed at once: not yet tested there with the wait.
         // A job takes a few ms, but other programs' jobs can be ahead of it in the ring.
+        // A job of its own that does not end is dropped by a reset after 2 s, before the pages go: releasing them under a running shader ended in a VM fault and a dead queue.
         uint32_t ms = 0;
-        while (!idle() && ms < 2000) { IOSleep(1); ms++; }
-        if (ms == 2000) gpuOwner->bootMark("client closed, job still running");
-        if (ms == 2000) IOLog("RedNavi: a job was still running when its program closed (compute %d, graphics %d, video %d)\n", seqSubmitted && !reached(seqSubmitted),
+        auto shared = [this] { return (seqSubmitted && !reached(seqSubmitted)) || (gfxSeqSubmitted && !reached(gfxSeqSubmitted)); };
+        while (!idle() && (ms < 2000 || (shared() && ms < 30000))) {
+            IOSleep(1);
+            if (++ms % 100) continue;
+            IOLockLock(gpuOwner->queueLock);
+            for (int q = 0; q < 2; q++) { gpuOwner->checkHang(q == 1, 2000, space); gpuOwner->checkHang(q == 1, gpuOwner->hangMs); }
+            IOLockUnlock(gpuOwner->queueLock);
+        }
+        if (!idle()) gpuOwner->bootMark("client closed, job still running");
+        if (!idle()) IOLog("RedNavi: a job was still running when its program closed (compute %d, graphics %d, video %d)\n", seqSubmitted && !reached(seqSubmitted),
                               gfxSeqSubmitted && !reached(gfxSeqSubmitted), vcnSeqSubmitted && !reached(vcnSeqSubmitted));
         for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used) unmapSlot(i);   // the GPU must not reach a page after it is released
         if (space > 0) {
             IOLockLock(gpuOwner->queueLock);
+            for (auto &q : gpuOwner->jobs) for (auto &job : q) if (job.space == space) job.space = 0;   // the number of the space goes to another program
             if (gpuOwner->vmClient[space] == this) gpuOwner->vmClient[space] = nullptr;    // a reset must not look at this connection while its fence page goes away
             IOLockUnlock(gpuOwner->queueLock);
             gpuOwner->vmFree(space);
@@ -8462,7 +8484,7 @@ public:
                     if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw), tsVa);
                 }
                 if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
-                if (r == 0) { tsSeq[tsRing][tsSlot] = seq; lastSubmitNs = uptimeNs(); }
+                if (r == 0) { tsSeq[tsRing][tsSlot] = seq; lastSubmitNs = uptimeNs(); gpuOwner->noteJob(gfx, space, seq, static_cast<uint32_t>(hw)); gpuOwner->checkHang(gfx, gpuOwner->hangMs); }
                 IOLockUnlock(gpuOwner->queueLock);
                 gpuOwner->vmUnpin(hw);
                 if (r == 0) {
@@ -8485,8 +8507,7 @@ public:
                 const uint32_t half = ring ? 0x20000000u : 0x40000000u;
                 if ((in->seq & mask) == 0 || (ring && !submitted) || ((submitted - in->seq) & mask) >= half) break;   // never submitted
                 const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
-                const uint32_t fence0 = fenceWord(ring);
-                uint32_t ms = 0, spins = 0;
+                uint32_t ms = 0, spins = 0, nextCheck = 50;
                 bool aborted = false;
                 while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
                     waiters++;
@@ -8495,12 +8516,11 @@ public:
                     IOLockLock(lock);
                     waiters--;
                     if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { aborted = true; break; }   // the connection is being closed on another thread, or the GPU went away, while the lock was dropped
-                    if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0 && ring != 2) {   // the VCN has no reset yet: the wait times out; otherwise no progress for the whole hang time: the queue is stuck
-                        uint32_t info[4];
+                    if (ms >= nextCheck && ring != 2) {                      // the VCN has no reset yet: the wait times out
+                        nextCheck = ms + 100;
                         IOLockLock(gpuOwner->queueLock);
-                        const int rr = ring ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
+                        gpuOwner->checkHang(ring == 1, gpuOwner->hangMs);
                         IOLockUnlock(gpuOwner->queueLock);
-                        IOLog("RedNavi: queue hung while waiting for sequence %u, reset: %d (step %u)\n", in->seq, rr, info[0]);
                     }
                 }
                 if (aborted) {                                                 // the fence page may be gone, nothing to read
@@ -8665,7 +8685,7 @@ public:
                 const bool all = in->flags & RN_UC_SYNCOBJ_WAIT_ALL, forSubmit = in->flags & RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, availOnly = in->flags & RN_UC_SYNCOBJ_WAIT_AVAILABLE;
                 const uint64_t ns = static_cast<uint64_t>(in->timeout_nsec) > 10000000000ull ? 10000000000ull : static_cast<uint64_t>(in->timeout_nsec);
                 const uint32_t timeoutMs = static_cast<uint32_t>(ns / 1000000);
-                uint32_t ms = 0, spins = 0;
+                uint32_t ms = 0, spins = 0, nextCheck = 50;
                 for (;;) {
                     if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { rc = kIOReturnNotOpen; break; }
                     uint32_t nDone = 0, first = 0xffffffffu;
@@ -8691,6 +8711,13 @@ public:
                     RN_WAIT_STEP(spins, ms);
                     IOLockLock(lock);
                     waiters--;
+                    if (ms >= nextCheck && !closing && gpuOwner && gpuOwner->gpuLive) {
+                        nextCheck = ms + 100;
+                        IOLockLock(gpuOwner->queueLock);
+                        gpuOwner->checkHang(false, gpuOwner->hangMs);
+                        gpuOwner->checkHang(true, gpuOwner->hangMs);
+                        IOLockUnlock(gpuOwner->queueLock);
+                    }
                 }
             }
             break;
@@ -8811,7 +8838,7 @@ void RedNaviProbe::publishReset(bool gfx, int result, const uint32_t info[4], co
                           state[5], state[6], hdmiReplugs};
     rnPublish(this, "queue-reset", n, v, 11);
     if (gfx) {
-        const char *const ln[] = {"vmid", "mes_status", "mes_active", "mes_reset", "mes_cp_stat", "mes_grbm", "vmid_active", "vmid_reset", "vmid_cp_stat", "vmid_grbm", "pipe_active", "pipe_reset", "pipe_cp_stat", "pipe_grbm", "info1", "info2", "info3"};
+        const char *const ln[] = {"vmid", "mes_status", "mes_active", "mes_reset", "mes_cp_stat", "mes_grbm", "vmid_active", "vmid_reset", "vmid_cp_stat", "vmid_grbm", "pipe_active", "pipe_reset", "pipe_cp_stat", "pipe_grbm", "mes_passes", "ring_left", "info1", "info2", "info3"};
         uint32_t lv[RN_GFX_RESET_LOG + 3];
         rn_gfx_reset_log(lv);
         for (uint32_t i = 0; i < 3; i++) lv[RN_GFX_RESET_LOG + i] = info[1 + i];
@@ -8819,9 +8846,36 @@ void RedNaviProbe::publishReset(bool gfx, int result, const uint32_t info[4], co
     }
 }
 
+void RedNaviProbe::noteJob(bool gfx, int space, uint32_t seq, uint32_t vmid) {
+    if (jobHead[gfx] - jobTail[gfx] == kJobs) jobTail[gfx]++;
+    jobs[gfx][jobHead[gfx]++ % kJobs] = {space, seq, vmid};
+}
+
+const RedNaviProbe::Job *RedNaviProbe::oldestJob(bool gfx) {
+    for (; jobTail[gfx] != jobHead[gfx]; jobTail[gfx]++) {
+        const Job &j = jobs[gfx][jobTail[gfx] % kJobs];
+        IOAccelRedNaviClient *c = j.space > 0 ? vmClient[j.space] : nullptr;
+        if (c && c->fenceIdx >= 0 && !c->reached(j.seq)) return &j;
+    }
+    return nullptr;
+}
+
+void RedNaviProbe::checkHang(bool gfx, uint64_t limitMs, int space) {
+    const Job *j = oldestJob(gfx);
+    if (!j) { oldestSince[gfx] = 0; return; }
+    if (!oldestSince[gfx] || j->space != oldest[gfx].space || j->seq != oldest[gfx].seq) { oldest[gfx] = *j; oldestSince[gfx] = uptimeNs(); return; }
+    if ((space && j->space != space) || uptimeNs() - oldestSince[gfx] < limitMs * 1000000) return;
+    uint32_t info[4];
+    const int rr = gfx ? resetGfxQueue(info) : resetQueue(info);
+    IOLog("RedNavi: %s queue: job %x of space %d did not end in %llu ms, reset: %d (step %u)\n", gfx ? "graphics" : "compute", oldest[gfx].seq, oldest[gfx].space, limitMs, rr, info[0]);
+    oldestSince[gfx] = 0;                                 // a reset that failed is tried again after the same time
+}
+
 // The queue is shared by every connection, so a reset drops everybody's work. Each connection's numbers from the last fence value it saw to the last it
 // submitted are lost; the fence then jumps to the last submitted number so that no wait is left hanging (the work that finished before keeps its result).
 int RedNaviProbe::resetQueue(uint32_t info[4]) {
+    memset(info, 0, 4 * sizeof(uint32_t));
+    if (justReset(false)) return 0;
     uint32_t state[11];
     rn_compute_diag(&gpu, state);                      // as the hang left it
     uint32_t *const before = resetBefore;
@@ -8840,6 +8894,7 @@ int RedNaviProbe::resetQueue(uint32_t info[4]) {
         memset(c->tsSeq[0], 0, sizeof(c->tsSeq[0]));
         *reinterpret_cast<volatile uint32_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) = c->seqSubmitted;
     }
+    resetDoneNs[0] = uptimeNs();
     return 0;
 }
 
@@ -8898,13 +8953,15 @@ void RedNaviProbe::recordGfxHang() {
 
 // The graphics queue's reset: same bookkeeping, with the fence in dword 2 and sequence numbers that carry bit 31.
 int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
+    memset(info, 0, 4 * sizeof(uint32_t));
+    if (justReset(true)) return 0;
     uint32_t state[11];
     rn_compute_diag(&gpu, state);
     recordGfxHang();
     uint32_t *const before = resetBefore;
     for (uint32_t v = 1; v <= kVmSpaces; v++) before[v] = vmClient[v] ? vmClient[v]->fenceWord(1) : 0;
     bootMark("graphics reset");
-    const int rr = rn_gfx_queue_reset(&gpu, info);
+    const int rr = rn_gfx_queue_reset(&gpu, info, [](void *p) -> uint32_t { const Job *j = static_cast<RedNaviProbe *>(p)->oldestJob(true); return j ? j->vmid : 0; }, this);
     bootMark(rr ? "reset FAILED" : "reset ok");
     gfxQueueResets++;
     publishReset(true, rr, info, state);
@@ -8912,11 +8969,15 @@ int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
     for (uint32_t v = 1; v <= kVmSpaces; v++) {
         IOAccelRedNaviClient *c = vmClient[v];
         if (!c) continue;
+        bool dropped = false;                                                 // a program whose jobs all ran loses nothing: its fence is read again
+        for (uint32_t i = 1; i <= kVmHw; i++) if (vmSlot[i].space == static_cast<int>(v) && (rn_gfx_reset_vmids() & (1u << i))) dropped = true;
+        if (!dropped) before[v] = c->fenceWord(1);
         c->gfxLostFrom = (before[v] + 1) | 0x80000000u;
         c->gfxLostTo = c->gfxSeqSubmitted;
         memset(c->tsSeq[1], 0, sizeof(c->tsSeq[1]));
         *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) + 8) = c->gfxSeqSubmitted;
     }
+    resetDoneNs[1] = uptimeNs();
     return 0;
 }
 

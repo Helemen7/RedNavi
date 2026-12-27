@@ -240,8 +240,8 @@ struct rn_uc_wait_seq {
     uint32_t timeout_ms;       // 0: only look (a fence status query); at most 10000
 };
 
-// A shader that hangs or faults can leave the compute queue stuck. When a wait for a sequence number ran for rednavi_hang_ms (boot-arg, default 8000) without
-// the fence moving, the kernel resets the queue (as Linux resets a hung kernel compute queue through the MES): everything in the ring and running is
+// A shader that hangs or faults can leave the compute queue stuck. When the oldest job of a queue has not ended for rednavi_hang_ms (boot-arg, default 8000),
+// the kernel resets the queue (as Linux resets a hung queue through the MES). Graphics: that program's jobs are dropped, the others run on. Compute: everything is
 // dropped, the fences of all connections jump to their last submitted number so that nobody waits for good, and the numbers that did not complete are
 // reported as lost to the connection that owned them (RN_UC_SEQ_LOST, from wait_seq). The queue is usable again afterwards. RN_UC_QUEUE_RESET asks for
 // the same reset right away, for a client that has its own watchdog.
