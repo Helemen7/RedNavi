@@ -1,16 +1,16 @@
-# RedNavi, first release (2026-12-25)
+# RedNavi, release notes
 
-RedNavi is a native macOS driver for AMD RDNA 3 cards: our own kexts drive the display and the GPU, Mesa's RADV runs on top, and a plug-in gives macOS Metal through it. It is **experimental**: it writes to the GPU from the kernel and can hang the machine. Read the guide for your card first, and keep a USB stick with a working OpenCore EFI.
+RedNavi is a native macOS driver for AMD RDNA 3 cards: our own kexts drive the display and the GPU, Mesa's RADV runs on top, and a plug-in gives macOS Metal through it. It is **experimental**: it writes to the GPU from the kernel and can hang the machine. Read [the guide](INSTALL.md) first, and keep a USB stick with a working OpenCore EFI.
 
 ## Which file
 
-| Card | Download | Guide | Tested by |
-|---|---|---|---|
-| RX 7800 XT | `RedNavi-RX7800XT-RX7700XT` | [INSTALL.md](INSTALL.md) | me, on one machine, macOS 26.7.3 |
-| RX 7700 XT | `RedNavi-RX7800XT-RX7700XT` | [INSTALL.md](INSTALL.md) | one tester, macOS 26.7.5, with earlier builds |
-| RX 7600 | `RedNavi-RX7600` | [INSTALL_RX7600.md](INSTALL_RX7600.md) | testers, with earlier builds |
+One download, `RedNavi`, for all three cards, with one guide: [INSTALL.md](INSTALL.md). Other cards do not work.
 
-Do not mix the files of the two folders. Other cards do not work.
+| Card | Tested by |
+|---|---|
+| RX 7800 XT | me, on one machine, macOS 26.7.3 |
+| RX 7700 XT | one tester, macOS 26.7.5, with earlier builds |
+| RX 7600 | testers, with earlier builds made for that card alone |
 
 ## What works on the RX 7800 XT
 
@@ -24,12 +24,13 @@ Do not mix the files of the two folders. Other cards do not work.
 
 - **RX 7700 XT:** the accelerator starts 30 seconds after the kext, because the start hung on the tester's card without the wait. Until you restart WindowServer once, the desktop is drawn by the CPU ([INSTALL.md](INSTALL.md)). The tester ran DisplayPort up to 3440x1440 at 240 Hz. HDMI, moving the cable and video decoding have not been reported there.
 - **RX 7600:** no video decoding.
+- On both cards only earlier builds have run. The common build has run on the RX 7800 XT alone.
 
 ## What does not work
 
 - More than one monitor, and sound over HDMI or DisplayPort.
 - Passive DisplayPort to HDMI cables (no picture).
-- Metal is not complete: a program can draw wrongly, refuse to start or crash.
+- Metal is not complete: a program can draw wrongly, refuse to start or crash. The plug-in is new; the one before it is in the same bundle and `sudo sh install.sh --old-plugin` brings it back.
 - The memory clock stays up above 60 Hz, which keeps the idle power higher than it could be.
 - Sleep is not verified.
 - DisplayPort can need a second try after the cable moves: plug it in again.
@@ -42,7 +43,7 @@ Do not mix the files of the two folders. Other cards do not work.
 
 ## Licences and sources
 
-RedNavi is GPL-3.0-only. The folders also contain AMD's GPU firmware (binary redistribution only) and third-party libraries, each with its licence in `licenses/`. The source of RedNavi and of the LGPL libraries, the Metal shader translator included, is in the `sources` archives next to the downloads.
+RedNavi is GPL-3.0-only. The folder also contains AMD's GPU firmware (binary redistribution only) and third-party libraries, each with its licence in `licenses/`. The source of RedNavi and of the LGPL libraries, the Metal shader translator included, is in the `sources` archives next to the downloads.
 
 ## Reporting problems
 

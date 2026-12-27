@@ -6,7 +6,7 @@ The Metal plug-in in `RedNaviMTL/rt/` (GPL-3.0-only) runs on `rn-m2rt` in the tr
 
 ## State
 
-On the test desktop (RX 7800 XT, macOS 26.7.3) the window server and every application run on it since 2026-12-26. Two switches, both files, choose it (`RedNaviMTL/rt/loader.c`): `/Library/GPUBundles/rednavi-rt-on` for the window server (a change needs a restart) and `/Library/GPUBundles/rednavi-rt-apps` for everything else (a change counts from an application's next start). `RN_RT_USE=1` or `0` decides for one process.
+On the test desktop (RX 7800 XT, macOS 26.7.3) the window server and every application run on it since 2026-12-26. Two switches, both files, choose it (`RedNaviMTL/rt/loader.c`): `/Library/GPUBundles/rednavi-rt-on` for the window server (a change needs a restart) and `/Library/GPUBundles/rednavi-rt-apps` for everything else (a change counts from an application's next start). `RN_RT_USE=1` or `0` decides for one process. When the window server ends within 45 seconds of its start twice in a row, it gets the old plug-in from then on; the count is in `/private/var/tmp/rednavi-rt-starts-UID`, and `install.sh --new-plugin` clears it (two quick restarts of the machine count as well).
 
 metal2vulkan follows upstream: the translator repository builds its newest commit every day and keeps a pull request open with it (branch `bot/metal2vulkan`). `scripts/test_metal2vulkan.sh TRANSLATOR HOST` builds the plug-in with that checkout and runs the test programs on a machine with the card, without installing anything; merge the pull request when it says `ALL PASSED`. For what only the window server uses, install the bundle and look at the desktop as well. Last move: `64c5ee64` (2026-12-27), 158 commits after `1c0a4de8`; the test programs give the same results at the same speed, and the WebGL Aquarium stays at 88 fps with 10,000 fish.
 
@@ -68,11 +68,11 @@ Selectors the runtime plug-in logged as not implemented during these runs: `prot
 
 RADV runs every mesh pipeline as a gang: a graphics job and a compute job that wait for each other through memory. They used to reach the kext as two calls, and it refused the first one (-22). The kext now takes both in one call and puts them on the two rings together (`docs/COMPAT.md`, "Gang submission"); RADV offers mesh shaders only when the kext says it can (bit 1 of `gfx_queue` in `rn_uc_info`).
 
-Checked on the RX 7800 XT on 2026-12-27: `mesh-draw` and `mesh-object-draw` of `tools/rt_features_test.m`, 300 runs over six processes at once, 40 runs killed at random times with a right run after them, and the 77 mesh and object cases of the metal2vulkan conformance corpus: none loses the device (19 did before). 54 give Metal's answer. The other 23 do not:
+Checked on the RX 7800 XT on 2026-12-27: `mesh-draw` and `mesh-object-draw` of `tools/rt_features_test.m`, 300 runs over six processes at once, 40 runs killed at random times with a right run after them, and the 77 mesh and object cases of the metal2vulkan conformance corpus: none hangs or is refused by the kext any more (19 cases of the whole corpus lost the device before, one does now, for want of memory: below). 54 give Metal's answer. The other 23 do not:
 
 - indirect mesh commands and SIMD-group matrices in mesh functions are not in the runtime;
 - `mesh-barrier-readers` and `mesh-barrier-indirect-object-reader`: a barrier from the fragment stage back to the object or mesh stage inside a pass; the answer is the same each time and is not the one recorded on Apple's GPU;
-- `private-memory-of-object-and-mesh-functions` asks for 1.26 GB of scratch in one buffer, above the kext's limit of 1 GB;
+- `private-memory-of-object-and-mesh-functions` asks for 1.26 GB of scratch in one buffer, above the kext's limit of 1 GB, and loses the device over it;
 - the rest are limits and queries the runtime does not answer.
 
 No game or application with mesh shaders was tried, and no other card.

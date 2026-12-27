@@ -23,12 +23,14 @@ clean() { grep -viE '"vbios[^"]*" = |edid|serial|DisplayAttributes|IODisplayPref
     # Every rednavi-trace* variable the kexts leave in NVRAM (-accel, -dmcub, -modeset, -gpu, -beat and the -prev copy of each), so a new one is never missed.
     echo "== NVRAM traces"; t=$(nvram -p 2>&1 | grep -a '^rednavi-trace' | sort); echo "${t:-no rednavi-trace variable in NVRAM}"
     echo "== kexts"; kmutil showloaded --list-only 2>/dev/null | grep -i rednavi
-    for f in /Library/Extensions/RedNavi*.kext/Contents/MacOS/* /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/MacOS/* /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/*.dylib; do
+    for f in /Library/Extensions/RedNavi*.kext/Contents/MacOS/* /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/MacOS/* /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/*.dylib \
+        /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/rt.bundle/Contents/MacOS/* /Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/rt.bundle/Contents/Resources/vk/*.dylib; do
         [ -f "$f" ] || continue
         codesign -v "$f" 2>/dev/null && s=signed || s="NOT SIGNED"
         echo "$(md5 -q "$f") $s $f"
     done
     echo "== switches"; ls -l /Users/Shared/ 2>&1 | grep rednavi
+    ls -l /Library/GPUBundles 2>&1 | grep rednavi-rt; ls -l /private/var/tmp 2>&1 | grep rednavi-rt       # which plug-in, and how many starts of the window server failed (loader.c)
     echo "== displays"; system_profiler SPDisplaysDataType 2>/dev/null | clean
 } > "$W/system.txt" 2>&1
 ioreg -rn RedNaviProbe -l -x -w 0 2>/dev/null | clean > "$W/probe.txt"
@@ -54,6 +56,6 @@ if [ $TEST = 1 ] && [ -x ./rn_test ] && [ -s "$W/probe.txt" ]; then
     pack
     grep -E '^== |PASS|FAIL|exit status' "$W/tests.txt"
 fi
-grep -oE '"(model|rednavi-defaults|rednavi-defaults-why|dmub-skip|vcn-ready|scanout-layout)" = .*' "$W/probe.txt" || echo "No RedNaviProbe: OpenCore did not load RedNavi.kext"
+grep -oE '"(model|rednavi-defaults|rednavi-defaults-why|firmware-navi3[23]|dmub-skip|vcn-ready|scanout-layout)" = .*' "$W/probe.txt" || echo "No RedNaviProbe: OpenCore did not load RedNavi.kext"
 rm -rf "$TMP"
 echo "Send this file: $OUT"

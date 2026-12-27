@@ -7,7 +7,8 @@
 //
 // WindowServer starts again after a crash, so a plug-in it cannot live with would be a screen that never comes. Each start with the new one is counted in RN_STARTS, and the count is
 // taken away once WindowServer has lived for RN_LIVED seconds; after RN_TRIES starts that did not, or where the count cannot be kept, it gets the old one. A screen that is alive
-// but wrong is not seen from here.
+// but wrong is not seen from here. RN_LIVED is short on purpose: a Mac restarted twice soon after the login window came up must not lose the new plug-in, which happened at 120.
+// The count stays used up until somebody takes the file away (install.sh of a release does).
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -22,7 +23,7 @@
 #define RN_SWITCH "/Library/GPUBundles/rednavi-rt-on"
 #define RN_SWITCH_APPS "/Library/GPUBundles/rednavi-rt-apps"
 #define RN_TRIES 2
-#define RN_LIVED 120
+#define RN_LIVED 45
 
 static void rn_starts_path(char *out, size_t cap) {
     snprintf(out, cap, "/private/var/tmp/rednavi-rt-starts-%u", (unsigned)getuid());
