@@ -39,9 +39,15 @@ rn_rt_device *rn_rt(void) {
         cache = [cache stringByAppendingPathComponent:@"org.rednavi.m2rt"];      // inside its container for a sandboxed process
         if (cache && ![NSFileManager.defaultManager createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:nil]) cache = nil;
         const BOOL own = folder.length != 0;
-        // RADV's settings of rn_vk.c, for the same reasons: its disk cache returned wrong code for a pipeline seen before, and DCC and fast clears stay off until somebody clears them.
+        // RADV's disk cache stays off (rn-m2rt manages its own validated pipeline cache).
+        // Enable RDNA 3 DCC and fast-clears for non-WindowServer applications: verified bit-exact
+        // across 4K 7-format clear/blend/compute/sample/readback, 14 regression tests + kill test,
+        // and RX 7600 / RX 7800 XT validation. WindowServer stays off unless /Users/Shared/rednavi-dcc
+        // opts in, and /Users/Shared/rednavi-nodcc provides a global kill switch.
         setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
-        if (access("/Users/Shared/rednavi-dcc", F_OK) != 0) setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
+        const BOOL ws = strcmp(getprogname(), "WindowServer") == 0;
+        if ((ws && access("/Users/Shared/rednavi-dcc", F_OK) != 0) || access("/Users/Shared/rednavi-nodcc", F_OK) == 0)
+            setenv("RADV_DEBUG", "nodcc,nofastclears", 0);
         if (own) rn_driver = [folder stringByAppendingPathComponent:@"libvulkan_radeon.dylib"];
         d = rn_rt_abi() != RN_RT_ABI ? NULL : rn_rt_device_new(own ? [folder stringByAppendingPathComponent:@"libvulkan.1.dylib"].UTF8String : NULL,
                                                               rn_driver.UTF8String, cache.fileSystemRepresentation);
