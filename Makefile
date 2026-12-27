@@ -63,6 +63,10 @@ $(OUT)/kern_probe.o: RedNavi/kern_probe.cpp $(wildcard RedNavi/*.h compat/includ
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(OUT)/kern_audio.o: RedNavi/kern_audio.cpp RedNavi/rn_audio.h
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(OUT)/edid.o: RedNavi/edid.cpp RedNavi/edid.h
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -103,9 +107,9 @@ $(OUT)/kern_info.o: RedNavi/kern_info.c
 	@mkdir -p $(OUT)
 	clang $(ARCH) $(OPT) -mkernel -nostdinc -isystem $(SDK)/Headers -DKERNEL -mmacosx-version-min=12.0 -c $< -o $@
 
-$(KEXT): $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o RedNavi/Info.plist.in
+$(KEXT): $(OUT)/kern_probe.o $(OUT)/kern_audio.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o RedNavi/Info.plist.in
 	@mkdir -p $(KEXT)/Contents/MacOS
-	$(CXX) $(LDFLAGS) $(OUT)/kern_probe.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o -o $(KEXT)/Contents/MacOS/RedNavi
+	$(CXX) $(LDFLAGS) $(OUT)/kern_probe.o $(OUT)/kern_audio.o $(OUT)/smu13.o $(OUT)/gfx11.o $(OUT)/edid.o $(OUT)/mode_regs.o $(OUT)/asic.o $(OUT)/asic_navi32.o $(OUT)/asic_navi33.o $(COMPAT_OBJ) $(OUT)/kern_info.o -o $(KEXT)/Contents/MacOS/RedNavi
 	@if nm -u $(KEXT)/Contents/MacOS/RedNavi | grep -E "RedNavi|rn_|kRN|^ *_g[A-Z]" | grep -vE "_g(IO|OS)"; then echo "unresolved RedNavi symbols in the kext"; exit 1; fi
 	cp RedNavi/Info.plist.in $(KEXT)/Contents/Info.plist
 	$(call SIGN,$(KEXT))
@@ -244,6 +248,19 @@ mtl-both: $(RTBUNDLE) RedNaviMTL/rt/loader.c
 	$(call SIGN,$(BOTHBUNDLE))
 	@echo "built $(BOTHBUNDLE)"
 
+# The CoreAudio plug-in for the speakers of a DisplayPort monitor (docs/DP_AUDIO.md).
+AUDIOPLUGIN := $(OUT)/RedNaviAudio.driver
+AUDIO_FLAGS := -std=c++17 -O2 -Wall -Wextra -framework CoreFoundation -framework IOKit -framework CoreAudio
+audio: tests/host/audio_plugin_test.cpp RedNaviAudio/plugin.cpp RedNaviAudio/clock.h RedNaviAudio/Info.plist RedNavi/rn_audio.h
+	@mkdir -p $(AUDIOPLUGIN)/Contents/MacOS
+	clang++ $(AUDIO_FLAGS) -DRN_FAKE tests/host/audio_plugin_test.cpp RedNaviAudio/plugin.cpp -o build/audio_plugin_test
+	./build/audio_plugin_test
+	clang++ $(AUDIO_FLAGS) -arch x86_64 -mmacosx-version-min=12.0 -fvisibility=hidden -bundle RedNaviAudio/plugin.cpp -o $(AUDIOPLUGIN)/Contents/MacOS/RedNaviAudio
+	cp RedNaviAudio/Info.plist $(AUDIOPLUGIN)/Contents/Info.plist
+	xattr -cr $(AUDIOPLUGIN)
+	$(call SIGN,$(AUDIOPLUGIN))
+	@echo "built $(AUDIOPLUGIN)"
+
 clean:
 	rm -rf build
 
@@ -281,6 +298,8 @@ test:
 	./build/hdmi_mode_test
 	clang++ -std=c++17 -Wall -Wextra tests/host/dp_stream_test.cpp RedNavi/mode_regs.cpp RedNavi/edid.cpp -o build/dp_stream_test
 	./build/dp_stream_test
+	clang++ -std=c++17 -Wall -Wextra tests/host/audio_test.cpp -o build/audio_test
+	build/audio_test
 	clang++ -std=c++17 -Wall tests/host/asic_test.cpp RedNavi/asic.cpp RedNavi/asic_navi32.cpp RedNavi/asic_navi33.cpp -o build/asic_test
 	./build/asic_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/navi33_dcn321_test.cpp -o build/navi33_dcn321_test
@@ -305,4 +324,4 @@ test:
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
 
-.PHONY: all clean test mtl mtl-rt
+.PHONY: all clean test mtl mtl-rt audio

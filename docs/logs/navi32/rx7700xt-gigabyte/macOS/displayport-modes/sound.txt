@@ -1,0 +1,43 @@
+# Test tone (440 Hz, left and right in turn) through RedNaviAudio, Gigabyte RX 7700 XT, iiyama PL3486WQ on DP-1 at 3440x1440@60, macOS 26.7.5, 2026-12-23 19:53. It was heard in the speakers of the monitor.
+monitor (EDID): channels 2, rates 07, sample sizes 07
+audio-state: playing 24 bits: control 20140002, position 1248, fifo 392, converter 2 stream 10 format 0031, pin 3 control 40
+rate from the position register: 47999.1 frames/s (48000 nominal), display side on
+-- display block
+DTO_SOURCE       00100010
+DTO1_PHASE       0003a980
+DTO1_MODULE      006d5ac4
+AZ_CLOCK_GATING  00000001
+AZ_AUDIO_DTO     00640018
+AZ_MEM_PWR       00000000
+AZ_SIZE_RATES    00020070
+AZ_POWER_STATES  c0000009
+AFMT_CNTL        00000101
+AFMT_PACKET2     00000300
+AFMT_60958_0     00000000
+AFMT_STATUS      40000010
+AFMT_PACKET      00000801
+AFMT_INFO0       00000000
+AFMT_SRC         00000000
+AFMT_MEM_PWR     00000000
+SEC_CNTL         00001111
+SEC_AUD_N        00008000
+SEC_AUD_N_RB     00008000
+SEC_AUD_M        00000000
+SEC_AUD_M_RB     000005d8
+SEC_TIMESTAMP    00000001
+SEC_PACKET       00001100
+endpoint 0: 25=00020001 28=07070701 37=00000000 38=00000001 54=80000000 55=00000000 56=185600f0
+-- HD Audio controller
+GCAP 4001 GCTL 00000001 STATESTS 0001 INTSTS 00000000
+stream: CTL 20140002 LPIB 12504 CBL 65536 LVI 1 FIFO 392 FMT 0031 BDL 311fc400
+-- codec
+node  2 converter caps 00000221 stream 10 format 0031 digital 000001 power 0 ramp b4
+node  3 pin caps 00400381 sense ffffffff output 40 default 185600f0 source 0 slots 0/1/0/0
+node  4 converter caps 00000221 stream 00 format 0000 digital 000000 power 0 ramp b4
+node  5 pin caps 00400381 sense 7fffffff output 40 default 185600f0 source 0 slots 0/0/0/0
+node  6 converter caps 00000221 stream 00 format 0000 digital 000000 power 0 ramp b4
+node  7 pin caps 00400381 sense 7fffffff output 40 default 185600f0 source 0 slots 0/0/0/0
+node  8 converter caps 00000221 stream 00 format 0000 digital 000000 power 0 ramp b4
+node  9 pin caps 00400381 sense 7fffffff output 40 default 185600f0 source 0 slots 0/0/0/0
+node 10 converter caps 00000221 stream 00 format 0000 digital 000000 power 0 ramp b4
+node 11 pin caps 00400381 sense 7fffffff output 40 default 585600f0 source 0 slots 0/0/0/0

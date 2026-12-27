@@ -33,3 +33,7 @@ The four DSC commits on top of `1e56907`, which has the lock around the index an
 | 5 | 00:41:48 | 00:44:56 | at the first start | 240 Hz, the same WindowServer |
 
 No hang and no crash report. The hang had been seen once, and more than the lock changed in between, so this does not prove what caused it.
+
+## Sound
+
+`sound.txt`: the registers while a test tone played, which was heard in the speakers of the monitor.
