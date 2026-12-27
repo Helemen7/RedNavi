@@ -42,6 +42,7 @@ int main() {
     check("a table this kext does not know gives nothing", !rn_boot_arg(static_cast<rn_boot_set>(3), "rednavi_psp_tmr", &v, sizeof(v)));
     check("RX 7600: the whole ladder", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_ladder33", &v, sizeof(v)) && v == 4);
     check("RX 7600: ordered bring-up", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_gop_ordered", &v, sizeof(v)) && v == 1);
+    check("RX 7600: clock gating", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_gfx_cg", &v, sizeof(v)) && v == 1);
     check("RX 7600: vblank interrupts only", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_fb_exp", &v, sizeof(v)) && v == 16);
     v = 77;
     check("RX 7600: no rednavi_fb (it forces the legacy bring-up)", !rn_boot_arg(RN_BOOT_NAVI33, "rednavi_fb", &v, sizeof(v)) && v == 77);
