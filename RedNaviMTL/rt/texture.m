@@ -148,6 +148,8 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
 - (IOSurfaceRef)iosurface { return parent ? parent.iosurface : surface; }
 - (NSUInteger)iosurfacePlane { return parent ? parent.iosurfacePlane : plane; }
 - (id<MTLTexture>)remoteStorageTexture { return nil; }
+- (BOOL)isDrawable { return surf && rn_surface_is_scanout(surf) ? YES : NO; }
+- (NSUInteger)length { return parent ? [(RedNaviMTLTexture *)parent length] : (!surface && over ? over.length : 0); }
 - (id<MTLTexture>)newRemoteTextureViewForDevice:(id<MTLDevice>)d { rn_log("newRemoteTextureViewForDevice: not supported"); return nil; }
 - (MTLSharedTextureHandle *)newSharedTextureHandle { return rn_shared_texture_handle(self); }
 

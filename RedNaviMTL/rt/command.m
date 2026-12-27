@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Helemen7
 
 #import "rt.h"
+#include <stdatomic.h>
 #import <os/lock.h>
 
 #define REFUSE(call) do { if (!(call)) rn_refused(sel_getName(_cmd)); } while (0)
@@ -32,6 +33,7 @@
 - (void)insertDebugSignpost:(NSString *)s {}
 - (void)pushDebugGroup:(NSString *)s {}
 - (void)popDebugGroup {}
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @end
 
 @implementation RNSurfaceBinds
@@ -250,6 +252,7 @@ static void rn_let_go(void *context) {
 - (NSMutableDictionary *)userDictionary { @synchronized (self) { return user ?: (user = [NSMutableDictionary new]); } }
 - (id)rootCommandBuffer { return self; }
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+- (NSUInteger)protectionOptions { return 0; }
 - (MTLCommandBufferStatus)status { return (MTLCommandBufferStatus)rn_rt_command_buffer_status(c); }
 - (NSError *)error {
     @synchronized (self) {
@@ -333,11 +336,17 @@ static void rn_handle(void *context) { ((void (^)(void))CFBridgingRelease(contex
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d { return rn_render_encoder(self, d, YES); }
 @end
 
-@implementation RedNaviMTLCommandQueue { id<MTLDevice> dev; }
+@implementation RedNaviMTLCommandQueue {
+    id<MTLDevice> dev;
+    _Atomic NSUInteger gpuPriority;
+    _Atomic NSUInteger bgPriority;
+}
 @synthesize label;
 - (instancetype)initWithDevice:(id<MTLDevice>)d max:(NSUInteger)max {
     if (!(self = [super init])) return nil;
     dev = d;
+    atomic_store_explicit(&gpuPriority, 2, memory_order_relaxed);
+    atomic_store_explicit(&bgPriority, 2, memory_order_relaxed);
     // Room for the command buffers that load surfaces ahead of the application's own (surface.m), so that they never wait for one another.
     q = rn_rt_queue_new(rn_rt(), rn_u32((max ? max : 64) * 2 + 8));
     if (!q) rn_log("command queue: %s", rn_rt_error());
@@ -353,4 +362,11 @@ static void rn_handle(void *context) { ((void (^)(void))CFBridgingRelease(contex
 }
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d { return [self commandBuffer]; }
 - (void)insertDebugCaptureBoundary {}
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+- (NSUInteger)getGPUPriority { return atomic_load_explicit(&gpuPriority, memory_order_relaxed); }
+- (BOOL)setGPUPriority:(NSUInteger)p { atomic_store_explicit(&gpuPriority, p, memory_order_relaxed); return YES; }
+- (BOOL)setGPUPriority:(NSUInteger)p offset:(uint16_t)offset { (void)offset; return [self setGPUPriority:p]; }
+- (NSUInteger)getBackgroundGPUPriority { return atomic_load_explicit(&bgPriority, memory_order_relaxed); }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)p { atomic_store_explicit(&bgPriority, p, memory_order_relaxed); return YES; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)p offset:(uint16_t)offset { (void)offset; return [self setBackgroundGPUPriority:p]; }
 @end

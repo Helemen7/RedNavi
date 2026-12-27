@@ -66,6 +66,7 @@ void rn_caps_install(Class k, Class sup) {
     rn_answer(k, sup, "maxThreadgroupMemoryLength", "Q16@0:8", ^NSUInteger(id self) { return 32768; });
     rn_answer(k, sup, "maxThreadsPerThreadgroup", "{?=QQQ}16@0:8", ^MTLSize(id self) { return MTLSizeMake(1024, 1024, 1024); });
     rn_answer(k, sup, "hasUnifiedMemory", "B16@0:8", ^BOOL(id self) { return NO; });
+    rn_answer(k, sup, "globalTraceObjectID", "Q16@0:8", ^uint64_t(id self) { return (uint64_t)(uintptr_t)self; });
     if (strcmp(getprogname(), "WindowServer")) {      // WindowServer keeps the names the registry gives
         rn_answer(k, sup, "name", "@16@0:8", ^id(id self) { return @(rn_rt_device_name(rn_rt())); });
         rn_answer(k, sup, "vendorName", "@16@0:8", ^id(id self) { return @"AMD"; });

@@ -484,6 +484,7 @@ static BOOL rn_fetch(RNSurface *s) {      // a surface shown by the display has 
     return ok;
 }
 BOOL rn_surface_cached(RNSurface *s) { return s->root != nil; }
+BOOL rn_surface_is_scanout(RNSurface *s) { return s && s->scanout; }
 BOOL rn_surface_access(RNSurface *s, BOOL write, MTLRegion r, void *bytes, NSUInteger bpr) {
     if (r.origin.z || r.size.depth != 1 || r.origin.x > s->w || r.size.width > s->w - r.origin.x || r.origin.y > s->h || r.size.height > s->h - r.origin.y ||
         !bytes || (r.size.height > 1 && bpr < r.size.width * s->texel)) return NO;
