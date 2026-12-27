@@ -513,6 +513,7 @@ private:
     rn_smu13::FanController fanCtrl {};
     uint32_t smuRunningLow {~0u};
     bool smuEnabled {false}, gfxPinRequested {false}, managedPower {false};
+    bool gfxOffAllowed {true};              // cleared strictly when PPSMC_MSG_DisallowGfxOff succeeds
     IOLock *smuLock {nullptr};              // the SMU mailbox once the probe has started: telemetry and the memory clock
     uint32_t uclkTopMhz {0}, uclkLowMhz {0}, uclkReasserts {0};
     bool uclkAuto {false}, uclkLocked {false};
@@ -1626,6 +1627,8 @@ void RedNaviProbe::smuProbe(const char *property, bool send) {
         for (auto &st : steps) {
             uint32_t result = 0, resp = 0;
             int rc = rn_smu13_send(adev, st.msg, st.arg, &result, &resp, 3000000);   // RunDcBtc can take a while
+            if (st.msg == PPSMC_MSG_DisallowGfxOff && rc == 0 && resp == PPSMC_Result_OK) gfxOffAllowed = false;
+            if (st.msg == PPSMC_MSG_AllowGfxOff && rc == 0 && resp == PPSMC_Result_OK) gfxOffAllowed = true;
             IOLog("RedNavi: SMU %s: rc %d, response 0x%x, argument 0x%08x\n", st.name, rc, resp, result);
             char key[40];
             snprintf(key, sizeof(key), "%s_rc", st.name); rnPublishOne(out, key, static_cast<uint64_t>(static_cast<uint32_t>(rc)));
@@ -7859,9 +7862,16 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 // through the GART, a way to hand the compute queue a command buffer, and a fence wait. Every buffer belongs to the connection that
 // created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. The caller is still trusted
 // with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
-// A wait for the GPU polls: the first 2 ms in 20 us steps (a frame's fence is usually done within a few hundred microseconds; IOSleep(1) alone made every wait cost a millisecond or more,
-// several per frame), then in 1 ms sleeps as before. `ms` counts only the sleeps.
-#define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
+// Adaptive GPU fence poll (~1.0 ms = 992 us spin ceiling before 1 ms sleeps; `ms` counts only sleeps):
+//   0..15: 16 x 2 us (32 us), 16..47: 32 x 5 us (192 us), 48..87: 40 x 15 us (792 us), 88..95: 8 x 25 us (992 us).
+#define RN_WAIT_SPIN_LIMIT 96u
+#define RN_WAIT_STEP(spins, ms) do { \
+    if ((spins) < 16)                      { IODelay(2);  (spins)++; } \
+    else if ((spins) < 48)                 { IODelay(5);  (spins)++; } \
+    else if ((spins) < 88)                 { IODelay(15); (spins)++; } \
+    else if ((spins) < RN_WAIT_SPIN_LIMIT) { IODelay(25); (spins)++; } \
+    else                                   { IOSleep(1);  (ms)++;    } \
+} while (0)
 
 class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
@@ -8234,6 +8244,48 @@ class IOAccelRedNaviClient : public IOUserClient {
         }
     }
 
+    static bool pendingSeqFor(const Syncobj &s, uint64_t point, uint32_t *outSeq) {
+        if (point == 0) {
+            if (s.binSeq == 0) return false;
+            *outSeq = s.binSeq;
+            return true;
+        }
+        uint64_t bestPt = ~0ull;
+        uint32_t bestSeq = 0;
+        for (uint32_t i = 0; i < s.npend; i++) {
+            if (s.pend[i].point >= point && s.pend[i].point <= bestPt) {
+                bestPt = s.pend[i].point;
+                bestSeq = s.pend[i].seq;
+            }
+        }
+        if (bestPt == ~0ull) return false;
+        *outSeq = bestSeq;
+        return true;
+    }
+
+    // Unlocked micro-poll of the wired fence page: while waiters > 0, clientClose() blocks before freeAll()
+    // can release bos[fenceIdx], cutting IOLock contention between wait and submit threads.
+    void waitFenceStep(bool haveSeq, uint32_t waitSeq, uint32_t &spins, uint32_t &ms) {
+        const uint8_t *const fenceBase = (haveSeq && fenceIdx >= 0 && gpuOwner && gpuOwner->bos[fenceIdx].md)
+            ? static_cast<const uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy())
+            : nullptr;
+        waiters++;
+        IOLockUnlock(lock);
+        if (fenceBase && spins < RN_WAIT_SPIN_LIMIT) {
+            const volatile uint32_t *const fw = reinterpret_cast<const volatile uint32_t *>(fenceBase + ringOf(waitSeq) * 8);
+            for (uint32_t k = 0; k < 8 && spins < RN_WAIT_SPIN_LIMIT; ++k) {
+                RN_WAIT_STEP(spins, ms);
+                if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE) ||
+                    !__atomic_load_n(&gpuOwner->gpuLive, __ATOMIC_ACQUIRE) ||
+                    seqDone(*fw, waitSeq)) break;
+            }
+        } else {
+            RN_WAIT_STEP(spins, ms);
+        }
+        IOLockLock(lock);
+        waiters--;
+    }
+
     // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
     IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
         uint32_t ms = 0, spins = 0;
@@ -8244,11 +8296,9 @@ class IOAccelRedNaviClient : public IOUserClient {
             if (availableOnly ? isAttached(*sp, point) : isDone(*sp, point)) return kIOReturnSuccess;
             if (!forSubmit && !isAttached(*sp, point)) return kIOReturnBadArgument;
             if (ms >= timeoutMs) return kIOReturnTimeout;
-            waiters++;
-            IOLockUnlock(lock);
-            RN_WAIT_STEP(spins, ms);
-            IOLockLock(lock);
-            waiters--;
+            uint32_t waitSeq = 0;
+            const bool haveSeq = !availableOnly && pendingSeqFor(*sp, point, &waitSeq);
+            waitFenceStep(haveSeq, waitSeq, spins, ms);
         }
     }
 
@@ -8284,7 +8334,7 @@ public:
     IOReturn clientClose() APPLE_KEXT_OVERRIDE {
         if (lock && gpuOwner) {
             IOLockLock(lock);
-            closing = true;
+            __atomic_store_n(&closing, true, __ATOMIC_RELEASE);
             while (waiters > 0) { IOLockUnlock(lock); IOSleep(1); IOLockLock(lock); }
             freeAll();                                  // the PTEs go invalid before the pages are released, so a late GPU access faults instead of corrupting memory
             IOLockUnlock(lock);
@@ -8462,7 +8512,7 @@ public:
                     static bool said[2];
                     if (!said[gfx]) { said[gfx] = true; gpuOwner->bootMark(gfx ? "first graphics job" : "first compute job"); }
                 }
-                rn_gc_safe_mode(&gpuOwner->gpu, 1);                  // the graphics block stays awake until the wait returns
+                if (gpuOwner->gfxOffAllowed) rn_gc_safe_mode(&gpuOwner->gpu, 1);   // skipped when DisallowGfxOff keeps GC awake
                 harvestGpuTime();
                 const uint32_t tsRing = gfx ? 1 : 0, tsSlot = seq % kTsSlots;
                 const uint32_t tsByte = kTsOff + (tsRing * kTsSlots + tsSlot) * 16;
@@ -8510,11 +8560,7 @@ public:
                 uint32_t ms = 0, spins = 0, nextCheck = 50;
                 bool aborted = false;
                 while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
-                    waiters++;
-                    IOLockUnlock(lock);
-                    RN_WAIT_STEP(spins, ms);
-                    IOLockLock(lock);
-                    waiters--;
+                    waitFenceStep(true, in->seq, spins, ms);
                     if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { aborted = true; break; }   // the connection is being closed on another thread, or the GPU went away, while the lock was dropped
                     if (ms >= nextCheck && ring != 2) {                      // the VCN has no reset yet: the wait times out
                         nextCheck = ms + 100;
@@ -8524,7 +8570,7 @@ public:
                     }
                 }
                 if (aborted) {                                                 // the fence page may be gone, nothing to read
-                    if (timeout && ring != 2 && gpuOwner) rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                    if (timeout && ring != 2 && gpuOwner && gpuOwner->gfxOffAllowed) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                     rc = kIOReturnNotOpen;
                     break;
                 }
@@ -8539,7 +8585,7 @@ public:
                     if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
                 }
                 IOLockUnlock(gpuOwner->queueLock);
-                if (timeout && ring != 2) rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                if (timeout && ring != 2 && gpuOwner->gfxOffAllowed) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -8608,7 +8654,7 @@ public:
                 rn_uc_bo_wait_result *o = static_cast<rn_uc_bo_wait_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 o->reached = *w == in->value;
-                rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                if (gpuOwner->gfxOffAllowed) rn_gc_safe_mode(&gpuOwner->gpu, 0);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -8706,11 +8752,13 @@ public:
                         break;
                     }
                     if (ms >= timeoutMs) { rc = kIOReturnTimeout; break; }
-                    waiters++;
-                    IOLockUnlock(lock);
-                    RN_WAIT_STEP(spins, ms);
-                    IOLockLock(lock);
-                    waiters--;
+                    uint32_t waitSeq = 0;
+                    bool haveSeq = false;
+                    if (!availOnly && in->count == 1) {
+                        Syncobj *s0 = findSync(in->handles[0]);
+                        if (s0 && s0->used) haveSeq = pendingSeqFor(*s0, in->points[0], &waitSeq);
+                    }
+                    waitFenceStep(haveSeq, waitSeq, spins, ms);
                     if (ms >= nextCheck && !closing && gpuOwner && gpuOwner->gpuLive) {
                         nextCheck = ms + 100;
                         IOLockLock(gpuOwner->queueLock);
@@ -9625,6 +9673,7 @@ void RedNaviProbe::sdmaTest() {
     }
     trace[1] = rd(0x1295 * 4);
     int go = rn_smu13_send(&gpu, PPSMC_MSG_DisallowGfxOff, 0, &goResult, &goResp, 500000);
+    if (go == 0 && goResp == PPSMC_Result_OK) gfxOffAllowed = false;
     IOLog("RedNavi: SDMA test: DisallowGfxOff rc %d response 0x%x\n", go, goResp);
     IOSleep(20);
     trace[2] = rd(0x1295 * 4);
