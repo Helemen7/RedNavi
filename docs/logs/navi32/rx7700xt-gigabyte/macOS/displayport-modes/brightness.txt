@@ -1,0 +1,30 @@
+# rednavi_brightness=1 on a Gigabyte RX 7700 XT, iiyama PL3486WQ on DP-1, 3440x1440@240, macOS 26.7.5. Started 2026-12-27 23:58, measured 2026-12-28 00:01.
+
+# RedNaviProbe (ioreg). Length of the EDID: 384 bytes from the monitor (edid), 512 bytes for macOS (fb-edid)
+"monitor-hid" = "started"
+
+# RedNaviMonitor (ioreg), before anything was set
+"Transport" = "DisplayPort"
+"Product" = "PL3486WQ"
+"VendorID" = 9933
+"ProductID" = 30285
+"DeviceUsagePairs" = ({"DeviceUsagePage"=128,"DeviceUsage"=1})
+"ReportDescriptor" = <05800901a101058209101500256475109501b10209108102c0>
+"kUSBContainerID" = "524E4156-4900-4000-8000-000026CD764D"
+"monitor-brightness" = {"messages"=0,"monitor-says"=100,"failed"=0,"asked"=100,"max"=100,"sent"=100}
+
+# Five values set in macOS (DisplayServices), monitor-brightness 1.6 seconds after each
+macOS  20%: asked 12, sent 12, monitor-says 12, max 100, messages 1, failed 0
+macOS  50%: asked 30, sent 30, monitor-says 30, max 100, messages 2, failed 0
+macOS  80%: asked 64, sent 64, monitor-says 64, max 100, messages 3, failed 0
+macOS 100%: asked 100, sent 100, monitor-says 100, max 100, messages 4, failed 0
+macOS  60%: asked 40, sent 40, monitor-says 40, max 100, messages 5, failed 0
+back:       asked 100, sent 100, monitor-says 100, max 100, messages 6, failed 0
+
+# A window that scrolls for 6 seconds, drawn by WindowServer
+brightness at rest:  239 transactions/s, 239 pictures/s, 0.96 ms of the GPU per transaction
+brightness moving:   239 transactions/s, 239 pictures/s, 0.97 ms of the GPU per transaction
+
+# The brightness moving up and down for 6 seconds, during the second scroll
+set 654 times in macOS (the longest call 6.5 ms), 116 messages to the monitor, 0 failed
+after it:   asked 23, sent 23, monitor-says 23, max 100, messages 122, failed 0

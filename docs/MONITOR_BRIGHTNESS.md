@@ -44,6 +44,17 @@ differ.
 | `monitor-says` | what it answered when it was asked half a second after the last value; missing when it did not answer |
 | `messages`, `failed` | how many it took, and how many did not get through |
 
+## What was measured
+
+One start on a Gigabyte RX 7700 XT with an iiyama PL3486WQ at 3440x1440 and 240 Hz, macOS 26.7.5 (`docs/logs/navi32/rx7700xt-gigabyte/macOS/displayport-modes/brightness.txt`):
+
+- Five values set in macOS all reached the monitor, which answered with the same number each time. macOS has a curve of its own: 20, 50, 80 and 60 % are 12, 30, 64 and 40 at the monitor.
+- With the brightness moving for six seconds, macOS set 654 values and the monitor took 116 messages. None failed, and the last value was the one the monitor had.
+- A scrolling window kept its 239 pictures a second meanwhile, the same as with the brightness at rest.
+
+Not run on hardware: a monitor that puts off, refuses or does not answer, and a mode change while the brightness moves (both only in the host test); another monitor, a cable
+plugged in later, sleep, and the teardown.
+
 ## Limits
 
 - The slider does not notice the buttons of the monitor.
