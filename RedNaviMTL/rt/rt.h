@@ -88,6 +88,7 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
 // The cache's entry for the surface's plane, with `view` the runtime's texture to use; `view` null where the texture has to lie over the surface's pages.
 RNSurface *rn_surface(id<MTLDevice> d, MTLTextureDescriptor *x, IOSurfaceRef io, NSUInteger plane, rn_rt_texture **view);
 BOOL rn_surface_cached(RNSurface *s);
+BOOL rn_surface_is_scanout(RNSurface *s);
 void rn_surface_texture_added(RNSurface *s);
 void rn_surface_texture_gone(RNSurface *s);
 BOOL rn_surface_access(RNSurface *s, BOOL write, MTLRegion r, void *bytes, NSUInteger bytesPerRow);      // the CPU's, level 0

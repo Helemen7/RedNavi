@@ -79,6 +79,9 @@ static id<MTLFunction> rn_metal_function(id<MTLFunction> f);
 - (NSArray *)functionConstants { return [self ask:_cmd]; }
 - (BOOL)needsFunctionConstantValues { return [(id)[self metalTwin] respondsToSelector:_cmd] && ((BOOL (*)(id, SEL))objc_msgSend)(twin, _cmd); }
 - (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
+- (NSUInteger)bitCodeFileSize { return 0; }
+- (NSUInteger)bitCodeOffset { return 0; }
+- (id)libraryData { return nil; }
 @end
 
 @implementation RedNaviMTLLibrary {
@@ -115,6 +118,7 @@ static id<MTLFunction> rn_metal_function(id<MTLFunction> f);
 - (void)dealloc { rn_rt_library_free(l); }
 - (id<MTLDevice>)device { return dev; }
 - (NSArray<NSString *> *)functionNames { return names; }
+- (NSArray<NSString *> *)externFunctionNames { return @[]; }
 - (void)setMetalTwin:(id<MTLLibrary>)x { twin = x; }
 - (id<MTLLibrary>)metalTwin {
     @synchronized (self) {

@@ -41,6 +41,7 @@
     return (MTLResourceOptions)mode << MTLResourceStorageModeShift | (MTLResourceOptions)cache << MTLResourceCPUCacheModeShift | (MTLResourceOptions)tracking << MTLResourceHazardTrackingModeShift;
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+- (NSUInteger)protectionOptions { return 0; }
 
 // A resource's storage and cache modes are the heap's.
 - (BOOL)accepts:(MTLStorageMode)m cache:(MTLCPUCacheMode)c {
