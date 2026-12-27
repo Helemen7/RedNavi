@@ -102,6 +102,7 @@
 #include "gfx11.h"
 #include "rn_uapi.h"
 #include "vram_pool.h"
+#include "vmid_sched.h"
 #include "splash_1920x1080.h"
 #include "gc_regs.h"
 #include "asic.h"
@@ -427,9 +428,8 @@ class RedNaviProbe : public IOService {
     static constexpr uint32_t kVmHw = 7;                   // the user VMIDs 1 to 7 (the MES owns the rest)
     static constexpr uint32_t kVmPoolTotal = kVmHw * kVmPoolPages;
     struct VmSpace { bool used; int vmid; uint64_t root; uint32_t *pages; uint32_t npages, cap; };   // vmid: the VMID it is bound to, 0 when it has none
-    struct VmSlot { int space; uint32_t pins; uint64_t lastUse; };                                      // what each VMID is bound to; pins: submits being made with it
     VmSpace vmSpace[kVmSpaces + 1] {};
-    VmSlot vmSlot[kVmHw + 1] {};
+    VmSlot vmSlot[kVmHw + 1] {};                      // what each VMID is bound to (vmid_sched.h)
     uint64_t vmTick {0};
     uint32_t vmPool[kVmPoolTotal / 32];              // bit set: pool page in use
     uint32_t resetBefore[kVmSpaces + 1];              // resetQueue / resetGfxQueue, under queueLock
@@ -444,7 +444,8 @@ class RedNaviProbe : public IOService {
     bool vmReady {false};
     int vmAlloc();                                   // an address space with an empty root table, or -1 when kVmSpaces are open
     void vmFree(int space);
-    int vmGrab(class IOAccelRedNaviClient *c, int space);   // a VMID bound to the space, held (pinned) until vmUnpin; -1 when all seven have work in flight
+    int vmGrab(int space, uint32_t waited);   // a VMID bound to the space, held (pinned) until vmUnpin; -1: ask again in a millisecond. waited: how many times it was asked before
+    void vmGiveUp(int space);                 // the space stops asking
     void vmUnpin(int vmid);
     bool vmMap(int space, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);   // copies the buffer's GART PTEs into the VMID's tables; false: the pool ran out (nothing stays mapped)
     void vmUnmap(int space, uint64_t vaPage, uint32_t pages);
@@ -8417,8 +8418,8 @@ public:
                     if (badSync) { rc = kIOReturnBadArgument; break; }
                 }
                 int hw = -1;                                                         // a VMID for this address space; one that has work in flight is not taken from another space
-                for (uint32_t waited = 0; hw < 0 && waited < 10000; waited++) { hw = gpuOwner->vmGrab(this, space); if (hw < 0) IOSleep(1); }
-                if (hw < 0) { rc = kIOReturnBusy; break; }
+                for (uint32_t waited = 0; hw < 0 && waited < 10000; waited++) { hw = gpuOwner->vmGrab(space, waited); if (hw < 0) IOSleep(1); }
+                if (hw < 0) { gpuOwner->vmGiveUp(space); rc = kIOReturnBusy; break; }
                 IOLockLock(gpuOwner->queueLock);
                 uint32_t seq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
                 if (gfx) seq = (((gfxSeqSubmitted + 1) & 0x3fffffffu) ? ((gfxSeqSubmitted + 1) & 0x3fffffffu) : 1) | 0x80000000u;   // 30 bits: bit 30 names the VCN
@@ -9071,6 +9072,7 @@ void RedNaviProbe::vmFree(int space) {
     {
         RNLockGuard g(boLock);
         if (!vmSpace[space].used) return;
+        vmidUnreserve(vmSlot, kVmHw, space);
         VmSpace &sp = vmSpace[space];
         if (sp.vmid > 0) {
             rn_vm_bind(&gpu, sp.vmid, 0);
@@ -9091,33 +9093,29 @@ void RedNaviProbe::vmFree(int space) {
 }
 
 // A VMID for the work the connection is about to submit (amdgpu_vmid_grab): the one its space is bound to, else a free one, else the least recently used one whose space has nothing
-// in flight (both queues' fences have reached everything that space submitted). The bind drops the TLBs of that VMID. The VMID stays pinned until the packets are in the ring (vmUnpin):
-// from then on the space's own fence says whether it is busy.
-int RedNaviProbe::vmGrab(IOAccelRedNaviClient *c, int space) {
+// in flight (both queues' fences have reached everything that space submitted). A space that has waited 2 ms reserves one, so that programs with work always in flight cannot keep
+// all seven (vmid_sched.h). The bind drops the TLBs of that VMID. The VMID stays pinned until the packets are in the ring (vmUnpin): from then on the space's own fence says whether
+// it is busy.
+int RedNaviProbe::vmGrab(int space, uint32_t waited) {
     RNLockGuard g(boLock);
     if (!gpuLive || space < 1 || !vmSpace[space].used) return -1;
     VmSpace &sp = vmSpace[space];
-    int v = sp.vmid;
-    if (v <= 0) {
-        int best = -1;
-        for (uint32_t i = 1; i <= kVmHw; i++) {
-            if (vmSlot[i].space == 0) { best = static_cast<int>(i); break; }
-            if (vmSlot[i].pins) continue;
-            IOAccelRedNaviClient *o = vmClient[vmSlot[i].space];
-            if (o && !o->idle()) continue;
-            if (best < 0 || vmSlot[i].lastUse < vmSlot[best].lastUse) best = static_cast<int>(i);
-        }
-        if (best < 0) return -1;
-        if (vmSlot[best].space) vmSpace[vmSlot[best].space].vmid = 0;
-        rn_vm_bind(&gpu, best, sp.root);
-        vmSlot[best].space = space;
-        sp.vmid = best;
-        v = best;
+    const int v = vmidPick(vmSlot, kVmHw, space, sp.vmid, waited >= 2, [this](int o) { return !vmClient[o] || vmClient[o]->idle(); });
+    if (v < 0) return -1;
+    if (v != sp.vmid) {
+        if (vmSlot[v].space) vmSpace[vmSlot[v].space].vmid = 0;
+        rn_vm_bind(&gpu, v, sp.root);
+        vmSlot[v].space = space;
+        sp.vmid = v;
     }
     vmSlot[v].pins++;
     vmSlot[v].lastUse = ++vmTick;
-    (void)c;
     return v;
+}
+
+void RedNaviProbe::vmGiveUp(int space) {
+    RNLockGuard g(boLock);
+    vmidUnreserve(vmSlot, kVmHw, space);
 }
 
 void RedNaviProbe::vmUnpin(int vmid) {
