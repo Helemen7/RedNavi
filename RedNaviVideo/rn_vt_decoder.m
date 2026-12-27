@@ -155,7 +155,7 @@ static void rn_emit(void *ref, void *frame, OSStatus status, VTDecodeInfoFlags f
         if (VTPixelTransferSessionTransferImage(dec->xfer, image, conv) == noErr) image = conv;
         else status = kVTVideoDecoderBadDataErr, image = NULL;
     }
-    if (image) {                                                    // the GPU writes do not bump the IOSurface seed: do it, so the compositor sees a new frame
+    if (conv && image == conv) {                                    // bump seed only on converted output; direct YCbCr outputs are already bumped
         IOSurfaceRef io = CVPixelBufferGetIOSurface(image);
         if (io && IOSurfaceLock(io, 0, NULL) == kIOReturnSuccess) IOSurfaceUnlock(io, 0, NULL);
     }
@@ -258,7 +258,18 @@ static OSStatus rn_finish_delayed(VTVideoDecoderRef d) {
     return st;
 }
 
-static OSStatus rn_copy_supported(VTVideoDecoderRef d, CFDictionaryRef *out) { (void)d; if (out) *out = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); return noErr; }
+static OSStatus rn_copy_supported(VTVideoDecoderRef d, CFDictionaryRef *out) {
+    (void)d;
+    if (out) {
+        NSDictionary *props = @{
+            (__bridge NSString *)kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: @{
+                @"ReadWriteStatus": @"ReadOnly"
+            }
+        };
+        *out = (__bridge_retained CFDictionaryRef)props;
+    }
+    return noErr;
+}
 static OSStatus rn_set_properties(VTVideoDecoderRef d, CFDictionaryRef p) { (void)d; (void)p; return noErr; }
 static OSStatus rn_copy_serializable(VTVideoDecoderRef d, CFAllocatorRef a, CFDictionaryRef *out) { (void)d; (void)a; if (out) *out = NULL; return -12782; }
 static Boolean rn_can_accept(VTVideoDecoderRef d, CMVideoFormatDescriptionRef f) {
@@ -301,7 +312,7 @@ static const rn_vt_decoder_vtable kVTable = {NULL, &kBaseClass.c, &kDecoderClass
 __attribute__((visibility("default"))) OSStatus RedNaviVTDecoder_CreateInstance(FourCharCode codec, CFAllocatorRef allocator, VTVideoDecoderRef *out) {
     if (!out) return kVTParameterErr;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ rn_vt_direct_enable(rn_no_shared_device, RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC); });
+    dispatch_once(&once, ^{ rn_vt_direct_enable(rn_no_shared_device, RN_VDEC_MASK_H264 | RN_VDEC_MASK_HEVC | RN_VDEC_MASK_VP9 | RN_VDEC_MASK_AV1); });
     CMBaseObjectRef o = NULL;
     OSStatus st = CMDerivedObjectCreate(allocator, &kVTable, VTVideoDecoderGetClassID(), &o);
     if (st) return st;
@@ -341,8 +352,13 @@ static BOOL rn_vcn_ready(void) {
 __attribute__((constructor)) static void rn_vt_decoder_register(void) {
     if (strcmp(getprogname(), "WindowServer") == 0) return;
     if (access("/Users/Shared/rednavi-vtdec-off", F_OK) == 0 || !rn_vcn_ready()) return;
+    void (*regSupp)(FourCharCode) = (void (*)(FourCharCode))dlsym(RTLD_DEFAULT, "VTRegisterSupplementalVideoDecoderIfAvailable");
+    if (regSupp) regSupp('vp09');
     OSStatus h = rn_register('hvc1', CFSTR("hvc1"));
+    OSStatus h2 = rn_register('hev1', CFSTR("hev1"));
     OSStatus a = rn_register('avc1', CFSTR("avc1"));
-    rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, avc1 %d)", getprogname(), (int)h, (int)a);
+    OSStatus v = rn_register('vp09', CFSTR("vp09"));
+    OSStatus av = rn_register('av01', CFSTR("av01"));
+    rn_log("RedNaviVTDecoder: registered in %s (hvc1 %d, hev1 %d, avc1 %d, vp09 %d, av01 %d)", getprogname(), (int)h, (int)h2, (int)a, (int)v, (int)av);
 }
 #endif
