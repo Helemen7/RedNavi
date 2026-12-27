@@ -21,8 +21,37 @@
 
 namespace rn_smu13 {
 
-constexpr u32 kSamplePeriodMs = 1000;
+constexpr u32 kSamplePeriodMs = 200;
+constexpr u32 kStallRepeats = 15;           // 15 * 200 ms = 3.0 s tolerance before declaring metrics stalled
 constexpr u32 kDpmFeatureGfxclkBit = 1u << 1;
+
+// Dynamic 4-band GFXCLK ladder & Navi 33 thermal envelope (200 ms sample period).
+constexpr u32 kIdleBusyCeilingPct = 3;
+constexpr u32 kDesktopBusyCeilingPct = 25;
+constexpr u32 kMediumBusyCeilingPct = 55;
+constexpr u32 kIdleEntrySamples = 10;      // 10 * 200 ms = 2.0 s settle before Idle (650 MHz)
+constexpr u32 kBurstHoldSamples = 8;       // 8 * 200 ms = 1.6 s SoftMin hold across CPU gaps
+constexpr u32 kThermalCoolSamples = 10;    // 10 * 200 ms = 2.0 s cooling hold per step-down
+constexpr u32 kThermalHysteresisC = 4;     // -4 C step-down hysteresis
+
+constexpr u32 kIdleMaxMhz = 650;
+constexpr u32 kDesktopMaxMhz = 1250;
+constexpr u32 kMediumMinMhz = 500;
+constexpr u32 kMediumMaxMhz = 2000;
+constexpr u32 kBurstMinMhz = 2450;
+
+// Conservative stepped thermal envelope matching upstream's 85 C / 95 C defaults
+// (AMD's RX 7600 TjMax is 110 C, so 85/90/95 C hotspot keeps >= 15 C headroom on
+// third-party cards while still avoiding premature single-step cliffs).
+// Thermal caps always override dynamic boost and reset SoftMin to floorMhz.
+constexpr u32 kWarm1HotspotC = 85;
+constexpr u32 kWarm1EdgeC = 75;
+constexpr u32 kWarm1MaxMhz = 2450;
+constexpr u32 kWarm2HotspotC = 90;
+constexpr u32 kWarm2EdgeC = 80;
+constexpr u32 kWarm2MaxMhz = 1900;
+constexpr u32 kHotHotspotC = 95;
+constexpr u32 kHotEdgeC = 85;
 constexpr u32 kDpmFeatureThrottlersBit = 1u << 24;
 constexpr u32 kDpmFeatureFanControlBit = 1u << 30;
 constexpr uint8_t kFanAuto = 0xFF;
@@ -152,7 +181,7 @@ struct MetricsMonitor {
         const bool samePayload = primed && memcmp(lastBytes, &m, sizeof(m)) == 0;
         if (primed) {
             if (samePayload && m.metricsCounter == lastCounter) {
-                if (++repeats >= 3) return SampleResult::Stalled;
+                if (++repeats >= kStallRepeats) return SampleResult::Stalled;
                 stopped = false;
                 return SampleResult::Stale;
             }
@@ -224,8 +253,47 @@ inline void publishFields(const rn_smu13_metrics &m, u64 now, const MetricsMonit
     if (m.uclkActivity <= 100) add("uclk_activity_pct", m.uclkActivity);
 }
 
-enum class ThermalBand : u32 { Normal, Light, Warm, Hot };
+enum class ThermalBand : u32 {
+    Idle = 0,
+    Desktop = 1,
+    Medium = 2,
+    Burst = 3,
+    Warm1 = 4,
+    Warm2 = 5,
+    Hot = 6
+};
 enum class ControlMode : u32 { Off, Preview, Apply };
+
+inline constexpr bool isThermalBand(ThermalBand b) {
+    return b == ThermalBand::Warm1 || b == ThermalBand::Warm2 || b == ThermalBand::Hot;
+}
+
+inline const char *thermalBandName(ThermalBand b) {
+    switch (b) {
+    case ThermalBand::Idle: return "idle";
+    case ThermalBand::Desktop: return "desktop";
+    case ThermalBand::Medium: return "medium";
+    case ThermalBand::Burst: return "burst";
+    case ThermalBand::Warm1: return "warm1";
+    case ThermalBand::Warm2: return "warm2";
+    case ThermalBand::Hot: return "hot";
+    default: return "unknown";
+    }
+}
+
+inline constexpr u32 clampMhz(u32 v, u32 lo, u32 hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// Strictly when fast-boostable and currently in Idle (650 MHz), wake powerBurstSrc immediately
+// on a single large non-compositor GFX IB (>= 512 dwords) or 2 non-compositor submits within 50 ms.
+// Returns false in Desktop/Medium/Burst so 60 Hz wallpaper/UI at <= 25% load stays in Desktop (1250 MHz).
+inline constexpr bool shouldIdleFastWake(bool fastBoostable, bool inIdle, bool gfx,
+                                         u32 ibDwords, u64 prevNonCompNs, u64 nowNs) {
+    if (!fastBoostable || !inIdle) return false;
+    if (gfx && ibDwords >= 512u) return true;
+    return prevNonCompNs != 0 && nowNs >= prevNonCompNs && (nowNs - prevNonCompNs) <= 50000000ull;
+}
 
 inline ControlMode selectControlMode(u32 arg, bool pinned, u32 runningLow,
                                      bool provisional, bool allowUnverified) {
@@ -240,10 +308,11 @@ inline ControlMode selectControlMode(u32 arg, bool pinned, u32 runningLow,
 struct LoadTracker {
     u64 at = 0, completed = 0;
     // Returns 101 when no valid interval was measured (never infer idle on a gap).
+    // Accepts 80 ms .. 2500 ms intervals so 200 ms kSamplePeriodMs and 1 s tests both work.
     u32 update(u64 now, u64 busy) {
         const u64 elapsed = now - at, jobs = busy - completed;
         const bool ok = at && now > at && busy >= completed &&
-                        elapsed >= 500000000ull && elapsed <= 2500000000ull;
+                        elapsed >= 80000000ull && elapsed <= 2500000000ull;
         at = now;
         completed = busy;
         if (!ok) return 101;
@@ -253,73 +322,288 @@ struct LoadTracker {
 
 struct ThermalGovernor {
     ControlMode mode = ControlMode::Off;
-    ThermalBand band = ThermalBand::Normal;
-    u32 light = 0, cooling = 0, good = 0;
-    u32 floorMhz = 0, ceilingMhz = 0, appliedMhz = 0, targetMhz = 0;
+    ThermalBand band = ThermalBand::Desktop;
+    u32 idleTicks = 0, burstHold = 0, cooling = 0, good = 0;
+    u32 floorMhz = 0, ceilingMhz = 0;
+    u32 appliedMhz = 0, appliedMinMhz = 0;
+    u32 targetMhz = 0, targetMinMhz = 0;
+    bool maxApplied = false, minApplied = false, forceReapply = false;
+    bool burstSuppressed = false;
     int error = 0;
 
-    void pause() { light = cooling = good = 0; }
+    void pause() {
+        idleTicks = burstHold = cooling = good = 0;
+        burstSuppressed = false;
+    }
 
-    void decide(u32 hotspotC, u32 loadPct, bool pending) {
-        if (hotspotC >= 95) {
-            band = ThermalBand::Hot;
-            light = cooling = 0;
-        } else if (band == ThermalBand::Hot || band == ThermalBand::Warm) {
-            const u32 release = band == ThermalBand::Hot ? 88 : 78;
-            cooling = hotspotC <= release ? cooling + 1 : 0;
-            if (cooling >= 5) {
-                band = band == ThermalBand::Hot ? ThermalBand::Warm : ThermalBand::Normal;
-                cooling = 0;
+    void resetApplied() {
+        appliedMhz = 0;
+        appliedMinMhz = 0;
+        maxApplied = false;
+        minApplied = false;
+        forceReapply = true;
+    }
+
+    bool canFastBoost() const {
+        return mode == ControlMode::Apply && !error && good >= 3 && ceilingMhz != 0 &&
+               !isThermalBand(band) && band != ThermalBand::Burst && !burstSuppressed;
+    }
+
+    void decideDynamic(u32 loadPct, bool pending, bool recentSubmit, bool burstHint) {
+        if (!burstHint || loadPct > kDesktopBusyCeilingPct) {
+            burstSuppressed = false;
+        }
+        // burstHint enters Burst instantly out of Idle/Desktop/Medium, but once already in Burst
+        // it only refreshes burstHold when measured load exceeds Desktop ceiling (> 25%).
+        const bool allowHint = burstHint && !burstSuppressed &&
+                               (band != ThermalBand::Burst || loadPct > kDesktopBusyCeilingPct);
+        if (loadPct > kMediumBusyCeilingPct || allowHint) {
+            band = ThermalBand::Burst;
+            burstHold = kBurstHoldSamples;
+            idleTicks = 0;
+            return;
+        }
+        if (burstHold > 0) {
+            --burstHold;
+            if (burstHold > 0) {
+                band = ThermalBand::Burst;
+                idleTicks = 0;
+                return;
             }
-        } else if (hotspotC >= 85) {
-            band = ThermalBand::Warm;
-            light = 0;
-        } else if (pending || loadPct > 5) {
-            band = ThermalBand::Normal;
-            light = 0;
+            if (burstHint && loadPct <= kDesktopBusyCeilingPct) {
+                burstSuppressed = true;
+            }
+        }
+        if (loadPct > kDesktopBusyCeilingPct) {
+            band = ThermalBand::Medium;
+            idleTicks = 0;
+        } else if (loadPct > kIdleBusyCeilingPct || pending || recentSubmit) {
+            band = ThermalBand::Desktop;
+            idleTicks = 0;
         } else {
-            if (light < 5) ++light;
-            if (light == 5) band = ThermalBand::Light;
+            if (idleTicks < kIdleEntrySamples) ++idleTicks;
+            if (idleTicks >= kIdleEntrySamples) {
+                band = ThermalBand::Idle;
+            } else if (band != ThermalBand::Idle) {
+                band = ThermalBand::Desktop;
+            }
         }
     }
 
+    void decide(u32 edgeC, u32 hotspotC, u32 loadPct, bool pending,
+                bool recentSubmit = false, bool burstHint = false) {
+        const bool hotNow = hotspotC >= kHotHotspotC || edgeC >= kHotEdgeC;
+        const bool warm2Now = hotspotC >= kWarm2HotspotC || edgeC >= kWarm2EdgeC;
+        const bool warm1Now = hotspotC >= kWarm1HotspotC || edgeC >= kWarm1EdgeC;
+
+        if (hotNow) {
+            band = ThermalBand::Hot;
+            cooling = burstHold = idleTicks = 0;
+            return;
+        }
+        if (band == ThermalBand::Hot) {
+            const bool cooled = hotspotC <= (kHotHotspotC - kThermalHysteresisC) &&
+                                edgeC <= (kHotEdgeC - kThermalHysteresisC);
+            cooling = cooled ? cooling + 1 : 0;
+            if (cooling >= kThermalCoolSamples) {
+                band = ThermalBand::Warm2;
+                cooling = 0;
+            }
+            burstHold = idleTicks = 0;
+            return;
+        }
+        if (warm2Now) {
+            band = ThermalBand::Warm2;
+            cooling = burstHold = idleTicks = 0;
+            return;
+        }
+        if (band == ThermalBand::Warm2) {
+            const bool cooled = hotspotC <= (kWarm2HotspotC - kThermalHysteresisC) &&
+                                edgeC <= (kWarm2EdgeC - kThermalHysteresisC);
+            cooling = cooled ? cooling + 1 : 0;
+            if (cooling >= kThermalCoolSamples) {
+                band = ThermalBand::Warm1;
+                cooling = 0;
+            }
+            burstHold = idleTicks = 0;
+            return;
+        }
+        if (warm1Now) {
+            band = ThermalBand::Warm1;
+            cooling = burstHold = idleTicks = 0;
+            return;
+        }
+        if (band == ThermalBand::Warm1) {
+            const bool cooled = hotspotC <= (kWarm1HotspotC - kThermalHysteresisC) &&
+                                edgeC <= (kWarm1EdgeC - kThermalHysteresisC);
+            cooling = cooled ? cooling + 1 : 0;
+            if (cooling < kThermalCoolSamples) {
+                burstHold = idleTicks = 0;
+                return;
+            }
+            cooling = 0;
+        }
+        decideDynamic(loadPct, pending, recentSubmit, burstHint);
+    }
+
+    void computeTargets(u32 *outMin, u32 *outMax) const {
+        u32 maxM = ceilingMhz;
+        u32 minM = floorMhz;
+        switch (band) {
+        case ThermalBand::Idle:
+            maxM = clampMhz(kIdleMaxMhz, floorMhz, ceilingMhz);
+            minM = floorMhz;
+            break;
+        case ThermalBand::Desktop:
+            maxM = clampMhz(kDesktopMaxMhz, floorMhz, ceilingMhz);
+            minM = floorMhz;
+            break;
+        case ThermalBand::Medium:
+            maxM = clampMhz(kMediumMaxMhz, floorMhz, ceilingMhz);
+            minM = clampMhz(kMediumMinMhz, floorMhz, maxM);
+            break;
+        case ThermalBand::Burst:
+            maxM = ceilingMhz;
+            minM = clampMhz(kBurstMinMhz, floorMhz, maxM);
+            break;
+        case ThermalBand::Warm1:
+            maxM = clampMhz(kWarm1MaxMhz, floorMhz, ceilingMhz);
+            minM = floorMhz;
+            break;
+        case ThermalBand::Warm2:
+            maxM = clampMhz(kWarm2MaxMhz, floorMhz, ceilingMhz);
+            minM = floorMhz;
+            break;
+        case ThermalBand::Hot:
+            maxM = floorMhz;
+            minM = floorMhz;
+            break;
+        }
+        *outMin = minM;
+        *outMax = maxM;
+    }
+
     template <class Send>
-    bool tick(const rn_smu13_metrics &m, u32 loadPct, bool pending, Send send) {
+    bool ensureDpmBounds(Send send) {
+        if (ceilingMhz) return true;
+        error = send(PPSMC_MSG_GetMinDpmFreq, 0, &floorMhz);
+        if (error) return false;
+        error = send(PPSMC_MSG_GetMaxDpmFreq, 0, &ceilingMhz);
+        if (error) return false;
+        if (floorMhz < 100 || floorMhz >= ceilingMhz || ceilingMhz > 4000) {
+            error = -ERANGE;
+            return false;
+        }
+        return true;
+    }
+
+    template <class Send>
+    bool applyClocks(Send send) {
+        if (!ensureDpmBounds(send)) return false;
+        computeTargets(&targetMinMhz, &targetMhz);
+
+        if (forceReapply) {
+            // PMFW soft-limit state is unknown (e.g. after OD fan upload while previously in Burst):
+            // 1) drop SoftMin to floorMhz first so SoftMax cannot be < active SoftMin,
+            // 2) program SoftMax,
+            // 3) raise SoftMin if targetMinMhz > floorMhz.
+            if (floorMhz) {
+                error = send(PPSMC_MSG_SetSoftMinByFreq, floorMhz, nullptr);
+                if (error) return false;
+                appliedMinMhz = floorMhz;
+                minApplied = true;
+            }
+            const u32 reqMax = targetMhz == ceilingMhz ? 0xFFFFu : targetMhz;
+            error = send(PPSMC_MSG_SetSoftMaxByFreq, reqMax, nullptr);
+            if (error) return false;
+            appliedMhz = targetMhz == ceilingMhz ? 0u : targetMhz;
+            maxApplied = true;
+            if (targetMinMhz > floorMhz) {
+                error = send(PPSMC_MSG_SetSoftMinByFreq, targetMinMhz, nullptr);
+                if (error) return false;
+                appliedMinMhz = targetMinMhz;
+                minApplied = true;
+            }
+            forceReapply = false;
+            return true;
+        }
+
+        const u32 curMin = minApplied ? appliedMinMhz : floorMhz;
+        const u32 curMax = maxApplied ? (appliedMhz ? appliedMhz : ceilingMhz) : ceilingMhz;
+        const bool needMin = minApplied ? targetMinMhz != appliedMinMhz : targetMinMhz != floorMhz;
+        const bool needMax = maxApplied ? targetMhz != curMax : targetMhz != ceilingMhz;
+
+        // Order writes so PMFW never sees SoftMin > SoftMax:
+        // lower SoftMin before lowering SoftMax; raise SoftMax before raising SoftMin.
+        if (needMin && targetMinMhz <= curMin) {
+            error = send(PPSMC_MSG_SetSoftMinByFreq, targetMinMhz, nullptr);
+            if (error) return false;
+            appliedMinMhz = targetMinMhz;
+            minApplied = true;
+        }
+        if (needMax) {
+            const u32 reqMax = targetMhz == ceilingMhz ? 0xFFFFu : targetMhz;
+            error = send(PPSMC_MSG_SetSoftMaxByFreq, reqMax, nullptr);
+            if (error) return false;
+            appliedMhz = targetMhz == ceilingMhz ? 0u : targetMhz;
+            maxApplied = true;
+        }
+        if (needMin && targetMinMhz > curMin) {
+            error = send(PPSMC_MSG_SetSoftMinByFreq, targetMinMhz, nullptr);
+            if (error) return false;
+            appliedMinMhz = targetMinMhz;
+            minApplied = true;
+        }
+        return true;
+    }
+
+    template <class Send>
+    void restoreAuto(Send send) {
+        if (floorMhz && ((minApplied && appliedMinMhz > floorMhz) || forceReapply)) {
+            (void)send(PPSMC_MSG_SetSoftMinByFreq, floorMhz, nullptr);
+        }
+        if ((maxApplied && appliedMhz != 0) || forceReapply) {
+            (void)send(PPSMC_MSG_SetSoftMaxByFreq, 0xFFFFu, nullptr);
+        }
+        appliedMhz = 0;
+        appliedMinMhz = 0;
+        maxApplied = false;
+        minApplied = false;
+        forceReapply = false;
+    }
+
+    // Immediate (<1 ms) submit-triggered burst boost on powerLoop.
+    // Never overrides Warm1/Warm2/Hot thermal throttling.
+    template <class Send>
+    bool boostNow(Send send) {
+        if (mode != ControlMode::Apply || error || good < 3 || !ceilingMhz) return !error;
+        if (isThermalBand(band) || burstSuppressed) return true;
+        band = ThermalBand::Burst;
+        burstHold = kBurstHoldSamples;
+        idleTicks = 0;
+        return applyClocks(send);
+    }
+
+    template <class Send>
+    bool tick(const rn_smu13_metrics &m, u32 loadPct, bool pending, Send send,
+              bool recentSubmit = false, bool burstHint = false) {
         if (mode == ControlMode::Off || error) return !error;
         if (!plausible(m)) {
             error = -EINVAL;
             return false;
         }
-        if (loadPct > 100) {
+        const bool thermalActive = isThermalBand(band) ||
+                                   m.temperature[1] >= kWarm1HotspotC ||
+                                   m.temperature[0] >= kWarm1EdgeC;
+        if (loadPct > 100 && !thermalActive) {
             pause();
             return true;
         }
-        decide(m.temperature[1], loadPct, pending);
+        const u32 effLoad = loadPct > 100 ? kDesktopBusyCeilingPct : loadPct;
+        decide(m.temperature[0], m.temperature[1], effLoad, pending, recentSubmit, burstHint);
         if (good < 3) ++good;
         if (mode == ControlMode::Preview || good < 3) return true;
-        if (!ceilingMhz) {
-            error = send(PPSMC_MSG_GetMinDpmFreq, 0, &floorMhz);
-            if (error) return false;
-            error = send(PPSMC_MSG_GetMaxDpmFreq, 0, &ceilingMhz);
-            if (error) return false;
-            if (floorMhz < 100 || floorMhz >= ceilingMhz || ceilingMhz > 4000) {
-                error = -ERANGE;
-                return false;
-            }
-        }
-        const u32 span = ceilingMhz - floorMhz;
-        // With DisallowGfxOff active, SMU 13.0.7 holds 2900 MHz / 71 W at 0% idle unless Light
-        // band sets a soft ceiling. Use floor + span/3 (~1136 MHz on RX 7600: ~2x faster than the
-        // old 585 MHz cap, smooth even on frame 1) and exit Light immediately at >5% load (no deadband).
-        targetMhz = band == ThermalBand::Hot ? floorMhz
-                  : (band == ThermalBand::Warm || band == ThermalBand::Light) ? floorMhz + span / 3
-                  : ceilingMhz;
-        if (targetMhz == appliedMhz || (!appliedMhz && targetMhz == ceilingMhz)) return true;
-        const u32 reqArg = targetMhz == ceilingMhz ? 0xFFFFu : targetMhz;
-        error = send(PPSMC_MSG_SetSoftMaxByFreq, reqArg, nullptr);
-        if (error) return false;
-        appliedMhz = targetMhz == ceilingMhz ? 0u : targetMhz;
-        return true;
+        return applyClocks(send);
     }
 };
 
