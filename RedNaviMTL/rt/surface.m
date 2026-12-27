@@ -297,7 +297,7 @@ static BOOL rn_copy_bgr10_to_bgra8(rn_rt_command_buffer *buffer, id<MTLDevice> d
         if (fn) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = fn;
-            pso = [RedNaviMTLComputePipelineState pipelineWithDevice:d descriptor:cd error:&err];
+            pso = [RedNaviMTLComputePipelineState pipelineWithDevice:d descriptor:cd options:0 error:&err];
         }
         if (!pso) rn_log("BGR10A2 scanout kernel failed: %s", err ? err.localizedDescription.UTF8String : "-");
     });

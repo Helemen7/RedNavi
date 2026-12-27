@@ -381,6 +381,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
     RedNaviMTLFunction *function;       // for the reflection, with `described` and what that points at
     rn_rt_function described;
     NSArray *held;
+    rn_rt_compute_options limits;
     BOOL indirect;
     RNWrites writes;
     dispatch_once_t writesOnce;
@@ -389,7 +390,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
     dispatch_once(&writesOnce, ^{ self->writes = rn_texture_writes(self.reflection.bindings); });
     return writes;
 }
-+ (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error {
++ (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc options:(NSUInteger)options error:(NSError **)error {
     if (error) *error = nil;
     RedNaviMTLFunction *f = rn_own_function(desc.computeFunction, d);
     if (!f) {
@@ -403,6 +404,11 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
         return nil;
     }
     const rn_rt_compute_options o = {rn_u32(desc.maxTotalThreadsPerThreadgroup), desc.threadGroupSizeIsMultipleOfThreadExecutionWidth};
+    NSError *missed = nil;
+    if (rn_archive_missed(options, desc.binaryArchives, ^{ return rn_compute_key(&function, &o); }, &missed)) {
+        if (error) *error = missed;
+        return nil;
+    }
     __block rn_rt_compute_pipeline *p = NULL;
     __block NSError *compileErr = nil;
     rn_on_big_stack(^{
@@ -416,7 +422,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
         return nil;
     }
     RedNaviMTLComputePipelineState *s = [self new];
-    s->p = p; s->dev = d; s->function = f; s->described = function; s->held = held; s->indirect = desc.supportIndirectCommandBuffers; s->label = [desc.label copy];
+    s->p = p; s->dev = d; s->function = f; s->described = function; s->held = held; s->limits = o; s->indirect = desc.supportIndirectCommandBuffers; s->label = [desc.label copy];
     rn_rt_compute_pipeline_limits(p, &s->max, &s->width, &s->memory);
     return s;
 }
@@ -427,6 +433,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
 - (NSUInteger)threadExecutionWidth { return width; }
 - (NSUInteger)staticThreadgroupMemoryLength { return memory; }
 - (BOOL)supportIndirectCommandBuffers { return indirect; }
+- (NSData *)archiveKey { return rn_compute_key(&described, &limits); }
 - (MTLComputePipelineReflection *)reflection { return rn_compute_reflection(rn_function_json(&described), function); }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }

@@ -133,6 +133,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
     });
     return writes[stage];
 }
+- (NSData *)archiveKey { return rn_render_key(&description_->d); }
 - (MTLRenderPipelineReflection *)reflection { return rn_render_reflection(rn_rt_render_reflection(&description_->d), description_->functions); }
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
@@ -153,7 +154,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
 @end
 
 // reflection: asked for where it is not null.
-static RedNaviMTLRenderPipelineState *rn_pipeline(id<MTLDevice> dev, id desc, MTLRenderPipelineReflection *__strong *reflection, NSError **error) {
+static RedNaviMTLRenderPipelineState *rn_pipeline(id<MTLDevice> dev, id desc, NSUInteger options, MTLRenderPipelineReflection *__strong *reflection, NSError **error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
     __block RedNaviMTLRenderPipelineState *s = nil;
@@ -162,6 +163,8 @@ static RedNaviMTLRenderPipelineState *rn_pipeline(id<MTLDevice> dev, id desc, MT
     rn_on_big_stack(^{
         RNRenderDescription *r = rn_describe(dev, desc, &err);
         if (!r) { rn_log("render pipeline %s: it cannot be described", [[desc label] UTF8String] ?: "-"); return; }
+        if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) &&
+            rn_archive_missed(options, [desc respondsToSelector:@selector(binaryArchives)] ? [desc valueForKey:@"binaryArchives"] : nil, ^{ return rn_render_key(&r->d); }, &err)) return;
         rn_rt_render_pipeline *p = rn_rt_render_pipeline_new(rn_rt(), &r->d);
         if (!p) {
             err = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported,
@@ -219,33 +222,33 @@ static id rn_depth_stencil(id<MTLDevice> dev, MTLDepthStencilDescriptor *x) {
 void rn_render_install(Class k, Class sup) {
     typedef void (^made)(id<MTLRenderPipelineState>, NSError *);
     typedef void (^reflected)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *);
-    static void (^later)(id, id, BOOL, reflected) = ^(id self, id desc, BOOL reflect, reflected then) {
+    static void (^later)(id, id, NSUInteger, reflected) = ^(id self, id desc, NSUInteger options, reflected then) {
         desc = [desc copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *e = nil;
             MTLRenderPipelineReflection *r = nil;
-            id p = rn_pipeline(self, desc, reflect ? &r : NULL, &e);
+            id p = rn_pipeline(self, desc, options, options & ~(NSUInteger)MTLPipelineOptionFailOnBinaryArchiveMiss ? &r : NULL, &e);
             then(p, r, e);
         });
     };
-    static id (^now)(id, id, void **, NSError **) = ^id(id self, id desc, void **reflection, NSError **error) {
+    static id (^now)(id, id, NSUInteger, void **, NSError **) = ^id(id self, id desc, NSUInteger options, void **reflection, NSError **error) {
         MTLRenderPipelineReflection *r = nil;
-        id p = rn_pipeline(self, desc, reflection ? &r : NULL, error);
+        id p = rn_pipeline(self, desc, options, reflection ? &r : NULL, error);
         if (reflection) *reflection = r ? (__bridge void *)(__bridge id)CFAutorelease(CFBridgingRetain(r)) : NULL;      // the caller does not own it
         return p;
     };
-    rn_make(k, sup, "newRenderPipelineStateWithDescriptor:error:", "@32@0:8@16^@24", ^uintptr_t(id self, id d, NSError **e) { return GIVE(now(self, d, NULL, e)); });
+    rn_make(k, sup, "newRenderPipelineStateWithDescriptor:error:", "@32@0:8@16^@24", ^uintptr_t(id self, id d, NSError **e) { return GIVE(now(self, d, 0, NULL, e)); });
     rn_make(k, sup, "newRenderPipelineStateWithDescriptor:options:reflection:error:", "@48@0:8@16Q24^@32^@40", ^uintptr_t(id self, id d, NSUInteger o, void **r, NSError **e) {
-        return GIVE(now(self, d, r, e));
+        return GIVE(now(self, d, o, r, e));
     });
     rn_make(k, sup, "newRenderPipelineStateWithDescriptor:completionHandler:", "v32@0:8@16@?24", ^(id self, id d, made h) {
-        later(self, d, NO, ^(id p, MTLRenderPipelineReflection *r, NSError *e) { h(p, e); });
+        later(self, d, 0, ^(id p, MTLRenderPipelineReflection *r, NSError *e) { h(p, e); });
     });
-    rn_make(k, sup, "newRenderPipelineStateWithDescriptor:options:completionHandler:", "v40@0:8@16Q24@?32", ^(id self, id d, NSUInteger o, reflected h) { later(self, d, o != 0, h); });
+    rn_make(k, sup, "newRenderPipelineStateWithDescriptor:options:completionHandler:", "v40@0:8@16Q24@?32", ^(id self, id d, NSUInteger o, reflected h) { later(self, d, o, h); });
     rn_make(k, sup, "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:", "@48@0:8@16Q24^@32^@40", ^uintptr_t(id self, id d, NSUInteger o, void **r, NSError **e) {
-        return GIVE(now(self, d, r, e));
+        return GIVE(now(self, d, o, r, e));
     });
-    rn_make(k, sup, "newRenderPipelineStateWithMeshDescriptor:options:completionHandler:", "v40@0:8@16Q24@?32", ^(id self, id d, NSUInteger o, reflected h) { later(self, d, o != 0, h); });
+    rn_make(k, sup, "newRenderPipelineStateWithMeshDescriptor:options:completionHandler:", "v40@0:8@16Q24@?32", ^(id self, id d, NSUInteger o, reflected h) { later(self, d, o, h); });
     rn_make(k, sup, "newDepthStencilStateWithDescriptor:", "@24@0:8@16", ^uintptr_t(id self, id d) { return GIVE(rn_depth_stencil(self, d)); });
 
     // Sample positions, and vertex amplification, which the runtime has not.

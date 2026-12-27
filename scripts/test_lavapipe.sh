@@ -14,7 +14,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 icd=$1; shift
 bundle=$root/build/Release/rt/RedNaviMTLDriver.bundle
 [ $# -eq 0 ] || { bundle=$1; shift; }
-[ $# -gt 0 ] || set -- rt_reflection_test rt_compute_test rt_render_test rt_texture_test rt_surface_test rt_features_test linked_function_test function_table_test icb_test
+[ $# -gt 0 ] || set -- rt_reflection_test rt_archive_test rt_compute_test rt_render_test rt_texture_test rt_surface_test rt_features_test linked_function_test function_table_test icb_test
 out=$root/build/lavapipe
 mkdir -p "$out"
 cc="xcrun clang -arch x86_64 -mmacosx-version-min=14.0 -O2 -w -fobjc-arc"
