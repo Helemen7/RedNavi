@@ -41,10 +41,10 @@ index 9741b41..8e830c8 100644
     info->scratch_wavesize_granularity_shift = info->gfx_level >= GFX11 ? 8 : 10;
 diff --git a/src/amd/common/apple/ac_apple_iokit.c b/src/amd/common/apple/ac_apple_iokit.c
 new file mode 100644
-index 0000000..a82a8d2
+index 0000000..f5330aa
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.c
-@@ -0,0 +1,1599 @@
+@@ -0,0 +1,1620 @@
 +/*
 + * ac_apple_iokit: Mesa's ac_drm_* layer over the RedNavi user client.
 + *
@@ -139,6 +139,7 @@ index 0000000..a82a8d2
 + * queries of a swapchain come in between. */
 +static struct { uint32_t width, height, pitch, surfaces; } display_info;
 +static struct ac_drm_device *last_dev;                        /* the device the scanout helper below works on: the process has one Vulkan device */
++static bool gang_kext;                                        /* kept after the device closes: RADV asks between two devices */
 +
 +int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
 +{
@@ -583,6 +584,7 @@ index 0000000..a82a8d2
 +   dev->next_ctx = 1;
 +   dev->refs = 1;
 +   last_dev = dev;
++   gang_kext = (dev->info.gfx_queue & RN_GFX_QUEUE_GANG) != 0;
 +   display_info.width = dev->info.fb_width; display_info.height = dev->info.fb_height; display_info.pitch = dev->info.fb_pitch; display_info.surfaces = dev->info.fb_surfaces;
 +   dev->sync = (struct util_sync_provider) {
 +      .create = sp_create, .destroy = sp_destroy, .handle_to_fd = sp_unsupported_fd, .fd_to_handle = sp_unsupported_fd_to_handle,
@@ -1477,13 +1479,14 @@ index 0000000..a82a8d2
 +   data->fence_data.offset = offset * sizeof(uint64_t);
 +}
 +
-+/* DRM_AMDGPU_CS: the chunks of one submit. The IB chunks are submitted one after the other (the kext takes one command buffer per submit): the waits go with the first, the
-+ * signals with the last, and the sequence number returned is the last one. The user-fence chunk is not needed (the fence is the kext's sequence number) and the buffer list is
++/* DRM_AMDGPU_CS: the chunks of one submit. The IBs of a graphics job, and those of a gang (graphics and compute IBs in one submit, RADV's task shaders), go to the kext in one
++ * call. Others are submitted one after the other (the kext takes one command buffer per submit): the waits go with the first, the signals with the last, and the sequence number
++ * returned is the last one. The user-fence chunk is not needed (the fence is the kext's sequence number) and the buffer list is
 + * not needed (everything mapped stays mapped). */
 +int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_handle, int num_chunks, struct drm_amdgpu_cs_chunk *chunks, uint64_t *seq_no)
 +{
 +   (void)ctx_id; (void)bo_list_handle;
-+   const struct drm_amdgpu_cs_chunk_ib *ibs[8];
++   const struct drm_amdgpu_cs_chunk_ib *ibs[2 * RN_UC_SUBMIT_MAX_IB];
 +   unsigned n_ibs = 0, n_in = 0, n_out = 0;
 +   /* The kext takes RN_UC_SUBMIT_SYNC_MAX of each per submit. FFmpeg's video decode signals one semaphore per reference picture (up to 16 for HEVC), so more are taken
 +    * here: the waits beyond the limit are waited for on the CPU before the submit, the signals beyond it follow the first signal (RN_UC_SYNCOBJ_TRANSFER attaches the
@@ -1496,7 +1499,7 @@ index 0000000..a82a8d2
 +      const void *data = (const void *)(uintptr_t)c->chunk_data;
 +      switch (c->chunk_id) {
 +      case AMDGPU_CHUNK_ID_IB:
-+         if (n_ibs == 8)
++         if (n_ibs == sizeof(ibs) / sizeof(ibs[0]))
 +            return -EINVAL;
 +         ibs[n_ibs++] = data;
 +         break;
@@ -1552,63 +1555,76 @@ index 0000000..a82a8d2
 +      for (unsigned i = 0; i < n_ibs; i++)
 +         fprintf(stderr, "rn-bridge: dumped, ib %u at 0x%llx, %u bytes\n", i, (unsigned long long)ibs[i]->va_start, ibs[i]->ib_bytes);
 +   }
++   for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_in; k += RN_UC_SYNC_MAX) { /* the waits a submit has no room for */
++      uint32_t h[RN_UC_SYNC_MAX];
++      uint64_t pt[RN_UC_SYNC_MAX];
++      unsigned m = n_in - k < RN_UC_SYNC_MAX ? n_in - k : RN_UC_SYNC_MAX;
++      for (unsigned j = 0; j < m; j++) {
++         h[j] = in[k + j].handle;
++         pt[j] = in[k + j].point;
++      }
++      int r = syncobj_wait_points(dev, h, pt, m, INT64_MAX, RN_UC_SYNCOBJ_WAIT_ALL | RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, NULL);
++      if (r)
++         return r;
++   }
 +   /* The IBs of a graphics job go to the kext in one call and into the ring as one frame (rn_uc_submit_chain, after Darren's 957280b). A kext without it
-+    * refuses the larger struct, and the loop below sends them one by one. */
-+   unsigned n_gfx = 0;
-+   for (unsigned i = 0; i < n_ibs; i++)
-+      if (ibs[i]->ip_type == AMDGPU_HW_IP_GFX && ibs[i]->ib_bytes && !(ibs[i]->ib_bytes & 3))
-+         n_gfx++;
-+   if (n_ibs > 1 && n_gfx == n_ibs && n_in <= RN_UC_SUBMIT_SYNC_MAX && n_out <= RN_UC_SUBMIT_SYNC_MAX) {
-+      struct rn_uc_submit_chain job;
-+      memset(&job, 0, sizeof(job));
-+      job.first.ib_va = ibs[0]->va_start;
-+      job.first.ib_dwords = ibs[0]->ib_bytes / 4;
-+      job.first.flags = RN_SUBMIT_GFX;
-+      job.first.in_count = n_in;
-+      memcpy(job.first.in, in, n_in * sizeof(in[0]));
-+      job.first.out_count = n_out;
-+      memcpy(job.first.out, out, n_out * sizeof(out[0]));
-+      job.ib_count = n_ibs;
-+      for (unsigned i = 1; i < n_ibs; i++) {
-+         job.chain_va[i - 1] = ibs[i]->va_start;
-+         job.chain_dwords[i - 1] = ibs[i]->ib_bytes / 4;
++    * refuses the larger struct, and the loop below sends them one by one. The two parts of a gang wait for each other: they go together or not at all. */
++   unsigned n_gfx = 0, n_ace = 0;
++   for (unsigned i = 0; i < n_ibs; i++) {
++      if (!ibs[i]->ib_bytes || (ibs[i]->ib_bytes & 3))
++         return -EINVAL;
++      n_gfx += ibs[i]->ip_type == AMDGPU_HW_IP_GFX;
++      n_ace += ibs[i]->ip_type == AMDGPU_HW_IP_COMPUTE;
++   }
++   const bool gang = n_gfx && n_ace;
++   if (n_gfx > RN_UC_SUBMIT_MAX_IB || n_ace > RN_UC_SUBMIT_MAX_IB || (gang && (n_gfx + n_ace != n_ibs || !(dev->info.gfx_queue & RN_GFX_QUEUE_GANG))))
++      return -EINVAL;
++   if (gang || (n_ibs > 1 && n_gfx == n_ibs)) {
++      struct rn_uc_submit_gang g;
++      memset(&g, 0, sizeof(g));
++      struct rn_uc_submit_chain *job = &g.job;
++      job->first.flags = RN_SUBMIT_GFX;
++      job->first.in_count = MIN2(n_in, RN_UC_SUBMIT_SYNC_MAX);
++      memcpy(job->first.in, in, job->first.in_count * sizeof(in[0]));
++      job->first.out_count = MIN2(n_out, RN_UC_SUBMIT_SYNC_MAX);
++      memcpy(job->first.out, out, job->first.out_count * sizeof(out[0]));
++      for (unsigned i = 0; i < n_ibs; i++) {
++         const uint64_t va = ibs[i]->va_start;
++         const uint32_t dwords = ibs[i]->ib_bytes / 4;
++         if (ibs[i]->ip_type == AMDGPU_HW_IP_COMPUTE) {
++            g.ace_va[g.ace_count] = va;
++            g.ace_dwords[g.ace_count++] = dwords;
++         } else if (job->ib_count++ == 0) {
++            job->first.ib_va = va;
++            job->first.ib_dwords = dwords;
++         } else {
++            job->chain_va[job->ib_count - 2] = va;
++            job->chain_dwords[job->ib_count - 2] = dwords;
++         }
 +      }
 +      struct rn_uc_submit_result res;
 +      if (getenv("RN_BRIDGE_DEBUG"))
-+         fprintf(stderr, "rn-bridge: submit a chain of %u IBs, %u waits, %u signals\n", n_ibs, n_in, n_out);
-+      int r = call(dev, RN_UC_SUBMIT, &job, sizeof(job), &res, sizeof(res));
-+      if (r != -EINVAL) {
++         fprintf(stderr, "rn-bridge: submit a chain of %u graphics and %u compute IBs, %u waits, %u signals\n", n_gfx, n_ace, n_in, n_out);
++      int r = gang ? call(dev, RN_UC_SUBMIT, &g, sizeof(g), &res, sizeof(res)) : call(dev, RN_UC_SUBMIT, job, sizeof(*job), &res, sizeof(res));
++      if (r != -EINVAL || gang) {
 +         if (r)
 +            return r;
 +         __atomic_store_n(&dev->submitted_at[1][res.seq % 64], now_ns(), __ATOMIC_RELAXED);
 +         __atomic_store_n(&dev->last_seq[1], res.seq, __ATOMIC_RELAXED);
-+         *seq_no = res.seq;
-+         return 0;
++         last_seq = res.seq;
++         n_ibs = 0; /* all sent */
 +      }
 +   }
 +   for (unsigned i = 0; i < n_ibs; i++) {
 +      const int vcn = ibs[i]->ip_type == AMDGPU_HW_IP_VCN_ENC || ibs[i]->ip_type == AMDGPU_HW_IP_VCN_DEC;   /* VCN 4.0: one unified queue */
-+      if ((ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX && !vcn) || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
++      if (ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX && !vcn)
 +         return -EINVAL;
-+      /* The kext holds at most RN_UC_SUBMIT_SYNC_MAX = 8 of each per submit; more than that is split nowhere, it is refused. */
 +      struct rn_uc_submit sub;
 +      memset(&sub, 0, sizeof(sub));
 +      sub.ib_va = ibs[i]->va_start;
 +      sub.ib_dwords = ibs[i]->ib_bytes / 4;
 +      sub.flags = vcn ? RN_SUBMIT_VCN : ibs[i]->ip_type == AMDGPU_HW_IP_GFX ? RN_SUBMIT_GFX : 0;
 +      if (i == 0) {
-+         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_in; k += RN_UC_SYNC_MAX) {   /* the waits the kext has no room for */
-+            uint32_t h[RN_UC_SYNC_MAX];
-+            uint64_t pt[RN_UC_SYNC_MAX];
-+            unsigned m = n_in - k < RN_UC_SYNC_MAX ? n_in - k : RN_UC_SYNC_MAX;
-+            for (unsigned j = 0; j < m; j++) {
-+               h[j] = in[k + j].handle;
-+               pt[j] = in[k + j].point;
-+            }
-+            int r = syncobj_wait_points(dev, h, pt, m, INT64_MAX, RN_UC_SYNCOBJ_WAIT_ALL | RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, NULL);
-+            if (r)
-+               return r;
-+         }
 +         sub.in_count = MIN2(n_in, RN_UC_SUBMIT_SYNC_MAX);
 +         memcpy(sub.in, in, sub.in_count * sizeof(in[0]));
 +      }
@@ -1625,15 +1641,20 @@ index 0000000..a82a8d2
 +      last_seq = res.seq;
 +      __atomic_store_n(&dev->submitted_at[seq_ring(res.seq)][res.seq % 64], now_ns(), __ATOMIC_RELAXED);
 +      __atomic_store_n(&dev->last_seq[seq_ring(res.seq)], res.seq, __ATOMIC_RELAXED);
-+      if (i == n_ibs - 1)
-+         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_out; k++) {         /* the signals the kext has no room for follow the first one */
-+            r = sp_transfer(&dev->sync, out[k].handle, out[k].point, out[0].handle, out[0].point, 0);
-+            if (r)
-+               return r;
-+         }
++   }
++   for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_out; k++) { /* the signals a submit has no room for follow the first one */
++      int r = sp_transfer(&dev->sync, out[k].handle, out[k].point, out[0].handle, out[0].point, 0);
++      if (r)
++         return r;
 +   }
 +   *seq_no = last_seq;
 +   return 0;
++}
++
++/* Whether the kext runs a gang (graphics and compute IBs that wait for each other): RADV has mesh shaders only then. */
++bool ac_apple_gang_submit(void)
++{
++   return gang_kext;
 +}
 +
 +/* For the Metal plug-in: after it learns that work was lost to a queue reset, what the VM fault latch holds and what this process has (or had lately) mapped there. */
@@ -1646,10 +1667,10 @@ index 0000000..a82a8d2
 +}
 diff --git a/src/amd/common/apple/ac_apple_iokit.h b/src/amd/common/apple/ac_apple_iokit.h
 new file mode 100644
-index 0000000..1924c95
+index 0000000..d5bc969
 --- /dev/null
 +++ b/src/amd/common/apple/ac_apple_iokit.h
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,14 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * In the Mesa tree the prototypes and types of ac_apple_iokit.c are those of ac_linux_drm.h.
@@ -1660,6 +1681,8 @@ index 0000000..1924c95
 +#include "ac_linux_drm.h"
 +#include "util/u_sync_provider.h"
 +#include "rn_uapi.h"
++
++bool ac_apple_gang_submit(void);
 +
 +#endif
 diff --git a/src/amd/common/apple/amdgpu.h b/src/amd/common/apple/amdgpu.h
@@ -1888,10 +1911,13 @@ index 0000000..70a4648
 +#include "drm-uapi/amdgpu_drm.h"
 diff --git a/src/amd/common/apple/rn_uapi.h b/src/amd/common/apple/rn_uapi.h
 new file mode 100644
-index 0000000..1e8f613
+index 0000000..e39c431
 --- /dev/null
 +++ b/src/amd/common/apple/rn_uapi.h
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,309 @@
++// SPDX-License-Identifier: BSD-3-Clause
++// Copyright (c) 2026 Helemen7 and RedNavi contributors
++
 +// The user client interface of RedNaviProbe, shared by the kext and user space programs (tools/rn_test.c, later the Mesa backend).
 +// Every method takes and returns one struct through IOConnectCallStructMethod; the sizes are checked exactly, so a layout change
 +// means a new RN_UAPI_VERSION. Plain C, fixed-width types only. The method set mirrors the DRM_AMDGPU_* commands RADV uses
@@ -1957,7 +1983,7 @@ index 0000000..1e8f613
 +    uint64_t vram_free;
 +    uint64_t vram_vis_bytes;   // VRAM the CPU reaches through the PCI aperture (RN_BO_VRAM_VISIBLE), and what is left of it
 +    uint64_t vram_vis_free;
-+    uint32_t gfx_queue;        // 1 when the graphics queue is mapped and RN_SUBMIT_GFX works
++    uint32_t gfx_queue;        // RN_GFX_QUEUE_* bits: 0 when the graphics queue is not mapped
 +    uint32_t fb_width;         // the display scanout (RN_BO_SCANOUT): size in pixels, row pitch in bytes; 0 when RedNaviFB has no surface
 +    uint32_t fb_height;
 +    uint32_t fb_pitch;
@@ -1977,6 +2003,17 @@ index 0000000..1e8f613
 +// makes the display scan out one of them; when the connection that did so closes, the display goes back to surface 0.
 +
 +#define RN_PRESENT_FRAME_DONE 0xFFFF0001u   // rn_uc_present.surface: not a flip. The caller rendered the desktop into display surface 0 itself; the accelerator's next display transaction does not copy its surface
++// Staged frames (direct scanout of the desktop). The plug-in names an IOSurface (rn_uc_present.surface RN_PRESENT_ID_LO | low 16 bits of its id, then RN_PRESENT_ID_HI | high 16 bits),
++// leases a display surface for it (RN_PRESENT_LEASE; the answer's status is the surface number), copies the finished frame into it with the GPU, and commits it (RN_PRESENT_COMMIT | number).
++// The kext flips to it when the accelerator's display transaction shows that IOSurface (callPlatformFunction "rednavi-gpu-present"): the display never scans a surface that is being
++// written. The surface the display scans and the one before it are never leased. Encoded in the surface number so that the bridge's rn_bridge_present(surface, wait) carries it unchanged.
++#define RN_PRESENT_ID_LO 0xFFFD0000u
++#define RN_PRESENT_ID_HI 0xFFFC0000u
++#define RN_PRESENT_LEASE 0xFFFF0200u
++#define RN_PRESENT_COMMIT 0xFFFF0100u       // | surface number (0 to 2)
++#define RN_PRESENT_LEASE_P1 0xFFFF0210u     // Pipe 1 triple-buffered staged lease (slot 0..2 -> scanout surfaces 3..5)
++#define RN_PRESENT_COMMIT_P1 0xFFFF0110u    // | Pipe 1 slot number (0 to 2)
++#define RN_PRESENT_QUERY_HEAD 0xFFFF0300u   // returns display head index (0 or 1) that owns the staged IOSurface ID, or error if not yet seen
 +#define RN_PRESENT_WAIT 1u     // return when the display uses the new surface (the next vertical blank), not before
 +
 +struct rn_uc_present {
@@ -2081,6 +2118,8 @@ index 0000000..1e8f613
 +typedef struct drm_amdgpu_cs_chunk_syncobj_ref rn_uc_sync_ref;
 +
 +#define RN_UC_SUBMIT_SYNC_MAX 8
++#define RN_GFX_QUEUE_MAPPED 1      // RN_SUBMIT_GFX works
++#define RN_GFX_QUEUE_GANG 2        // RN_UC_SUBMIT takes rn_uc_submit_gang
 +// rn_uc_submit.flags: RN_SUBMIT_GFX sends the command buffer to the graphics queue instead of the compute queue. Each queue has its own sequence numbers: those of the graphics
 +// queue carry bit 31 (the counter is the low 31 bits), those of the compute queue have bit 31 clear, and a sequence number is compared modulo 2^31 against the fence of its queue
 +// (a connection's fence page holds the compute fence in its first dword and the graphics fence in the third). Work on the two queues is not ordered: wait for the sequence number
@@ -2108,6 +2147,18 @@ index 0000000..1e8f613
 +    uint64_t chain_va[RN_UC_SUBMIT_MAX_IB - 1];     // the IBs after the first
 +    uint32_t chain_dwords[RN_UC_SUBMIT_MAX_IB - 1];
 +    uint32_t ib_count;                              // 1 (only first) to RN_UC_SUBMIT_MAX_IB
++};
++
++// RN_UC_SUBMIT with this struct: a gang, a graphics job and a compute job that run side by side and wait for each other (a task shader's: the compute queue fills
++// the ring the graphics queue draws from). first.flags is RN_SUBMIT_GFX. Both parts go into their rings under one lock, so every gang has the same place in both:
++// two gangs in opposite order would wait for each other for good. The syncobjs and the returned number are the graphics part's; the waits between the parts are in
++// the command buffers. Only when rn_uc_info.gfx_queue has RN_GFX_QUEUE_GANG.
++struct rn_uc_submit_gang {
++    struct rn_uc_submit_chain job;                  // the graphics part
++    uint64_t ace_va[RN_UC_SUBMIT_MAX_IB];           // the compute part
++    uint32_t ace_dwords[RN_UC_SUBMIT_MAX_IB];
++    uint32_t ace_count;                             // 1 to RN_UC_SUBMIT_MAX_IB
++    uint32_t pad;
 +};
 +
 +struct rn_uc_submit_result {
@@ -2419,6 +2470,41 @@ index 9e122fd..742eefa 100644
  
  if with_symbols_check
    test(
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index e654934..143d27c 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1931,7 +1931,12 @@ radv_gang_sem_init_with_separate_bo(struct radv_cmd_buffer *cmd_buffer)
+    const struct radv_physical_device *const pdev = radv_device_physical(device);
+ 
+    if (!cmd_buffer->gang.sem.bo) {
++#ifdef __APPLE__
++      /* The kext does not clear device-local memory: with an old value above the first one the follower would not wait. Mapped, to clear it below. */
++      enum radeon_bo_flag flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING;
++#else
+       enum radeon_bo_flag flags = RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING;
++#endif
+ 
+       /* BYPASS L2 cache when gang members are non-coherent. */
+       if (!radv_gang_is_coherent(&pdev->info, cmd_buffer->cs->hw_ip, cmd_buffer->gang.cs->hw_ip))
+@@ -1947,6 +1952,17 @@ radv_gang_sem_init_with_separate_bo(struct radv_cmd_buffer *cmd_buffer)
+          return false;
+       }
+ 
++#ifdef __APPLE__
++      void *map = radv_buffer_map(device->ws, cmd_buffer->gang.sem.bo);
++      if (!map) {
++         radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gang.sem.bo);
++         cmd_buffer->gang.sem.bo = NULL;
++         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_MEMORY_MAP_FAILED);
++         return false;
++      }
++      memset(map, 0, 8);
++#endif
++
+       radv_rmv_log_command_buffer_bo_create(device, cmd_buffer->gang.sem.bo, 0, 8, 0);
+    }
+ 
 diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
 index 66190a5..cc0104c 100644
 --- a/src/amd/vulkan/radv_instance.c
@@ -2436,10 +2522,10 @@ index 66190a5..cc0104c 100644
  
     if (RADV_DEBUG(instance, STARTUP))
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index 415efc9..0f8202d 100644
+index 415efc9..6045247 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -34,8 +34,11 @@
+@@ -34,8 +34,12 @@
  #include "radv_video.h"
  #include "radv_wsi.h"
  
@@ -2447,12 +2533,26 @@ index 415efc9..0f8202d 100644
 +#if defined(_WIN32)
  typedef void *drmDevicePtr;
 +#elif defined(__APPLE__)
++#include "ac_apple_iokit.h"
 +#include "drm-uapi/amdgpu_drm.h"
 +#include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
  #else
  #include "drm-uapi/amdgpu_drm.h"
  #include "util/os_drm.h"
-@@ -103,6 +106,11 @@ radv_sparse_enabled(const struct radv_physical_device *pdev)
+@@ -71,6 +75,12 @@ radv_taskmesh_enabled(const struct radv_physical_device *pdev)
+    if (RADV_DEBUG(instance, NO_MESH_SHADER))
+       return false;
+ 
++#ifdef __APPLE__
++   /* Task shaders are submitted as a gang, which an older kext does not run. */
++   if (!ac_apple_gang_submit())
++      return false;
++#endif
++
+    return pdev->use_ngg && !pdev->use_llvm && pdev->info.gfx_level >= GFX10_3 && radv_compute_queue_enabled(pdev) &&
+           !pdev->info.has_taskmesh_indirect0_bug;
+ }
+@@ -103,6 +113,11 @@ radv_sparse_enabled(const struct radv_physical_device *pdev)
     if (instance->queue_disable_flags & RADV_QUEUE_DISABLE_SPARSE)
        return false;
  
@@ -2464,7 +2564,7 @@ index 415efc9..0f8202d 100644
     return pdev->info.has_sparse || (instance->experimental_flags & RADV_EXPERIMENTAL_SPARSE);
  }
  
-@@ -2612,8 +2620,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2612,8 +2627,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
  #else
     VkResult result;
     int fd = -1;
@@ -2479,7 +2579,7 @@ index 415efc9..0f8202d 100644
     drmVersionPtr version;
  
     fd = open(path, O_RDWR | O_CLOEXEC);
-@@ -2652,6 +2665,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2652,6 +2672,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
                         path);
     }
     drmFreeVersion(version);
@@ -2487,7 +2587,7 @@ index 415efc9..0f8202d 100644
  
     if (RADV_DEBUG(instance, STARTUP))
        fprintf(stderr, "radv: info: Found device '%s'.\n", path);
-@@ -2716,6 +2730,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2716,6 +2737,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     pdev->sync_types[num_sync_types++] = NULL;
     pdev->vk.supported_sync_types = pdev->sync_types;
  
@@ -2495,7 +2595,7 @@ index 415efc9..0f8202d 100644
     if (instance->vk.enabled_extensions.KHR_display) {
        pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
        if (pdev->wsi_master_fd >= 0) {
-@@ -2734,6 +2749,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2734,6 +2756,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        if (fd != -1)
           pdev->wsi_syncobj_fd = os_dupfd_cloexec(fd);
     }
@@ -2503,7 +2603,7 @@ index 415efc9..0f8202d 100644
  
     /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
     if (!radv_is_gpu_supported(&pdev->info)) {
-@@ -2876,6 +2892,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2876,6 +2899,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     radv_physical_device_get_supported_extensions(pdev, &pdev->vk.supported_extensions);
     radv_physical_device_get_features(pdev, &pdev->vk.supported_features);
  
@@ -2517,7 +2617,7 @@ index 415efc9..0f8202d 100644
     struct stat primary_stat = {0}, render_stat = {0};
  
     pdev->available_nodes = drm_device->available_nodes;
-@@ -2896,6 +2919,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2896,6 +2926,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        goto fail;
     }
     pdev->render_devid = render_stat.st_rdev;
@@ -2525,7 +2625,7 @@ index 415efc9..0f8202d 100644
  
     if (radv_device_get_cache_uuid(pdev, pdev->cache_uuid)) {
        result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "cannot generate UUID");
-@@ -2969,7 +2993,7 @@ fail_fd:
+@@ -2969,7 +3000,7 @@ fail_fd:
  VkResult
  create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
  {
@@ -2534,7 +2634,7 @@ index 415efc9..0f8202d 100644
     bool supported_device = false;
  
     if (!(device->available_nodes & (1 << DRM_NODE_RENDER)))
-@@ -2992,6 +3016,24 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+@@ -2992,6 +3023,24 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
  #endif
  }
  
@@ -2593,6 +2693,36 @@ index 7d6823a..015e00f 100644
 +
  VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device,
                                      struct vk_physical_device **out);
+ 
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+index 01c5ba1..6bbb7b5 100644
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -1385,6 +1385,9 @@ radv_create_gang_wait_preambles_postambles(struct radv_queue *queue)
+     *   neither CP nor SDMA are connected to L2
+     */
+    gang_sem_bo_flags |= RADEON_FLAG_GL2_BYPASS;
++#ifdef __APPLE__
++   gang_sem_bo_flags |= RADEON_FLAG_CPU_ACCESS; /* the kext does not clear device-local memory: cleared below */
++#endif
+ 
+    /* Gang semaphores BO.
+     * DWORD 0: used in preambles, gang leader writes, gang members wait.
+@@ -1395,6 +1398,15 @@ radv_create_gang_wait_preambles_postambles(struct radv_queue *queue)
+    if (r != VK_SUCCESS)
+       return r;
+ 
++#ifdef __APPLE__
++   void *map = radv_buffer_map(ws, gang_sem_bo);
++   if (!map) {
++      radv_bo_destroy(device, &queue->vk.base, gang_sem_bo);
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   }
++   memset(map, 0, 8);
++#endif
++
+    struct radv_cmd_stream *leader_pre_cs = NULL, *leader_post_cs = NULL;
+    struct radv_cmd_stream *ace_pre_cs = NULL, *ace_post_cs = NULL;
  
 diff --git a/src/amd/vulkan/radv_wsi.c b/src/amd/vulkan/radv_wsi.c
 index d862dad..8f5fb28 100644

@@ -8596,7 +8596,7 @@ public:
                 o->vm_va_bytes = (1ull << 47) - RedNaviProbe::kVmMin;                // the lower half; the upper half is 0xffff800000000000 up to 2^64 - 4 MB
                 o->vmid = static_cast<uint32_t>(space);          // the address space; the VMID changes from submit to submit
                 o->va_map_limit = kMaxMaps;
-                o->gfx_queue = gpuOwner->gfxQueueOk ? 1 : 0;
+                o->gfx_queue = gpuOwner->gfxQueueOk ? RN_GFX_QUEUE_MAPPED | RN_GFX_QUEUE_GANG : 0;
                 if (gpuOwner->fbReady) { o->fb_width = gpuOwner->gopScaled ? gpuOwner->gopFbWidth : gpuOwner->selMode.hactive; o->fb_height = gpuOwner->gopScaled ? gpuOwner->gopFbHeight : gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; o->fb_surfaces = gpuOwner->scanoutSurfaces(); }
                 o->vram_bytes = gpuOwner->devPool.totalPages * 4096; o->vram_free = gpuOwner->devPool.freePages * 4096;
                 o->vram_vis_bytes = gpuOwner->visPool.totalPages * 4096; o->vram_vis_free = gpuOwner->visPool.freePages * 4096;
@@ -8662,9 +8662,10 @@ public:
             }
             break;
         case RN_UC_SUBMIT:
-            if ((sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) || sized(args, sizeof(rn_uc_submit_chain), sizeof(rn_uc_submit_result))) && fenceIdx >= 0) {
+            if ((sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) || sized(args, sizeof(rn_uc_submit_chain), sizeof(rn_uc_submit_result)) || sized(args, sizeof(rn_uc_submit_gang), sizeof(rn_uc_submit_result))) && fenceIdx >= 0) {
                 const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);   // the first member of rn_uc_submit_chain
-                const rn_uc_submit_chain *more = args->structureInputSize == sizeof(rn_uc_submit_chain) ? static_cast<const rn_uc_submit_chain *>(args->structureInput) : nullptr;
+                const rn_uc_submit_gang *gang = args->structureInputSize == sizeof(rn_uc_submit_gang) ? static_cast<const rn_uc_submit_gang *>(args->structureInput) : nullptr;
+                const rn_uc_submit_chain *more = gang ? &gang->job : args->structureInputSize == sizeof(rn_uc_submit_chain) ? static_cast<const rn_uc_submit_chain *>(args->structureInput) : nullptr;
                 uint64_t ibVa = 0;
                 const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0, vcn = (in->flags & RN_SUBMIT_VCN) != 0;
                 if ((in->flags & ~(RN_SUBMIT_GFX | RN_SUBMIT_VCN)) != 0 || (gfx && vcn) || (gfx && !gpuOwner->gfxQueueOk) || (vcn && !gpuOwner->vcnLive) || in->ib_dwords == 0 || in->ib_dwords > 0xFFFFF || (in->ib_va & 3) || !canonical(in->ib_va, in->ib_dwords * 4ull, &ibVa) || !inMap(ibVa, in->ib_dwords * 4ull)) break;
@@ -8674,14 +8675,17 @@ public:
                 rn_gfx_ib chain[RN_UC_SUBMIT_MAX_IB] = {{ibVa, in->ib_dwords}};
                 const uint32_t ibCount = more ? more->ib_count : 1;
                 if (ibCount == 0 || ibCount > RN_UC_SUBMIT_MAX_IB || (!gfx && ibCount != 1)) break;
+                rn_gfx_ib ace[RN_UC_SUBMIT_MAX_IB] = {};                             // the compute part of a gang
+                const uint32_t aceCount = gang ? gang->ace_count : 0;
+                if (gang && (!gfx || aceCount == 0 || aceCount > RN_UC_SUBMIT_MAX_IB)) break;
                 bool badIb = false;
-                for (uint32_t i = 1; i < ibCount && !badIb; i++) {                   // the same rules as for the first one
-                    const uint64_t va = more->chain_va[i - 1];
-                    const uint32_t dwords = more->chain_dwords[i - 1];
+                auto checkIb = [&](uint64_t va, uint32_t dwords) -> rn_gfx_ib {      // the same rules as for the first one
                     uint64_t v = 0;
-                    badIb = dwords == 0 || dwords > 0xFFFFF || (va & 3) || !canonical(va, dwords * 4ull, &v) || v >= (1ull << 47) || !inMap(v, dwords * 4ull);
-                    chain[i] = {v, dwords};
-                }
+                    if (dwords == 0 || dwords > 0xFFFFF || (va & 3) || !canonical(va, dwords * 4ull, &v) || v >= (1ull << 47) || !inMap(v, dwords * 4ull)) badIb = true;
+                    return {v, dwords};
+                };
+                for (uint32_t i = 1; i < ibCount && !badIb; i++) chain[i] = checkIb(more->chain_va[i - 1], more->chain_dwords[i - 1]);
+                for (uint32_t i = 0; i < aceCount && !badIb; i++) ace[i] = checkIb(gang->ace_va[i], gang->ace_dwords[i]);
                 if (badIb) break;
                 if (in->in_count > RN_UC_SUBMIT_SYNC_MAX || in->out_count > RN_UC_SUBMIT_SYNC_MAX) break;
                 bool badSync = false;
@@ -8728,6 +8732,22 @@ public:
                 tsSeq[tsRing][tsSlot] = 0;
                 memset(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + tsByte, 0, 16);
                 const uint64_t tsVa = gpuOwner->bos[fenceIdx].gpuVa + tsByte;
+                if (gang) {                                                  // the compute part first; the queue lock keeps the two rings' gangs in one order
+                    const uint32_t aceSeq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
+                    tsSeq[0][aceSeq % kTsSlots] = 0;                         // no timestamps: it mostly waits for the graphics part, whose time is counted
+                    auto sendAce = [&]() { return rn_compute_submit_chain(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ace, aceCount, gpuOwner->bos[fenceIdx].gpuVa, aceSeq, static_cast<uint32_t>(hw)); };
+                    int ar = sendAce();
+                    uint32_t info[4];
+                    if (ar == -EAGAIN && gpuOwner->resetQueue(info) == 0) ar = sendAce();
+                    if (ar != 0) {
+                        IOLockUnlock(gpuOwner->queueLock);
+                        gpuOwner->vmUnpin(hw);
+                        rc = ar == -EAGAIN ? kIOReturnBusy : kIOReturnNoSpace;
+                        break;
+                    }
+                    seqSubmitted = aceSeq;
+                    gpuOwner->noteJob(false, space, aceSeq, static_cast<uint32_t>(hw));
+                }
                 int r = gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw), tsVa)
                             : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(hw), tsVa);
                 if (r == -EAGAIN && !gfx) {                                  // the ring stayed full for about 2 s: the queue is not draining, it is stuck
@@ -8742,6 +8762,7 @@ public:
                     IOLog("RedNavi: graphics ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
                     if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw), tsVa);
                 }
+                if (r != 0 && gang) { uint32_t info[4]; (void)gpuOwner->resetQueue(info); }   // the compute part is in its ring and would wait for a graphics part that never comes
                 if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
                 uint64_t submitNs = 0;
                 if (r == 0) { submitNs = uptimeNs(); tsSeq[tsRing][tsSlot] = seq; lastSubmitNs = submitNs; gpuOwner->noteJob(gfx, space, seq, static_cast<uint32_t>(hw)); gpuOwner->checkHang(gfx, gpuOwner->hangMs); }

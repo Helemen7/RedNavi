@@ -111,6 +111,8 @@ int ac_drm_va_range_query(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
 /* Not part of ac_drm_*: the PCI location, which ac_drm_query_pci_bus_info of the Mesa tree puts into struct radeon_info. */
 int ac_apple_pci_bus_info(ac_drm_device *dev, uint16_t *domain, uint8_t *bus, uint8_t *device, uint8_t *function);
 
+bool ac_apple_gang_submit(void);   /* not in ac_linux_drm.h: whether the kext runs a gang (RN_GFX_QUEUE_GANG) */
+
 #ifdef __cplusplus
 }
 #endif

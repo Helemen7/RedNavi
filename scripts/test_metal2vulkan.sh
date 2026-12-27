@@ -35,7 +35,7 @@ run() {
 for p in compute render texture; do run $p ./rt_${p}_test rt_${p}_test.metallib; done
 for p in rt_surface_test rt_features_test rt_protected_test icb_test function_table_test linked_function_test simd_test atomic_ops_test gl_probe rn_speed_bench; do run $p ./$p; done
 missing=$(sed -nE '$s/^([0-9]+) not ok$/\1/p' rt_features_test.txt)      # what the plug-in does not support yet
-[ "${missing:-0}" -le 11 ] || { bad=$((bad + 1)); echo "WRONG rt_features_test: $missing not ok, 11 on 2026-12-27"; }
+[ "${missing:-0}" -le 9 ] || { bad=$((bad + 1)); echo "WRONG rt_features_test: $missing not ok, 9 on 2026-12-27"; }
 grep -h "commit and wait" rn_speed_bench.txt
 unset DYLD_INSERT_LIBRARIES
 sed "s|\./rn_kill_draw|env DYLD_INSERT_LIBRARIES=$PWD/rt_redirect.dylib ./rn_kill_draw|" rn_kill_test.sh > kill.sh

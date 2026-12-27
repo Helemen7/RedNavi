@@ -211,6 +211,10 @@ void rn_gfx_ring_pointers(struct rn_device *adev, u32 *rptr, u32 *wptr);   // th
 void rn_gfx_clock_gating(struct rn_device *adev, u32 out[5]);   // GC clock gating, GUI idle interrupts, second SDMA engine running; out: CGTT override, CGCG/CGLS, CP_INT_CNTL, CP_INT_CNTL_RING0, SDMA1_F32_CNTL
 u32 rn_gfx_reset_vmids(void);                            // the VMIDs whose jobs the last reset dropped, a bit each; every job of the others ran
 int rn_gfx_queue_reset(struct rn_device *adev, u32 info[4], u32 (*stuckVmid)(void *), void *ctx);   // stuckVmid: whose job is the oldest one that has not ended;   // see gfx11.cpp; info as for rn_compute_queue_reset
+// The same for a job of several IBs (up to 8), which go into the ring together.
+struct rn_gfx_ib;
+int rn_compute_submit_chain(struct rn_device *adev, u64 va_base, u64 ring_vram_offset, u32 ring_bytes, const struct rn_gfx_ib *ibs, u32 count,
+                            u64 fence_va, u32 fence_value, u32 vmid, u64 ts_va = 0);
 // An indirect buffer on the graphics queue followed by a fence write (the same two packets rn_compute_submit_ib sends); 0, -EAGAIN when the ring stayed full for 2 s without the
 // read position moving (nothing was written), -EINVAL.
 // One IB of a job: its address inside a mapping of the connection and its length. All the IBs of a job go into the ring as one frame.

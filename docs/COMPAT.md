@@ -444,6 +444,14 @@ Boot-arg `rednavi_gfx_queue=1` (with `rednavi_mes_step=5`) maps the kernel graph
 - **Swapchain** (2026-11-02, verified): `VK_KHR_swapchain` on `VK_EXT_headless_surface` presents through the page flip; see docs/M6_PLAN.md, step 1b.
 - **Not done.** The clear state buffer for the RLC (`gfx_v11_0_init_csb`), `gfx_v11_0_constants_init` (SH_MEM_CONFIG for all VMIDs, RB setup), golden registers, the second graphics ring, preemption and the shadow registers, tessellation and geometry-heavy paths, depth, MSAA and image formats beyond RGBA8, and swap-chain style presentation (no WSI, no flip).
 
+## Gang submission (2026-12-27, verified on the 7800 XT)
+
+A mesh or object pipeline is two jobs in RADV: a graphics one and a compute one, which wait for each other through a pair of counters in memory. If only one of them is on its ring, that ring stands still until the watchdog resets it.
+
+- `RN_UC_SUBMIT` also takes `struct rn_uc_submit_gang` (told apart by its size): the graphics job with its chain, and up to 8 compute IBs. Both rings are filled under one hold of `queueLock`, the compute half first, so no other process's job can come between the two halves. The dependencies are checked once for both. The sequence number returned and the syncobjs are the graphics half's. If the graphics half cannot be queued, the compute queue is reset, because its half would wait for ever.
+- `rn_uc_info.gfx_queue` was 0 or 1; it is a mask now: bit 0, the queue is mapped; bit 1, the kext takes gangs. RADV offers mesh shaders only with bit 1.
+- **Memory that Linux clears.** Device-local VRAM is not cleared on allocation here (see "VRAM buffers"), and RADV takes the gang's counters to start at zero. With old data in them one case failed in 4 of 6 runs. The Mesa patch puts those two small buffers where the CPU can write and zeroes them; 12 of 12 runs pass since. Other places in RADV may count on the same thing.
+
 ## Power and GPU time (2026-11-29)
 
 - Telemetry: with `rednavi_smu_enable=1` the probe asks the SMU for `TABLE_SMU_METRICS` once a second and publishes `smu-power` on the `RedNaviProbe` node (watts, clocks, activity, temperatures, fan). `rednavi_power_watch=0` turns it off. The values have not been compared with Linux on this card.

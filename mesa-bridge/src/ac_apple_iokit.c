@@ -96,6 +96,7 @@ struct ac_drm_device {
  * queries of a swapchain come in between. */
 static struct { uint32_t width, height, pitch, surfaces; } display_info;
 static struct ac_drm_device *last_dev;                        /* the device the scanout helper below works on: the process has one Vulkan device */
+static bool gang_kext;                                        /* kept after the device closes: RADV asks between two devices */
 
 /* ---------------------------------------------------------------------------------------------------------------------------------------------- errors, time */
 
@@ -522,6 +523,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, ui
    dev->next_ctx = 1;
    dev->refs = 1;
    last_dev = dev;
+   gang_kext = (dev->info.gfx_queue & RN_GFX_QUEUE_GANG) != 0;
    display_info.width = dev->info.fb_width; display_info.height = dev->info.fb_height; display_info.pitch = dev->info.fb_pitch; display_info.surfaces = dev->info.fb_surfaces;
    dev->sync = (struct util_sync_provider) {
       .create = sp_create, .destroy = sp_destroy, .handle_to_fd = sp_unsupported_fd, .fd_to_handle = sp_unsupported_fd_to_handle,
@@ -1476,13 +1478,14 @@ void ac_drm_cs_chunk_fence_info_to_data(uint32_t bo_handle, uint64_t offset, str
    data->fence_data.offset = offset * sizeof(uint64_t);
 }
 
-/* DRM_AMDGPU_CS: the chunks of one submit. The IB chunks are submitted one after the other (the kext takes one command buffer per submit): the waits go with the first, the
- * signals with the last, and the sequence number returned is the last one. The user-fence chunk is not needed (the fence is the kext's sequence number) and the buffer list is
+/* DRM_AMDGPU_CS: the chunks of one submit. The IBs of a graphics job, and those of a gang (graphics and compute IBs in one submit, RADV's task shaders), go to the kext in one
+ * call. Others are submitted one after the other (the kext takes one command buffer per submit): the waits go with the first, the signals with the last, and the sequence number
+ * returned is the last one. The user-fence chunk is not needed (the fence is the kext's sequence number) and the buffer list is
  * not needed (everything mapped stays mapped). */
 int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_handle, int num_chunks, struct drm_amdgpu_cs_chunk *chunks, uint64_t *seq_no)
 {
    (void)ctx_id; (void)bo_list_handle;
-   const struct drm_amdgpu_cs_chunk_ib *ibs[8];
+   const struct drm_amdgpu_cs_chunk_ib *ibs[2 * RN_UC_SUBMIT_MAX_IB];
    unsigned n_ibs = 0, n_in = 0, n_out = 0;
    enum { SYNC_MAX = 4 * RN_UC_SUBMIT_SYNC_MAX };
    rn_uc_sync_ref in[SYNC_MAX], out[SYNC_MAX];
@@ -1492,7 +1495,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       const void *data = (const void *)(uintptr_t)c->chunk_data;
       switch (c->chunk_id) {
       case AMDGPU_CHUNK_ID_IB:
-         if (n_ibs == 8)
+         if (n_ibs == sizeof(ibs) / sizeof(ibs[0]))
             return -EINVAL;
          ibs[n_ibs++] = data;
          break;
@@ -1548,43 +1551,69 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       for (unsigned i = 0; i < n_ibs; i++)
          fprintf(stderr, "rn-bridge: dumped, ib %u at 0x%llx, %u bytes\n", i, (unsigned long long)ibs[i]->va_start, ibs[i]->ib_bytes);
    }
+   for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_in; k += RN_UC_SYNC_MAX) { /* the waits a submit has no room for */
+      uint32_t h[RN_UC_SYNC_MAX];
+      uint64_t pt[RN_UC_SYNC_MAX];
+      unsigned m = n_in - k < RN_UC_SYNC_MAX ? n_in - k : RN_UC_SYNC_MAX;
+      for (unsigned j = 0; j < m; j++) {
+         h[j] = in[k + j].handle;
+         pt[j] = in[k + j].point;
+      }
+      int r = syncobj_wait_points(dev, h, pt, m, INT64_MAX, RN_UC_SYNCOBJ_WAIT_ALL | RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, NULL);
+      if (r)
+         return r;
+   }
    /* The IBs of a graphics job go to the kext in one call and into the ring as one frame (rn_uc_submit_chain, after Darren's 957280b). A kext without it
-    * refuses the larger struct, and the loop below sends them one by one. */
-   unsigned n_gfx = 0;
-   for (unsigned i = 0; i < n_ibs; i++)
-      if (ibs[i]->ip_type == AMDGPU_HW_IP_GFX && ibs[i]->ib_bytes && !(ibs[i]->ib_bytes & 3))
-         n_gfx++;
-   if (n_ibs > 1 && n_gfx == n_ibs && n_in <= RN_UC_SUBMIT_SYNC_MAX && n_out <= RN_UC_SUBMIT_SYNC_MAX) {
-      struct rn_uc_submit_chain job;
-      memset(&job, 0, sizeof(job));
-      job.first.ib_va = ibs[0]->va_start;
-      job.first.ib_dwords = ibs[0]->ib_bytes / 4;
-      job.first.flags = RN_SUBMIT_GFX;
-      job.first.in_count = n_in;
-      memcpy(job.first.in, in, n_in * sizeof(in[0]));
-      job.first.out_count = n_out;
-      memcpy(job.first.out, out, n_out * sizeof(out[0]));
-      job.ib_count = n_ibs;
-      for (unsigned i = 1; i < n_ibs; i++) {
-         job.chain_va[i - 1] = ibs[i]->va_start;
-         job.chain_dwords[i - 1] = ibs[i]->ib_bytes / 4;
+    * refuses the larger struct, and the loop below sends them one by one. The two parts of a gang wait for each other: they go together or not at all. */
+   unsigned n_gfx = 0, n_ace = 0;
+   for (unsigned i = 0; i < n_ibs; i++) {
+      if (!ibs[i]->ib_bytes || (ibs[i]->ib_bytes & 3))
+         return -EINVAL;
+      n_gfx += ibs[i]->ip_type == AMDGPU_HW_IP_GFX;
+      n_ace += ibs[i]->ip_type == AMDGPU_HW_IP_COMPUTE;
+   }
+   const bool gang = n_gfx && n_ace;
+   if (n_gfx > RN_UC_SUBMIT_MAX_IB || n_ace > RN_UC_SUBMIT_MAX_IB || (gang && (n_gfx + n_ace != n_ibs || !(dev->info.gfx_queue & RN_GFX_QUEUE_GANG))))
+      return -EINVAL;
+   if (gang || (n_ibs > 1 && n_gfx == n_ibs)) {
+      struct rn_uc_submit_gang g;
+      memset(&g, 0, sizeof(g));
+      struct rn_uc_submit_chain *job = &g.job;
+      job->first.flags = RN_SUBMIT_GFX;
+      job->first.in_count = MIN2(n_in, RN_UC_SUBMIT_SYNC_MAX);
+      memcpy(job->first.in, in, job->first.in_count * sizeof(in[0]));
+      job->first.out_count = MIN2(n_out, RN_UC_SUBMIT_SYNC_MAX);
+      memcpy(job->first.out, out, job->first.out_count * sizeof(out[0]));
+      for (unsigned i = 0; i < n_ibs; i++) {
+         const uint64_t va = ibs[i]->va_start;
+         const uint32_t dwords = ibs[i]->ib_bytes / 4;
+         if (ibs[i]->ip_type == AMDGPU_HW_IP_COMPUTE) {
+            g.ace_va[g.ace_count] = va;
+            g.ace_dwords[g.ace_count++] = dwords;
+         } else if (job->ib_count++ == 0) {
+            job->first.ib_va = va;
+            job->first.ib_dwords = dwords;
+         } else {
+            job->chain_va[job->ib_count - 2] = va;
+            job->chain_dwords[job->ib_count - 2] = dwords;
+         }
       }
       struct rn_uc_submit_result res;
       if (getenv("RN_BRIDGE_DEBUG"))
-         fprintf(stderr, "rn-bridge: submit a chain of %u IBs, %u waits, %u signals\n", n_ibs, n_in, n_out);
-      int r = call(dev, RN_UC_SUBMIT, &job, sizeof(job), &res, sizeof(res));
-      if (r != -EINVAL) {
+         fprintf(stderr, "rn-bridge: submit a chain of %u graphics and %u compute IBs, %u waits, %u signals\n", n_gfx, n_ace, n_in, n_out);
+      int r = gang ? call(dev, RN_UC_SUBMIT, &g, sizeof(g), &res, sizeof(res)) : call(dev, RN_UC_SUBMIT, job, sizeof(*job), &res, sizeof(res));
+      if (r != -EINVAL || gang) {
          if (r)
             return r;
          __atomic_store_n(&dev->submitted_at[1][res.seq % 64], now_ns(), __ATOMIC_RELAXED);
          __atomic_store_n(&dev->last_seq[1], res.seq, __ATOMIC_RELAXED);
-         *seq_no = res.seq;
-         return 0;
+         last_seq = res.seq;
+         n_ibs = 0; /* all sent */
       }
    }
    for (unsigned i = 0; i < n_ibs; i++) {
       const int vcn = ibs[i]->ip_type == AMDGPU_HW_IP_VCN_ENC || ibs[i]->ip_type == AMDGPU_HW_IP_VCN_DEC;
-      if ((ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX && !vcn) || ibs[i]->ib_bytes == 0 || (ibs[i]->ib_bytes & 3))
+      if (ibs[i]->ip_type != AMDGPU_HW_IP_COMPUTE && ibs[i]->ip_type != AMDGPU_HW_IP_GFX && !vcn)
          return -EINVAL;
       struct rn_uc_submit sub;
       memset(&sub, 0, sizeof(sub));
@@ -1592,18 +1621,6 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       sub.ib_dwords = ibs[i]->ib_bytes / 4;
       sub.flags = vcn ? RN_SUBMIT_VCN : ibs[i]->ip_type == AMDGPU_HW_IP_GFX ? RN_SUBMIT_GFX : 0;
       if (i == 0) {
-         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_in; k += RN_UC_SYNC_MAX) {
-            uint32_t h[RN_UC_SYNC_MAX];
-            uint64_t pt[RN_UC_SYNC_MAX];
-            unsigned m = n_in - k < RN_UC_SYNC_MAX ? n_in - k : RN_UC_SYNC_MAX;
-            for (unsigned j = 0; j < m; j++) {
-               h[j] = in[k + j].handle;
-               pt[j] = in[k + j].point;
-            }
-            int r = syncobj_wait_points(dev, h, pt, m, INT64_MAX, RN_UC_SYNCOBJ_WAIT_ALL | RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, NULL);
-            if (r)
-               return r;
-         }
          sub.in_count = MIN2(n_in, RN_UC_SUBMIT_SYNC_MAX);
          memcpy(sub.in, in, sub.in_count * sizeof(in[0]));
       }
@@ -1620,15 +1637,20 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_
       last_seq = res.seq;
       __atomic_store_n(&dev->submitted_at[seq_ring(res.seq)][res.seq % 64], now_ns(), __ATOMIC_RELAXED);
       __atomic_store_n(&dev->last_seq[seq_ring(res.seq)], res.seq, __ATOMIC_RELAXED);
-      if (i == n_ibs - 1)
-         for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_out; k++) {
-            r = sp_transfer(&dev->sync, out[k].handle, out[k].point, out[0].handle, out[0].point, 0);
-            if (r)
-               return r;
-         }
+   }
+   for (unsigned k = RN_UC_SUBMIT_SYNC_MAX; k < n_out; k++) { /* the signals a submit has no room for follow the first one */
+      int r = sp_transfer(&dev->sync, out[k].handle, out[k].point, out[0].handle, out[0].point, 0);
+      if (r)
+         return r;
    }
    *seq_no = last_seq;
    return 0;
+}
+
+/* Whether the kext runs a gang (graphics and compute IBs that wait for each other): RADV has mesh shaders only then. */
+bool ac_apple_gang_submit(void)
+{
+   return gang_kext;
 }
 
 /* For the Metal plug-in: after it learns that work was lost to a queue reset, what the VM fault latch holds and what this process has (or had lately) mapped there. */

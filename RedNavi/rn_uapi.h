@@ -66,7 +66,7 @@ struct rn_uc_info {
     uint64_t vram_free;
     uint64_t vram_vis_bytes;   // VRAM the CPU reaches through the PCI aperture (RN_BO_VRAM_VISIBLE), and what is left of it
     uint64_t vram_vis_free;
-    uint32_t gfx_queue;        // 1 when the graphics queue is mapped and RN_SUBMIT_GFX works
+    uint32_t gfx_queue;        // RN_GFX_QUEUE_* bits: 0 when the graphics queue is not mapped
     uint32_t fb_width;         // the display scanout (RN_BO_SCANOUT): size in pixels, row pitch in bytes; 0 when RedNaviFB has no surface
     uint32_t fb_height;
     uint32_t fb_pitch;
@@ -201,6 +201,8 @@ struct drm_amdgpu_cs_chunk_syncobj_ref {                  // drm_amdgpu_cs_chunk
 typedef struct drm_amdgpu_cs_chunk_syncobj_ref rn_uc_sync_ref;
 
 #define RN_UC_SUBMIT_SYNC_MAX 8
+#define RN_GFX_QUEUE_MAPPED 1      // RN_SUBMIT_GFX works
+#define RN_GFX_QUEUE_GANG 2        // RN_UC_SUBMIT takes rn_uc_submit_gang
 // rn_uc_submit.flags: RN_SUBMIT_GFX sends the command buffer to the graphics queue instead of the compute queue. Each queue has its own sequence numbers: those of the graphics
 // queue carry bit 31 (the counter is the low 31 bits), those of the compute queue have bit 31 clear, and a sequence number is compared modulo 2^31 against the fence of its queue
 // (a connection's fence page holds the compute fence in its first dword and the graphics fence in the third). Work on the two queues is not ordered: wait for the sequence number
@@ -228,6 +230,18 @@ struct rn_uc_submit_chain {
     uint64_t chain_va[RN_UC_SUBMIT_MAX_IB - 1];     // the IBs after the first
     uint32_t chain_dwords[RN_UC_SUBMIT_MAX_IB - 1];
     uint32_t ib_count;                              // 1 (only first) to RN_UC_SUBMIT_MAX_IB
+};
+
+// RN_UC_SUBMIT with this struct: a gang, a graphics job and a compute job that run side by side and wait for each other (a task shader's: the compute queue fills
+// the ring the graphics queue draws from). first.flags is RN_SUBMIT_GFX. Both parts go into their rings under one lock, so every gang has the same place in both:
+// two gangs in opposite order would wait for each other for good. The syncobjs and the returned number are the graphics part's; the waits between the parts are in
+// the command buffers. Only when rn_uc_info.gfx_queue has RN_GFX_QUEUE_GANG.
+struct rn_uc_submit_gang {
+    struct rn_uc_submit_chain job;                  // the graphics part
+    uint64_t ace_va[RN_UC_SUBMIT_MAX_IB];           // the compute part
+    uint32_t ace_dwords[RN_UC_SUBMIT_MAX_IB];
+    uint32_t ace_count;                             // 1 to RN_UC_SUBMIT_MAX_IB
+    uint32_t pad;
 };
 
 struct rn_uc_submit_result {

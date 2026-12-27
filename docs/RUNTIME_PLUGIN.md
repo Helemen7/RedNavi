@@ -49,7 +49,7 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Indirect command buffers, render | missing | works for commands the CPU encodes; a shader cannot encode them |
 | Depth bounds | missing | refused |
 | Vertex amplification above 1 | missing | refused |
-| Mesh and object shaders | refused at pipeline creation | refused at pipeline creation: with `RN_RT_MESH=1` the pipeline is made and the first draw loses the device (the submission is rejected with -22; the cause is not found) |
+| Mesh and object shaders | refused at pipeline creation | works with a kext that takes both halves of the job in one call (2026-12-27, see [Mesh shaders](#mesh-shaders)); with an older kext refused at pipeline creation |
 | Residency sets | works | works |
 | Metal IO queues | works | works (Metal's own, over the plug-in) |
 | `recommendedMaxWorkingSetSize`, `currentAllocatedSize` | works | works: VRAM less 1 GB (13648330752 on the 7800 XT, same as the old one); buffers, textures and heaps are counted |
@@ -63,6 +63,19 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | VCN video decoding | works | the VideoToolbox decoder is registered and decodes (H.264 2560x1440, 120 frames, 611 fps against 615 with the installed plug-in, `tools/rn_vt_decode_test.m`, 2026-12-26); playback in Brave is right (whether it uses the decoder was not checked); HEVC not tried; the opt-in hooks of `RN_VT_BRIDGE` are not armed. The build needs FFmpeg (`scripts/build_video_ffmpeg.sh`) |
 
 Selectors the runtime plug-in logged as not implemented during these runs: `protectionOptions` (command buffer, heap), `setGPUPriority:` and `setBackgroundGPUPriority:` (queue), `globalTraceObjectID` (compute encoder), `bitCodeFileSize`, `bitCodeOffset` and `libraryData` (function), `externFunctionNames` (library), `isDrawable` and `length` (texture).
+
+## Mesh shaders
+
+RADV runs every mesh pipeline as a gang: a graphics job and a compute job that wait for each other through memory. They used to reach the kext as two calls, and it refused the first one (-22). The kext now takes both in one call and puts them on the two rings together (`docs/COMPAT.md`, "Gang submission"); RADV offers mesh shaders only when the kext says it can (bit 1 of `gfx_queue` in `rn_uc_info`).
+
+Checked on the RX 7800 XT on 2026-12-27: `mesh-draw` and `mesh-object-draw` of `tools/rt_features_test.m`, 300 runs over six processes at once, 40 runs killed at random times with a right run after them, and the 77 mesh and object cases of the metal2vulkan conformance corpus: none loses the device (19 did before). 54 give Metal's answer. The other 23 do not:
+
+- indirect mesh commands and SIMD-group matrices in mesh functions are not in the runtime;
+- `mesh-barrier-readers` and `mesh-barrier-indirect-object-reader`: a barrier from the fragment stage back to the object or mesh stage inside a pass; the answer is the same each time and is not the one recorded on Apple's GPU;
+- `private-memory-of-object-and-mesh-functions` asks for 1.26 GB of scratch in one buffer, above the kext's limit of 1 GB;
+- the rest are limits and queries the runtime does not answer.
+
+No game or application with mesh shaders was tried, and no other card.
 
 ## OpenGL
 

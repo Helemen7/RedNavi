@@ -1512,18 +1512,21 @@ static u32 emitTimestamp(u32 *pk, u32 n, u64 va) {
     return n;
 }
 
-static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, u64 ibVa, u32 ibDwords, u64 fenceVa, u32 fenceValue, u32 vmid, u64 tsVa) {
+static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, const struct rn_gfx_ib *ibs, u32 count, u64 fenceVa, u32 fenceValue, u32 vmid, u64 tsVa) {
     (void)vaBase;
     const u32 mask = ringBytes / 4 - 1;
     const u64 wptrOff = ringOff + 0x1008;
-    u32 pk[56];
+    if (!count || count > 8) return -EINVAL;
+    u32 pk[96];
     u32 n = emitMemSync(pk, 0);
     if (tsVa) n = emitTimestamp(pk, n, tsVa);
     // gfx_v11_0_ring_emit_ib_compute: INDIRECT_BUFFER, address (dword aligned), upper 16 bits, size | VALID | VMID << 24
-    pk[n++] = RN_PACKET3(0x3Fu, 2);
-    pk[n++] = lower_32_bits(ibVa) & 0xfffffffcu;
-    pk[n++] = upper_32_bits(ibVa) & 0xFFFFu;
-    pk[n++] = (1u << 23) | (ibDwords & 0xFFFFFu) | ((vmid & 0xFu) << 24);
+    for (u32 i = 0; i < count; i++) {
+        pk[n++] = RN_PACKET3(0x3Fu, 2);
+        pk[n++] = lower_32_bits(ibs[i].va) & 0xfffffffcu;
+        pk[n++] = upper_32_bits(ibs[i].va) & 0xFFFFu;
+        pk[n++] = (1u << 23) | (ibs[i].dwords & 0xFFFFFu) | ((vmid & 0xFu) << 24);
+    }
     if (tsVa) n = emitTimestamp(pk, n, tsVa + 8);
     pk[n++] = RN_PACKET3(RN_PACKET3_RELEASE_MEM, 6);
     pk[n++] = (1u << 22) | (1u << 21) | (1u << 13) | (1u << 12) | (3u << 25) | RN_CACHE_FLUSH_AND_INV_TS_EVENT | (5u << 8);
@@ -1572,11 +1575,16 @@ static int computeSubmitLocked(struct rn_device *adev, u64 vaBase, u64 ringOff, 
     return 0;
 }
 
-int rn_compute_submit_ib(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, u64 ibVa, u32 ibDwords, u64 fenceVa, u32 fenceValue, u32 vmid, u64 tsVa) {
+int rn_compute_submit_chain(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, const struct rn_gfx_ib *ibs, u32 count, u64 fenceVa, u32 fenceValue, u32 vmid, u64 tsVa) {
     if (gSubmitLock) IOLockLock(gSubmitLock);                                // slot reservation, packet writes, flush and doorbell are one critical section
-    const int rc = computeSubmitLocked(adev, vaBase, ringOff, ringBytes, ibVa, ibDwords, fenceVa, fenceValue, vmid, tsVa);
+    const int rc = computeSubmitLocked(adev, vaBase, ringOff, ringBytes, ibs, count, fenceVa, fenceValue, vmid, tsVa);
     if (gSubmitLock) IOLockUnlock(gSubmitLock);
     return rc;
+}
+
+int rn_compute_submit_ib(struct rn_device *adev, u64 vaBase, u64 ringOff, u32 ringBytes, u64 ibVa, u32 ibDwords, u64 fenceVa, u32 fenceValue, u32 vmid, u64 tsVa) {
+    const struct rn_gfx_ib ib = {ibVa, ibDwords};
+    return rn_compute_submit_chain(adev, vaBase, ringOff, ringBytes, &ib, 1, fenceVa, fenceValue, vmid, tsVa);
 }
 
 void rn_gc_safe_mode(struct rn_device *adev, int enter) {
