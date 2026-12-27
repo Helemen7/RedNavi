@@ -86,6 +86,19 @@ RX 7800 XT, private runs of one process, old plug-in against the runtime one, 20
 
 The atomics were 571 (Managed) and 7 (Shared) before 2026-12-27. The Managed figure was the benchmark's: it timed the first use of a storage mode, which costs 5 ms once. The Shared one was the kext's: it mapped host memory uncached, so that each atomic crossed PCIe, and those PCIe does not have (SUB, AND, OR, XOR, MIN, MAX) were lost. `tools/atomic_ops_test.m` checks all of them.
 
+## Geometry Dash, in a level: the pacing limit
+
+The level Dash on the RX 7800 XT, 1920x1080 at 144 Hz, the installed runtime plug-in of 2026-12-27 (main), the game's own vsync setting. Three runs each, seconds 2 to 80 of the level, taken with `tools/rn_gl_game_probe.m` (the run's death function returned at once and nothing pressed, so after about 85 s the cube leaves the level's path and the picture is mostly empty; the figures for 0 to 150 s are within 4 fps of these).
+
+| Frames per second / 95th / 99th percentile (ms) | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| Vsync as set | 121.9 / 14.8 / 21.4 | 121.3 / 14.5 / 21.4 | 121.2 / 14.8 / 21.3 |
+| Swap interval forced to 0 (diagnosis only) | 136.6 / 11.5 / 14.0 | 135.9 / 11.5 / 14.0 | 137.2 / 11.3 / 13.9 |
+
+The level does not reach 144. Rendering is not what takes the time: the GPU is busy about 1.5 ms a frame and the game's thread about 1.5 ms (95th percentile 2.6 ms) outside the flush's wait. The frames that are late wait up to 12 ms in `-[NSCGLSurface synchronize]`, which waits for a vertical blank time while the image queued before is unconsumed.
+
+The vertical blank clock those times come from is uneven. `tools/rn_vbl_probe.c` reads it: 1439 intervals of `vblTime` had a mean of 6.9446 ms (144.00 Hz) but ran from 5.02 to 9.09 ms, 61% of them more than 0.25 ms off. The display link of a process built on it reports output times hundreds of seconds off in most callbacks and a nominal period between 5.4 and 7.4 ms. `RedNaviFB` makes the blank with an `IOTimerEventSource` (`vblTimer`, `RedNaviFB/kern_fb.cpp`), and the family stamps the time at which the callback runs. That this unevenness causes the late frames is an inference: no kext with an even clock has been run. A fix belongs in the framebuffer: the hardware's vertical blank interrupt, or at least a timer that the kernel does not coalesce.
+
 ## Known from reading the code, not yet tried
 
 - A texture over an IOSurface that a shader reaches only through an argument buffer, without `useResource:`, is neither loaded from nor written back to the surface. Residency sets do not change that.
