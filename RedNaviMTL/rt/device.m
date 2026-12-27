@@ -4,6 +4,7 @@
 #import "rt.h"
 #include <dlfcn.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -80,6 +81,7 @@ void rn_on_big_stack(void (NS_NOESCAPE ^work)(void)) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) { work(); return; }
     pthread_t th;
+    (void)pthread_attr_set_qos_class_np(&attr, qos_class_self(), 0);
     const int ok = pthread_attr_setstacksize(&attr, 8u << 20) == 0 &&
                    pthread_create(&th, &attr, rn_big_stack_entry, (__bridge void *)work) == 0;
     pthread_attr_destroy(&attr);

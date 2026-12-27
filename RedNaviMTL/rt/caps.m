@@ -8,7 +8,8 @@
 
 static const struct { const char *name; BOOL value; } caps[] = {
     {"supportsBufferlessClientStorageTexture", YES}, {"isHeadless", NO},   /* WindowServer composes the display with Metal only if some device is not headless (WSSystemCanCompositeWithMetal asks isHeadless of every device); this one drives a display */ {"supportsExtendedXR10Formats", NO}, {"supportsMemorylessRenderTargets", NO}, {"supportsNativeHardwareFP16", NO},
-    {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", NO}, {"supportsSIMDReduction", NO}, {"supportsSIMDShuffleAndFill", NO}, {"supportsSIMDGroupMatrix", NO}, {"supportsTileShaders", NO},
+    {"supportsRasterOrderGroups", NO}, {"supportsSIMDGroup", NO}, {"supportsSIMDReduction", NO}, {"supportsSIMDShuffleAndFill", NO}, {"supportsTileShaders", NO},
+    {"supportsSIMDGroupMatrix", NO},
     {"supportsUnalignedVertexFetch", YES},   /* Vulkan has no stride or offset alignment rule of 4 bytes for vertex buffers (RADV fetches 1-byte strides); with NO the OpenGL renderer repacks the attributes per vertex and splits instanced draws into one draw per instance with instance_id 0 (Kitty's cells, 2026-11-21) */
     {"isFramebufferReadSupported", YES}, {"supportsProgrammableBlending", YES}, {"supportsYCBCRFormats12", NO}, {"supportsYCBCRPackedFormats12", NO}, {"supportsExpectedWakeupBeforeCommitDeadline", NO},
     // what a real device answers and RADV on Navi 32 can do too (tools/mtl_limits.m lists them): QuartzCore chooses data formats and shader variants from these
@@ -76,38 +77,42 @@ void rn_caps_install(Class k, Class sup) {
     rn_answer(k, sup, "hasUnifiedMemory", "B16@0:8", ^BOOL(id self) { return NO; });
     rn_answer(k, sup, "globalTraceObjectID", "Q16@0:8", ^uint64_t(id self) { return (uint64_t)(uintptr_t)self; });
     rn_answer(k, sup, "gpuCoreCount", "Q16@0:8", ^NSUInteger(id self) {
-        const char *name = rn_rt() ? rn_rt_device_name(rn_rt()) : NULL;
-        if (name) {
-            if (strstr(name, "7600")) return 32;
-            if (strstr(name, "7700")) return 54;
-            if (strstr(name, "7800")) return 60;
-            if (strstr(name, "7900 XTX")) return 96;
-            if (strstr(name, "7900 XT")) return 84;
-            if (strstr(name, "7900")) return 80;
-        }
-        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
-        if (svc) {
-            io_service_t parent = 0;
-            if (IORegistryEntryGetParentEntry(svc, kIOServicePlane, &parent) == KERN_SUCCESS && parent) {
-                CFDataRef did = IORegistryEntryCreateCFProperty(parent, CFSTR("device-id"), kCFAllocatorDefault, 0);
-                CFDataRef rev = IORegistryEntryCreateCFProperty(parent, CFSTR("revision-id"), kCFAllocatorDefault, 0);
-                uint32_t id = 0, rv = 0;
-                if (did && CFGetTypeID(did) == CFDataGetTypeID() && CFDataGetLength(did) >= 2)
-                    memcpy(&id, CFDataGetBytePtr(did), 2);
-                if (rev && CFGetTypeID(rev) == CFDataGetTypeID() && CFDataGetLength(rev) >= 1)
-                    rv = CFDataGetBytePtr(rev)[0];
-                if (did) CFRelease(did);
-                if (rev) CFRelease(rev);
-                IOObjectRelease(parent);
-                IOObjectRelease(svc);
-                if (id == 0x7480) return 32;
-                if (id == 0x747e) return rv == 0xff ? 54 : 60;
-                if (id == 0x744c) return 96;
-            } else {
-                IOObjectRelease(svc);
+        static NSUInteger cached = 32;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            const char *name = rn_rt() ? rn_rt_device_name(rn_rt()) : NULL;
+            if (name) {
+                if (strstr(name, "7600")) { cached = 32; return; }
+                if (strstr(name, "7700")) { cached = 54; return; }
+                if (strstr(name, "7800")) { cached = 60; return; }
+                if (strstr(name, "7900 XTX")) { cached = 96; return; }
+                if (strstr(name, "7900 XT")) { cached = 84; return; }
+                if (strstr(name, "7900")) { cached = 80; return; }
             }
-        }
-        return 32;
+            io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedNaviProbe"));
+            if (svc) {
+                io_service_t parent = 0;
+                if (IORegistryEntryGetParentEntry(svc, kIOServicePlane, &parent) == KERN_SUCCESS && parent) {
+                    CFDataRef did = IORegistryEntryCreateCFProperty(parent, CFSTR("device-id"), kCFAllocatorDefault, 0);
+                    CFDataRef rev = IORegistryEntryCreateCFProperty(parent, CFSTR("revision-id"), kCFAllocatorDefault, 0);
+                    uint32_t devId = 0, rv = 0;
+                    if (did && CFGetTypeID(did) == CFDataGetTypeID() && CFDataGetLength(did) >= 2)
+                        memcpy(&devId, CFDataGetBytePtr(did), 2);
+                    if (rev && CFGetTypeID(rev) == CFDataGetTypeID() && CFDataGetLength(rev) >= 1)
+                        rv = CFDataGetBytePtr(rev)[0];
+                    if (did) CFRelease(did);
+                    if (rev) CFRelease(rev);
+                    IOObjectRelease(parent);
+                    IOObjectRelease(svc);
+                    if (devId == 0x7480) cached = 32;
+                    else if (devId == 0x747e) cached = (rv == 0xff ? 54 : 60);
+                    else if (devId == 0x744c) cached = 96;
+                } else {
+                    IOObjectRelease(svc);
+                }
+            }
+        });
+        return cached;
     });
     // CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF | CL_FP_FMA
     rn_answer(k, sup, "singleFPConfig", "Q16@0:8", ^uint64_t(id self) { return 0x3Full; });

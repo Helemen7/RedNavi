@@ -290,6 +290,10 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
     late[slot].store = rn_u32(a);
     late[slot].hasStore = YES;
     if (slot < 8 && a != MTLStoreActionDontCare && markedPassWrites && slots[slot].tex) [cb use:slots[slot].tex write:YES];
+    if (a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve) {
+        if (slots[slot].initialResolve) [cb use:slots[slot].initialResolve write:YES];
+        if (late[slot].tex) [cb use:late[slot].tex write:YES];
+    }
     // When a resolve texture was attached mid-pass (slots[slot].initialResolve == nil), keep the MSAA samples in the main pass
     // and execute the hardware resolve in -endEncoding so the runtime does not refuse with Refusal::ResolveTexture.
     uint32_t rtAction = rn_u32(a);
@@ -302,6 +306,10 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 - (void)setStencilStoreAction:(MTLStoreAction)a { [self applyStoreAction:a slot:9]; }
 
 - (void)recordLateResolve:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv yInvert:(BOOL)yInv slot:(uint32_t)slot {
+    if (t && slots[slot].initialResolve) {
+        rn_log("render_encoder: ignoring mid-pass resolve texture for slot %u (pass descriptor already set resolveTexture)", slot);
+        return;
+    }
     late[slot].tex = t;
     late[slot].slice = rn_u32(sl);
     late[slot].depthPlane = rn_u32(dp);
@@ -309,7 +317,7 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
     late[slot].yInvert = yInv;
     if (t) {
         [self keep:t];
-        if (markedPassWrites || slots[slot].cleared) [cb use:t write:YES];
+        [cb use:t write:YES];
     }
 }
 - (void)setColorResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)sl depthPlane:(NSUInteger)dp level:(NSUInteger)lv yInvert:(BOOL)yInv atIndex:(NSUInteger)i {
@@ -511,20 +519,26 @@ id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BO
                                 rn_u32(color.depthPlane), 0, rn_u32(color.storeAction), color.loadAction == MTLLoadActionClear};
         const BOOL writesOnEmpty = color.loadAction == MTLLoadActionClear && color.storeAction != MTLStoreActionDontCare;
         [cb use:color.texture write:writesOnEmpty];
-        [cb use:color.resolveTexture write:color.loadAction == MTLLoadActionClear &&
-                                           (color.storeAction == MTLStoreActionMultisampleResolve ||
-                                            color.storeAction == MTLStoreActionStoreAndMultisampleResolve ||
-                                            color.storeAction == MTLStoreActionUnknown)];
+        const BOOL resolvesColor = (color.storeAction == MTLStoreActionMultisampleResolve ||
+                                    color.storeAction == MTLStoreActionStoreAndMultisampleResolve ||
+                                    (color.loadAction == MTLLoadActionClear && color.storeAction == MTLStoreActionUnknown));
+        [cb use:color.resolveTexture write:resolvesColor];
     }
     if (d.depthAttachment.texture) {
         MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment;
         slots[8] = (RNPassSlot){da.texture, da.resolveTexture, rn_u32(da.level), rn_u32(da.slice),
                                 rn_u32(da.depthPlane), rn_u32(da.depthResolveFilter), rn_u32(da.storeAction), da.loadAction == MTLLoadActionClear};
+        const BOOL resolvesDepth = (da.storeAction == MTLStoreActionMultisampleResolve ||
+                                    da.storeAction == MTLStoreActionStoreAndMultisampleResolve);
+        if (da.resolveTexture) [cb use:da.resolveTexture write:resolvesDepth];
     }
     if (d.stencilAttachment.texture) {
         MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
         slots[9] = (RNPassSlot){sa.texture, sa.resolveTexture, rn_u32(sa.level), rn_u32(sa.slice),
                                 rn_u32(sa.depthPlane), rn_u32(sa.stencilResolveFilter), rn_u32(sa.storeAction), sa.loadAction == MTLLoadActionClear};
+        const BOOL resolvesStencil = (sa.storeAction == MTLStoreActionMultisampleResolve ||
+                                      sa.storeAction == MTLStoreActionStoreAndMultisampleResolve);
+        if (sa.resolveTexture) [cb use:sa.resolveTexture write:resolvesStencil];
     }
     [cb keep:d.depthAttachment.texture]; [cb keep:d.depthAttachment.resolveTexture];
     [cb keep:d.stencilAttachment.texture]; [cb keep:d.stencilAttachment.resolveTexture];

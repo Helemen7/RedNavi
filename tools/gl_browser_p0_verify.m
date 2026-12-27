@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
-// Copyright (c) 2026 Helemen7 and RedNavi contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 insideee
 //
 // Browser / OpenGL / ANGLE P0 verification harness (RN_M2V_RT=1).
 // Covers all checks from browser_opengl_round_spec.md section 4:
