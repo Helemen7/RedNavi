@@ -56,9 +56,13 @@ void rn_log(const char *fmt, ...) {
                        !strncmp(text, "isFramebuffer", 13) || !strncmp(text, "function requested", 18) || !strncmp(text, "unimplemented", 13);
     if (chatty) os_log_debug(log, "%{public}s", text); else os_log(log, "%{public}s", text);
     static int to_file = -1;
-    static int var_tmp;      // /Users/Shared/rednavi-log: system daemons such as WindowServer log to /private/var/tmp as well (readable over ssh; the unified log needs root)
-    if (to_file < 0) { var_tmp = access("/Users/Shared/rednavi-log", F_OK) == 0; to_file = var_tmp || getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL; }
-    if (!to_file || (chatty && var_tmp)) return;     // the per-call chatter would be most of the file and a file write each
+    static int var_tmp, keep_chatty;      // /Users/Shared/rednavi-log: system daemons such as WindowServer log to /private/var/tmp as well (readable over ssh; the unified log needs root)
+    if (to_file < 0) {
+        var_tmp = access("/Users/Shared/rednavi-log", F_OK) == 0;
+        keep_chatty = getenv("RN_LOG_CHATTY") != NULL;
+        to_file = var_tmp || getenv("RN_METAL_COMPUTE") != NULL || getenv("RN_LOG_FILE") != NULL;
+    }
+    if (!to_file || (chatty && !keep_chatty)) return;     // the per-call chatter would be most of the file and a file write each
     char line[1100];
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -67,7 +71,7 @@ void rn_log(const char *fmt, ...) {
     char path[64];
     snprintf(path, sizeof(path), var_tmp ? "/private/var/tmp/rednavi-metal-%d.log" : "/tmp/rednavi-metal-%d.log", (int)getuid());   // one file per user: a file made by a root process cannot be appended to by the others
     mode_t old = umask(0);
-    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
     umask(old);
     if (fd >= 0) { write(fd, line, n); close(fd); }
     else write(STDERR_FILENO, line, n);      // a sandboxed process (a browser's GPU process) can write neither the file nor the unified log

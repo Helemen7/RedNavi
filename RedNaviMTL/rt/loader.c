@@ -21,13 +21,17 @@
 
 #define RN_SWITCH "/Library/GPUBundles/rednavi-rt-on"
 #define RN_SWITCH_APPS "/Library/GPUBundles/rednavi-rt-apps"
-#define RN_STARTS "/private/var/tmp/rednavi-rt-starts"      // a byte for each start
 #define RN_TRIES 2
 #define RN_LIVED 120
 
-static int rn_count_start(void) {      // 0: go ahead
-    const int fd = open(RN_STARTS, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+static void rn_starts_path(char *out, size_t cap) {
+    snprintf(out, cap, "/private/var/tmp/rednavi-rt-starts-%u", (unsigned)getuid());
+}
+
+static int rn_count_start(const char *starts) {      // 0: go ahead
+    const int fd = open(starts, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0666);
     if (fd < 0) return -1;
+    (void)fchmod(fd, 0666);
     struct stat s;
     const int ok = !fstat(fd, &s) && s.st_size < RN_TRIES && write(fd, "x", 1) == 1 && !fsync(fd);
     close(fd);
@@ -36,17 +40,26 @@ static int rn_count_start(void) {      // 0: go ahead
 
 __attribute__((constructor)) static void rn_choose(void) {
     Dl_info here;
-    char path[PATH_MAX], folder[PATH_MAX], contents[PATH_MAX], chosen[PATH_MAX];
+    char path[PATH_MAX], folder[PATH_MAX], contents[PATH_MAX], chosen[PATH_MAX], starts[96];
     if (!dladdr((const void *)rn_choose, &here) || !here.dli_fname || strlcpy(path, here.dli_fname, sizeof path) >= sizeof path || !dirname_r(path, folder) || !dirname_r(folder, contents)) return;
+    rn_starts_path(starts, sizeof starts);
     const char *forced = getenv("RN_RT_USE");
     const int ws = strcmp(getprogname(), "WindowServer") == 0;
-    const int server = !forced && ws && access(RN_SWITCH, F_OK) == 0 && rn_count_start() == 0;
+    const int server = !forced && ws && access(RN_SWITCH, F_OK) == 0 && rn_count_start(starts) == 0;
     const int app = !forced && !ws && access(RN_SWITCH_APPS, F_OK) == 0;
-    if (server) setenv("RN_LOG_FILE", "1", 0);      // /tmp/rednavi-metal-88.log
     if (server || app || (forced && forced[0] == '1')) {
         snprintf(chosen, sizeof chosen, "%s/Resources/rt.bundle/Contents/MacOS/RedNaviMTLDriver", contents);
         if (dlopen(chosen, RTLD_NOW | RTLD_LOCAL)) {
-            if (server) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, RN_LIVED * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ truncate(RN_STARTS, 0); });
+            if (server) {
+                char *saved = strdup(starts);
+                if (saved) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, RN_LIVED * (int64_t)NSEC_PER_SEC),
+                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                        truncate(saved, 0);
+                        free(saved);
+                    });
+                }
+            }
             return;
         }
         fprintf(stderr, "RedNavi: the new plug-in does not load: %s\n", dlerror());
