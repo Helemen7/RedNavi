@@ -102,9 +102,11 @@ int main() {
     assert(mon.sample(&dev, out) == SampleResult::Fresh);
     assert(mon.counterMode == CounterMode::PerInterval && mon.counterDrops == 1 && !mon.stopped);
 
-    // 2. Identical payload & counter stalls after 3 repeats.
-    assert(mon.sample(&dev, out) == SampleResult::Stale);
-    assert(mon.sample(&dev, out) == SampleResult::Stale);
+    // 2. Identical payload & counter stalls after kStallRepeats (15 * 200 ms = 3.0 s).
+    static_assert(kStallRepeats == 15, "3.0 s stall tolerance at 200 ms cadence");
+    for (u32 i = 0; i < kStallRepeats - 1; ++i) {
+        assert(mon.sample(&dev, out) == SampleResult::Stale && !mon.stopped);
+    }
     assert(mon.sample(&dev, out) == SampleResult::Stalled && mon.stopped);
 
     // 3. Invalid payload (empty / all-ones / inverted temps) rejected.
@@ -134,24 +136,66 @@ int main() {
     assert(selectControlMode(2, true, running, false, false) == ControlMode::Off);
     assert(selectControlMode(1, true, 0, true, false) == ControlMode::Preview);
 
+    static_assert(kSamplePeriodMs == 200, "200 ms dynamic SMU13 tick");
+    {
+        LoadTracker lt;
+        assert(lt.update(1000000000ull, 0) == 101);
+        // 50 ms is rejected (< 80 ms guard), 200 ms is accepted.
+        assert(lt.update(1050000000ull, 10000000ull) == 101);
+        assert(lt.update(1250000000ull, 50000000ull) == 20);
+        assert(lt.update(2250000000ull, 550000000ull) == 50);
+    }
+
     ThermalGovernor gov;
     gov.mode = ControlMode::Apply;
-    u32 lastFreq = 0;
-    auto fakeSend = [&](u32 msg, u32 arg, u32 *res) -> int {
-        if (msg == PPSMC_MSG_GetMinDpmFreq) { *res = 500; return 0; }
-        if (msg == PPSMC_MSG_GetMaxDpmFreq) { *res = 2600; return 0; }
-        if (msg == PPSMC_MSG_SetSoftMaxByFreq) { lastFreq = arg; return 0; }
+    u32 lastMaxFreq = 0, lastMinFreq = 255;
+    struct SentCmd { u32 msg; u32 arg; };
+    SentCmd cmdLog[64] {};
+    u32 cmdCount = 0;
+    auto clearLog = [&]() { cmdCount = 0; };
+    auto rx7600Send = [&](u32 msg, u32 arg, u32 *res) -> int {
+        if (cmdCount < 64) cmdLog[cmdCount++] = {msg, arg};
+        if (msg == PPSMC_MSG_GetMinDpmFreq) { *res = 255; return 0; }
+        if (msg == PPSMC_MSG_GetMaxDpmFreq) { *res = 2900; return 0; }
+        if (msg == PPSMC_MSG_SetSoftMaxByFreq) {
+            // Invariant: PMFW never receives SoftMax < currently active SoftMin!
+            const u32 effMax = arg == 0xFFFFu ? 2900u : arg;
+            assert(effMax >= lastMinFreq);
+            lastMaxFreq = arg;
+            return 0;
+        }
+        if (msg == PPSMC_MSG_SetSoftMinByFreq) {
+            const u32 effMax = (lastMaxFreq == 0 || lastMaxFreq == 0xFFFFu) ? 2900u : lastMaxFreq;
+            assert(arg >= 255u && arg <= effMax);
+            lastMinFreq = arg;
+            return 0;
+        }
         return -EINVAL;
     };
-    rn_smu13_metrics hot = makeSample(100, 72, 96, 165, 2500, 2400, 88);
-    assert(gov.tick(hot, 80, true, fakeSend));
-    assert(gov.tick(hot, 80, true, fakeSend));
-    assert(gov.tick(hot, 80, true, fakeSend));
-    assert(gov.band == ThermalBand::Hot && lastFreq == 500);
-    rn_smu13_metrics cool = makeSample(105, 55, 70, 60, 1200, 1400, 50);
-    for (int i = 0; i < 4; ++i) assert(gov.tick(cool, 50, false, fakeSend));
-    assert(gov.band == ThermalBand::Hot);  // hysteresis holds
-    assert(gov.tick(cool, 50, false, fakeSend) && gov.band == ThermalBand::Warm && lastFreq == 1200);
+
+    // Conservative stepped Navi 33 thermal envelope: Hot (>= 95 C hotspot) -> Warm2 (>= 90 C) -> Warm1 (>= 85 C) -> Dynamic,
+    // with 10-tick (2.0 s @ 200 ms) -4 C cooling hysteresis per step.
+    rn_smu13_metrics hot = makeSample(100, 76, 96, 165, 2500, 2600, 100);
+    assert(gov.tick(hot, 90, true, rx7600Send, true, true));
+    assert(gov.tick(hot, 90, true, rx7600Send, true, true));
+    assert(gov.tick(hot, 90, true, rx7600Send, true, true));
+    assert(gov.band == ThermalBand::Hot && lastMaxFreq == 255 && gov.targetMinMhz == 255);
+    // boostNow() must NEVER override Hot/Warm2/Warm1!
+    assert(!gov.canFastBoost());
+    assert(gov.boostNow(rx7600Send) && gov.band == ThermalBand::Hot && lastMaxFreq == 255);
+
+    rn_smu13_metrics cool = makeSample(105, 58, 70, 60, 1200, 1400, 50);
+    for (u32 i = 0; i < kThermalCoolSamples - 1; ++i) assert(gov.tick(cool, 40, false, rx7600Send));
+    assert(gov.band == ThermalBand::Hot);
+    assert(gov.tick(cool, 40, false, rx7600Send) && gov.band == ThermalBand::Warm2 && lastMaxFreq == 1900);
+    for (u32 i = 0; i < kThermalCoolSamples - 1; ++i) assert(gov.tick(cool, 40, false, rx7600Send));
+    assert(gov.band == ThermalBand::Warm2);
+    assert(gov.tick(cool, 40, false, rx7600Send) && gov.band == ThermalBand::Warm1 && lastMaxFreq == 2450);
+    for (u32 i = 0; i < kThermalCoolSamples - 1; ++i) assert(gov.tick(cool, 40, false, rx7600Send));
+    assert(gov.band == ThermalBand::Warm1);
+    // 10th cool tick exits Warm1 directly into Medium (40% load -> SoftMax 2000, SoftMin 500).
+    assert(gov.tick(cool, 40, false, rx7600Send) && gov.band == ThermalBand::Medium);
+    assert(lastMaxFreq == 2000 && lastMinFreq == 500);
 
     // 6. Fan curve validation, interpolation, hysteresis, fail-safe, and OD interface gate.
     assert(validateFanCurve(kDefaultFanCurve, sizeof(kDefaultFanCurve) / sizeof(kDefaultFanCurve[0])));
@@ -219,20 +263,175 @@ int main() {
     assert(!fc.apply(&dev, running, 80, false, fanSend));
     assert(fc.failed && !fc.manualActive && gThmCtrl0 == 0xABCD0010u && gThmCtrl2 == 0x00023850u);
 
-    // 8. Normal band resets soft-max to 0xFFFF (automatic ceiling).
-    ThermalGovernor gov2;
-    gov2.mode = ControlMode::Apply;
-    lastFreq = 0;
-    rn_smu13_metrics idle = makeSample(1, 45, 52, 25, 600, 0, 0);
-    for (int i = 0; i < 5; ++i) assert(gov2.tick(idle, 5, false, fakeSend));
-    assert(gov2.band == ThermalBand::Light && lastFreq == 1200 && gov2.appliedMhz == 1200);
-    // Exits Light immediately at >5% load (no 11-15% deadband trap) and restores 0xFFFF.
-    rn_smu13_metrics lightExit = makeSample(2, 50, 55, 35, 1400, 1200, 25);
-    assert(gov2.tick(lightExit, 6, false, fakeSend));
-    assert(gov2.band == ThermalBand::Normal && lastFreq == 0xFFFFu && gov2.appliedMhz == 0);
-    rn_smu13_metrics busy = makeSample(2, 60, 70, 90, 2200, 1200, 45);
-    assert(gov2.tick(busy, 80, true, fakeSend));
-    assert(gov2.band == ThermalBand::Normal && lastFreq == 0xFFFFu && gov2.appliedMhz == 0);
+    // 8. Strictly dynamic 4-band ladder (Idle / Desktop / Medium / Burst), <1 ms boostNow(),
+    //    1.6 s burst hold across CPU gaps, clean drop back to Idle, and conservative 85/90/95 C caps.
+    {
+        ThermalGovernor gov2;
+        gov2.mode = ControlMode::Apply;
+        lastMaxFreq = 0;
+        lastMinFreq = 255;
+        clearLog();
+
+        // Prime 3 ticks on steady dual-head desktop load (14% -> Desktop band: SoftMin=255, SoftMax=1250).
+        rn_smu13_metrics desk = makeSample(1, 48, 56, 40, 1200, 1100, 38);
+        for (int i = 0; i < 3; ++i) assert(gov2.tick(desk, 14, false, rx7600Send));
+        assert(gov2.band == ThermalBand::Desktop && lastMaxFreq == 1250 && lastMinFreq == 255);
+        assert(gov2.appliedMhz == 1250 && gov2.appliedMinMhz == 0 && gov2.canFastBoost());
+
+        // True idle (<= 3%, no pending, no recent submit): holds Desktop for 9 ticks, enters Idle (650 MHz) on tick 10.
+        rn_smu13_metrics idle = makeSample(2, 44, 50, 30, 600, 950, 30);
+        for (u32 i = 0; i < kIdleEntrySamples - 1; ++i) {
+            assert(gov2.tick(idle, 1, false, rx7600Send, false, false));
+            assert(gov2.band == ThermalBand::Desktop && lastMaxFreq == 1250);
+        }
+        assert(gov2.tick(idle, 1, false, rx7600Send, false, false));
+        assert(gov2.band == ThermalBand::Idle && lastMaxFreq == 650 && lastMinFreq == 255);
+        assert(gov2.canFastBoost());
+
+        // pending or recentSubmit at 2% load moves cleanly to Desktop (1250 MHz), NOT 2900 MHz!
+        assert(gov2.tick(idle, 2, false, rx7600Send, true, false));
+        assert(gov2.band == ThermalBand::Desktop && lastMaxFreq == 1250 && lastMinFreq == 255);
+
+        // <1 ms submit-triggered boostNow() snaps immediately to Burst (SoftMax=0xFFFF BEFORE SoftMin=2450).
+        clearLog();
+        assert(gov2.boostNow(rx7600Send));
+        assert(gov2.band == ThermalBand::Burst && lastMaxFreq == 0xFFFFu && lastMinFreq == 2450);
+        assert(gov2.appliedMhz == 0 && gov2.appliedMinMhz == 2450 && !gov2.canFastBoost());
+        assert(cmdCount == 2 &&
+               cmdLog[0].msg == PPSMC_MSG_SetSoftMaxByFreq && cmdLog[0].arg == 0xFFFFu &&
+               cmdLog[1].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[1].arg == 2450u);
+
+        // 78 C and 84 C hotspot during Geekbench load (90% busy) stay in Burst below the 85 C Warm1 threshold.
+        rn_smu13_metrics gb78 = makeSample(3, 66, 78, 150, 2850, 2400, 92);
+        rn_smu13_metrics gb84 = makeSample(4, 72, 84, 158, 2880, 2600, 98);
+        assert(gov2.tick(gb78, 90, true, rx7600Send, true, true) && gov2.band == ThermalBand::Burst);
+        assert(gov2.tick(gb84, 90, true, rx7600Send, true, false) && gov2.band == ThermalBand::Burst);
+        assert(lastMaxFreq == 0xFFFFu && lastMinFreq == 2450);
+
+        // Inter-subtest CPU gap (load=0%, burstHint=false): holds Burst across 7 ticks (1.4 s),
+        // then drops cleanly on tick 8 (1.6 s) with SoftMin=255 sent BEFORE SoftMax=1250!
+        for (u32 i = 0; i < kBurstHoldSamples - 1; ++i) {
+            assert(gov2.tick(desk, 0, false, rx7600Send, false, false));
+            assert(gov2.band == ThermalBand::Burst && lastMinFreq == 2450 && lastMaxFreq == 0xFFFFu);
+        }
+        clearLog();
+        assert(gov2.tick(desk, 0, false, rx7600Send, false, false));
+        assert(gov2.band == ThermalBand::Desktop && lastMinFreq == 255 && lastMaxFreq == 1250);
+        assert(cmdCount == 2 &&
+               cmdLog[0].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[0].arg == 255u &&
+               cmdLog[1].msg == PPSMC_MSG_SetSoftMaxByFreq && cmdLog[1].arg == 1250u);
+
+        // Warm1 override at 85 C hotspot during active burst drops SoftMin -> 255 BEFORE capping SoftMax -> 2450.
+        assert(gov2.boostNow(rx7600Send) && gov2.band == ThermalBand::Burst && lastMinFreq == 2450);
+        clearLog();
+        rn_smu13_metrics warm85 = makeSample(5, 72, 85, 160, 2800, 2700, 100);
+        assert(gov2.tick(warm85, 95, true, rx7600Send, true, true));
+        assert(gov2.band == ThermalBand::Warm1 && lastMinFreq == 255 && lastMaxFreq == 2450);
+        assert(cmdCount == 2 &&
+               cmdLog[0].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[0].arg == 255u &&
+               cmdLog[1].msg == PPSMC_MSG_SetSoftMaxByFreq && cmdLog[1].arg == 2450u);
+
+        // Edge temperature backstop (edge >= 80 C -> Warm2 1900 MHz even if hotspot is 84 C).
+        rn_smu13_metrics edgeWarm2 = makeSample(6, 80, 84, 155, 2400, 2700, 100);
+        assert(gov2.tick(edgeWarm2, 85, true, rx7600Send, true, true));
+        assert(gov2.band == ThermalBand::Warm2 && lastMinFreq == 255 && lastMaxFreq == 1900);
+
+        // B2a: Burst (PMFW holding lastMinFreq=2450, lastMaxFreq=0xFFFF) -> resetApplied() -> Medium (500/2000).
+        // Must execute 3-step sequence: SoftMin=255 -> SoftMax=2000 -> SoftMin=500 (never sending SoftMax=2000 while lastMinFreq==2450!).
+        gov2.band = ThermalBand::Desktop;
+        gov2.cooling = 0;
+        assert(gov2.boostNow(rx7600Send) && gov2.band == ThermalBand::Burst);
+        assert(lastMinFreq == 2450 && lastMaxFreq == 0xFFFFu);
+        gov2.burstHold = 0;
+        gov2.resetApplied();
+        clearLog();
+        assert(gov2.tick(desk, 40, true, rx7600Send, true, false));
+        assert(gov2.band == ThermalBand::Medium && lastMinFreq == 500 && lastMaxFreq == 2000);
+        assert(cmdCount == 3 &&
+               cmdLog[0].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[0].arg == 255u &&
+               cmdLog[1].msg == PPSMC_MSG_SetSoftMaxByFreq && cmdLog[1].arg == 2000u &&
+               cmdLog[2].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[2].arg == 500u);
+
+        // B2b: Burst (PMFW holding lastMinFreq=2450) -> resetApplied() -> Desktop (255/1250) drops SoftMin to 255 first!
+        assert(gov2.boostNow(rx7600Send) && gov2.band == ThermalBand::Burst && lastMinFreq == 2450);
+        gov2.burstHold = 0;
+        gov2.resetApplied();
+        clearLog();
+        assert(gov2.tick(desk, 14, false, rx7600Send, false, false));
+        assert(gov2.band == ThermalBand::Desktop && lastMinFreq == 255 && lastMaxFreq == 1250);
+        assert(cmdCount == 2 &&
+               cmdLog[0].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[0].arg == 255u &&
+               cmdLog[1].msg == PPSMC_MSG_SetSoftMaxByFreq && cmdLog[1].arg == 1250u);
+
+        // B2c: Burst (PMFW holding lastMinFreq=2450) -> resetApplied() -> restoreAuto() resets SoftMin=255 AND SoftMax=0xFFFF!
+        assert(gov2.boostNow(rx7600Send) && gov2.band == ThermalBand::Burst && lastMinFreq == 2450);
+        gov2.resetApplied();
+        clearLog();
+        gov2.restoreAuto(rx7600Send);
+        assert(lastMinFreq == 255 && lastMaxFreq == 0xFFFFu && gov2.appliedMhz == 0 && gov2.appliedMinMhz == 0);
+        assert(cmdCount == 2 &&
+               cmdLog[0].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[0].arg == 255u &&
+               cmdLog[1].msg == PPSMC_MSG_SetSoftMaxByFreq && cmdLog[1].arg == 0xFFFFu);
+
+        // 8b. Dynamic-Idle Wallpaper Regression Test:
+        // (a) burstHint enters Burst immediately from Idle or Desktop,
+        // (b) continuous burstHint=true at loadPct=23% (<= 25% Desktop ceiling) does NOT pin Burst:
+        //     expires cleanly after 1.6 s (kBurstHoldSamples=8) into Desktop (SoftMin=255, SoftMax=1250)
+        //     and stays in Desktop without bouncing even if burstHint remains true at 23%,
+        // (c) once burstHint clears (or load > 25%), burstHint re-arms and continuous loadPct=60% holds Burst cleanly.
+        gov2.burstHold = 0;
+        for (u32 i = 0; i < kIdleEntrySamples; ++i) {
+            assert(gov2.tick(idle, 1, false, rx7600Send, false, false));
+        }
+        assert(gov2.band == ThermalBand::Idle && lastMaxFreq == 650 && lastMinFreq == 255);
+
+        // (a) burstHint enters Burst immediately from Idle!
+        rn_smu13_metrics aerial23 = makeSample(10, 52, 60, 44, 1250, 1100, 38);
+        assert(gov2.tick(aerial23, 23, true, rx7600Send, true, true));
+        assert(gov2.band == ThermalBand::Burst && lastMaxFreq == 0xFFFFu && lastMinFreq == 2450);
+
+        // (b) Continuous burstHint=true at loadPct=23% counts down 7 hold ticks and drops to Desktop on tick 8 (1.6 s)!
+        for (u32 i = 0; i < kBurstHoldSamples - 1; ++i) {
+            assert(gov2.tick(aerial23, 23, true, rx7600Send, true, true));
+            assert(gov2.band == ThermalBand::Burst);
+        }
+        clearLog();
+        assert(gov2.tick(aerial23, 23, true, rx7600Send, true, true));
+        assert(gov2.band == ThermalBand::Desktop && lastMinFreq == 255 && lastMaxFreq == 1250);
+        assert(cmdCount == 2 &&
+               cmdLog[0].msg == PPSMC_MSG_SetSoftMinByFreq && cmdLog[0].arg == 255u &&
+               cmdLog[1].msg == PPSMC_MSG_SetSoftMaxByFreq && cmdLog[1].arg == 1250u);
+        // Stays in Desktop (no 1.6 s sawtooth bounce) if noisy 23% burstHint continues:
+        for (int i = 0; i < 5; ++i) {
+            assert(gov2.tick(aerial23, 23, true, rx7600Send, true, true));
+            assert(gov2.band == ThermalBand::Desktop && lastMinFreq == 255 && lastMaxFreq == 1250);
+        }
+
+        // One quiet tick (burstHint=false) re-arms instant burstHint entry from Desktop:
+        assert(gov2.tick(aerial23, 20, false, rx7600Send, true, false));
+        assert(gov2.band == ThermalBand::Desktop && gov2.canFastBoost());
+        assert(gov2.tick(aerial23, 20, true, rx7600Send, true, true));
+        assert(gov2.band == ThermalBand::Burst && lastMaxFreq == 0xFFFFu && lastMinFreq == 2450);
+
+        // (c) Continuous compute load at loadPct=60% holds Burst indefinitely even without burstHint!
+        rn_smu13_metrics heavy60 = makeSample(11, 68, 79, 145, 2890, 2100, 75);
+        for (int i = 0; i < 20; ++i) {
+            assert(gov2.tick(heavy60, 60, true, rx7600Send, true, false));
+            assert(gov2.band == ThermalBand::Burst && lastMaxFreq == 0xFFFFu && lastMinFreq == 2450);
+        }
+
+        // (d) Idle-only fast wake predicate (shouldIdleFastWake):
+        //     - triggers from Idle on single GFX IB >= 512 dwords (Particle/RAW/Fluid Sim)
+        //     - triggers from Idle on 2 non-compositor submits within 50 ms
+        //     - NEVER triggers when !inIdle (Desktop 60 Hz wallpaper) or !fastBoostable.
+        static_assert(shouldIdleFastWake(true, true, true, 512u, 0ull, 100000000ull), "Idle large GFX IB wakes");
+        static_assert(!shouldIdleFastWake(true, true, true, 256u, 0ull, 100000000ull), "Idle first small GFX IB waits");
+        static_assert(!shouldIdleFastWake(true, true, false, 1024u, 0ull, 100000000ull), "Idle first non-GFX waits for 2nd");
+        static_assert(shouldIdleFastWake(true, true, true, 64u, 100000000ull, 145000000ull), "Idle 2nd submit <= 50 ms wakes");
+        static_assert(!shouldIdleFastWake(true, true, true, 64u, 100000000ull, 160000000ull), "Idle > 50 ms gap does not wake");
+        static_assert(!shouldIdleFastWake(true, false, true, 2048u, 100000000ull, 116666666ull), "Desktop 60 Hz never triggers Idle wake");
+        static_assert(!shouldIdleFastWake(false, true, true, 2048u, 100000000ull, 110000000ull), "Thermal/suppressed blocks Idle wake");
+    }
 
     // 8. SMU 13.0.7 OverDriveTable_t hardware fan curve: validates readback, uploads, verifies, restores boot table.
     {
