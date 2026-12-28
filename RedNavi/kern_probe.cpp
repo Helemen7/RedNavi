@@ -104,6 +104,7 @@
 #include "rn_uapi.h"
 #include "vram_pool.h"
 #include "vmid_sched.h"
+#include "rn_boost.h"
 #include "splash_1920x1080.h"
 #include "gc_regs.h"
 #include "asic.h"
@@ -124,6 +125,7 @@
 #include "rn/hooks.h"
 
 #include "firmware.h"
+extern const struct rn_asic kRNAsicNavi32;
 extern const struct rn_asic kRNAsicNavi33;
 
 // Log a step and give the console time to print it, so a hang shows the last step reached on screen.
@@ -513,6 +515,21 @@ private:
     static void powerBurstAction(OSObject *owner, IOInterruptEventSource *src, int count);
     void powerBurstStep();
     void notifySubmitBurst(bool isCompositorClient, bool gfx, uint32_t ibDwords, uint64_t nowNs);
+    // The clock boost (rn_boost.h): its own work loop, so that a slow message holds up nothing else. The timer runs while there is work and the submit path starts it again.
+    IOWorkLoop *boostLoop {nullptr};
+    IOTimerEventSource *boostTimer {nullptr};
+    IOInterruptEventSource *boostWake {nullptr};
+    rn_boost::Boost boost {};
+    volatile uint32_t boostAsleep {0}, boostOpen {0}, boostRefs {0};
+    uint32_t boostCount {0}, boostWorstUs {0};
+    uint64_t boostSinceNs {0}, boostTotalNs {0};
+    void boostStart();
+    void boostStop();
+    void boostStep();
+    void boostNotify();
+    bool boostSend(rn_boost::Profile p, bool wait);
+    void boostPublish(const char *state);
+    bool shadersBusy();
     volatile SInt64 gpuBusyTotalNs {0};     // GPU time of all connections (harvestGpuTime)
     uint64_t utilBusyNs {0}, utilAtNs {0};
     void publishUtilization();
@@ -8252,7 +8269,10 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
     // Nothing submitted by this connection is still in a queue (a VMID bound to its space may be taken over).
     bool idle() const {
-        return fenceIdx < 0 || ((!seqSubmitted || reached(seqSubmitted)) && (!gfxSeqSubmitted || reached(gfxSeqSubmitted)) && (!vcnSeqSubmitted || reached(vcnSeqSubmitted)));
+        return shadersIdle() && (fenceIdx < 0 || !vcnSeqSubmitted || reached(vcnSeqSubmitted));
+    }
+    bool shadersIdle() const {      // the same without the video engine
+        return fenceIdx < 0 || ((!seqSubmitted || reached(seqSubmitted)) && (!gfxSeqSubmitted || reached(gfxSeqSubmitted)));
     }
     // Compute numbers have 31 bits; graphics and VCN numbers 30 (their top two bits name the queue). A fence that never got a number of its
     // queue (0) must not count as ahead of the first one: with a 31-bit compare, 0 passed for 0xc0000001.
@@ -8755,6 +8775,7 @@ public:
                 gpuOwner->vmUnpin(hw);
                 if (r == 0) {
                     gpuOwner->notifySubmitBurst(isCompositor, gfx, in->ib_dwords, submitNs);
+                    gpuOwner->boostNotify();
                     for (uint32_t i = 0; i < in->out_count; i++) attachWork(*findSync(in->out[i].handle), in->out[i].point, seq);
                     rn_uc_submit_result *o = static_cast<rn_uc_submit_result *>(args->structureOutput);
                     memset(o, 0, sizeof(*o));
@@ -10625,6 +10646,100 @@ void RedNaviProbe::notifySubmitBurst(bool isCompositorClient, bool gfx, uint32_t
     __atomic_sub_fetch(&burstWakeRefs, 1u, __ATOMIC_SEQ_CST);
 }
 
+void RedNaviProbe::boostStart() {
+    // The RX 7600 has the governor of rednavi_thermal_mode for this, and a fixed clock needs none of it.
+    if (boostTimer || asic != &kRNAsicNavi32 || !board || !smuEnabled || !smuLock || !queueLock || gfxPinRequested) return;
+    uint32_t arg = board->clock_boost;
+    bootArg("rednavi_boost", &arg, sizeof(arg));
+    if (arg != 1) return;
+    boostLoop = IOWorkLoop::workLoop();
+    boostTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+        if (RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o)) self->boostStep();
+    });
+    boostWake = IOInterruptEventSource::interruptEventSource(this, [](OSObject *o, IOInterruptEventSource *, int) {
+        if (RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o)) self->boostStep();
+    });
+    if (!boostLoop || !boostTimer || !boostWake || boostLoop->addEventSource(boostTimer) != kIOReturnSuccess || boostLoop->addEventSource(boostWake) != kIOReturnSuccess) {
+        boostStop();
+        return;
+    }
+    boostWake->enable();
+    boostPublish("ready");
+    __atomic_store_n(&boostAsleep, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&boostOpen, 1u, __ATOMIC_SEQ_CST);
+}
+
+void RedNaviProbe::boostStop() {
+    __atomic_store_n(&boostOpen, 0u, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&boostRefs, __ATOMIC_SEQ_CST)) IOSleep(1);      // a submit that is waking the loop
+    if (boostWake) { boostWake->disable(); if (boostLoop) boostLoop->removeEventSource(boostWake); OSSafeReleaseNULL(boostWake); }
+    if (boostTimer) { boostTimer->cancelTimeout(); if (boostLoop) boostLoop->removeEventSource(boostTimer); OSSafeReleaseNULL(boostTimer); }
+    OSSafeReleaseNULL(boostLoop);
+    if (boost.on) (void)boostSend(rn_boost::Profile::Automatic, true);
+}
+
+// From the submit path, without its locks. One atomic read while the loop runs.
+void RedNaviProbe::boostNotify() {
+    if (!__atomic_load_n(&boostAsleep, __ATOMIC_SEQ_CST)) return;
+    __atomic_add_fetch(&boostRefs, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&boostOpen, __ATOMIC_SEQ_CST) && __atomic_exchange_n(&boostAsleep, 0u, __ATOMIC_SEQ_CST)) boostWake->interruptOccurred(nullptr, nullptr, 0);
+    __atomic_sub_fetch(&boostRefs, 1u, __ATOMIC_SEQ_CST);
+}
+
+bool RedNaviProbe::shadersBusy() {
+    if (!IOLockTryLock(queueLock)) return true;      // somebody is submitting
+    bool busy = false;
+    for (uint32_t v = 1; v <= kVmSpaces && !busy; v++) busy = vmClient[v] && !vmClient[v]->shadersIdle();
+    IOLockUnlock(queueLock);
+    return busy;
+}
+
+// False: the SMU did not take the message, and it gets no other from here. A mailbox in use is no failure: boost.on stays as it was and the next sample tries again.
+bool RedNaviProbe::boostSend(rn_boost::Profile p, bool wait) {
+    const uint16_t command = pci && regs && gpuLive ? pci->configRead16(kIOPCIConfigCommand) : 0xffff;
+    if (command == 0xffff || !(command & kIOPCICommandMemorySpace)) return false;
+    if (wait) IOLockLock(smuLock);
+    else if (!IOLockTryLock(smuLock)) return true;
+    uint32_t result = 0, resp = 0;
+    const uint64_t t0 = uptimeNs();
+    const int rc = rn_smu13_send(&gpu, PPSMC_MSG_SetWorkloadMask, static_cast<uint32_t>(p), &result, &resp, 100000);
+    const uint64_t t1 = uptimeNs();
+    IOLockUnlock(smuLock);
+    if (rc) { IOLog("RedNavi: clock boost: workload profile 0x%x: %d (response 0x%x), it stays off\n", static_cast<uint32_t>(p), rc, resp); return false; }
+    if ((t1 - t0) / 1000 > boostWorstUs) boostWorstUs = static_cast<uint32_t>((t1 - t0) / 1000);
+    boost.sent(p, t1);
+    if (boost.on) { boostCount++; boostSinceNs = t1; }
+    else boostTotalNs += t1 - boostSinceNs;
+    return true;
+}
+
+void RedNaviProbe::boostStep() {
+    if (isInactive() || !__atomic_load_n(&boostOpen, __ATOMIC_SEQ_CST)) return;
+    const rn_boost::Profile want = boost.sample(shadersBusy(), uptimeNs());
+    if ((want == rn_boost::Profile::Compute) != boost.on) {
+        const bool was = boost.on;
+        if (!boostSend(want, false)) { boostPublish("failed"); __atomic_store_n(&boostOpen, 0u, __ATOMIC_SEQ_CST); return; }
+        if (was != boost.on) boostPublish(boost.on ? "on" : "off");
+    }
+    if (boost.done()) {
+        __atomic_store_n(&boostAsleep, 1u, __ATOMIC_SEQ_CST);
+        // A job that came between the sample and that line woke nobody.
+        if (!shadersBusy() || !__atomic_exchange_n(&boostAsleep, 0u, __ATOMIC_SEQ_CST)) return;
+    }
+    boostTimer->setTimeoutUS(rn_boost::kSampleUs);
+}
+
+void RedNaviProbe::boostPublish(const char *state) {
+    OSDictionary *d = OSDictionary::withCapacity(4);
+    if (!d) return;
+    if (OSString *s = OSString::withCString(state)) { d->setObject("state", s); s->release(); }
+    rnPublishOne(d, "count", boostCount);
+    rnPublishOne(d, "total_ms", boostTotalNs / 1000000);
+    rnPublishOne(d, "slowest_message_us", boostWorstUs);
+    setProperty("clock-boost", d);
+    d->release();
+}
+
 void RedNaviProbe::powerBurstAction(OSObject *owner, IOInterruptEventSource *, int) {
     RedNaviProbe *self = OSDynamicCast(RedNaviProbe, owner);
     if (!self || self->isInactive()) return;
@@ -11635,6 +11750,7 @@ bool RedNaviProbe::start(IOService *provider) {
     hpdStart();
     trace("start: power watch");
     powerStart();
+    boostStart();
     trace("start: memory clock");
     if (fbReady && modeLock) { IOLockLock(modeLock); uclkApply(uclkMustLock(selMode)); IOLockUnlock(modeLock); }     // the firmware's watermarks are not known to survive a memory clock change
     if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
@@ -11770,6 +11886,7 @@ void RedNaviProbe::stop(IOService *provider) {
         headNub1->release();
         headNub1 = nullptr;
     }
+    boostStop();
     powerStop();
     fanEnd();
     if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
