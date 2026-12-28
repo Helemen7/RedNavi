@@ -323,27 +323,37 @@ RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     return own;
 }
 
-uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store) {
+// A string's bytes for as long as `held` lives: -UTF8String promises them for the autorelease pool only.
+static const char *rn_kept_string(NSString *s, NSMutableArray *held) {
+    if (!s) return NULL;
+    NSData *bytes = [NSData dataWithBytes:s.UTF8String length:strlen(s.UTF8String) + 1];
+    [held addObject:bytes];
+    return bytes.bytes;
+}
+// The function's constant values as the runtime takes them, in `store`; answers their number.
+static uint32_t rn_constants(RedNaviMTLFunction *f, NSMutableData *store, NSMutableArray *held) {
     const NSUInteger n = f->constants.count;
     store.length = sizeof(rn_rt_constant) * MAX(n, 1u);
     rn_rt_constant *k = store.mutableBytes;
     for (NSUInteger i = 0; i < n; i++) {
-        NSDictionary *v = f->constants[i];       // the names and bytes are the function's, which outlives the call
+        NSDictionary *v = f->constants[i];       // the bytes are the function's, which `held` has
         NSData *data = v[@"data"];
-        k[i] = (rn_rt_constant){v[@"index"] ? [v[@"index"] intValue] : -1, [v[@"name"] UTF8String], [v[@"type"] unsignedIntValue], data.bytes, data.length};
+        k[i] = (rn_rt_constant){v[@"index"] ? [v[@"index"] intValue] : -1, rn_kept_string(v[@"name"], held), [v[@"type"] unsignedIntValue], data.bytes, data.length};
     }
     return (uint32_t)n;
 }
 
 rn_rt_function rn_describe_function(RedNaviMTLFunction *f, NSMutableArray *held) {
     NSMutableData *store = [NSMutableData new];
-    const uint32_t n = rn_constants(f, store);
+    const uint32_t n = rn_constants(f, store, held);
     [held addObject:f];
     [held addObject:store];
-    return (rn_rt_function){.library = f->lib->l, .name = f->symbol.UTF8String, .constants = store.bytes, .nconstants = n, .specialized = f->constants != nil,
-                            .specialized_name = f->specialized.UTF8String};
+    return (rn_rt_function){.library = f->lib->l, .name = rn_kept_string(f->symbol, held), .constants = store.bytes, .nconstants = n, .specialized = f->constants != nil,
+                            .specialized_name = rn_kept_string(f->specialized, held)};
 }
 
+// MTLLinkedFunctions.groups is not passed on: it only names, among the functions linked here, those a call site may reach (MSL's [[function_groups]]), a hint to the compiler
+// that the translator does not need.
 BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutableArray *held) {
     MTLLinkedFunctions *l = linkedFunctions;
     NSArray *lists[3] = {l.functions, nil, l.binaryFunctions};
@@ -368,7 +378,9 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
     id<MTLDevice> dev;
     NSString *label;
     uint32_t max, width, memory;
-    RedNaviMTLFunction *function;       // for the reflection
+    RedNaviMTLFunction *function;       // for the reflection, with `described` and what that points at
+    rn_rt_function described;
+    NSArray *held;
     BOOL indirect;
     RNWrites writes;
     dispatch_once_t writesOnce;
@@ -404,7 +416,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
         return nil;
     }
     RedNaviMTLComputePipelineState *s = [self new];
-    s->p = p; s->dev = d; s->function = f; s->indirect = desc.supportIndirectCommandBuffers; s->label = [desc.label copy];
+    s->p = p; s->dev = d; s->function = f; s->described = function; s->held = held; s->indirect = desc.supportIndirectCommandBuffers; s->label = [desc.label copy];
     rn_rt_compute_pipeline_limits(p, &s->max, &s->width, &s->memory);
     return s;
 }
@@ -415,11 +427,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
 - (NSUInteger)threadExecutionWidth { return width; }
 - (NSUInteger)staticThreadgroupMemoryLength { return memory; }
 - (BOOL)supportIndirectCommandBuffers { return indirect; }
-- (MTLComputePipelineReflection *)reflection {
-    NSMutableData *store = [NSMutableData new];
-    const uint32_t n = rn_constants(function, store);
-    return rn_compute_reflection(rn_rt_compute_reflection(function->lib->l, function->symbol.UTF8String, store.bytes, n));
-}
+- (MTLComputePipelineReflection *)reflection { return rn_compute_reflection(rn_function_json(&described), function); }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (NSUInteger)allocatedSize { return 0; }

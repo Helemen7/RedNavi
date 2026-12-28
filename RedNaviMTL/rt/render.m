@@ -11,23 +11,25 @@
     rn_rt_vertex_attribute attributes[31];
     rn_rt_vertex_layout layouts[31];
     NSMutableArray *held;
+    NSMutableDictionary<NSString *, RedNaviMTLFunction *> *functions;      // by stage, for the reflection
     BOOL indirect;      // supportIndirectCommandBuffers
 }
 @end
 @implementation RNRenderDescription
 - (instancetype)init {
     if (!(self = [super init])) return nil;
-    held = [NSMutableArray new];
+    held = [NSMutableArray new]; functions = [NSMutableDictionary new];
     d.sample_count = 1; d.rasterization = 1; d.max_amplification = 1;
     d.tess_max_factor = 16; d.tess_partition = MTLTessellationPartitionModePow2;
     return self;
 }
 // A function of the descriptor into `out`; NO for a function of another device.
-- (BOOL)add:(id<MTLFunction>)function to:(rn_rt_function *)out device:(id<MTLDevice>)dev {
+- (BOOL)add:(id<MTLFunction>)function as:(NSString *)stage to:(rn_rt_function *)out device:(id<MTLDevice>)dev {
     if (!function) return YES;
     RedNaviMTLFunction *f = rn_own_function(function, dev);
     if (!f) return NO;
     *out = rn_describe_function(f, held);
+    functions[stage] = f;
     return YES;
 }
 - (void)colors:(MTLRenderPipelineColorAttachmentDescriptorArray *)a {
@@ -83,7 +85,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
     if ([desc isKindOfClass:NSClassFromString(@"MTLMeshRenderPipelineDescriptor")]) {
         if (@available(macOS 13.0, *)) {
             MTLMeshRenderPipelineDescriptor *x = desc;
-            own = x.meshFunction && [r add:x.meshFunction to:&r->d.mesh device:dev] && [r add:x.objectFunction to:&r->d.object device:dev] && [r add:x.fragmentFunction to:&r->d.fragment device:dev];
+            own = x.meshFunction && [r add:x.meshFunction as:@"mesh" to:&r->d.mesh device:dev] && [r add:x.objectFunction as:@"object" to:&r->d.object device:dev] && [r add:x.fragmentFunction as:@"fragment" to:&r->d.fragment device:dev];
             [r colors:x.colorAttachments];
             r->d.depth_format = rn_u32(x.depthAttachmentPixelFormat); r->d.stencil_format = rn_u32(x.stencilAttachmentPixelFormat);
             r->d.sample_count = rn_u32(x.rasterSampleCount); r->d.alpha_to_coverage = x.alphaToCoverageEnabled; r->d.alpha_to_one = x.alphaToOneEnabled;
@@ -93,7 +95,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
         } else own = NO;
     } else {
         MTLRenderPipelineDescriptor *x = desc;
-        own = x.vertexFunction && [r add:x.vertexFunction to:&r->d.vertex device:dev] && [r add:x.fragmentFunction to:&r->d.fragment device:dev];
+        own = x.vertexFunction && [r add:x.vertexFunction as:@"vertex" to:&r->d.vertex device:dev] && [r add:x.fragmentFunction as:@"fragment" to:&r->d.fragment device:dev];
         [r colors:x.colorAttachments];
         [r vertices:x.vertexDescriptor];
         if (@available(macOS 12.0, *)) own = own && rn_link(&r->d.vertex, x.vertexLinkedFunctions, dev, r->held) && (!x.fragmentFunction || rn_link(&r->d.fragment, x.fragmentLinkedFunctions, dev, r->held));
@@ -131,7 +133,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
     });
     return writes[stage];
 }
-- (MTLRenderPipelineReflection *)reflection { return rn_render_reflection(rn_rt_render_reflection(&description_->d)); }
+- (MTLRenderPipelineReflection *)reflection { return rn_render_reflection(rn_rt_render_reflection(&description_->d), description_->functions); }
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0, 0, 0); }

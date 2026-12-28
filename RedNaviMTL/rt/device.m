@@ -153,6 +153,7 @@ void rn_on_big_stack(void (NS_NOESCAPE ^work)(void)) {
 static struct {
     int (*restart_index)(const rn_rt_device *);
     int (*sample_count)(const rn_rt_device *, uint32_t);
+    char *(*function_reflection)(const rn_rt_function *);
 } rn_opt_caps;
 
 static void rn_opt_caps_resolve(void) {
@@ -164,9 +165,16 @@ static void rn_opt_caps_resolve(void) {
             if (rtlib) {
                 rn_opt_caps.restart_index = dlsym(rtlib, "rn_rt_supports_restart_index");
                 rn_opt_caps.sample_count = dlsym(rtlib, "rn_rt_supports_sample_count");
+                rn_opt_caps.function_reflection = dlsym(rtlib, "rn_rt_function_reflection");
             }
         }
     });
+}
+
+char *rn_function_json(const rn_rt_function *f) {
+    rn_opt_caps_resolve();
+    if (rn_opt_caps.function_reflection) return rn_opt_caps.function_reflection(f);
+    return rn_rt_compute_reflection(f->library, f->name, f->constants, f->nconstants);      // an older library: kernels only, without their linked functions
 }
 
 BOOL rn_supports_restart_index(void) {
