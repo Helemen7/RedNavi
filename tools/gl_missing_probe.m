@@ -33,7 +33,7 @@ static GLuint compile(GLenum type, const char *src, const char *name) {
     return s;
 }
 
-static GLuint link(GLuint prog, const char *name) {
+static GLuint linkProgram(GLuint prog, const char *name) {
     glLinkProgram(prog);
     GLint ok = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &ok);
@@ -70,7 +70,7 @@ static int probe_point_size(void) {
     GLuint prog = glCreateProgram();
     glAttachShader(prog, v); glAttachShader(prog, f);
     glDeleteShader(v); glDeleteShader(f);
-    if (!link(prog, "point program")) { glDeleteProgram(prog); return 1; }
+    if (!linkProgram(prog, "point program")) { glDeleteProgram(prog); return 1; }
 
     const int W = 64, H = 64;
     GLuint fbo = 0, tex = 0, vao = 0, vbo = 0;
@@ -129,7 +129,7 @@ static int probe_point_size(void) {
     return ok ? 0 : 1;
 }
 
-// Geometry shader (core in 3.2): passthrough GS must keep the triangle.
+// Geometry shader (core in 3.2): the GS must run. It moves the triangle to the left half and passes a colour to the fragment shader.
 static int probe_geometry_shader(void) {
     static const char *vs =
         "#version 330 core\n"
@@ -139,14 +139,21 @@ static int probe_geometry_shader(void) {
         "#version 330 core\n"
         "layout(triangles) in;\n"
         "layout(triangle_strip, max_vertices=3) out;\n"
+        "out vec3 c;\n"
         "void main(){\n"
-        "  for(int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+        "  for(int i = 0; i < 3; i++) {\n"
+        "    vec4 p = gl_in[i].gl_Position;\n"
+        "    gl_Position = vec4(p.x * 0.5 - 0.5, p.y, p.z, p.w);\n"
+        "    c = vec3(0.0, 1.0, 0.0);\n"
+        "    EmitVertex();\n"
+        "  }\n"
         "  EndPrimitive();\n"
         "}\n";
     static const char *fs =
         "#version 330 core\n"
+        "in vec3 c;\n"
         "out vec4 frag;\n"
-        "void main(){ frag = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+        "void main(){ frag = vec4(c, 1.0); }\n";
 
     GLuint v = compile(GL_VERTEX_SHADER, vs, "gs vs");
     GLuint g = compile(GL_GEOMETRY_SHADER, gs, "gs");
@@ -155,7 +162,7 @@ static int probe_geometry_shader(void) {
     GLuint prog = glCreateProgram();
     glAttachShader(prog, v); glAttachShader(prog, g); glAttachShader(prog, f);
     glDeleteShader(v); glDeleteShader(g); glDeleteShader(f);
-    if (!link(prog, "geometry program")) { glDeleteProgram(prog); return 1; }
+    if (!linkProgram(prog, "geometry program")) { glDeleteProgram(prog); return 1; }
 
     const int W = 64, H = 64;
     GLuint fbo = 0, tex = 0, vao = 0, vbo = 0;
@@ -178,11 +185,12 @@ static int probe_geometry_shader(void) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glFinish();
 
-    uint8_t p[4] = {0};
-    readPixel(W / 2, H / 2, W, H, p);
+    uint8_t left[4] = {0}, right[4] = {0};
+    readPixel(W / 4, H / 2, W, H, left);
+    readPixel(3 * W / 4, H / 2, W, H, right);
     GLenum err = glGetError();
-    printf("  geometry shader: center=(%u,%u,%u)%s\n", p[0], p[1], p[2], err ? " (GL error)" : "");
-    const int ok = (p[1] > 128 && p[0] < 32 && !err);
+    printf("  geometry shader: left=(%u,%u,%u) right=(%u,%u,%u)%s\n", left[0], left[1], left[2], right[0], right[1], right[2], err ? " (GL error)" : "");
+    const int ok = (left[1] > 128 && left[0] < 32 && right[1] < 32 && !err);
     printf("  geometry shader: %s\n", ok ? "PASS" : "FAIL (not supported / not wired)");
     glDeleteBuffers(1, &vbo); glDeleteVertexArrays(1, &vao);
     glDeleteTextures(1, &tex); glDeleteFramebuffers(1, &fbo);
@@ -210,7 +218,20 @@ static int probe_transform_feedback(void) {
     glDeleteShader(v); glDeleteShader(f);
     const char *varyings[] = {"outv"};
     glTransformFeedbackVaryings(prog, 1, varyings, GL_INTERLEAVED_ATTRIBS);
-    if (!link(prog, "xfb program")) { glDeleteProgram(prog); return 1; }
+    if (!linkProgram(prog, "xfb program")) { glDeleteProgram(prog); return 1; }
+
+    const int W = 16, H = 16;
+    GLuint fbo = 0, tex = 0;
+    glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        printf("  transform feedback: framebuffer incomplete\n");
+        glDeleteProgram(prog);
+        return 1;
+    }
+    glViewport(0, 0, W, H);
 
     const float input[4] = {1.0f, 2.0f, 3.0f, 4.0f};
     const float want[4] = {3.0f, 5.0f, 7.0f, 9.0f};
@@ -244,6 +265,7 @@ static int probe_transform_feedback(void) {
     printf("  transform feedback: %s\n", ok ? "PASS" : "FAIL (not supported / not wired)");
 
     glDeleteBuffers(1, &tbo); glDeleteBuffers(1, &vbo); glDeleteVertexArrays(1, &vao);
+    glDeleteTextures(1, &tex); glDeleteFramebuffers(1, &fbo);
     glDeleteProgram(prog);
     return ok ? 0 : 1;
 }
