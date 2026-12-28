@@ -39,6 +39,11 @@ void rn_argument_install(Class k, Class sup);
 void rn_stitch_install(Class k, Class sup);
 void rn_indirect_install(Class k, Class sup);
 void rn_residency_install(Class k, Class sup);
+void rn_archive_install(Class k, Class sup);
+// ---- binary archives (archive.m): the digest a pipeline is known by, and whether one that must come from an archive (MTLPipelineOptionFailOnBinaryArchiveMiss) is in none of `archives`.
+NSData *rn_compute_key(const rn_rt_function *f, const rn_rt_compute_options *o);
+NSData *rn_render_key(const rn_rt_render_desc *d);
+BOOL rn_archive_missed(NSUInteger options, NSArray *archives, NSData *(^key)(void), NSError *__strong *error);
 NSData *rn_gl_bitcode(NSData *request);      // gl.m
 BOOL rn_stitching_signature(const rn_rt_library *l, uint32_t i, id __strong *result, NSArray *__strong *arguments);      // reflect.m: a [[stitchable]] function's private returnType and arguments
 void rn_gl_committed(id<MTLCommandBuffer> c);
@@ -199,6 +204,7 @@ RNWrites rn_texture_writes(NSArray *bindings);      // all of them for nil
 @public
     rn_rt_render_pipeline *p;
 }
+- (NSData *)archiveKey;
 - (RNWrites)textureWrites:(int)stage;      // vertex, fragment, object, mesh
 @end
 
@@ -212,7 +218,8 @@ RNWrites rn_texture_writes(NSArray *bindings);      // all of them for nil
 @public
     rn_rt_compute_pipeline *p;
 }
-+ (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)error;
++ (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc options:(NSUInteger)options error:(NSError **)error;
+- (NSData *)archiveKey;
 - (RNWrites)textureWrites;
 @end
 

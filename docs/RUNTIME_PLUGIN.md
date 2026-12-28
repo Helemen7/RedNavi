@@ -35,7 +35,7 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | Textures over protected IOSurfaces (a film with copy protection on the screen) | ends WindowServer | works in a program of its own (`rt_protected_test`, RX 7700 XT, 2026-12-27); a film with WindowServer on this plug-in was not tried |
 | Argument buffers written by hand (`gpuAddress`, `gpuResourceID`) | works | works |
 | Argument encoder from a function, with its reflection | works, reflection not checked | works (`rt_reflection_test`) |
-| Argument encoder from a buffer binding of a reflection | not checked | works (`rt_reflection_test`, on lavapipe only) |
+| Argument encoder from a buffer binding of a reflection | not checked | works (`rt_reflection_test`) |
 | Argument encoder from `MTLArgumentDescriptor`s | crashes | works |
 | Visible function tables, compute and render | compute only | works (also `function_table_test`) |
 | Libraries compiled from source, with function constants | works | works: the plug-in reads the metallib out of Metal's library and makes its own library of it |
@@ -45,7 +45,7 @@ Measured on the RX 7800 XT on 2026-12-26, old plug-in against the runtime plug-i
 | CoreImage | works | works: 17 filter chains give the old plug-in's pixel (`ci_test`); kernels from source work, and stitchable functions state their types as an Intel driver does (`ci_kernel_test`) |
 | MetalPerformanceShaders | works | works for the kernels tried |
 | Dynamic libraries | missing | missing |
-| Binary archives | refused | refused |
+| Binary archives | refused | works (`rt_archive_test`) |
 | Indirect command buffers, compute | works | works for commands the CPU encodes (`icb_test`) |
 | Indirect command buffers, render | missing | works for commands the CPU encodes; a shader cannot encode them |
 | Depth bounds | missing | refused |
@@ -78,7 +78,7 @@ No game or application with mesh shaders was tried, and no other card.
 
 ## Testing without the card
 
-`scripts/test_lavapipe.sh` runs the plug-in's test programs on any Mac over Mesa's lavapipe, Vulkan on the CPU. On an Intel Mac on 2026-12-27 they gave the same results as on the RX 7800 XT, with two exceptions in what lavapipe itself offers: `rt_compute_test` fails its check of the GPU's times against the host's, and `rt_features_test` lacks some more sample counts. It says nothing about RADV, the kext or speed.
+`scripts/test_lavapipe.sh` runs the plug-in's test programs on any Mac over Mesa's lavapipe, Vulkan on the CPU. On an Intel Mac on 2026-12-27 they gave the same results as on the RX 7800 XT, with three exceptions: `rt_compute_test` fails its check of the GPU's times against the host's, and `rt_features_test` lacks some more sample counts and hangs in its IO queue part, which its limit of 60 s ends (the cause is not known; the same part passes on the card). It says nothing about RADV, the kext or speed.
 
 ## OpenGL
 
@@ -128,7 +128,7 @@ Checked besides: a change to 60 Hz and back (the clock follows in both), the Web
 
 ## Known from reading the code, not yet tried
 
-- A texture over an IOSurface that a shader reaches only through an argument buffer, without `useResource:`, is neither loaded from nor written back to the surface; Metal asks for that call. One that a residency set of the command buffer or its queue names is loaded (`rt_reflection_test`, on lavapipe only), but what a shader writes to it goes back only with `useResource:usage:`.
+- A texture over an IOSurface that a shader reaches only through an argument buffer, without `useResource:`, is neither loaded from nor written back to the surface; Metal asks for that call. One that a residency set of the command buffer or its queue names is loaded (`rt_reflection_test`), but what a shader writes to it goes back only with `useResource:usage:`.
 - A library that stays Metal's own (a dynamic one) has its functions converted one by one, and their constant values are lost (`rn_own_function`).
 - An indirect command buffer is replayed by the CPU as it is executed (`rt/icb.m`): a range or a command that the GPU writes earlier in the same command buffer is not seen.
-- Parts upstream's runtime does not have (`docs/METAL-COVERAGE.md` at the pin): argument encoders, stitching, sparse resources, depth bounds, vertex amplification, Metal 4, IO queues, ray tracing, tile shaders. Binary archives are the consumer's job.
+- Parts upstream's runtime does not have (`docs/METAL-COVERAGE.md` at the pin): argument encoders, stitching, sparse resources, depth bounds, vertex amplification, Metal 4, IO queues, ray tracing, tile shaders. Binary archives are the consumer's job: `RedNaviMTL/rt/archive.m` keeps the digests of the pipelines added to one, not their machine code, which stays in the runtime's own cache on disk. So an archive answers whether a pipeline is in it (`MTLPipelineOptionFailOnBinaryArchiveMiss`), and copying its file to another Mac does not save the compilation there. Tile pipelines are refused.
