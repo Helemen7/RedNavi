@@ -111,6 +111,8 @@ void rn_surface_wrote_by_cpu(RNSurface *s);
 - (void)enqueueOn:(rn_rt_queue *)q;
 - (void)storeIn:(rn_rt_command_buffer *)c;    // what was written so far goes to the pages here
 - (int)commit:(rn_rt_command_buffer *)c queue:(rn_rt_queue *)q device:(id<MTLDevice>)d owner:(id)owner failForTest:(BOOL)fail;
+- (void)waitSubmitted;                        // until the driver has the work of a committed one that stores surfaces, a second at most
+- (BOOL)storesSurfaces;                       // once committed: whether it copies back into pages, which other processes read
 - (void)finish;                               // does what follows completion, if the command buffer has completed
 @end
 
@@ -236,6 +238,7 @@ RNWrites rn_texture_writes(NSArray *bindings);      // all of them for nil
 @interface RedNaviMTLCommandQueue : NSObject <MTLCommandQueue> {
 @public
     rn_rt_queue *q;
+    __weak RNRecord *writer;      // of the last command buffer committed that stores surfaces
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)d max:(NSUInteger)max;
 @end
