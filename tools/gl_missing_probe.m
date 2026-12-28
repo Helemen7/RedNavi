@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 vv1raq and RedNavi contributors
 
 // Probes for the remaining OpenGL gaps in issue #79: fixed-function point size, geometry shaders, and transform feedback.
