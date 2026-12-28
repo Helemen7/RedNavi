@@ -9,7 +9,7 @@
 // FAIL there until GPU-side ICB execution / deferred range read exists.
 //
 // Build: clang -fobjc-arc -framework Metal -framework Foundation tools/icb_gpu_range_test.m -o icb_gpu_range_test
-// Not tested (written on Windows; needs a run on macOS with the runtime plug-in).
+// Passes on an Intel GPU with Apple's driver (macOS 26). Not run in this form on the RX 7800 XT with the runtime plug-in.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <string.h>

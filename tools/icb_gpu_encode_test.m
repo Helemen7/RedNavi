@@ -9,7 +9,7 @@
 // CPU-encoded commands, so this is expected to FAIL until GPU-side ICB support exists.
 //
 // Build: clang -fobjc-arc -framework Metal -framework Foundation tools/icb_gpu_encode_test.m -o icb_gpu_encode_test
-// Not tested (written on Windows; needs a run on macOS with the runtime plug-in; MSL/binding details may need adjustment).
+// Passes on an Intel GPU with Apple's driver (macOS 26). Not run in this form on the RX 7800 XT with the runtime plug-in.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <string.h>
