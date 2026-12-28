@@ -28,6 +28,15 @@ static NSString *const src = @
 
 enum { N = 32 };
 
+static id<MTLComputePipelineState> makePipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, BOOL indirect, NSError **err) {
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) return nil;
+    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = fn;
+    d.supportIndirectCommandBuffers = indirect;
+    return [dev newComputePipelineStateWithDescriptor:d options:0 reflection:nil error:err];
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
@@ -36,14 +45,14 @@ int main(void) {
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
         if (!lib) { printf("library: %s\n", err.localizedDescription.UTF8String); return 2; }
-        id<MTLComputePipelineState> mul = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mul"] error:&err];
-        id<MTLComputePipelineState> add = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"add"] error:&err];
-        id<MTLComputePipelineState> writeRange = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"write_range"] error:&err];
+        id<MTLComputePipelineState> mul = makePipeline(dev, lib, @"mul", YES, &err);
+        id<MTLComputePipelineState> add = makePipeline(dev, lib, @"add", YES, &err);
+        id<MTLComputePipelineState> writeRange = makePipeline(dev, lib, @"write_range", NO, &err);
         if (!mul || !add || !writeRange) { printf("pipelines: %s\n", err.localizedDescription.UTF8String); return 2; }
 
         MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
         d.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
-        d.inheritPipelineState = YES;
+        d.inheritPipelineState = NO;
         d.inheritBuffers = NO;
         d.maxKernelBufferBindCount = 2;
         id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:4 options:0];
@@ -62,9 +71,9 @@ int main(void) {
         // cmd 2: out[2][t] = t + 30  (add, own pipeline)
         for (int i = 0; i < 3; i++) {
             id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:i];
+            [c setComputePipelineState:i == 2 ? add : mul];
             [c setKernelBuffer:out[i] offset:0 atIndex:0];
             [c setKernelBuffer:mulBy[i] offset:0 atIndex:1];
-            if (i == 2) [c setComputePipelineState:add];
             [c concurrentDispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(N, 1, 1)];
         }
 
@@ -89,7 +98,10 @@ int main(void) {
 
         // 2) Execute ICB using the range the GPU just wrote (same command buffer).
         ce = [cb computeCommandEncoder];
-        [ce setComputePipelineState:mul];
+        for (int i = 0; i < 3; i++) {
+            [ce useResource:out[i] usage:MTLResourceUsageWrite];
+            [ce useResource:mulBy[i] usage:MTLResourceUsageRead];
+        }
         [ce executeCommandsInBuffer:icb indirectBuffer:rangeBuf indirectBufferOffset:0];
         [ce endEncoding];
 
