@@ -299,6 +299,8 @@ test:
 	./build/vram_pool_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/vmid_sched_test.cpp -o build/vmid_sched_test
 	./build/vmid_sched_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/boost_test.cpp -o build/boost_test
+	./build/boost_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/display_policy_test.cpp -o build/display_policy_test
 	./build/display_policy_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNaviAccel2 tests/host/accel_abi_test.cpp -o build/accel_abi_test

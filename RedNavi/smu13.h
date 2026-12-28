@@ -31,6 +31,7 @@
 #define PPSMC_MSG_SetSoftMinByFreq 0x19      // smu_v13_0_0_ppsmc.h; argument (PPCLK_e << 16) | MHz
 #define PPSMC_MSG_SetSoftMaxByFreq 0x1A
 #define PPSMC_MSG_SetHardMinByFreq 0x1B
+#define PPSMC_MSG_SetWorkloadMask 0x24       // argument: one bit for each profile (rn_boost.h)
 #define PPSMC_MSG_AllowGfxOff 0x28
 #define PPSMC_MSG_DisallowGfxOff 0x29
 #define PPSMC_MSG_GetRunningSmuFeaturesLow 0xC
