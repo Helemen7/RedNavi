@@ -157,6 +157,7 @@ static RNRenderDescription *rn_describe(id<MTLDevice> dev, id desc, NSError **er
 static RedNaviMTLRenderPipelineState *rn_pipeline(id<MTLDevice> dev, id desc, NSUInteger options, MTLRenderPipelineReflection *__strong *reflection, NSError **error) {
     if (error) *error = nil;
     if (reflection) *reflection = nil;
+    if (rn_preloaded_libraries_unsupported(desc, error)) return nil;
     __block RedNaviMTLRenderPipelineState *s = nil;
     __block MTLRenderPipelineReflection *refl = nil;
     __block NSError *err = nil;
