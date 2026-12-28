@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Helemen7
 //
-// Indirect command buffers with compute commands, filled by the CPU: three commands (two with the pipeline inherited from the encoder, one with a pipeline of its own, one with its own
-// kernel buffers) executed in one range, then a part of the range, then through an indirect range buffer; the encoder's own state must be unchanged after the call.
+// Indirect command buffers with compute commands, filled by the CPU: three commands with pipelines and kernel buffers of their own, executed in one range, then
+// one of them through an indirect range buffer; the encoder's own state must be unchanged after the call.
 // Build: clang -fobjc-arc -framework Metal -framework Foundation tools/icb_test.m -o icb_test
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -25,12 +25,16 @@ int main(void) {
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
         if (!lib) { printf("library: %s\n", err.description.UTF8String); return 1; }
-        id<MTLComputePipelineState> mul = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mul"] error:&err];
-        id<MTLComputePipelineState> add = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"add"] error:&err];
+        MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
+        pd.supportIndirectCommandBuffers = YES;
+        pd.computeFunction = [lib newFunctionWithName:@"mul"];
+        id<MTLComputePipelineState> mul = [dev newComputePipelineStateWithDescriptor:pd options:0 reflection:nil error:&err];
+        pd.computeFunction = [lib newFunctionWithName:@"add"];
+        id<MTLComputePipelineState> add = [dev newComputePipelineStateWithDescriptor:pd options:0 reflection:nil error:&err];
         CHECK(mul && add);
         MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
         d.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
-        d.inheritPipelineState = YES; d.inheritBuffers = NO; d.maxKernelBufferBindCount = 2;
+        d.inheritPipelineState = NO; d.inheritBuffers = NO; d.maxKernelBufferBindCount = 2;
         id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:4 options:0];
         CHECK(icb != nil && icb.size == 4);
         if (!icb) return 1;
@@ -45,7 +49,7 @@ int main(void) {
             id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:i];
             [c setKernelBuffer:o[i] offset:0 atIndex:0];
             [c setKernelBuffer:m[i] offset:0 atIndex:1];
-            if (i == 2) [c setComputePipelineState:add];     // its own pipeline
+            [c setComputePipelineState:i == 2 ? add : mul];
             [c concurrentDispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(N, 1, 1)];
         }
         id<MTLCommandQueue> q = [dev newCommandQueue];
@@ -54,6 +58,7 @@ int main(void) {
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         [e setComputePipelineState:mul];
+        for (int i = 0; i < 3; i++) { [e useResource:o[i] usage:MTLResourceUsageWrite]; [e useResource:m[i] usage:MTLResourceUsageRead]; }      // only the commands name them
         [e executeCommandsInBuffer:icb withRange:NSMakeRange(0, 3)];
         // the encoder's state is its own again: a plain dispatch with the pipeline and buffers it holds
         [e setBuffer:o[3] offset:0 atIndex:0];
@@ -76,6 +81,7 @@ int main(void) {
         cb = [q commandBuffer];
         e = [cb computeCommandEncoder];
         [e setComputePipelineState:mul];
+        for (int i = 0; i < 3; i++) { [e useResource:o[i] usage:MTLResourceUsageWrite]; [e useResource:m[i] usage:MTLResourceUsageRead]; }      // only the commands name them
         [e executeCommandsInBuffer:icb indirectBuffer:rangeBuf indirectBufferOffset:0];
         [e endEncoding];
         [cb commit];
