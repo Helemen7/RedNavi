@@ -12,7 +12,10 @@
 //    was committed after that (its place in the order is before that load). The load sets `agreed` to the seed at commit;
 //  - a second command buffer committed before the first has completed therefore finds `agreed` equal to the seed, loads nothing, and runs after the first on the private texture;
 //  - a written surface is copied back to the pages at the end of the command buffer (and before an event it signals);
-//  - at completion the seed is moved with an empty lock and unlock. `agreed` follows it only if the seed was still `agreed` before the move, that is, if nobody else wrote the surface
+//  - once the driver has the command buffer the seed is moved with an empty lock and unlock, and again at completion. The first is for other processes that read with the GPU (WindowServer):
+//    the kext runs the work of all processes in the order it gets it, so what they load from then on is the new picture. With the second alone, WindowServer took the frame the surface
+//    held before for current whenever the card was still at work on the new one (tools/rt_present_order_test.m). The second is for readers with the CPU. `agreed` follows the seed only if
+//    it was still `agreed` before the move, that is, if nobody else wrote the surface
 //    meanwhile; else the two differ and the next commit loads the pages again. A failed command buffer makes the surfaces it used never loaded (but not one whose pages are behind).
 // A surface leased to the display is one case where the pages fall behind (pagesStale): the private texture is then the only truth and is not loaded from the pages.
 // The other is a protected surface (`sealed`), which has no pages here at all: CoreDisplay's scanout surfaces while a film with copy protection is on the screen. Its private texture
@@ -356,6 +359,7 @@ static void rn_bump(IOSurfaceRef io) {
     rn_rt_queue *queue;
     id keep;                                        // the command buffer, from its commit to its completion
     NSMutableArray<RNSurface *> *loads;             // loaded by the preamble
+    dispatch_group_t submission;                    // entered while the driver does not have the work yet
     NSArray<RNSurface *> *counted;                  // IOSurfaceIncrementUseCount held until finish or failed commit
     RedNaviMTLBuffer *picture;                      // a copy of a shown frame, for diagnosis
     size_t pictureW, pictureH;
@@ -365,6 +369,7 @@ static void rn_bump(IOSurfaceRef io) {
 - (instancetype)init {
     if (!(self = [super init])) return nil;
     used = [NSMutableSet new]; written = [NSMutableSet new]; stored = [NSMutableSet new];
+    submission = dispatch_group_create();
     after = [NSMutableArray new]; presents = [NSMutableArray new]; handlers = [NSMutableArray new];
     return self;
 }
@@ -509,6 +514,24 @@ static void rn_bump(IOSurfaceRef io) {
     [written removeAllObjects];
 }
 
+// The seeds of what was copied back into the pages move, and `agreed` with them where nobody else wrote. (rn_state_mutex held)
+- (void)moveSeeds {
+    for (RNSurface *s in stored) {
+        const uint32_t before = IOSurfaceGetSeed(s->io);
+        rn_bump(s->io);
+        if (before == s->agreed && IOSurfaceGetSeed(s->io) == before + 1) s->agreed = before + 1;
+    }
+}
+static void rn_record_submitted(void *context) {
+    RNRecord *r = CFBridgingRelease(context);
+    pthread_mutex_lock(&rn_state_mutex);
+    [r moveSeeds];
+    pthread_mutex_unlock(&rn_state_mutex);
+    dispatch_group_leave(r->submission);
+}
+- (BOOL)storesSurfaces { return stored.count != 0; }
+- (void)waitSubmitted { dispatch_group_wait(submission, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)); }
+
 - (int)commit:(rn_rt_command_buffer *)buffer queue:(rn_rt_queue *)q device:(id<MTLDevice>)d owner:(id)owner failForTest:(BOOL)fail {
     c = buffer; queue = q; keep = owner; failed = fail;
     const BOOL surfaces = used.count != 0 || preamble != NULL;
@@ -521,6 +544,10 @@ static void rn_bump(IOSurfaceRef io) {
     void *context = (void *)CFBridgingRetain(self);
     int ok = rn_rt_command_buffer_on_completed(buffer, rn_record_completed, context);
     if (!ok) CFRelease(context);
+    if (stored.count) {      // `stored` does not change any more
+        dispatch_group_enter(submission);
+        ok = rn_rt_command_buffer_on_submitted(buffer, rn_record_submitted, (void *)CFBridgingRetain(self)) && ok;
+    }
     if (preamble) rn_rt_command_buffer_commit(preamble);
     @synchronized (self) { committed = YES; }      // before commit: a fast GPU completion can run rn_record_completed before this thread continues
     ok = rn_rt_command_buffer_commit(buffer) && ok;
@@ -583,11 +610,7 @@ static void rn_record_completed(void *context) {
         pthread_mutex_lock(&rn_state_mutex);
         for (RNSurface *s in loads) s->loads--;
         if (bad) { for (RNSurface *s in used) if (!s->pagesStale) s->valid = NO; }      // a shown surface keeps its private picture: the pages are older still
-        else for (RNSurface *s in stored) {
-            const uint32_t before = IOSurfaceGetSeed(s->io);
-            rn_bump(s->io);
-            if (before == s->agreed && IOSurfaceGetSeed(s->io) == before + 1) s->agreed = before + 1;
-        }
+        else [self moveSeeds];
         pthread_mutex_unlock(&rn_state_mutex);
         // Release IOSurface use-counts AFTER the written-surface seed bump so producers never recycle before bump completes.
         for (RNSurface *s in counted) IOSurfaceDecrementUseCount(s->io);

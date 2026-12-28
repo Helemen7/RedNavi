@@ -192,6 +192,7 @@ static void rn_let_go(void *context) {
     NSMutableDictionary *user;
     uint64_t number;
     RNRecord *record;      // surfaces, handlers, presents and signals; made at the first of them
+    __weak RNRecord *writer;      // of the last command buffer that stores surfaces, up to this one, on its queue
     RNKept *kept;          // what its encoders were given; the completion's once it is committed
     const void *seen[64];  // the last object kept in each place, by address: most calls name one that is kept already
     os_unfair_lock keeping;      // the encoders of a parallel pass are on their own threads
@@ -279,13 +280,22 @@ static void rn_let_go(void *context) {
     rn_gl_committed(self);
     rn_residency_use(self);
     [self handOver];
-    if (!record) { REFUSE(rn_rt_command_buffer_commit(c)); return; }
+    if (!record) { REFUSE(rn_rt_command_buffer_commit(c)); @synchronized (queue) { writer = queue->writer; } return; }
     // RN_RT_TEST_FAIL (tools/rt_surface_test.m): a command buffer so labelled is treated as failed once it has run, which nothing but a broken card does otherwise.
     static int test = -1;
     if (test < 0) test = getenv("RN_RT_TEST_FAIL") != NULL;
     REFUSE([record commit:c queue:queue->q device:queue.device owner:self failForTest:test && [label isEqualToString:@"rn-test-fail"]]);
+    @synchronized (queue) {
+        if (record.storesSurfaces) queue->writer = record;
+        writer = queue->writer;
+    }
 }
-- (void)waitUntilScheduled { REFUSE(rn_rt_command_buffer_wait_scheduled(c)); }
+// "Scheduled" is when a program hands what the command buffer writes to others: Chromium gives the IOSurface to Core Animation then. The runtime can say it before the driver has the work,
+// and WindowServer's reading would overtake the writing. So it is also waited for the submission of the last command buffer up to this one that stores surfaces.
+- (void)waitUntilScheduled {
+    REFUSE(rn_rt_command_buffer_wait_scheduled(c));
+    [writer waitSubmitted];
+}
 - (void)waitUntilCompleted {
     REFUSE(rn_rt_command_buffer_wait_completed(c));
     [record finish];
@@ -301,7 +311,9 @@ static void rn_handle(void *context) { ((void (^)(void))CFBridgingRelease(contex
     void *context = (void *)CFBridgingRetain([told copy]);
     if (!add(c, rn_handle, context)) { CFRelease(context); rn_refused("adding a handler"); }
 }
-- (void)addScheduledHandler:(MTLCommandBufferHandler)block { [self addHandler:block to:rn_rt_command_buffer_on_scheduled]; }
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+    [self addHandler:^(id<MTLCommandBuffer> x) { [((RedNaviMTLCommandBuffer *)x)->record waitSubmitted]; block(x); } to:rn_rt_command_buffer_on_scheduled];
+}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block { [[self record] handler:^{ @autoreleasepool { block(self); } }]; }
 - (void)encodeSignalEvent:(id<MTLEvent>)ev value:(uint64_t)v {
     RedNaviMTLSharedEvent *x = (RedNaviMTLSharedEvent *)ev;
