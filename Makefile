@@ -237,6 +237,22 @@ endif
 	@echo "built $(RTBUNDLE)"
 mtl-rt: $(RTBUNDLE)
 
+# The registered encoder without the card: its VideoToolbox side, with Apple's software encoder in place of the VCN (tools/rn_vt_encode_fake.m). Not part of `make test`, since it
+# uses private VideoToolbox calls. The same test runs on the card with a built plug-in, see tools/rn_vt_encode_test.m.
+VENC_FAKES := $(foreach f,open_own:open_own session_create:session_create session_destroy:session_destroy get_headers:get_headers update_rate_control:update encode_frame:encode_frame \
+	encode_frame_rgb:encode_frame_rgb wait_writers:wait_writers,-Drn_vk_venc_$(firstword $(subst :, ,$(f)))=fake_$(lastword $(subst :, ,$(f))))
+build/vt_encode_test: tools/rn_vt_encode_test.m tools/rn_vt_encode_fake.m RedNaviVideo/rn_vt_encoder.m RedNaviVideo/rn_vk_video_encode.c $(wildcard RedNaviVideo/*.h)
+	@mkdir -p build
+	clang -arch x86_64 -mmacosx-version-min=12.0 -O1 -g -c -I$(RN_VULKAN_HEADERS) -I/opt/local/include -IRedNaviVideo RedNaviVideo/rn_vk_video_encode.c -o build/vt_encode_core.o
+	clang -arch x86_64 -mmacosx-version-min=12.0 -O1 -g -Wall -Wextra -fobjc-arc -fsanitize=address,undefined $(VENC_FAKES) -I$(RN_VULKAN_HEADERS) -I/opt/local/include -IRedNaviVideo \
+		-framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface tools/rn_vt_encode_test.m tools/rn_vt_encode_fake.m \
+		RedNaviVideo/rn_vt_encoder.m build/vt_encode_core.o -o build/vt_encode_test
+vt-encode-test: build/vt_encode_test
+	RN_VT_ENCODE=1 build/vt_encode_test h264 420v 1280 720 40
+	RN_VT_ENCODE=1 build/vt_encode_test h264 BGRA 1280 720 40
+	RN_VT_ENCODE=1 build/vt_encode_test hevc 420v 1280 720 40
+	RN_VT_ENCODE=1 build/vt_encode_test h264 420v 640 480 1 life
+
 # Both plug-ins in one bundle, chosen for each process by RedNaviMTL/rt/loader.c: what a release holds (scripts/package_release.sh). The old one (compute.m) is built here too;
 # RN_OLDVK is the folder with its libraries: librn_air2spirv.dylib (rn-air2spirv, branch legacy), libLLVM.dylib and what they need, rn_icd.json, the FFmpeg pair. Both get the RADV of
 # RN_RADV, so that a release has one.
