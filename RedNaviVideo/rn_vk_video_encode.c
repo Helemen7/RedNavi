@@ -2410,6 +2410,10 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
     rc_info.virtualBufferSizeInMs = s->cfg.low_latency ? 200u : 1000u;
     rc_info.initialVirtualBufferSizeInMs = s->cfg.low_latency ? 100u : 500u;
 
+    // The buffer above does not hold a key frame back: at 1.5 Mbit/s one of 396 kB came out, which is two seconds of the line.
+    const uint64_t frame_limit = s->cfg.target_bitrate_bps / 8u * s->cfg.max_frame_ms / 1000u;
+    const uint32_t max_frame = frame_limit > UINT32_MAX ? UINT32_MAX : (uint32_t)frame_limit;
+
     if (s->cfg.codec == RN_VENC_H264) {
         h264_rc_info.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_RATE_CONTROL_INFO_KHR;
         h264_rc_info.flags = VK_VIDEO_ENCODE_H264_RATE_CONTROL_REGULAR_GOP_BIT_KHR |
@@ -2421,6 +2425,8 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
         rc_info.pNext = &h264_rc_info;
         if (rc_info.layerCount) {
             h264_rc_layer.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_RATE_CONTROL_LAYER_INFO_KHR;
+            h264_rc_layer.useMaxFrameSize = max_frame ? VK_TRUE : VK_FALSE;
+            h264_rc_layer.maxFrameSize.frameISize = h264_rc_layer.maxFrameSize.framePSize = h264_rc_layer.maxFrameSize.frameBSize = max_frame;
             rc_layer.pNext = &h264_rc_layer;
         }
     } else if (s->cfg.codec == RN_VENC_HEVC) {
@@ -2434,6 +2440,8 @@ static int submit_slot_work(rn_vk_venc_session_t *s,
         rc_info.pNext = &h265_rc_info;
         if (rc_info.layerCount) {
             h265_rc_layer.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_RATE_CONTROL_LAYER_INFO_KHR;
+            h265_rc_layer.useMaxFrameSize = max_frame ? VK_TRUE : VK_FALSE;
+            h265_rc_layer.maxFrameSize.frameISize = h265_rc_layer.maxFrameSize.framePSize = h265_rc_layer.maxFrameSize.frameBSize = max_frame;
             rc_layer.pNext = &h265_rc_layer;
         }
     } else if (s->cfg.codec == RN_VENC_AV1) {

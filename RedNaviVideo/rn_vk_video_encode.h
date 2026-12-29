@@ -81,6 +81,7 @@ typedef struct {
     bool                 low_latency;
     uint32_t             max_b_frames;       // 0..2; forced 0 when low_latency is true
     bool                 allow_frame_reordering;
+    uint32_t             max_frame_ms;       // no picture larger than what target_bitrate_bps sends in this time; 0 = no limit
 } rn_vk_venc_config_t;
 
 // Input NV12/P010 planes for encoding.
