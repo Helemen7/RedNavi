@@ -347,7 +347,7 @@ static OSStatus rn_register(FourCharCode codec, CFStringRef name) {
 // registered as hardware accelerated is picked for sessions that want one (VTIsHardwareDecodeSupported turns true). The Metal plug-in is loaded into every Metal
 // client, VTDecoderXPCService included, so it registers the decoder at load. Only where the kext says the VCN works (vcn-ready on the probe),
 // so that everywhere else VideoToolbox keeps its own software decoder. The file /Users/Shared/rednavi-vtdec-off turns it off. WindowServer never.
-static BOOL rn_vcn_ready(void) {
+BOOL rn_vcn_ready(void) {                                            // rn_vt_encoder.m asks too
     io_service_t probe = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("RedNaviProbe"));
     if (!probe) return NO;
     CFTypeRef v = IORegistryEntryCreateCFProperty(probe, CFSTR("vcn-ready"), kCFAllocatorDefault, 0);

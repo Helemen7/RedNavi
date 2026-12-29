@@ -213,8 +213,8 @@ RN_M2RT ?= build/rn-m2rt
 RN_RADV ?=
 RN_VKLIBS ?= /opt/local/lib/libvulkan.1.dylib /opt/local/lib/libelf.0.dylib /opt/local/lib/libzstd.1.dylib /opt/local/lib/libSPIRV-Tools.dylib
 RTBUNDLE := $(OUT)/rt/RedNaviMTLDriver.bundle
-# The VideoToolbox decoder on the VCN, which the plug-in registers in every Metal client (RedNaviVideo, BSD-3-Clause).
-RT_VIDEO := RedNaviVideo/rn_vt_decoder.m RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c
+# The VideoToolbox decoder on the VCN, which the plug-in registers in every Metal client, and the encoder, which it registers where that is asked for (RedNaviVideo, BSD-3-Clause).
+RT_VIDEO := RedNaviVideo/rn_vt_decoder.m RedNaviVideo/rn_vt_encoder.m RedNaviMTL/rn_vt_bridge.m RedNaviVideo/rn_vk_video.c RedNaviVideo/rn_vk_video_encode.c RedNaviVideo/rn_vk_venc_device.c
 RT_FFMPEG ?= $(wildcard $(RN_FFMPEG_DIR)/lib/libavcodec.??.dylib $(RN_FFMPEG_DIR)/lib/libavutil.??.dylib)
 $(RTBUNDLE): $(RN_RADV) scripts/vk_relocate.sh RedNaviMTL/plugin.m $(wildcard RedNaviMTL/rt/*.m RedNaviMTL/rt/*.h) RedNaviMTL/Info.plist RedNavi/rn_uapi.h $(RN_M2RT)/target/release/librn_m2rt.dylib $(RN_M2RT)/include/rn_m2rt.h $(RT_VIDEO) $(wildcard RedNaviVideo/*.h) RedNaviMTL/rn_vt_bridge.h
 	@mkdir -p $(RTBUNDLE)/Contents/MacOS $(RTBUNDLE)/Contents/Resources/vk

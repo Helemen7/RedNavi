@@ -70,6 +70,7 @@ Files with an SPDX-License-Identifier: BSD-3-Clause header (outside contribution
   RedNaviVideo/rn_vk_video_encode.c
   RedNaviVideo/rn_vk_video_encode.h
   RedNaviVideo/rn_vt_decoder.m
+  RedNaviVideo/rn_vt_encoder.m
   mesa-bridge/src/ac_apple_iokit.c
   scripts/package_metal_test.sh
   tests/host/accel_abi_test.cpp
