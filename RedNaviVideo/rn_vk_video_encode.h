@@ -230,6 +230,10 @@ int rn_vk_venc_update_rate_control(rn_vk_venc_session_t *session,
 int rn_vk_venc_get_headers(rn_vk_venc_session_t *session, uint8_t *dst, size_t dst_cap, size_t *out_size);
 uint8_t rn_vk_venc_session_av1_level(const rn_vk_venc_session_t *session);
 
+// Wait until the graphics work that was submitted before this call is done, that of other processes too: the kext runs it in the order it comes. A picture from another process (a captured
+// screen) may still be on its way into its surface when we are handed it, and no lock of the surface waits for the card. 0 when it is done, or when there is no such queue.
+int rn_vk_venc_wait_writers(rn_vk_venc_session_t *session);
+
 // Encode a single NV12/P010 frame into Annex-B bitstream output.
 // When B-frame reordering is active (max_b_frames > 0), returns 0 with
 // out_frame->bitstream_size == 0 while buffering; drain ready frames via

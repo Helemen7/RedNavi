@@ -3017,6 +3017,35 @@ static int encode_reordered_yuv(rn_vk_venc_session_t *s, uint8_t *owned_yuv,
     return (got < 0) ? got : 0;
 }
 
+int rn_vk_venc_wait_writers(rn_vk_venc_session_t *s) {
+    if (!s) return -EINVAL;
+    if (!s->separate_tx_queue) return 0;
+    rn_vk_venc_ctx_t *c = s->ctx;
+    rn_vk_venc_ring_slot_t *slot = &s->slots[0];                    // free between two pictures, as encoding waits for the end of each
+    const VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
+    c->pfnResetCmdBuf(slot->tx_cmd, 0);
+    if (c->pfnBeginCmdBuf(slot->tx_cmd, &cbi) != VK_SUCCESS) return -EIO;
+    VkMemoryBarrier all;
+    memset(&all, 0, sizeof(all));
+    all.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    all.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    all.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
+    c->pfnCmdBarrier(slot->tx_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &all, 0, NULL, 0, NULL);
+    if (c->pfnEndCmdBuf(slot->tx_cmd) != VK_SUCCESS) return -EIO;
+    VkSubmitInfo sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    sub.commandBufferCount = 1u;
+    sub.pCommandBuffers = &slot->tx_cmd;
+    c->pfnResetFences(c->device, 1u, &slot->tx_fence);
+    if (c->pfnQueueSubmit(c->transfer_queue, 1u, &sub, slot->tx_fence) != VK_SUCCESS) return -EIO;
+    if (c->pfnWaitForFences(c->device, 1u, &slot->tx_fence, VK_TRUE, 5000000000ull) != VK_SUCCESS) {
+        s->timed_out = true;
+        return -ETIMEDOUT;
+    }
+    return 0;
+}
+
 int rn_vk_venc_encode_frame(rn_vk_venc_session_t *s,
                             const rn_vk_venc_frame_in_t *in_frame,
                             rn_vk_venc_frame_out_t *out_frame) {
