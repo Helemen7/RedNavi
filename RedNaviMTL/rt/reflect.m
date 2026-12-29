@@ -94,7 +94,8 @@ TYPE(rn_texture_reference, RNTextureReference)
 @interface RNBinding : NSObject <MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding> { @public NSDictionary *d; RedNaviMTLFunction *function; }
 @end
 @implementation RNBinding
-- (NSString *)name { return d[@"name"]; }
+// A buffer of the vertex descriptor is no argument of the function: it keeps the runtime's name.
+- (NSString *)name { return function && function->gl && ![d[@"name"] hasPrefix:@"vertexBuffer."] ? rn_gl_name(function.functionType, self.type, self.index) : d[@"name"]; }
 - (MTLBindingType)type { return (MTLBindingType)U("binding"); }
 - (MTLBindingAccess)access { return (MTLBindingAccess)U("access"); }
 - (NSUInteger)index { return U("index"); }

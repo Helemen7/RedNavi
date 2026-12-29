@@ -45,6 +45,7 @@ NSData *rn_compute_key(const rn_rt_function *f, const rn_rt_compute_options *o);
 NSData *rn_render_key(const rn_rt_render_desc *d);
 BOOL rn_archive_missed(NSUInteger options, NSArray *archives, NSData *(^key)(void), NSError *__strong *error);
 NSData *rn_gl_bitcode(NSData *request);      // gl.m
+NSString *rn_gl_name(MTLFunctionType stage, MTLBindingType kind, NSUInteger index);      // gl.m: an argument of an OpenGL function
 BOOL rn_stitching_signature(const rn_rt_library *l, uint32_t i, id __strong *result, NSArray *__strong *arguments);      // reflect.m: a [[stitchable]] function's private returnType and arguments
 void rn_gl_committed(id<MTLCommandBuffer> c);
 BOOL rn_gl_idle(void);                 // none of the command buffers committed since is still running
@@ -173,6 +174,7 @@ MTLSharedTextureHandle *rn_shared_texture_handle(RedNaviMTLTexture *t);
     RedNaviMTLLibrary *lib;
     NSString *symbol;                     // the name in the library; -name answers the specialized one where there is one
     NSArray<NSDictionary *> *constants;   // @"index" or @"name", @"type", @"data"
+    BOOL gl;                              // made for the OpenGL renderer (gl.m)
 }
 @end
 

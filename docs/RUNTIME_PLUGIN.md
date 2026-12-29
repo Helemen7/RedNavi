@@ -82,7 +82,7 @@ No game or application with mesh shaders was tried, and no other card.
 
 ## OpenGL
 
-`RedNaviMTL/rt/gl.m` makes the functions: Apple's `libGLVMPlugin` generates an LLVM module from the renderer's request, the module is stated as Metal (the runtime refuses the language names "OpenGL GLSL" and "OpenGL Program", and a module that asks for fast math both on and off) and its arguments get the names the renderer binds them by. A uniform block `k` is at AIR buffer 18 + k in a vertex function and 2 + k in a fragment function. In a GL pass the runtime is given `(znear + zfar) / 2` as `znear`, because the renderer passes `glDepthRange` as the Intel and AMD drivers take it and the runtime maps as an Apple GPU does; lists restart at the restart index too.
+`RedNaviMTL/rt/gl.m` makes the functions: Apple's `libGLVMPlugin` generates an LLVM module from the renderer's request, which the runtime takes as it is since metal2vulkan `36a445d8`. The module does not name its arguments, so the reflection answers the names the renderer binds them by (`rn_gl_name`). A uniform block `k` is at AIR buffer 18 + k in a vertex function and 2 + k in a fragment function. In a GL pass the runtime is given `(znear + zfar) / 2` as `znear`, because the renderer passes `glDepthRange` as the Intel and AMD drivers take it and the runtime maps as an Apple GPU does; lists restart at the restart index too.
 
 Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`). Not tried: geometry shaders, transform feedback.
 
