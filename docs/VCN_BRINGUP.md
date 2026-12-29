@@ -128,6 +128,7 @@ which was made for the old plug-in and offered it by rewriting the import tables
 - **Discord's Electron client.** VideoToolbox refuses `EnableLowLatencyRateControl` with -12902 before it asks a registered encoder, as its rate control looks for Apple's own
   hardware. The Rust client (2.0.102170) asks again without it. The Electron client (0.0.429) encodes VP8 on the CPU instead. `RedNaviVideo/rn_vt_lowlatency.m` asks again for it: it
   rebinds that one function, and only where the main bundle is `com.hnc.Discord*`. `RN_VT_ENCODE_LOW_LATENCY=0` turns it off.
+  This changes the running Discord client, which Discord's terms may not allow.
 
 **Measured on the RX 7700 XT** (Ryzen 5 7500F, macOS 26.7.5, 3440x1440), without a queue reset:
 
@@ -150,7 +151,18 @@ A share of the whole screen in Discord while a window is moved, at most 9 Mbit/s
 
 These are single runs of one to three minutes, by hand, so the movement was not the same in each.
 
+**On the RX 7800 XT** (macOS 26.7.3, 2026-12-29) the same test programs pass, at 60 pictures a second where they are paced:
+
+| Test | Median to the callback | Worst |
+|---|---|---|
+| H.264, 2560x1440 | 6.6 ms | 18.5 ms |
+| H.264, 3840x2160 | 13.5 ms | 32.4 ms |
+| H.264, 2560x1440, while the VCN decodes H.264 and HEVC clips | 6.9 ms | 16.7 ms |
+| H.264, 2560x1440, under a compute load (`gpu_bench`) | 23.5 ms | 226.7 ms |
+
+HEVC at 3840x2160 reaches 83 pictures a second. Of 334 pictures of the screen, none was encoded with an old content.
+
 **Without a card** `make vt-encode-test` runs the VideoToolbox side with Apple's software encoder behind the same functions, under the address and undefined-behaviour sanitizers.
 
-**Not checked:** a share of more than a few minutes, a share next to a game, HEVC and BGRA pictures of the screen, OBS and browsers, other cards. The VCN queue still has no reset: if a
+**Not checked:** a share of more than a few minutes, a share next to a game, HEVC and BGRA pictures of the screen, OBS and browsers, the RX 7600. The VCN queue still has no reset: if a
 job hangs, encoding and decoding are gone until the next boot. The copy through VRAM of pull request #51 (e5d0f95) is not taken over.
