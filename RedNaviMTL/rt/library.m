@@ -316,6 +316,7 @@ RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     NSError *why = nil;
     RedNaviMTLLibrary *library = air.length ? [[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:&why] : nil;
     RedNaviMTLFunction *own = (RedNaviMTLFunction *)[library newFunctionWithName:gl ? library.functionNames.firstObject : f.name];
+    if (own) own->gl = gl;
     if (!own) rn_log("function %s%s is not usable, %lu bytes of AIR: %s", gl ? "of OpenGL, " : "", f.name.UTF8String ?: "-", (unsigned long)air.length,
                      why ? why.localizedDescription.UTF8String : library ? "its library lacks it" : "no library");
     if (own && f.functionConstantsDictionary.count) rn_log("function %s from source: its constant values are not carried over", f.name.UTF8String);
