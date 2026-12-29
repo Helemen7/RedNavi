@@ -111,3 +111,46 @@ boots (179 and 40), each followed by a complete decode, without a hang. An earli
 - AVPlayer shows the 4K aerial at only 4 to 10 fps through the VCN, against 109 fps with Apple's software decoder (`/Users/Shared/rednavi-vtdec-off`), and
   against the 148 fps measured on 2026-12-07. The plug-in installed before this build gave 13 fps, so this build did not cause it. The 1440p clip plays at
   59 fps. The cause is not known; a clip with more frames per second than the VCN path decodes, so that AVPlayer drops the late ones, is a guess.
+
+## Hardware encode through VideoToolbox (2026-12-29)
+
+The runtime plug-in registers an H.264 and HEVC encoder with `VTRegisterVideoEncoderWithInfo`, next to the decoder (`RedNaviVideo/rn_vt_encoder.m`), and VideoToolbox hands it the
+sessions that want hardware. The encoder core (`RedNaviVideo/rn_vk_video_encode.c`, RADV's `VK_KHR_video_encode_h264` and `_h265`) is darrenintr's. It comes from pull request #51,
+which was made for the old plug-in and offered it by rewriting the import tables of every program that is not Apple's.
+
+- **Off by default.** `RN_VT_ENCODE=1` turns it on for one process, the file `/Users/Shared/rednavi-vtenc-on` for all, and `RN_VT_ENCODE=0` wins over the file. It is never
+  registered in WindowServer, nor without `vcn-ready`.
+- H.264 and HEVC, 8 bit, no B frames. It takes `420v` and `BGRA`; VideoToolbox converts the rest. It has a Vulkan device of its own (`rn_vk_venc_device.c`).
+- When a picture fails, the session reports the error and no new session is made in that process: VideoToolbox falls back to Apple's software encoder.
+- **It waits for the picture.** ScreenCaptureKit hands a picture over before the card has drawn it, and locking its surface does not wait for the card. The encoder first waits for
+  an empty job on the graphics queue, 1.4 ms on average.
+- **A key frame is limited** to 0.3 s of the bit rate. Without the limit one was up to 396 kB at a rate that had fallen to 1.5 Mbit/s, and the receiver asked for the next.
+- **Discord's Electron client.** VideoToolbox refuses `EnableLowLatencyRateControl` with -12902 before it asks a registered encoder, as its rate control looks for Apple's own
+  hardware. The Rust client (2.0.102170) asks again without it. The Electron client (0.0.429) encodes VP8 on the CPU instead. `RedNaviVideo/rn_vt_lowlatency.m` asks again for it: it
+  rebinds that one function, and only where the main bundle is `com.hnc.Discord*`. `RN_VT_ENCODE_LOW_LATENCY=0` turns it off.
+
+**Measured on the RX 7700 XT** (Ryzen 5 7500F, macOS 26.7.5, 3440x1440), without a queue reset:
+
+| Test | Result |
+|---|---|
+| H.264, 3440x1440, 60 pictures a second (`tools/rn_vt_encode_test.m`) | 7.8 ms to the callback, worst 19.2 ms, before the wait was added |
+| H.264, 4096x1714, 60 pictures a second, low latency asked for | 6.9 ms, worst 12.8 ms |
+| HEVC, 1920x1080, as fast as it goes | 429 pictures a second |
+| Pictures of the screen encoded with an old content (`tools/rn_vt_encode_screen_test.m`) | 222 of 225 without the wait, 0 of 225 with it |
+
+A share of the whole screen in Discord while a window is moved, at most 9 Mbit/s; the quality is Discord's own estimate (VMAF, 0 to 100):
+
+| Client | Encoder | Pictures a second | Quality | CPU for encoding |
+|---|---|---|---|---|
+| Rust, 3440x1440 | Apple's, in software | 14 to 39 | 36 to 99 | about 255 % of a core |
+| Rust, 3440x1440 | the card | 47 to 60 | 90 to 98, once 68 | Discord as a whole: 32 % |
+| Electron, 4096x1714 | VP8, in software | 13 to 55 | not read | 129 % (its voice process) |
+| Electron, 4096x1714 | the card | 58 to 60 | 60 to 86 | 33 % (its voice process) |
+| Electron, 2560x1070 | the card | 60 | 71 to 86 | 23 % (its voice process) |
+
+These are single runs of one to three minutes, by hand, so the movement was not the same in each.
+
+**Without a card** `make vt-encode-test` runs the VideoToolbox side with Apple's software encoder behind the same functions, under the address and undefined-behaviour sanitizers.
+
+**Not checked:** a share of more than a few minutes, a share next to a game, HEVC and BGRA pictures of the screen, OBS and browsers, other cards. The VCN queue still has no reset: if a
+job hangs, encoding and decoding are gone until the next boot. The copy through VRAM of pull request #51 (e5d0f95) is not taken over.
