@@ -4,8 +4,8 @@
 // The VCN's H.264 and HEVC encoder as a VideoToolbox encoder, registered in the process the Metal plug-in is loaded into, the way rn_vt_decoder.m registers the decoder.
 //
 // The legacy plug-in rebound the VTCompressionSession calls of every image that is not Apple's. A registered encoder needs none of that: VideoToolbox lists it, picks it for
-// sessions that want hardware and converts the pictures to a format it takes, no import table is written to, and Apple's own frameworks find it
-// too. The encoder
+// sessions that want hardware and converts the pictures to a format it takes, no import table is written to (but one entry in Discord, rn_vt_lowlatency.m), and Apple's own
+// frameworks find it too. The encoder
 // itself (rn_vk_video_encode.c) is darrenintr's; the session and property code follows the legacy bridge (rn_vt_bridge.m at 809bf30).
 //
 // Off by default: RN_VT_ENCODE=1 turns it on for one process, the file /Users/Shared/rednavi-vtenc-on for all; RN_VT_ENCODE=0 wins over the file. WindowServer never.
@@ -24,6 +24,7 @@
 void rn_log(const char *fmt, ...);
 const char *rn_vk_dir(void);
 BOOL rn_vcn_ready(void);                                            // rn_vt_decoder.m
+void rn_vt_lowlatency_install(void);                                // rn_vt_lowlatency.m
 
 // --------------------------------------------------------------------------------------------------------------------------------- the private encoder interface
 
@@ -529,4 +530,5 @@ __attribute__((constructor)) static void rn_vt_encoder_register(void) {
     const OSStatus a = rn_register(kCMVideoCodecType_H264, @"avc1");
     const OSStatus h = rn_register(kCMVideoCodecType_HEVC, @"hvc1");
     rn_log("RedNaviVTEncoder: registered in %s (avc1 %d, hvc1 %d)", getprogname(), (int)a, (int)h);
+    if (!a) rn_vt_lowlatency_install();
 }
