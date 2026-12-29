@@ -16,12 +16,15 @@
 #include <stdint.h>
 
 #define kRNScanoutVramOff     0x08000000ull    // 128 MB into VRAM, inside the 256 MB macOS maps through BAR0: MC address 0x8008000000, the value in dcn_replay.h
-#define kRNCursorVramOff      0x0A200000ull    // the hardware cursor image: 64 KB right after the packed scanout surfaces, the CPU-visible pool starts behind it
+#define kRNScanoutPackedEnd   0x0A200000ull    // end of the packed scanout surfaces
+#define kRNCursorVramOff      0x0F600000ull    // the hardware cursor image (64 KB), behind the high display surfaces; a second head's one follows it
+#define kRNInheritCursorVramOff 0x0A200000ull  // where it stays on a board that inherits the GOP's pipe
+#define kRNScanoutBig1Off     0x0A000000ull    // surface 1 of a mode too large for the high range (4K): up to the kernel tables; surface 2 is at kRNHighVramOff
 #define kRNCursorVramSize     0x10000ull
 #define kRNKernelVramOff      0x0C000000ull    // rings, GART page table, SMU tables and the MES area: the CPU-visible pool has a hole here
 #define kRNHighVramOff        0x0D000000ull    // the free part of the aperture above them
 #define kRNScanoutHighBytes   0x02600000ull    // 38 MB, two surfaces of 3440x1440 (pitch 3456 pixels, 19 MB each)
-#define kRNVisPoolHighOff     (kRNHighVramOff + kRNScanoutHighBytes)   // the upper range of the CPU-visible pool, up to the end of the aperture
+#define kRNVisPoolHighOff     (kRNCursorVramOff + 2 * kRNCursorVramSize)   // the upper range of the CPU-visible pool, up to the end of the aperture
 #define kRNApertureEnd        0x10000000ull
 
 static inline uint64_t rn_scanout_stride(uint32_t pitchPixels, uint32_t height) {
@@ -29,7 +32,7 @@ static inline uint64_t rn_scanout_stride(uint32_t pitchPixels, uint32_t height) 
 }
 
 static inline uint32_t rn_scanout_packed(uint64_t stride) {
-    const uint64_t n = stride ? (kRNCursorVramOff - kRNScanoutVramOff) / stride : 0;
+    const uint64_t n = stride ? (kRNScanoutPackedEnd - kRNScanoutVramOff) / stride : 0;
     return n > 3 ? 3 : static_cast<uint32_t>(n);
 }
 
@@ -39,12 +42,18 @@ static inline bool rn_scanout_uses_high(uint64_t stride) {
     return packed >= 1 && packed < 3 && 2 * stride <= kRNScanoutHighBytes;
 }
 
+// Three surfaces of up to 32 MB each (3840x2160): 0 where it always is, 1 below the kernel tables, 2 above them.
+static inline bool rn_scanout_uses_big(uint64_t stride) {
+    return rn_scanout_packed(stride) == 1 && 2 * stride > kRNScanoutHighBytes && stride <= kRNKernelVramOff - kRNScanoutBig1Off;
+}
+
 static inline uint32_t rn_scanout_surfaces(uint64_t stride) {
-    return rn_scanout_uses_high(stride) ? 3 : rn_scanout_packed(stride);
+    return rn_scanout_uses_high(stride) || rn_scanout_uses_big(stride) ? 3 : rn_scanout_packed(stride);
 }
 
 static inline uint64_t rn_scanout_offset(uint32_t surface, uint64_t stride) {
     if (surface && rn_scanout_uses_high(stride)) return kRNHighVramOff + (surface - 1) * stride;
+    if (surface && rn_scanout_uses_big(stride)) return surface == 1 ? kRNScanoutBig1Off : kRNHighVramOff;
     return kRNScanoutVramOff + surface * stride;
 }
 

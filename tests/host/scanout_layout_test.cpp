@@ -14,18 +14,18 @@ static bool apart(Range a, Range b) { return a.to <= b.from || b.to <= a.from; }
 
 int main() {
     static const struct { uint32_t pitch, height, packed, surfaces; } modes[] = {
-        {1280, 720, 3, 3}, {1920, 1080, 3, 3}, {2560, 1080, 3, 3}, {1920, 1200, 3, 3}, {2560, 1440, 2, 3}, {3456, 1440, 1, 3}, {3840, 2160, 1, 1}, {5120, 1440, 1, 1}, {5120, 2880, 0, 0},
+        {1280, 720, 3, 3}, {1920, 1080, 3, 3}, {2560, 1080, 3, 3}, {1920, 1200, 3, 3}, {2560, 1440, 2, 3}, {3456, 1440, 1, 3}, {3840, 2160, 1, 3}, {5120, 1440, 1, 3}, {5120, 2880, 0, 0},
     };
     for (const auto &m : modes) {
         const uint64_t bytes = static_cast<uint64_t>(m.pitch) * 4 * m.height, stride = rn_scanout_stride(m.pitch, m.height);
         check("the stride holds the surface on a 1 MB boundary", stride >= bytes && stride - bytes < 0x100000 && !(stride & 0xFFFFF));
         check("how many fit below the cursor", rn_scanout_packed(stride) == m.packed);
         check("how many there are", rn_scanout_surfaces(stride) == m.surfaces);
-        check("the high range is used only where it is needed", rn_scanout_uses_high(stride) == (m.packed != m.surfaces));
+        check("the high range is used only where it is needed", (rn_scanout_uses_high(stride) || rn_scanout_uses_big(stride)) == (m.packed != m.surfaces));
         check("surface 0 never moves", rn_scanout_offset(0, stride) == kRNScanoutVramOff);
         const Range taken[] = {
             {kRNCursorVramOff, kRNCursorVramOff + kRNCursorVramSize},
-            {kRNCursorVramOff + kRNCursorVramSize, kRNKernelVramOff},                 // CPU-visible pool, lower range
+            {kRNCursorVramOff + kRNCursorVramSize, kRNVisPoolHighOff},               // the second cursor
             {kRNKernelVramOff, kRNHighVramOff},                                       // rings, page table, SMU tables, MES
             {kRNVisPoolHighOff, kRNApertureEnd},                                      // CPU-visible pool, upper range
         };

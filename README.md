@@ -141,6 +141,7 @@ Please post decoded output in an issue, together with your board and BIOS settin
 - **Mirikani0** — Radeon 780M (Phoenix APU, laptop) Linux capture: IP discovery and the internal panel's display registers (issue #17).
 - **merika** ([@szaaamerik](https://github.com/szaaamerik)) - RX 7800 XT (Sapphire). Found the cause of the boot hangs, captured an HDMI to VGA adapter on Linux, wrote the coding rules. "Big thanks to @merika for finding out the cause for the boot hangs, I have had this problem for months. Deserved that contributor role." (Helemen7)
 - **vv1raq** — OpenGL probe for fixed-function point size, geometry shaders and transform feedback (#79).
+- **Mohamed Khairy** ([@Mkhairy0100](https://github.com/Mkhairy0100)) — three display surfaces at 4K, tested on an RX 7800 XT.
 
 
 ## Contributing

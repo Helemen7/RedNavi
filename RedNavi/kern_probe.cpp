@@ -170,7 +170,8 @@ extern const struct rn_asic kRNAsicNavi33;
 #define kRNMp0C2pmsg70        0x086
 #define kRNMp0C2pmsg71        0x087
 #define kRNPspMboxMask        0x8000FFFFu      // response flag plus status bits
-#define kRNCursor1VramOff     0x0A210000ull    // Navi 33 Pipe 1 hardware cursor image (64 KB right after Pipe 0 cursor); only on a board that inherits the GOP's pipe
+#define kRNInheritCursor1VramOff 0x0A210000ull // Pipe 1 cursor image on a board that inherits the GOP's pipe
+#define kRNCursor1VramOff     (kRNCursorVramOff + kRNCursorVramSize)     // and on a board with its own display path
 #define kRNPipe1FlipVramOff   0x0A300000ull    // Navi 33 Pipe 1 extra flip surfaces (surfaces 4 & 5, 22 MB up to 0x0B900000); the CPU-visible pool starts behind them on such a board
 #define kRNPipe1FlipVramEnd   0x0B900000ull
 #define kRNPspBufSize         (1u << 20)
@@ -895,9 +896,10 @@ void RedNaviProbe::publishSecondaryHead(bool queuesReady) {
             ed->release();
         }
     }
-    if (kRNCursor1VramOff + kRNCursorVramSize <= static_cast<uint64_t>(bar0->getLength())) {
+    const uint64_t cur1Off = inheritPipe ? kRNInheritCursor1VramOff : kRNCursor1VramOff;
+    if (cur1Off + kRNCursorVramSize <= static_cast<uint64_t>(bar0->getLength())) {
         if (!cursor[1].map) {
-            cursor[1].md = IODeviceMemory::withSubRange(bar0, kRNCursor1VramOff, kRNCursorVramSize);
+            cursor[1].md = IODeviceMemory::withSubRange(bar0, cur1Off, kRNCursorVramSize);
             cursor[1].map = cursor[1].md ? cursor[1].md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
         }
         if (cursor[1].map) h->setProperty("cursor-hw", kOSBooleanTrue);
@@ -3747,7 +3749,7 @@ bool RedNaviProbe::inheritGopPipe() {
         bootArg("rednavi_inherit_flip", &flipArg, sizeof(flipArg));
         const uint64_t flipStride = (bytes + 0xFFFFFull) & ~0xFFFFFull;
         dcn321FlipEnabled = (flipArg != 0u && rn_dcn_is_321(asic) && !scaled && s.pitchPixels == s.hActive &&
-                             bar0 && kRNScanoutVramOff + 2ull * flipStride <= kRNCursorVramOff &&
+                             bar0 && kRNScanoutVramOff + 2ull * flipStride <= kRNScanoutPackedEnd &&
                              kRNScanoutVramOff + 2ull * flipStride <= static_cast<uint64_t>(bar0->getLength()));
         setProperty("inherit-flip", dcn321FlipEnabled ? kOSBooleanTrue : kOSBooleanFalse);
     }
@@ -3762,9 +3764,9 @@ bool RedNaviProbe::inheritGopPipe() {
     if (gopScaled) { fbTiming.hactive = static_cast<uint16_t>(gopFbWidth); fbTiming.vactive = static_cast<uint16_t>(gopFbHeight); }
     if (OSData *t = OSData::withBytes(&fbTiming, sizeof(fbTiming))) { setProperty("fb-timing", t); t->release(); }
     setProperty("fb-scanout-phys", static_cast<uint64_t>(bar0->getPhysicalAddress()) + off, 64);
-    if (!gopScaled && kRNCursorVramOff + kRNCursorVramSize <= static_cast<uint64_t>(bar0->getLength())) {
+    if (!gopScaled && kRNInheritCursorVramOff + kRNCursorVramSize <= static_cast<uint64_t>(bar0->getLength())) {
         if (!cursor[0].map) {
-            cursor[0].md = IODeviceMemory::withSubRange(bar0, kRNCursorVramOff, kRNCursorVramSize);
+            cursor[0].md = IODeviceMemory::withSubRange(bar0, kRNInheritCursorVramOff, kRNCursorVramSize);
             cursor[0].map = cursor[0].md ? cursor[0].md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
         }
         if (cursor[0].map) setProperty("cursor-hw", kOSBooleanTrue);
@@ -4947,7 +4949,7 @@ uint64_t RedNaviProbe::dcn321Pipe1AllocOff(uint64_t surfBytes, uint64_t bar0Len)
     const uint64_t p1Aligned = (surfBytes + 0xFFFFFull) & ~0xFFFFFull;
     if (inheritPipe && dcn321FlipEnabled) {
         const uint64_t afterP0 = kRNScanoutVramOff + 2ull * scanoutStride();
-        if (afterP0 + p1Aligned <= kRNCursorVramOff && afterP0 + surfBytes <= bar0Len)
+        if (afterP0 + p1Aligned <= kRNScanoutPackedEnd && afterP0 + surfBytes <= bar0Len)
             return afterP0;
         // Pipe 0 triple-buffer + Pipe 1 do not both fit below kRNCursorVramOff: keep Pipe 0 single-buffered so Pipe 1 never overlaps it.
         dcn321FlipEnabled = false;
@@ -4974,7 +4976,7 @@ bool RedNaviProbe::dcn321BringUpSecondaryHdmi(uint32_t b1, uint32_t b2, uint32_t
         if (c.hactive > kMaxModeWidth || c.vactive > kMaxModeHeight) continue;
         if (c.htotal <= c.hactive || c.vtotal <= c.vactive + 1u || !c.hsync || !c.vsync) continue;
         const uint64_t needBytes = static_cast<uint64_t>(rn_pitch_pixels(c.hactive)) * 4ull * c.vactive;
-        if (kRNScanoutVramOff + needBytes > kRNCursorVramOff) continue;
+        if (kRNScanoutVramOff + needBytes > kRNScanoutPackedEnd) continue;
         chosen = &c;
         break;
     }
@@ -5452,7 +5454,7 @@ bool RedNaviProbe::dcn321BringUpSecondaryDp(uint32_t b1, uint32_t b2, uint32_t b
         if (c.htotal <= c.hactive || c.vtotal <= c.vactive + 1u || !c.hsync || !c.vsync) return false;
         if (static_cast<uint64_t>(c.pclk_khz) * 10175ull > static_cast<uint64_t>(maxDispclk) * 10000ull) return false;
         const uint64_t needBytes = static_cast<uint64_t>(rn_pitch_pixels(c.hactive)) * 4ull * c.vactive;
-        if (kRNScanoutVramOff + needBytes > kRNCursorVramOff) return false;
+        if (kRNScanoutVramOff + needBytes > kRNScanoutPackedEnd) return false;
         const bool hEven = ((c.hactive | c.htotal | c.hfp | c.hsync | c.hbp) & 1u) == 0u;
         static constexpr uint8_t kRatesAsc[4] = {
             rn_navi33::dp_train::kRateRbr, rn_navi33::dp_train::kRateHbr,
@@ -6823,7 +6825,7 @@ void RedNaviProbe::cursorProgram(uint32_t head, bool attributes) {
     if (!c.map || !active || !ipBase(kRNHwIdDmu, &b2, 2)) return;
     const uint32_t hubpOff = (head == 1u) ? 0x0dcu : 0u;
     const uint32_t dppOff = (head == 1u) ? 0x16bu : 0u;
-    const uint64_t vramOff = (head == 1u) ? kRNCursor1VramOff : kRNCursorVramOff;
+    const uint64_t vramOff = (head == 1u) ? (inheritPipe ? kRNInheritCursor1VramOff : kRNCursor1VramOff) : (inheritPipe ? kRNInheritCursorVramOff : kRNCursorVramOff);
     const rn_mode &mode = (head == 1u) ? dcn321Pipe1Mode : selMode;
     const uint32_t ctlOff = (b2 + 0x678u + hubpOff) * 4u, cnvcOff = (b2 + 0xcf1u + dppOff) * 4u;
     if (attributes) {
@@ -9677,7 +9679,7 @@ uint32_t RedNaviProbe::scanoutSurfaces() const {
         if (!dcn321FlipEnabled) return 1;
         const uint64_t limit = (dcn321Pipe1Active && dcn321Pipe1ScanoutOff > kRNScanoutVramOff)
                                    ? (dcn321Pipe1ScanoutOff - kRNScanoutVramOff)
-                                   : (kRNCursorVramOff - kRNScanoutVramOff);
+                                   : (kRNScanoutPackedEnd - kRNScanoutVramOff);
         const uint64_t n = limit / scanoutStride();
         return n >= 2 ? 3 : static_cast<uint32_t>(1 + n);
     }
@@ -10006,7 +10008,6 @@ void RedNaviProbe::sdmaTest() {
                 visPool.add(kRNPipe1FlipVramEnd, kRNKernelVramOff - kRNPipe1FlipVramEnd);
                 visPool.add(kRNHighVramOff, kRNApertureEnd - kRNHighVramOff);
             } else {
-                visPool.add(kRNCursorVramOff + kRNCursorVramSize, kRNKernelVramOff - (kRNCursorVramOff + kRNCursorVramSize));
                 visPool.add(kRNVisPoolHighOff, kRNApertureEnd - kRNVisPoolHighOff);
             }
         }
