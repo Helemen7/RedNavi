@@ -37,3 +37,7 @@ No hang and no crash report. The hang had been seen once, and more than the lock
 ## Sound
 
 `sound.txt`: the registers while a test tone played, which was heard in the speakers of the monitor.
+
+## Brightness (2026-12-28)
+
+`brightness.txt`: `rednavi_brightness=1`, on top of `70434e3`. What macOS sees, five values with the monitor's own answer to each, and a scrolling window with the brightness at rest and moving. `docs/MONITOR_BRIGHTNESS.md` explains the keys.

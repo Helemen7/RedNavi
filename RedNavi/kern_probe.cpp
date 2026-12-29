@@ -113,6 +113,7 @@
 #include "rn_scanout_layout.h"
 #include "rn_dp_stream.h"
 #include "rn_audio.h"
+#include "rn_monitor.h"
 #include "rn_dsc.h"
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOMessage.h>
@@ -653,6 +654,9 @@ private:
     friend bool rn_audio_display_live(IOPCIDevice *audio);
     friend rn_audio::Sink rn_audio_display_sink(IOPCIDevice *audio);
     friend bool rn_audio_display_register(IOPCIDevice *audio, uint32_t which, uint32_t *value, bool write);
+    // The brightness slider of macOS (rn_monitor.h).
+    friend rn::Result<rn_ddc::Reply> rn_display_ddc(IOService &probe, uint8_t code, rn::Span<uint8_t> data);
+    rn::Result<void> monitorStart();
     bool dpSinkSync {false};       // the monitor reported a valid stream after the last dpEnter (DPCD 205h bit 0)
     void dispclkRaise(const rn_mode &m);
     void pipeTiming(const rn_hdmi::PipeRegs &r);
@@ -2937,6 +2941,39 @@ bool rn_audio_display_register(IOPCIDevice *audio, uint32_t which, uint32_t *val
     IOLockUnlock(p->modeLock);
     IOLockUnlock(displays.lock);
     return ok;
+}
+
+// modeLock is held for this one request, so a page flip or a mode change waits for one of them and not for a slow monitor.
+rn::Result<rn_ddc::Reply> rn_display_ddc(IOService &probe, uint8_t code, rn::Span<uint8_t> data) {
+    RedNaviProbe *const p = OSDynamicCast(RedNaviProbe, &probe);
+    if (!p || !p->modeLock) return rn::Err{kIOReturnNoDevice};
+    IOLockLock(p->modeLock);
+    const rn::Defer unlock([p] { IOLockUnlock(p->modeLock); });
+    if (!p->dpActive || p->liveSwitch) return rn::Err{kIOReturnNoDevice};
+    uint32_t status = 0, reply = 0;
+    p->auxTransfer(p->dpNow().aux, code, rn_ddc::kAddress, data.data(), static_cast<uint32_t>(data.size()), &status, &reply);
+    const uint32_t count = (status >> 24) & 0x1fu;                           // bytes of the reply, its code included
+    if (reply > 0xfu || !count) return rn_ddc::Reply {rn_ddc::kNone, 0};
+    return rn_ddc::Reply {static_cast<uint8_t>(reply), count - 1};
+}
+
+// The slider of macOS for the monitor on DisplayPort: the HID device, and its container ID in the EDID that the framebuffer passes on (fb-edid; edid stays as the monitor gave it).
+// Before the probe is registered, because the framebuffer reads the EDID once.
+rn::Result<void> RedNaviProbe::monitorStart() {
+    const auto property = rn::Ref<OSObject>::adopt(copyProperty("edid"));
+    const OSData *const edid = OSDynamicCast(OSData, property.get());
+    if (!edid) return rn::Err{kIOReturnNoDevice};
+    const rn::Span<const uint8_t> own(static_cast<const uint8_t *>(edid->getBytesNoCopy()), edid->getLength());
+    auto room = rn::Buffer<uint8_t>::make(own.size() + rn_monitor::kBlock);
+    if (!room) return rn::Err{room.error()};
+    const rn::Span<uint8_t> longer = room.value().span();
+    const auto display = rn_monitor::addContainer(own, longer);
+    if (!display) return rn::Err{display.error()};
+    const auto data = rn::Ref<OSData>::adopt(OSData::withBytes(longer.data(), static_cast<unsigned>(longer.size())));
+    if (!data) return rn::Err{kIOReturnNoMemory};
+    if (const auto r = rn_monitor_start(*this, display.value(), edidInfo.name); !r) return r;
+    setProperty("fb-edid", data.get());
+    return {};
 }
 
 // Takes the DisplayPort link down and trains it again at selRate, for a mode change: stream and timing generator stopped,
@@ -11756,6 +11793,13 @@ bool RedNaviProbe::start(IOService *provider) {
     if (!fbReady) setProperty("display-mode", rn_display_mode_name(RN_DISPLAY_NONE));
     setProperty("uapi-version", static_cast<uint64_t>(RN_UAPI_VERSION), 32);
     setProperty("gfx-queue-ready", (gpuLive && doorbellKeep && gfxQueueOk) ? kOSBooleanTrue : kOSBooleanFalse);
+    uint32_t brightness = 0;
+    if (bootArg("rednavi_brightness", &brightness, sizeof(brightness)) && brightness == 1) {
+        trace("start: monitor");
+        char result[32] = "started";
+        if (const auto r = monitorStart(); !r) snprintf(result, sizeof(result), "not started: 0x%08x", static_cast<unsigned>(r.error()));
+        setProperty("monitor-hid", result);
+    }
     trace("start: register service");
     registerService();
     trace("start: done");
