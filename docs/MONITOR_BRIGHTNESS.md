@@ -52,8 +52,14 @@ One start on a Gigabyte RX 7700 XT with an iiyama PL3486WQ at 3440x1440 and 240 
 - With the brightness moving for six seconds, macOS set 654 values and the monitor took 116 messages. None failed, and the last value was the one the monitor had.
 - A scrolling window kept its 239 pictures a second meanwhile, the same as with the brightness at rest.
 
-Not run on hardware: a monitor that puts off, refuses or does not answer, and a mode change while the brightness moves (both only in the host test); another monitor, a cable
-plugged in later, sleep, and the teardown.
+On an RX 7800 XT with an AOC F24G3xTF at 1920x1080 and 144 Hz, macOS 26.7.3 (2026-12-29):
+
+- The kext starts with and without the boot-arg. Values from 0 to 100 % reach the monitor, which answers with the same number.
+- 601 values in six seconds gave 145 messages, none failed.
+- A mode change to 60 Hz and back while the brightness moved: 130 messages, none failed, and the last value was the one the monitor had.
+- Once a change from 0 to 60 % did not get from macOS to the driver (`asked` stayed at the old value). Three more tries worked; the cause is not known.
+
+Not run on hardware: a monitor that puts off, refuses or does not answer (only in the host test), a cable plugged in later, sleep, and the teardown.
 
 ## Limits
 
