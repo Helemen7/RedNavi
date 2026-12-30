@@ -1,0 +1,2 @@
+      "dual-train" = {"result"=0,"tries"=1,"lanes23"=119,"rate"=20,"lane_count"=4,"changed"=0,"lanes01"=119,"align"=1,"hdmi_frames"=6,"longest_ms"=76}
+      "dp-train" = {"eq_tries"=2,"adjust_206_207"=13107,"cr_tries"=4,"status_202_203"=30583,"status_204_205"=257,"eq_ok"=1,"tps3"=1,"cr_ok"=1,"tx_ok"=1}

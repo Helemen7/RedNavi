@@ -1,0 +1,182 @@
+{
+ "source_sha256": {
+  "status_add_settled.txt": "b4f0bdbee036681c8785a2bd0a94a52988bf286e1fdc4bf4b325f9423037eb50",
+  "policy_add_settled.json": "6c841cb01d11248013e384f0210149b2f330e11973246f66c4523259ea4df3a8",
+  "status_remove_settled.txt": "cd3b510bb1b020140067cb710dd989657d4c7ba78fdfb25d7734a5518ee5021d",
+  "policy_remove_settled.json": "65a8b1a2883248491c1872f41bd0fbc3bbb9a7ef0f460f02dbd49d388352acab",
+  "status_readd_settled.txt": "b4f0bdbee036681c8785a2bd0a94a52988bf286e1fdc4bf4b325f9423037eb50",
+  "policy_readd_settled.json": "d2f40c296170e6eac670e22dac6a9f574ff6020f8bbf46f068fd1afa22ab2945"
+ },
+ "states": {
+  "add_settled": {
+   "heads": [
+    {
+     "connector": "DP-1",
+     "crtc": "crtc-1",
+     "plane": "plane-2",
+     "fb": 434,
+     "format": 875713112,
+     "modifier": 0,
+     "width": 1920,
+     "height": 1080,
+     "pitch": 7680,
+     "offset": 0,
+     "bytes": 8294400,
+     "timing": [
+      60,
+      148500,
+      1920,
+      2008,
+      2052,
+      2200,
+      1080,
+      1084,
+      1089,
+      1125
+     ]
+    },
+    {
+     "connector": "HDMI-A-2",
+     "crtc": "crtc-0",
+     "plane": "plane-3",
+     "fb": 433,
+     "format": 875713112,
+     "modifier": 0,
+     "width": 1920,
+     "height": 1080,
+     "pitch": 7680,
+     "offset": 0,
+     "bytes": 8294400,
+     "timing": [
+      60,
+      148500,
+      1920,
+      2008,
+      2052,
+      2200,
+      1080,
+      1084,
+      1089,
+      1125
+     ]
+    }
+   ],
+   "sampled_dpm_mhz": {
+    "mclk": [
+     96
+    ],
+    "fclk": [
+     601
+    ],
+    "dcefclk": [
+     200
+    ]
+   }
+  },
+  "remove_settled": {
+   "heads": [
+    {
+     "connector": "HDMI-A-2",
+     "crtc": "crtc-0",
+     "plane": "plane-3",
+     "fb": 433,
+     "format": 875713112,
+     "modifier": 0,
+     "width": 1920,
+     "height": 1080,
+     "pitch": 7680,
+     "offset": 0,
+     "bytes": 8294400,
+     "timing": [
+      60,
+      148500,
+      1920,
+      2008,
+      2052,
+      2200,
+      1080,
+      1084,
+      1089,
+      1125
+     ]
+    }
+   ],
+   "sampled_dpm_mhz": {
+    "mclk": [
+     96
+    ],
+    "fclk": [
+     601
+    ],
+    "dcefclk": [
+     200
+    ]
+   }
+  },
+  "readd_settled": {
+   "heads": [
+    {
+     "connector": "DP-1",
+     "crtc": "crtc-1",
+     "plane": "plane-2",
+     "fb": 434,
+     "format": 875713112,
+     "modifier": 0,
+     "width": 1920,
+     "height": 1080,
+     "pitch": 7680,
+     "offset": 0,
+     "bytes": 8294400,
+     "timing": [
+      60,
+      148500,
+      1920,
+      2008,
+      2052,
+      2200,
+      1080,
+      1084,
+      1089,
+      1125
+     ]
+    },
+    {
+     "connector": "HDMI-A-2",
+     "crtc": "crtc-0",
+     "plane": "plane-3",
+     "fb": 433,
+     "format": 875713112,
+     "modifier": 0,
+     "width": 1920,
+     "height": 1080,
+     "pitch": 7680,
+     "offset": 0,
+     "bytes": 8294400,
+     "timing": [
+      60,
+      148500,
+      1920,
+      2008,
+      2052,
+      2200,
+      1080,
+      1084,
+      1089,
+      1125
+     ]
+    }
+   ],
+   "sampled_dpm_mhz": {
+    "mclk": [
+     96
+    ],
+    "fclk": [
+     601
+    ],
+    "dcefclk": [
+     200
+    ]
+   }
+  }
+ }
+}
