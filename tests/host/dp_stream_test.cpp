@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Mateusz Bierowiec and RedNavi contributors
 //
 // Host test of RedNavi/rn_dp_stream.h, with the timings of an iiyama PL3486WQ and the registers read on an RX 7700 XT.
+#include <initializer_list>
 #include <stdio.h>
 #include "../../RedNavi/rn_dp_stream.h"
 #include "../../RedNavi/rn_dsc.h"
@@ -108,6 +109,15 @@ int main() {
     CHECK(rn_dsc::sinkOk(sink, 0xff, 10) && rn_dsc::sinkOk(sink, 0xff, 8) && !rn_dsc::sinkOk(sink, 0, 10));
     sink[4] = 0x03; CHECK(!rn_dsc::sinkOk(sink, 0xff, 10)); sink[4] = 0x0b;
     sink[1] = 0x11; CHECK(!rn_dsc::sinkOk(sink, 0xff, 10));
+    {   // A deferred transfer is made again at most seven times, everything else ends at once.
+        int asked = 0, paused = 0, answers = 0; uint32_t code = rn_dp::aux_defer;
+        const auto go = [&](int good_after) { asked = paused = 0; answers = good_after; return rn_dp::untilAnswered([&](uint32_t *r) { asked++; *r = asked > answers ? 0 : code; return asked > answers; }, [&] { paused++; }); };
+        CHECK(go(0) && asked == 1 && !paused);
+        CHECK(go(1) && asked == 2 && paused == 1);
+        CHECK(go(7) && asked == 8 && paused == 7);
+        CHECK(!go(8) && asked == 8 && paused == 7);
+        for (uint32_t other : {0u, 1u, 3u, 8u, 0xffu}) { code = other; CHECK(!go(1) && asked == 1 && !paused); }       // NACK, I2C codes, no answer
+    }
     printf(failures ? "dp_stream_test: %d failure(s)\n" : "dp_stream_test: ok\n", failures);
     return failures != 0;
 }

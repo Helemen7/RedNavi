@@ -124,11 +124,11 @@ inline PipeRegs computeRegs(const PipeBaseline &b, const rn_mode &m) {
 // DCHUBBUB_ARB_DRAM_STATE_CNTL: with a vertical blank shorter than the memory clock change watermark the hub never
 // allows a P-state change and the SMU stalls on later messages (seen on Navi 33). With the memory clock held, force
 // "allowed" for such a mode, and take the force away otherwise.
+constexpr uint32_t pstateForce = (1u << 4) | (1u << 5);
 inline uint32_t dramStateCntl(uint32_t current, uint32_t globalTtuCntl, uint32_t uclkWatermark, bool uclkHeld) {
-    constexpr uint32_t force = (1u << 4) | (1u << 5);
     const bool needed = uclkHeld && uclkWatermark && uclkWatermark != 0xffffffffu &&
                         (globalTtuCntl & 0x00ffffffu) < uclkWatermark;
-    return needed ? current | force : current & ~force;
+    return needed ? current | pstateForce : current & ~pstateForce;
 }
 
 // The link the firmware lit.
@@ -142,9 +142,14 @@ struct Link {
 // DIG_FE_CNTL (with the timing generator it takes its pixels from), DIG_CLOCK_PATTERN, HDMI_CONTROL, HDMI_VBI_PACKET_CONTROL,
 // HDMI_INFOFRAME_CONTROL0 and 1, HDMI_GC.
 constexpr uint16_t kStreamEncoderRegs[] = {0x208b, 0x208e, 0x2094, 0x2098, 0x2099, 0x209a, 0x209e};
+constexpr uint32_t kFeSymclkOn = 1u << 24;          // DIG_FE_CNTL: DIG_SYMCLK_FE_ON. In the Linux run of 2026-12-28 it is 0 until the transmitter is on, and Linux does not wait for the FIFO then.
 // Their values when no encoder is in use to copy from (booted on DisplayPort): those of stream encoder 1 as the firmware of
 // an RX 7800 XT leaves it on an HDMI boot (property "boot-pipe").
 constexpr uint32_t kStreamEncoderValues[] = {0x01000000, 0x1f, 0x00010011, 0, 0, 0, 4};
+
+// DIG_SOURCE_SELECT of DIG_FE_CNTL: the timing generator an encoder takes its pixels from. As the second screen beside DisplayPort a connector is on number 1, and that stays in
+// the register. Copied into a move to the first pipe it left the monitor on the second pipe's picture (2026-12-29: two HDMI monitors with the same picture).
+inline bool fromFirstPipe(uint32_t feCntl) { return !(feCntl & 7u); }
 
 inline uint8_t encoderObjectId(uint8_t phy) { return phy <= 1 ? 0x1e : (phy <= 3 ? 0x20 : 0x21); }
 

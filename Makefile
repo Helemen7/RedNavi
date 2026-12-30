@@ -368,5 +368,7 @@ test:
 	./build/rn_fb_attr_policy_test
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/dual_modes_test.cpp RedNavi/mode_regs.cpp -o build/dual_modes_test
+	./build/dual_modes_test
 
 .PHONY: all clean test mtl mtl-rt mtl-both audio FORCE
