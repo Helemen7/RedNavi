@@ -151,6 +151,7 @@ Used only with `rednavi_hdmi=0`: it trains the link itself instead of taking ove
 | `rednavi_dp_train` | Trains the link. |
 | `rednavi_dp_rate` | Link rate code: 0x06 RBR, 0x14 HBR2. |
 | `rednavi_dp_max_rate` | 0x14: a DisplayPort link taken over from the firmware is never trained faster than HBR2. Default: HBR3 when the monitor has it. |
+| `rednavi_dp_replug` | 0: a DisplayPort change after the start pauses 150 ms after each of its steps, and a returning DP-1 is set to 60 Hz first. Default 1: 5 ms, and straight to its rate; a picture that does not come is tried again with the long pauses. |
 | `rednavi_dp_modes` | 1: on a DisplayPort link taken over from the firmware, offer every mode the link carries, compressed (DSC) or down to 6 bits per colour where 8 bits do not fit. They are then ordinary modes of System Settings, and macOS applies the last one again at every start. If the screen stays black after that, remove the boot-arg from the EFI with the USB stick. Default: only modes up to 340 MHz pixel clock. |
 | `rednavi_dcn_replay` | 1 to 14, how many register groups of the Linux capture are replayed. The framebuffer needs 14. |
 | `rednavi_mode` | Start mode, for example `1920x1080@60`. |
