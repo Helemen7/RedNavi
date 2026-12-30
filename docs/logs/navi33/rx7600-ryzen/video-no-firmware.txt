@@ -1,0 +1,39 @@
+# this pull request alone, built WITHOUT navi33/vcn_fw.h: the VCN and the MMHUB stay off, the rest as before
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2026-12-31 14:20
+# RedNavi.kext: main 7a89ff6 and this change, nothing else. org.rednavi.RedNavi (0.0.1) 07B4C5A3-8580-3887-9A1E-64D7AD62C4A6
+# RedNaviFB.kext and RedNaviAccel2.kext: from 7d1b1804. Metal plug-in: main 3324346 with perf/plugin-pass-setup, newer metal2vulkan (6d23d863, PGO), RADV with -Dvideo-codecs=all (PGO)
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_vm_fragments=1 rednavi_boost=1 rednavi_accel2_exp=64 rednavi_vm_map_noflush=1
+# (rednavi_vm_fragments and rednavi_vm_map_noflush are not in this build, rednavi_boost does nothing on this card in it)
+# uptime:14:20  up 5 mins
+
+"ladder33" = "rung4-done"
+"gfx-queue-ready" = Yes
+"firmware-navi33" = "RedNavi firmware for Navi 33: psp smu gc."
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -cE '"(vcn-ready|vcn-init|mmhub-gart)"'
+0
+
+$ system_profiler SPDisplaysDataType | grep -E 'Chipset|Metal|UI Looks'
+      Chipset Model: AMD Radeon RX 7600
+      Metal Support: Metal 3
+          UI Looks like: 1920 x 1080 @ 180.00Hz
+
+$ ./vcn_5codec_verify      # FAIL here means "no hardware decoder", as it should be in this build
+  RedNaviProbe: uapi-version=11, vcn-ready=N/A, vtdec-off=NO
+| Codec | Description  | HW Before | HW After | RequireHW Create | UsingHW | Default Create   | Result |
+| avc1  | H.264 / AVC1 | NO        | NO       | -12906           | -       | 0 (HW=n/a)       | FAIL   |
+| hvc1  | HEVC  / HVC1 | NO        | NO       | -12906           | -       | 0 (HW=n/a)       | FAIL   |
+| hev1  | HEVC  / HEV1 | NO        | NO       | -12906           | -       | -12906           | FAIL   |
+| vp09  | VP9   / VP09 | NO        | NO       | -12906           | -       | -12906           | FAIL   |
+| av01  | AV1   / AV01 | NO        | NO       | -12906           | -       | -12906           | FAIL   |
+Summary: 0/5 codecs HW-decode ready (PASS=0, FAIL=5)
+
+$ decode h264 in software
+sw    1920x1080 samples 180 frames out 180 errors 0 on the card=no | 288 frames a second, CPU 0.14 s
+every frame as before
+
+$ remap 8      # Metal: private buffers made, filled, checked and freed
+buffers 5752 (90.7 GB), checked 548.1 GB, failed to create 0, wrong words 0
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0

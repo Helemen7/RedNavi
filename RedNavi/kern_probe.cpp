@@ -10008,10 +10008,10 @@ void RedNaviProbe::sdmaTest() {
     this->trace("sdma: gfxhub enable");
     rn_gfxhub_enable(&gpu, &gmc);
     this->trace("sdma: mmhub");
-    {   // mmhub_v3_0_gart_enable after the gfxhub, as gmc_v11_0_gart_enable does; before/after of its main registers go to "mmhub-gart". rednavi_mmhub=1, or rednavi_vcn > 0
-        // (the VCN reaches memory through the MMHUB).
+    {   // mmhub_v3_0_gart_enable after the gfxhub, as gmc_v11_0_gart_enable does; before/after of its main registers go to "mmhub-gart". rednavi_mmhub=1, or rednavi_vcn > 0 in a build with
+        // the VCN firmware (the VCN reaches memory through the MMHUB).
         uint32_t mm = 0, vcnArg = 0;
-        const bool wantMm = (bootArg("rednavi_mmhub", &mm, sizeof(mm)) && mm == 1) || (bootArg("rednavi_vcn", &vcnArg, sizeof(vcnArg)) && vcnArg > 0);
+        const bool wantMm = (bootArg("rednavi_mmhub", &mm, sizeof(mm)) && mm == 1) || (fw->vcn && bootArg("rednavi_vcn", &vcnArg, sizeof(vcnArg)) && vcnArg > 0);
         if (wantMm) {
             uint32_t before[8], after[8], all[16];
             rn_mmhub_state(&gpu, before);

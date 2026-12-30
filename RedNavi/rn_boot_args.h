@@ -63,6 +63,8 @@ static const struct rn_boot_default kRNBootDefaultsNavi33[] = {
     {"rednavi_gfx_queue", 1},
     // Clock gating and the second SDMA engine: insideee's RX 7600 idles at 12 MHz and 33 W with it (2026-12-27, #105)
     {"rednavi_gfx_cg", 1},
+    // Video decoding (VCN 4.0.4); needs navi33/vcn_fw.h, without which only this stage is missing
+    {"rednavi_vcn", 3},
     // Programs: who may open the GPU
     {"rednavi_uc_anyone", 1},
     // Accelerator
