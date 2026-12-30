@@ -376,6 +376,7 @@ test:
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/dual_state_test.cpp -o build/dual_state_test
 	./build/dual_state_test
 	python3 -I -B tests/host/dual_train_extract.py build/dual_train_body.inc
+	python3 -I -B tests/host/dual_train_extract.py build/dp_program_body.inc dpProgram
 	clang++ -std=c++17 -O1 -Wall -Wextra -Werror -IRedNavi -Icompat/include -Ibuild tests/host/dual_train_test.cpp RedNavi/edid.cpp -o build/dual_train_test
 	./build/dual_train_test
 	python3 -I -B tests/host/dual_train_extract.py build/dual_boot_body.inc dualChoose dualBoot dualEarly dpModeIndex dpTries dpFirstSetRate

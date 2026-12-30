@@ -72,6 +72,11 @@ class AMDRedNaviFB : public IOFramebuffer {
     bool told {true};                  // what macOS was last told about the screen of this head
     uint8_t shownMonitor[4] {};        // vendor and product of the monitor macOS last read
 
+    static bool hasHotplugHead() {
+        IOService *provider = screens[1] ? screens[1]->getProvider() : nullptr;
+        return provider && provider->getProperty("fb-connected");
+    }
+
     // Whether there is a screen. A provider that says nothing about it has one.
     bool connected() {
         OSObject *c = getProvider() ? getProvider()->getProperty("fb-connected") : nullptr;
@@ -139,7 +144,7 @@ class AMDRedNaviFB : public IOFramebuffer {
         if (opt) opt->release();
     }
     void consoleFirst() {
-        if (!screens[0] || !screens[1]) return;
+        if (!screens[0] || !hasHotplugHead()) return;
         AMDRedNaviFB *const to = screens[0]->connected() ? screens[0] : screens[1];
         snprintf(consoleNote, sizeof(consoleNote), "from %u, to %u %ux%u", headIndex, to->headIndex, to->fbWidth, to->fbHeight);
         consoleDirty = true;
@@ -921,7 +926,7 @@ public:
         if (wl) {
             diagTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *t) {
                 AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(o);
-                if (screens[1]) { self->followCard(); self->keepNote(); }
+                if (hasHotplugHead()) { self->followCard(); self->keepNote(); }
                 if (!self->ghostGone && self->ghostTries < 300) {
                     self->ghostTries++;
                     if (self->removeBootFramebuffer(self->getProvider())) self->ghostGone = true;

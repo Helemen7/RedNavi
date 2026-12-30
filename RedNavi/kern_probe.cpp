@@ -4134,6 +4134,7 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
             dpPath = seen;
             setProperty("dp-phy", static_cast<uint64_t>(seen->phy_id), 32);
             dpProbe();
+            if (dpActive && !dpSinkSync) dpProgram(selMode);
             dpAdoptTries = 0;
             if (dpFirst && dpActive && seen == &head2Dp()) dpFirstArrived();
             else if (dpFirstAsk && dpActive) dpFirstAdopt();
@@ -13486,8 +13487,16 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
 void RedNaviProbe::stop(IOService *provider) {
     displayRemove();
     if (powerNote) { powerNote->remove(); powerNote = nullptr; }
+    if (hpdTimer) {
+        hpdTimer->disable();
+        if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer);
+        hpdTimer->cancelTimeout();
+        hpdTimer->release();
+        hpdTimer = nullptr;
+    }
     headAuto.want = false;
     if (headCall) { thread_call_cancel_wait(headCall); thread_call_free(headCall); headCall = nullptr; }
+    if (headObj) headObj->probe = nullptr;
     progressStop = true;
     if (progressCall) { thread_call_cancel_wait(progressCall); thread_call_cancel(progressCall); thread_call_free(progressCall); progressCall = nullptr; }
     if (bootBeatCall) { bootBeats = 36; thread_call_cancel_wait(bootBeatCall); }
@@ -13504,7 +13513,6 @@ void RedNaviProbe::stop(IOService *provider) {
     boostStop();
     powerStop();
     fanEnd();
-    if (hpdTimer) { hpdTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(hpdTimer); hpdTimer->release(); hpdTimer = nullptr; }
     if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
     if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
     if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }

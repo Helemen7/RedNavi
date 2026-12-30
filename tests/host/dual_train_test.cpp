@@ -431,7 +431,21 @@ struct RedNaviProbe {
     bool programLive(const rn_mode &) { assert(false); return false; }
     // DP-1 as the first screen: a mode change of its pipe only records, and takes an HDMI head away as the kext's does.
     int dp_fails {0}; std::vector<uint32_t> dp_rates; bool probe_fails {false};
-    bool dpProgram(const rn_mode &m) { assert(lock.held); if (head2Tmds) dualStop(); assert(!head2); dp_rates.push_back(m.refresh_hz); if (dp_fails-- > 0) return false; selMode = m; return true; }
+    bool modelPrimarySink {false}, needsLongPauses {false};
+    unsigned primaryAttempts {0};
+    bool programPrimary(const rn_mode &);
+    bool dscReady(const rn_mode &, uint32_t) { return false; }
+    void bootMark(const char *) {}
+    bool dpProgram(const rn_mode &m) {
+        if (modelPrimarySink) return programPrimary(m);
+        assert(lock.held);
+        if (head2Tmds) dualStop();
+        assert(!head2);
+        dp_rates.push_back(m.refresh_hz);
+        if (dp_fails-- > 0) return false;
+        selMode = m;
+        return true;
+    }
     bool dpFirstGaveUp {false}, dpSinkSync {true};
     uint32_t dpFirstHz {60};
     int dpModeIndex(uint32_t) const;
@@ -497,7 +511,19 @@ struct RedNaviProbe {
     }
     bool dpArrive();
     int arrivals {0};
-    bool dpEnter(bool modeSet, bool arriving) { assert(lock.held && !dpActive && modeSet && arriving && liveSwitch && dpTry.rate == selRate); arrivals++; liveSwitch = false; dpActive = true; return true; }
+    bool dpEnter(bool modeSet, bool arriving = false) {
+        assert(lock.held && modeSet && liveSwitch && dpTry.rate == selRate);
+        if (arriving) { assert(!dpActive); arrivals++; }
+        else {
+            assert(modelPrimarySink && dpActive);
+            primaryAttempts++;
+            dpStep("mock primary stream");
+            dpSinkSync = !needsLongPauses || stepsLong;
+        }
+        liveSwitch = false;
+        dpActive = true;
+        return true;
+    }
     bool hdmiProgram(const rn_mode &m, const rn_hdmi::Link *to = nullptr) { if (!hdmiKeep) dualStop(); assert(lock.held && !head2); sets++; hdmi_rates_set.push_back(m.refresh_hz); if (to) hdmiLink = *to; if (dpFirstAsk) hdmiRelink = false; wires(); selMode = m; return set_fails-- <= 0; }
     rn_mode modeForLink() { return selMode; }
     void cursorProgram(bool, uint32_t head = 0) { pointers += head; }
@@ -521,7 +547,8 @@ static void IOLockUnlock(Lock *l) {
     if (held > now->longest) now->longest = held;
     // What the primary keeps about its own link is back before anybody else can look.
     assert(now->moves || now->dpPath == now->pathBefore);
-    assert(now->selRate == 6 && now->dpLanes == 2 && now->dpTry.rate == 0x0a && !now->dpTry.dsc && !now->dpQuick);
+    if (!now->modelPrimarySink || !now->dpActive)
+        assert(now->selRate == 6 && now->dpLanes == 2 && now->dpTry.rate == 0x0a && !now->dpTry.dsc && !now->dpQuick);
     if (now->headStarting && now->sleeps++ == now->at_sleep) now->meanwhile();
 }
 static bool IOLockTryLock(Lock *l) { if (l->held) return false; IOLockLock(l); return true; }
@@ -531,6 +558,9 @@ static void rnPublish(RedNaviProbe *p, const char *key, const char *const *n, co
 }
 namespace rn { struct SleepClock { static uint64_t nowNs() { return now->card.us * 1000; } static void pause() { IOSleep(1); } }; }
 #include "dual_train_body.inc"
+#define dpProgram programPrimary
+#include "dp_program_body.inc"
+#undef dpProgram
 
 using namespace rn_dual;
 struct Run { std::map<std::string, uint32_t> out; uint64_t longest; uint32_t defers; std::map<std::string, uint32_t> train; };
@@ -1026,6 +1056,26 @@ int main() {
         IOLockLock(q->modeLock); q->dpFirstRestore(&q->board->dp); IOLockUnlock(q->modeLock);
         assert(q->dpActive && !q->dpFirstGaveUp && !q->sets && q->arrivals == 1 && q->dp_rates.size() >= 2 && q->dp_rates[0] == 144 && q->dp_rates[1] == 60);
         delete q;
+    }
+    for (bool needsLongPauses : {false, true}) {
+        // A single DP monitor comes back. An active pipe without sink sync must get to dpProgram's retry path.
+        Card c;
+        RedNaviProbe q(c);
+        now = &q;
+        q.headCall = nullptr;
+        c.r[B2 + 0x05f3] = 0; // primary HUBP status read by dpProgram
+        c.r[B2 + 0x1aca] = 0; // primary OPTC status
+        q.stepsShort = q.modelPrimarySink = true;
+        q.needsLongPauses = needsLongPauses;
+        q.dpSinkSync = !needsLongPauses;
+        q.selMode = rn_dual::mode_60;
+        poll(&q, dp_only, 2);
+        assert(q.dpActive && q.moves == 1 && q.dpSinkSync);
+        assert(q.stepsLong == needsLongPauses && q.stepsRetried == needsLongPauses);
+        const unsigned attempts = q.primaryAttempts;
+        assert(needsLongPauses ? attempts > 1 : attempts == 0);
+        poll(&q, dp_only, 4);
+        assert(q.moves == 1 && q.primaryAttempts == attempts);
     }
     {   // The pause of a step: long until the poll runs, short after it, long again once a change needed it, none in a second-screen start.
         Card c; RedNaviProbe q(c); now = &q;

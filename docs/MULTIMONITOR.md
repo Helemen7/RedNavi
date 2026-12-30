@@ -14,12 +14,14 @@ Build the Vulkan driver with the current `mesa-bridge/patches/0001-radv-darwin-i
 
 All tests ran on one RX 7800 XT at 1920x1080, with a 165 Hz monitor (144 Hz over HDMI) and a 60 Hz one. "Earlier tree" is the development tree this code was ported from.
 
-| Pair | This code, 2026-12-30 | Earlier tree |
+| Pair | Before the rebase, 2026-12-30 | Earlier tree |
 |---|---|---|
 | DP-1 + HDMI | 165 + 60 Hz from a start, and again after DisplayPort was unplugged and plugged back in | 60, 144 and 165 Hz on DisplayPort |
 | HDMI + HDMI | 60 + 60 Hz from a start; 50, 60, 120 and 144 Hz offered, the faster ones not selected | 60, 120 and 144 Hz on one, 60 Hz on the other |
 | DP-2 + HDMI, DP-2 first | not run | 165 + 60 Hz, plugged in while macOS ran and from a start |
 | DP-2 + HDMI, DP-2 second | host tests only | not run |
+
+DP-1 + HDMI and DP-2 + HDMI both worked from boot on the test machine. The iiyama PL2470H is running at 144 Hz over HDMI. DP-1 + HDMI replug and restart checks are still pending for this build.
 
 The driver counted no underflow and no missed wait in the runs of 2026-12-30. They were short.
 
