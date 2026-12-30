@@ -47,7 +47,8 @@ int main() {
     check("RX 7600: vblank interrupts only", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_fb_exp", &v, sizeof(v)) && v == 16);
     v = 77;
     check("RX 7600: no rednavi_fb (it forces the legacy bring-up)", !rn_boot_arg(RN_BOOT_NAVI33, "rednavi_fb", &v, sizeof(v)) && v == 77);
-    check("RX 7600: no rednavi_accel2_exp", !rn_boot_arg(RN_BOOT_NAVI33, "rednavi_accel2_exp", &v, sizeof(v)) && v == 77);
+    check("RX 7600: of rednavi_accel2_exp only the OpenGL renderer", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_accel2_exp", &v, sizeof(v)) && v == 64);
+    v = 77;
     check("RX 7600: no rednavi_mmhub", !rn_boot_arg(RN_BOOT_NAVI33, "rednavi_mmhub", &v, sizeof(v)) && v == 77);
     check("RX 7600: no defaults off the board", !rn_boot_arg(RN_BOOT_NONE, "rednavi_ladder33", &v, sizeof(v)) && v == 77);
     check("Navi 32: no ladder33", !rn_boot_arg(RN_BOOT_NAVI32, "rednavi_ladder33", &v, sizeof(v)) && v == 77);

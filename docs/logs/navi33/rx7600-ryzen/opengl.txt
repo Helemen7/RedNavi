@@ -1,0 +1,85 @@
+# OpenGL with rednavi_accel2_exp=64
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2026-12-31 11:57
+# RedNavi.kext: main 3324346 with ten pull request branches merged. org.rednavi.RedNavi (0.0.1) 567B9BA6-BE50-3028-B9ED-E4D2370CC842
+# RedNaviFB.kext and RedNaviAccel2.kext: from 7d1b1804. Metal plug-in: main 3324346 with perf/plugin-pass-setup, newer metal2vulkan (6d23d863, PGO), RADV with -Dvideo-codecs=all (PGO)
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_vm_fragments=1 rednavi_boost=1 rednavi_accel2_exp=64 rednavi_vm_map_noflush=1
+# uptime:11:57  up 42 mins
+
+$ ioreg -l -w0 | grep IOGLBundleName, VRAM,totalMB
+"IOGLBundleName" = "AppleMetalOpenGLRenderer"
+"VRAM,totalMB" = 8176
+
+$ gl_probe (run 1)
+UNSUPPORTED (log once): setProvokingVertexMode: unsupported!
+2 renderer(s)
+renderer 0: id 0x01027f00 accelerated 1 online 1 vram 0 MB
+  GL_VENDOR   AMD
+  GL_RENDERER AMD Radeon RX 7600 (RADV NAVI33)
+  GL_VERSION  4.1 Metal - 90.5
+  GLSL        4.10
+  pixel ( 16, 32) = 128   0 128, want 128   0 128
+  pixel ( 48, 32) = 128   0 128, want 128   0 128
+  pixel ( 32, 32) =   0   0 255, want   0   0 255
+  pixel (  3, 32) =   0   0 255, want   0   0 255
+  pixel ( 48, 57) =   0   0 255, want   0   0 255
+  flat colour, z = -0.5          0 255   0, want   0 255   0
+  depth, z -0.5 before 0         0 255   0, want   0 255   0
+  logic op xor                 255   0 255, want 255   0 255
+  primitive restart index        0   0   0, want   0   0   0
+  texture, uniforms, block     100  50  25, want 100  50  25
+  4 samples, resolved            0 255 255, want   0 255 255
+  PASS
+renderer 1: id 0x01020400 accelerated 0 online 1 vram 0 MB
+  no 3.2 core pixel format: invalid pixel format
+1 context(s) made, 0 failed
+
+$ gl_probe (run 2)
+UNSUPPORTED (log once): setProvokingVertexMode: unsupported!
+2 renderer(s)
+renderer 0: id 0x01027f00 accelerated 1 online 1 vram 0 MB
+  GL_VENDOR   AMD
+  GL_RENDERER AMD Radeon RX 7600 (RADV NAVI33)
+  GL_VERSION  4.1 Metal - 90.5
+  GLSL        4.10
+  pixel ( 16, 32) = 128   0 128, want 128   0 128
+  pixel ( 48, 32) = 128   0 128, want 128   0 128
+  pixel ( 32, 32) =   0   0 255, want   0   0 255
+  pixel (  3, 32) =   0   0 255, want   0   0 255
+  pixel ( 48, 57) =   0   0 255, want   0   0 255
+  flat colour, z = -0.5          0 255   0, want   0 255   0
+  depth, z -0.5 before 0         0 255   0, want   0 255   0
+  logic op xor                 255   0 255, want 255   0 255
+  primitive restart index        0   0   0, want   0   0   0
+  texture, uniforms, block     100  50  25, want 100  50  25
+  4 samples, resolved            0 255 255, want   0 255 255
+  PASS
+renderer 1: id 0x01020400 accelerated 0 online 1 vram 0 MB
+  no 3.2 core pixel format: invalid pixel format
+1 context(s) made, 0 failed
+
+$ gl_probe (run 3)
+UNSUPPORTED (log once): setProvokingVertexMode: unsupported!
+2 renderer(s)
+renderer 0: id 0x01027f00 accelerated 1 online 1 vram 0 MB
+  GL_VENDOR   AMD
+  GL_RENDERER AMD Radeon RX 7600 (RADV NAVI33)
+  GL_VERSION  4.1 Metal - 90.5
+  GLSL        4.10
+  pixel ( 16, 32) = 128   0 128, want 128   0 128
+  pixel ( 48, 32) = 128   0 128, want 128   0 128
+  pixel ( 32, 32) =   0   0 255, want   0   0 255
+  pixel (  3, 32) =   0   0 255, want   0   0 255
+  pixel ( 48, 57) =   0   0 255, want   0   0 255
+  flat colour, z = -0.5          0 255   0, want   0 255   0
+  depth, z -0.5 before 0         0 255   0, want   0 255   0
+  logic op xor                 255   0 255, want 255   0 255
+  primitive restart index        0   0   0, want   0   0   0
+  texture, uniforms, block     100  50  25, want 100  50  25
+  4 samples, resolved            0 255 255, want   0 255 255
+  PASS
+renderer 1: id 0x01020400 accelerated 0 online 1 vram 0 MB
+  no 3.2 core pixel format: invalid pixel format
+1 context(s) made, 0 failed
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0
