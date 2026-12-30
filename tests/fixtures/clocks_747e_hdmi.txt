@@ -1,0 +1,15 @@
+# macOS, HDMI alone at 1080p60, idle desktop, 2026-12-25: smu-power every 3 s, reduced to the clocks and one temperature.
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=49}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=50}
+"smu-power" = {"dispclk_mhz"=165,"dppclk_mhz"=165,"dcfclk_mhz"=661,"fclk_mhz"=1000,"uclk_mhz"=2425,"temp_edge_c"=49}
+"smu-info" = {"uclk_floor_mhz"=1218,"uclk_floor_rc"=0}
+"disp-divider" = 1410946132

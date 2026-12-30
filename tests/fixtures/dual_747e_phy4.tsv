@@ -1,0 +1,672 @@
+# archive_sha256=c16389b1bc335198105cad55565c4c547d305fedb873838d015d5e38a5f70fc7
+# trace_sha256=1d3c17f45b90a8d7a97c414dee315b6cb65ca542bbc87f6177b45d437f67dba6
+trace_line	time_us	phase	tid	kind	label	observed
+13	0	initial	7309	boundary	initial	-
+232	1816192	add	7309	boundary	add	-
+2581	9647621	add	0	write	HPD4_DC_HPD_INT_CONTROL	0x1010101
+2582	9647624	add	0	write	HPD4_DC_HPD_INT_CONTROL	0x1010000
+4242	9753759	add	867	cmd	DMUB_COMMAND	type=128 sub=26
+4244	9753813	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4245	9753814	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4246	9753841	add	867	exit	dmub_srv_wait_for_idle	return=0
+4247	9753858	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4248	9753859	add	867	cmd	DMUB_COMMAND	type=128 sub=26
+4250	9753877	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4251	9753878	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4252	9754118	add	867	exit	dmub_srv_wait_for_idle	return=0
+4253	9754134	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4284	9755254	add	867	tx	TRANSMITTER_CONTROL	action=1 phy=4 hpd_sel=5 lanes=4 symclk_10khz=54000
+4286	9755307	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4287	9755308	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4288	9756582	add	867	exit	dmub_srv_wait_for_idle	return=0
+4289	9756583	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4500	9765361	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4502	9765463	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4503	9765463	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4504	9765515	add	867	exit	dmub_srv_wait_for_idle	return=0
+4505	9765515	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4506	9765517	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4508	9765536	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4509	9765536	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4510	9765810	add	867	exit	dmub_srv_wait_for_idle	return=0
+4511	9765810	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4512	9765811	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4514	9765830	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4515	9765830	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4516	9766104	add	867	exit	dmub_srv_wait_for_idle	return=0
+4517	9766104	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4518	9766104	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4520	9766123	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4521	9766123	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4522	9766399	add	867	exit	dmub_srv_wait_for_idle	return=0
+4523	9766399	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4579	9769071	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4581	9769124	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4582	9769124	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4583	9769169	add	867	exit	dmub_srv_wait_for_idle	return=0
+4584	9769169	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4585	9769170	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4587	9769188	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4588	9769188	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4589	9769464	add	867	exit	dmub_srv_wait_for_idle	return=0
+4590	9769464	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4591	9769467	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4593	9769485	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4594	9769485	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4595	9769762	add	867	exit	dmub_srv_wait_for_idle	return=0
+4596	9769762	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4597	9769762	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4599	9769780	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4600	9769781	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4601	9770057	add	867	exit	dmub_srv_wait_for_idle	return=0
+4602	9770058	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4663	9772729	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4665	9772782	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4666	9772782	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4667	9772827	add	867	exit	dmub_srv_wait_for_idle	return=0
+4668	9772827	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4669	9772828	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4671	9772846	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4672	9772847	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4673	9773120	add	867	exit	dmub_srv_wait_for_idle	return=0
+4674	9773120	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4675	9773120	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4677	9773139	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4678	9773139	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4679	9773417	add	867	exit	dmub_srv_wait_for_idle	return=0
+4680	9773417	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4681	9773417	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4683	9773436	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4684	9773436	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4685	9773710	add	867	exit	dmub_srv_wait_for_idle	return=0
+4686	9773710	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4767	9778071	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4769	9778101	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4770	9778101	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4771	9778146	add	867	exit	dmub_srv_wait_for_idle	return=0
+4772	9778146	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4773	9778147	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4775	9778165	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4776	9778165	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4777	9778443	add	867	exit	dmub_srv_wait_for_idle	return=0
+4778	9778443	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4779	9778443	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4781	9778462	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4782	9778462	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4783	9778737	add	867	exit	dmub_srv_wait_for_idle	return=0
+4784	9778737	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4785	9778740	add	867	cmd	DMUB_COMMAND	type=128 sub=1
+4787	9778758	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4788	9778759	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4789	9779029	add	867	exit	dmub_srv_wait_for_idle	return=0
+4790	9779030	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+4980	9795168	add	867	tx	TRANSMITTER_CONTROL	action=0 phy=4 hpd_sel=5 lanes=0 symclk_10khz=0
+4982	9795314	add	867	enter	dc_dmub_srv_wait_for_idle	-
+4983	9795314	add	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+4984	9795469	add	867	exit	dmub_srv_wait_for_idle	return=0
+4985	9795469	add	867	exit	dc_dmub_srv_wait_for_idle	return=1
+5508	13912114	add	7309	cmd	DMUB_COMMAND	type=75 sub=0
+5510	13912218	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+5511	13912220	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+5512	13912846	add	7309	exit	dmub_srv_wait_for_idle	return=0
+5513	13912846	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+5529	13913371	add	7309	write	DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A	0x350
+5557	13913387	add	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+5558	13913389	add	7309	cmd	DMUB_COMMAND	type=76 sub=0
+5560	13913421	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+5561	13913421	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+5562	13913452	add	7309	exit	dmub_srv_wait_for_idle	return=0
+5563	13913453	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+5651	13913565	add	7309	write	OTG_PIXEL_RATE_DIV	0xd96
+5652	13913566	add	7309	write	ODM1_OPTC_INPUT_CLOCK_CONTROL	0x3
+5653	13913568	add	7309	enter	generic_reg_wait:ODM1_OPTC_INPUT_CLOCK_CONTROL	mask=0x4 delay_us=1
+5654	13913570	add	7309	exit	generic_reg_wait:ODM1_OPTC_INPUT_CLOCK_CONTROL	return=unknown
+5655	13913571	add	7309	write	OTG1_OTG_CLOCK_CONTROL	0x3
+5656	13913572	add	7309	enter	generic_reg_wait:OTG1_OTG_CLOCK_CONTROL	mask=0x100 delay_us=1
+5657	13913573	add	7309	exit	generic_reg_wait:OTG1_OTG_CLOCK_CONTROL	return=unknown
+5658	13913574	add	7309	write	DP_DTO1_PHASE	0x46cf710
+5659	13913574	add	7309	write	DP_DTO1_MODULO	0x2ab77490
+5661	13913577	add	7309	write	OTG1_OTG_H_TOTAL	0x897
+5665	13913582	add	7309	write	OTG1_OTG_V_TOTAL	0x464
+5666	13913583	add	7309	cmd	DMUB_COMMAND	type=76 sub=1
+5668	13913601	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+5669	13913602	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+5670	13913729	add	7309	exit	dmub_srv_wait_for_idle	return=0
+5671	13913730	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+5676	13913737	add	7309	write	OTG1_OTG_CONTROL	0x1200
+5684	13913748	add	7309	write	OPP_PIPE1_OPP_PIPE_CONTROL	0x3
+5693	13913757	add	7309	write	ODM1_OPTC_DATA_SOURCE_SELECT	0xfff10000
+5695	13913760	add	7309	write	OTG1_OTG_CONTROL	0x1201
+5698	13929511	add	7309	cmd	DMUB_COMMAND	type=76 sub=3
+5700	13929545	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+5701	13929545	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+5702	13929569	add	7309	exit	dmub_srv_wait_for_idle	return=0
+5703	13929570	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+5706	13929571	add	7309	cmd	DMUB_COMMAND	type=76 sub=3
+5708	13929590	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+5709	13929590	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+5710	13929843	add	7309	exit	dmub_srv_wait_for_idle	return=0
+5711	13929843	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+5713	13929846	add	7309	write	DIG4_DIG_FE_CNTL	0x101
+5714	13929848	add	7309	write	DIG4_DIG_BE_CNTL	0x40000000
+5715	13929850	add	7309	write	OTG1_OTG_CONTROL	0x11201
+5716	13929852	add	7309	write	DIG4_DIG_FE_CNTL	0x111
+5717	13929854	add	7309	write	DIG4_DIG_FE_CNTL	0x111
+5721	13929859	add	7309	write	DP4_DP_MSA_TIMING_PARAM1	0x8980465
+5823	13933870	add	7309	write	DIG4_DIG_BE_CNTL	0x40001000
+5831	13933907	add	7309	tx	TRANSMITTER_CONTROL	action=1 phy=4 hpd_sel=5 lanes=4 symclk_10khz=16200
+5833	13933936	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+5834	13933936	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+5835	13935204	add	7309	exit	dmub_srv_wait_for_idle	return=0
+5836	13935204	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6074	13945058	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6076	13945087	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6077	13945087	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6078	13945129	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6079	13945129	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6080	13945129	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6082	13945148	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6083	13945148	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6084	13945412	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6085	13945413	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6086	13945416	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6088	13945435	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6089	13945435	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6090	13945701	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6091	13945701	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6092	13945701	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6094	13945720	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6095	13945720	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6096	13945985	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6097	13945986	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6153	13948652	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6155	13948682	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6156	13948682	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6157	13948720	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6158	13948721	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6159	13948721	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6161	13948740	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6162	13948740	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6163	13949010	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6164	13949011	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6165	13949011	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6167	13949030	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6168	13949030	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6169	13949297	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6170	13949297	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6171	13949298	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6173	13949316	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6174	13949317	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6175	13949586	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6176	13949587	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6235	13952258	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6237	13952288	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6238	13952288	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6239	13952327	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6240	13952327	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6241	13952328	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6243	13952346	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6244	13952347	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6245	13952616	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6246	13952617	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6247	13952620	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6249	13952639	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6250	13952639	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6251	13952908	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6252	13952908	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6253	13952908	add	7309	cmd	DMUB_COMMAND	type=128 sub=1
+6255	13952927	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6256	13952927	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6257	13953195	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6258	13953196	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6398	13965556	add	7309	write	DIG4_DIG_BE_CNTL	0x40000000
+6399	13965561	add	7309	write	DIG4_DIG_BE_CNTL	0x40001000
+6419	13965597	add	7309	write	DP4_DP_VID_STREAM_CNTL	0x100000
+6420	13965598	add	7309	enter	generic_reg_wait:DP4_DP_VID_STREAM_CNTL	mask=0x10000 delay_us=10
+6421	13965599	add	7309	exit	generic_reg_wait:DP4_DP_VID_STREAM_CNTL	return=unknown
+6424	13965614	add	7309	enter	generic_reg_wait:DIG4_DIG_FE_CNTL	mask=0x1000000 delay_us=10
+6425	13965615	add	7309	exit	generic_reg_wait:DIG4_DIG_FE_CNTL	return=unknown
+6434	13965728	add	7309	write	DP4_DP_VID_STREAM_CNTL	0x100001
+6508	13969033	add	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x1
+6509	13969034	add	7309	enter	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+6510	13969035	add	7309	exit	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	return=unknown
+6512	13969038	add	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x1
+6513	13969039	add	7309	enter	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+6514	13969040	add	7309	exit	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	return=unknown
+6515	13969042	add	7309	write	ODM1_OPTC_DATA_SOURCE_SELECT	0xfff10000
+6533	13969054	add	7309	write	OTG0_OTG_VUPDATE_PARAM	0xa40226
+6534	13969054	add	7309	write	OTG0_OTG_VREADY_PARAM	0xd1
+6541	13969062	add	7309	write	DCHUBBUB_DET0_CTRL	0x1209
+6542	13969064	add	7309	write	HUBP0_DCHUBP_CNTL	0xf000a
+6544	13969066	add	7309	write	HUBP0_DCHUBP_CNTL	0xf000a
+6571	13969084	add	7309	write	HUBPREQ0_PREFETCH_SETTINGS	0x15092492
+6583	13969089	add	7309	write	HUBPREQ0_DCN_GLOBAL_TTU_CNTL	0xe0006ea0
+6598	13969111	add	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x0
+6599	13969113	add	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x0
+6606	13969126	add	7309	cmd	DMUB_COMMAND	type=76 sub=2
+6608	13969151	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6609	13969152	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6610	13969192	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6611	13969193	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6663	13980517	add	7309	write	DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A	0x350
+6703	13980542	add	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+6718	13980727	add	7309	write	DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A	0x350
+6758	13980752	add	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+6783	13981781	add	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+6784	13981783	add	7309	cmd	DMUB_COMMAND	type=76 sub=0
+6786	13981820	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+6787	13981821	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+6788	13981850	add	7309	exit	dmub_srv_wait_for_idle	return=0
+6789	13981850	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+6800	13997419	add	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x1
+6801	13997420	add	7309	enter	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+6802	13997421	add	7309	exit	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	return=unknown
+6804	13997425	add	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x1
+6805	13997425	add	7309	enter	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+6806	13997426	add	7309	exit	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	return=unknown
+6807	13997430	add	7309	write	HUBP0_DCHUBP_CNTL	0xf0002
+6809	13997433	add	7309	write	HUBP0_DCHUBP_CNTL	0xf0002
+6836	13997448	add	7309	write	HUBPREQ0_PREFETCH_SETTINGS	0x11092492
+6848	13997455	add	7309	write	HUBPREQ0_DCN_GLOBAL_TTU_CNTL	0xe0007185
+6865	13997779	add	7309	write	ODM1_OPTC_DATA_SOURCE_SELECT	0xfff10000
+6868	13997783	add	7309	write	DC_IP_REQUEST_CNTL	0x1
+6869	13997784	add	7309	enter	dcn32_hubp_pg_control	hubp_inst=1 power_on=1
+6870	13997785	add	7309	write	DOMAIN1_PG_CONFIG	0x0
+6871	13997785	add	7309	enter	generic_reg_wait:DOMAIN1_PG_STATUS	mask=0xc0000000 delay_us=1
+6872	13997792	add	7309	exit	generic_reg_wait:DOMAIN1_PG_STATUS	return=unknown
+6873	13997793	add	7309	exit	dcn32_hubp_pg_control	return=unknown
+6874	13997793	add	7309	write	DC_IP_REQUEST_CNTL	0x0
+6877	13997797	add	7309	write	HUBP1_DCHUBP_CNTL	0xf000b
+6878	13997799	add	7309	write	OPP_PIPE1_OPP_PIPE_CONTROL	0x3
+6880	13997801	add	7309	write	DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A	0x350
+6881	13997803	add	7309	write	DCHUBBUB_DET1_CTRL	0x9
+6882	13997805	add	7309	write	DPP_TOP1_DPP_CONTROL	0x70000010
+6885	13997809	add	7309	write	HUBP1_DCHUBP_CNTL	0xf001b
+6887	13997811	add	7309	write	HUBP1_DCHUBP_CNTL	0xf001b
+6914	13997828	add	7309	write	HUBP1_DCHUBP_CNTL	0xf001b
+6942	13997854	add	7309	write	MPCC1_MPCC_BOT_SEL	0xf
+6943	13997856	add	7309	write	MPCC1_MPCC_CONTROL	0xffff0422
+6944	13997856	add	7309	write	MPCC1_MPCC_TOP_SEL	0x1
+6945	13997857	add	7309	write	MPCC1_MPCC_OPP_ID	0x1
+6947	13997859	add	7309	write	MPC_OUT1_MUX	0x101
+6948	13997861	add	7309	write	MPCC1_MPCC_CONTROL	0xffff0422
+6959	13997866	add	7309	write	DSCL1_MPC_SIZE	0x4380780
+6988	13997891	add	7309	write	HUBP1_DCSURF_SURFACE_CONFIG	0x8
+6990	13997895	add	7309	write	HUBP1_DCSURF_SURFACE_CONFIG	0x8
+6998	13997906	add	7309	write	HUBP1_DCHUBP_CNTL	0xf001a
+7021	13997946	add	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x0
+7022	13997948	add	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x0
+7032	14013810	add	7309	cmd	DMUB_COMMAND	type=76 sub=2
+7035	14013831	add	7309	enter	dc_dmub_srv_wait_for_idle	-
+7036	14013831	add	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+7038	14013863	add	7309	exit	dmub_srv_wait_for_idle	return=0
+7039	14013863	add	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+9203	20191252	remove	7309	boundary	remove	-
+10424	25273404	remove	0	write	HPD4_DC_HPD_INT_CONTROL	0x1010001
+10425	25273406	remove	0	write	HPD4_DC_HPD_INT_CONTROL	0x1010100
+11114	28049819	remove	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+11115	28049823	remove	7309	cmd	DMUB_COMMAND	type=76 sub=0
+11117	28049854	remove	7309	enter	dc_dmub_srv_wait_for_idle	-
+11118	28049855	remove	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+11119	28049883	remove	7309	exit	dmub_srv_wait_for_idle	return=0
+11120	28049884	remove	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+11123	28049922	remove	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x1
+11124	28049923	remove	7309	enter	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+11125	28049925	remove	7309	exit	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	return=unknown
+11127	28049928	remove	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x1
+11128	28049929	remove	7309	enter	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+11129	28049930	remove	7309	exit	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	return=unknown
+11137	28049941	remove	7309	write	DCHUBBUB_DET1_CTRL	0x900
+11138	28049943	remove	7309	write	MPC_OUT1_MUX	0x10f
+11139	28049943	remove	7309	write	MPCC1_MPCC_TOP_SEL	0xf
+11140	28049944	remove	7309	write	MPCC1_MPCC_BOT_SEL	0xf
+11141	28049945	remove	7309	write	MPCC1_MPCC_OPP_ID	0xf
+11143	28049947	remove	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x0
+11144	28049949	remove	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x0
+11145	28049953	remove	7309	enter	generic_reg_wait:MPCC1_MPCC_STATUS	mask=0x1 delay_us=1
+11148	28063658	remove	7309	exit	generic_reg_wait:MPCC1_MPCC_STATUS	return=unknown
+11149	28063660	remove	7309	enter	generic_reg_wait:HUBP1_DCHUBP_CNTL	mask=0x2 delay_us=1
+11150	28063662	remove	7309	exit	generic_reg_wait:HUBP1_DCHUBP_CNTL	return=unknown
+11151	28063663	remove	7309	write	HUBP1_DCHUBP_CNTL	0xf001b
+11155	28063671	remove	7309	write	DPP_TOP1_DPP_CONTROL	0x70000000
+11156	28063671	remove	7309	write	DC_IP_REQUEST_CNTL	0x1
+11157	28063673	remove	7309	enter	dcn32_hubp_pg_control	hubp_inst=1 power_on=0
+11158	28063673	remove	7309	write	DOMAIN1_PG_CONFIG	0x100
+11159	28063674	remove	7309	enter	generic_reg_wait:DOMAIN1_PG_STATUS	mask=0xc0000000 delay_us=1
+11160	28063680	remove	7309	exit	generic_reg_wait:DOMAIN1_PG_STATUS	return=unknown
+11161	28063681	remove	7309	exit	dcn32_hubp_pg_control	return=unknown
+11162	28063683	remove	7309	write	DC_IP_REQUEST_CNTL	0x0
+11179	28098056	remove	7309	write	DP4_DP_VID_STREAM_CNTL	0x10201
+11180	28098058	remove	7309	write	DP4_DP_VID_STREAM_CNTL	0x10200
+11181	28098059	remove	7309	enter	generic_reg_wait:DP4_DP_VID_STREAM_CNTL	mask=0x10000 delay_us=10
+11184	28113647	remove	7309	exit	generic_reg_wait:DP4_DP_VID_STREAM_CNTL	return=unknown
+11194	28174674	remove	7309	tx	TRANSMITTER_CONTROL	action=0 phy=4 hpd_sel=5 lanes=0 symclk_10khz=0
+11196	28174708	remove	7309	enter	dc_dmub_srv_wait_for_idle	-
+11197	28174709	remove	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+11198	28175112	remove	7309	exit	dmub_srv_wait_for_idle	return=0
+11199	28175113	remove	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+11205	28175126	remove	7309	write	DIG4_DIG_BE_CNTL	0x40000000
+11214	28175136	remove	7309	write	ODM1_OPTC_DATA_SOURCE_SELECT	0xffff0000
+11216	28175139	remove	7309	write	OTG1_OTG_CONTROL	0x11200
+11218	28175142	remove	7309	enter	generic_reg_wait:OTG1_OTG_CLOCK_CONTROL	mask=0x10000 delay_us=1
+11219	28180326	remove	7309	exit	generic_reg_wait:OTG1_OTG_CLOCK_CONTROL	return=unknown
+11220	28180329	remove	7309	write	OTG1_OTG_CLOCK_CONTROL	0x100
+11221	28180331	remove	7309	write	ODM1_OPTC_INPUT_CLOCK_CONTROL	0x4
+11222	28180331	remove	7309	write	ODM1_OPTC_DATA_SOURCE_SELECT	0xfff10000
+11225	28180334	remove	7309	cmd	DMUB_COMMAND	type=76 sub=3
+11227	28180364	remove	7309	enter	dc_dmub_srv_wait_for_idle	-
+11228	28180365	remove	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+11229	28180389	remove	7309	exit	dmub_srv_wait_for_idle	return=0
+11230	28180389	remove	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+11240	28180406	remove	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x1
+11241	28180407	remove	7309	enter	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+11242	28180408	remove	7309	exit	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	return=unknown
+11251	28180416	remove	7309	write	OTG0_OTG_VUPDATE_PARAM	0xf70226
+11252	28180417	remove	7309	write	OTG0_OTG_VREADY_PARAM	0x148
+11259	28180425	remove	7309	write	DCHUBBUB_DET0_CTRL	0x912
+11260	28180427	remove	7309	write	HUBP0_DCHUBP_CNTL	0xf0002
+11262	28180430	remove	7309	write	HUBP0_DCHUBP_CNTL	0xf0002
+11289	28180445	remove	7309	write	HUBPREQ0_PREFETCH_SETTINGS	0x11092492
+11301	28180450	remove	7309	write	HUBPREQ0_DCN_GLOBAL_TTU_CNTL	0xe0007191
+11316	28180469	remove	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x0
+11321	28180478	remove	7309	cmd	DMUB_COMMAND	type=76 sub=2
+11323	28180497	remove	7309	enter	dc_dmub_srv_wait_for_idle	-
+11324	28180497	remove	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+11325	28180667	remove	7309	exit	dmub_srv_wait_for_idle	return=0
+11326	28180667	remove	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+11341	28180723	remove	7309	write	DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A	0x32c
+11381	28180748	remove	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+13505	34459578	readd	7309	boundary	readd	-
+14070	39167493	readd	0	write	HPD4_DC_HPD_INT_CONTROL	0x1010101
+14071	39167495	readd	0	write	HPD4_DC_HPD_INT_CONTROL	0x1010000
+15758	39275143	readd	867	cmd	DMUB_COMMAND	type=128 sub=26
+15760	39275243	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+15761	39275244	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+15762	39275268	readd	867	exit	dmub_srv_wait_for_idle	return=0
+15763	39275286	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+15764	39275287	readd	867	cmd	DMUB_COMMAND	type=128 sub=26
+15766	39275306	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+15767	39275306	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+15768	39275540	readd	867	exit	dmub_srv_wait_for_idle	return=0
+15769	39275557	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+15798	39276663	readd	867	tx	TRANSMITTER_CONTROL	action=1 phy=4 hpd_sel=5 lanes=4 symclk_10khz=54000
+15800	39276716	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+15801	39276717	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+15802	39277973	readd	867	exit	dmub_srv_wait_for_idle	return=0
+15803	39277973	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16014	39286748	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16016	39286912	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16017	39286912	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16018	39286958	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16019	39286959	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16020	39286959	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16022	39286978	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16023	39286978	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16024	39287256	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16025	39287256	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16028	39287264	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16030	39287282	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16031	39287283	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16032	39287553	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16033	39287553	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16034	39287554	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16036	39287572	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16037	39287573	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16038	39287843	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16039	39287843	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16095	39290504	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16097	39290558	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16098	39290559	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16099	39290604	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16100	39290604	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16101	39290604	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16103	39290623	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16104	39290623	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16105	39290898	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16106	39290898	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16107	39290899	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16109	39290917	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16110	39290918	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16111	39291192	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16112	39291193	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16113	39291195	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16115	39291214	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16116	39291214	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16117	39291488	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16118	39291489	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16177	39294161	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16179	39294214	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16180	39294215	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16181	39294260	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16182	39294260	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16183	39294260	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16185	39294279	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16186	39294279	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16187	39294552	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16188	39294552	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16189	39294553	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16191	39294571	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16192	39294572	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16193	39294847	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16194	39294847	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16195	39294848	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16197	39294867	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16198	39294867	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16199	39295140	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16200	39295140	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16281	39299507	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16283	39299561	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16284	39299561	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16285	39299609	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16286	39299609	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16287	39299609	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16289	39299628	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16290	39299628	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16291	39299900	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16292	39299900	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16293	39299901	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16295	39299920	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16296	39299920	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16297	39300197	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16298	39300197	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16299	39300199	readd	867	cmd	DMUB_COMMAND	type=128 sub=1
+16301	39300218	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16302	39300218	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16303	39300491	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16304	39300492	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16494	39315838	readd	867	tx	TRANSMITTER_CONTROL	action=0 phy=4 hpd_sel=5 lanes=0 symclk_10khz=0
+16496	39315939	readd	867	enter	dc_dmub_srv_wait_for_idle	-
+16497	39315939	readd	867	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16498	39316089	readd	867	exit	dmub_srv_wait_for_idle	return=0
+16499	39316089	readd	867	exit	dc_dmub_srv_wait_for_idle	return=1
+16905	42323635	readd	7309	write	DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A	0x350
+16933	42323651	readd	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+16934	42323654	readd	7309	cmd	DMUB_COMMAND	type=76 sub=0
+16936	42323752	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+16937	42323753	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+16938	42323783	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+16939	42323784	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17027	42323894	readd	7309	write	ODM1_OPTC_INPUT_CLOCK_CONTROL	0x3
+17028	42323896	readd	7309	enter	generic_reg_wait:ODM1_OPTC_INPUT_CLOCK_CONTROL	mask=0x4 delay_us=1
+17029	42323897	readd	7309	exit	generic_reg_wait:ODM1_OPTC_INPUT_CLOCK_CONTROL	return=unknown
+17030	42323899	readd	7309	write	OTG1_OTG_CLOCK_CONTROL	0x3
+17031	42323899	readd	7309	enter	generic_reg_wait:OTG1_OTG_CLOCK_CONTROL	mask=0x100 delay_us=1
+17032	42323901	readd	7309	exit	generic_reg_wait:OTG1_OTG_CLOCK_CONTROL	return=unknown
+17033	42323901	readd	7309	write	DP_DTO1_PHASE	0x46cf710
+17034	42323902	readd	7309	write	DP_DTO1_MODULO	0x2ab77490
+17036	42323904	readd	7309	write	OTG1_OTG_H_TOTAL	0x897
+17040	42323910	readd	7309	write	OTG1_OTG_V_TOTAL	0x464
+17041	42323911	readd	7309	cmd	DMUB_COMMAND	type=76 sub=1
+17043	42323929	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17044	42323929	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17045	42324063	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17046	42324063	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17051	42324071	readd	7309	write	OTG1_OTG_CONTROL	0x1200
+17059	42324081	readd	7309	write	OPP_PIPE1_OPP_PIPE_CONTROL	0x3
+17068	42324090	readd	7309	write	ODM1_OPTC_DATA_SOURCE_SELECT	0xfff10000
+17070	42324093	readd	7309	write	OTG1_OTG_CONTROL	0x1201
+17073	42339844	readd	7309	cmd	DMUB_COMMAND	type=76 sub=3
+17075	42339878	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17076	42339878	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17077	42339905	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17078	42339906	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17081	42339907	readd	7309	cmd	DMUB_COMMAND	type=76 sub=3
+17083	42339926	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17084	42339926	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17085	42340177	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17086	42340178	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17088	42340184	readd	7309	write	DIG4_DIG_FE_CNTL	0x111
+17089	42340187	readd	7309	write	DIG4_DIG_BE_CNTL	0x40000000
+17090	42340189	readd	7309	write	OTG1_OTG_CONTROL	0x11201
+17091	42340191	readd	7309	write	DIG4_DIG_FE_CNTL	0x111
+17092	42340192	readd	7309	write	DIG4_DIG_FE_CNTL	0x111
+17096	42340197	readd	7309	write	DP4_DP_MSA_TIMING_PARAM1	0x8980465
+17198	42344148	readd	7309	write	DIG4_DIG_BE_CNTL	0x40001000
+17206	42344185	readd	7309	tx	TRANSMITTER_CONTROL	action=1 phy=4 hpd_sel=5 lanes=4 symclk_10khz=16200
+17208	42344214	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17209	42344215	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17210	42345495	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17211	42345496	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17449	42355354	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17451	42355384	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17452	42355384	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17453	42355426	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17454	42355426	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17455	42355426	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17457	42355444	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17458	42355445	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17459	42355710	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17460	42355710	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17461	42355711	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17463	42355729	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17464	42355729	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17465	42355997	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17466	42355998	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17467	42355998	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17469	42356016	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17470	42356017	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17471	42356283	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17472	42356283	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17528	42358957	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17530	42358986	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17531	42358987	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17532	42359029	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17533	42359029	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17534	42359030	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17536	42359048	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17537	42359048	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17538	42359319	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17539	42359319	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17540	42359323	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17542	42359342	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17543	42359342	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17544	42359606	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17545	42359607	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17546	42359607	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17548	42359626	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17549	42359626	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17550	42359896	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17551	42359896	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17610	42362573	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17612	42362603	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17613	42362603	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17614	42362642	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17615	42362642	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17616	42362643	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17618	42362661	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17619	42362662	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17620	42362931	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17621	42362931	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17622	42362931	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17624	42362950	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17625	42362950	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17626	42363217	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17627	42363217	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17628	42363221	readd	7309	cmd	DMUB_COMMAND	type=128 sub=1
+17630	42363239	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17631	42363240	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17632	42363508	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17633	42363508	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+17773	42375250	readd	7309	write	DIG4_DIG_BE_CNTL	0x40000000
+17774	42375254	readd	7309	write	DIG4_DIG_BE_CNTL	0x40001000
+17794	42375291	readd	7309	write	DP4_DP_VID_STREAM_CNTL	0x100000
+17795	42375291	readd	7309	enter	generic_reg_wait:DP4_DP_VID_STREAM_CNTL	mask=0x10000 delay_us=10
+17796	42375293	readd	7309	exit	generic_reg_wait:DP4_DP_VID_STREAM_CNTL	return=unknown
+17799	42375307	readd	7309	enter	generic_reg_wait:DIG4_DIG_FE_CNTL	mask=0x1000000 delay_us=10
+17800	42375309	readd	7309	exit	generic_reg_wait:DIG4_DIG_FE_CNTL	return=unknown
+17809	42375421	readd	7309	write	DP4_DP_VID_STREAM_CNTL	0x100001
+17883	42378565	readd	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x1
+17884	42378565	readd	7309	enter	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+17885	42378567	readd	7309	exit	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	return=unknown
+17887	42378570	readd	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x1
+17888	42378570	readd	7309	enter	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+17889	42378572	readd	7309	exit	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	return=unknown
+17890	42378574	readd	7309	write	ODM1_OPTC_DATA_SOURCE_SELECT	0xfff10000
+17908	42378586	readd	7309	write	OTG0_OTG_VUPDATE_PARAM	0xa40226
+17909	42378586	readd	7309	write	OTG0_OTG_VREADY_PARAM	0xd1
+17916	42378594	readd	7309	write	DCHUBBUB_DET0_CTRL	0x1209
+17917	42378596	readd	7309	write	HUBP0_DCHUBP_CNTL	0xf0002
+17919	42378599	readd	7309	write	HUBP0_DCHUBP_CNTL	0xf0002
+17946	42378618	readd	7309	write	HUBPREQ0_PREFETCH_SETTINGS	0x15092492
+17958	42378623	readd	7309	write	HUBPREQ0_DCN_GLOBAL_TTU_CNTL	0xe0006ea0
+17973	42378646	readd	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x0
+17974	42378648	readd	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x0
+17981	42378661	readd	7309	cmd	DMUB_COMMAND	type=76 sub=2
+17983	42378686	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+17984	42378686	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+17985	42378716	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+17986	42378717	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+18038	42390865	readd	7309	write	DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A	0x350
+18078	42390890	readd	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+18093	42391037	readd	7309	write	DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A	0x350
+18133	42391062	readd	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+18158	42392462	readd	7309	write	DCHUBBUB_COMPBUF_CTRL	0x40202
+18159	42392464	readd	7309	cmd	DMUB_COMMAND	type=76 sub=0
+18161	42392501	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+18162	42392502	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+18163	42392532	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+18164	42392532	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+18175	42408135	readd	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x1
+18176	42408138	readd	7309	enter	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+18177	42408140	readd	7309	exit	generic_reg_wait:OTG0_OTG_MASTER_UPDATE_LOCK	return=unknown
+18179	42408144	readd	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x1
+18180	42408144	readd	7309	enter	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	mask=0x100 delay_us=1
+18181	42408146	readd	7309	exit	generic_reg_wait:OTG1_OTG_MASTER_UPDATE_LOCK	return=unknown
+18182	42408152	readd	7309	write	HUBP0_DCHUBP_CNTL	0xf0002
+18184	42408155	readd	7309	write	HUBP0_DCHUBP_CNTL	0xf0002
+18211	42408171	readd	7309	write	HUBPREQ0_PREFETCH_SETTINGS	0x11092492
+18223	42408178	readd	7309	write	HUBPREQ0_DCN_GLOBAL_TTU_CNTL	0xe0007185
+18240	42408193	readd	7309	write	ODM1_OPTC_DATA_SOURCE_SELECT	0xfff10000
+18243	42408197	readd	7309	write	DC_IP_REQUEST_CNTL	0x1
+18244	42408198	readd	7309	enter	dcn32_hubp_pg_control	hubp_inst=1 power_on=1
+18245	42408198	readd	7309	write	DOMAIN1_PG_CONFIG	0x0
+18246	42408199	readd	7309	enter	generic_reg_wait:DOMAIN1_PG_STATUS	mask=0xc0000000 delay_us=1
+18247	42408206	readd	7309	exit	generic_reg_wait:DOMAIN1_PG_STATUS	return=unknown
+18248	42408206	readd	7309	exit	dcn32_hubp_pg_control	return=unknown
+18249	42408207	readd	7309	write	DC_IP_REQUEST_CNTL	0x0
+18252	42408211	readd	7309	write	HUBP1_DCHUBP_CNTL	0xf000b
+18253	42408213	readd	7309	write	OPP_PIPE1_OPP_PIPE_CONTROL	0x3
+18255	42408215	readd	7309	write	DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A	0x350
+18256	42408217	readd	7309	write	DCHUBBUB_DET1_CTRL	0x9
+18257	42408219	readd	7309	write	DPP_TOP1_DPP_CONTROL	0x70000010
+18260	42408224	readd	7309	write	HUBP1_DCHUBP_CNTL	0xf001b
+18262	42408226	readd	7309	write	HUBP1_DCHUBP_CNTL	0xf001b
+18289	42408243	readd	7309	write	HUBP1_DCHUBP_CNTL	0xf001b
+18317	42408269	readd	7309	write	MPCC1_MPCC_BOT_SEL	0xf
+18318	42408271	readd	7309	write	MPCC1_MPCC_CONTROL	0xffff0422
+18319	42408272	readd	7309	write	MPCC1_MPCC_TOP_SEL	0x1
+18320	42408272	readd	7309	write	MPCC1_MPCC_OPP_ID	0x1
+18322	42408274	readd	7309	write	MPC_OUT1_MUX	0x101
+18323	42408276	readd	7309	write	MPCC1_MPCC_CONTROL	0xffff0422
+18334	42408283	readd	7309	write	DSCL1_MPC_SIZE	0x4380780
+18363	42408308	readd	7309	write	HUBP1_DCSURF_SURFACE_CONFIG	0x8
+18365	42408312	readd	7309	write	HUBP1_DCSURF_SURFACE_CONFIG	0x8
+18373	42408324	readd	7309	write	HUBP1_DCHUBP_CNTL	0xf001a
+18396	42408365	readd	7309	write	OTG0_OTG_MASTER_UPDATE_LOCK	0x0
+18397	42408366	readd	7309	write	OTG1_OTG_MASTER_UPDATE_LOCK	0x0
+18407	42424149	readd	7309	cmd	DMUB_COMMAND	type=76 sub=2
+18410	42424169	readd	7309	enter	dc_dmub_srv_wait_for_idle	-
+18411	42424170	readd	7309	enter	dmub_srv_wait_for_idle	timeout_us=100000
+18413	42424200	readd	7309	exit	dmub_srv_wait_for_idle	return=0
+18414	42424200	readd	7309	exit	dc_dmub_srv_wait_for_idle	return=1
+20360	47388144	end	7309	boundary	end	-

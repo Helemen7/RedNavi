@@ -23,6 +23,19 @@ inline bool lanesHave(const uint8_t *status, unsigned lanes, unsigned mask) {
     return lanes != 0;
 }
 
+// One DPCD transfer, asked again while the monitor answers AUX DEFER (reply 2, "not yet"). Linux gives it seven more goes. The iiyama PL2470H deferred
+// the first read of the lane status after every drive change in the equalisation, 27 of 27 in the Linux run of 2026-12-28, and never otherwise in
+// a training. Nothing else is asked again: a monitor that is gone does not answer at all. transfer(&reply) says whether it was acknowledged.
+constexpr uint32_t aux_defer = 2, aux_defer_retries = 7;
+template <class Transfer, class Pause> inline bool untilAnswered(Transfer transfer, Pause pause) {
+    for (uint32_t i = 0;; i++) {
+        uint32_t reply = 0xff;
+        if (transfer(&reply)) return true;
+        if (reply != aux_defer || i == aux_defer_retries) return false;
+        pause();
+    }
+}
+
 // The rate code to train at, at most: what the monitor names in DPCD 1 (HBR3 only with TPS4, its training pattern), as a rate that exists.
 inline uint8_t maxRateOf(uint8_t dpcdRate, bool tps4) {
     return dpcdRate >= 0x1e && tps4 ? 0x1e : dpcdRate >= 0x14 ? 0x14 : dpcdRate >= 0x0a ? 0x0a : 0x06;

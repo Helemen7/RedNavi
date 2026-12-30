@@ -17,9 +17,11 @@
 
 #include <stdarg.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <kern/thread_call.h>
@@ -64,6 +66,107 @@ class AMDRedNaviFB : public IOFramebuffer {
     rn_fb_attr::State attrState {};
     bool ghostGone {false};
     uint32_t curMode {0};              // index into modes[]; the mode id WindowServer sees is index + 1
+
+    // Two screens (rednavi_dual_fb=1). The framebuffers by head index; the second one is there from boot, with or without a monitor.
+    static AMDRedNaviFB *screens[2];
+    bool told {true};                  // what macOS was last told about the screen of this head
+    uint8_t shownMonitor[4] {};        // vendor and product of the monitor macOS last read
+
+    static bool hasHotplugHead() {
+        IOService *provider = screens[1] ? screens[1]->getProvider() : nullptr;
+        return provider && provider->getProperty("fb-connected");
+    }
+
+    // Whether there is a screen. A provider that says nothing about it has one.
+    bool connected() {
+        OSObject *c = getProvider() ? getProvider()->getProperty("fb-connected") : nullptr;
+        return !c || c == kOSBooleanTrue;
+    }
+    // The card moved another monitor to this framebuffer.
+    bool monitorChanged() {
+        OSData *e = providerEdid();
+        if (!e || e->getLength() < 128) return false;
+        const uint8_t *id = static_cast<const uint8_t *>(e->getBytesNoCopy()) + 8;
+        const bool known = shownMonitor[0] || shownMonitor[1], other = memcmp(shownMonitor, id, sizeof(shownMonitor)) != 0;
+        memcpy(shownMonitor, id, sizeof(shownMonitor));
+        return known && other;
+    }
+    // The rate the card runs, when it changed without a request from macOS.
+    void adoptRate() {
+        uint64_t index = 0;
+        if (!readNumber(getProvider(), "fb-current-mode", &index)) return;
+        for (uint32_t i = 0; i < modeCount; i++)
+            if (modes[i].probeIndex == index && modes[i].w == modes[curMode].w && modes[i].h == modes[curMode].h) { curMode = i; fbRefresh = modes[i].refresh; return; }
+    }
+    // The provider's list, when it is another one than in modes[]: a monitor with rates of its own came. Called from the timer, on the family's work loop: nothing reads the list meanwhile.
+    bool reloadModes() {
+        OSObject *held = getProvider() ? getProvider()->copyProperty("fb-modes") : nullptr;      // the probe may replace it now
+        OSData *list = OSDynamicCast(OSData, held);
+        uint32_t count = list ? static_cast<uint32_t>(list->getLength() / sizeof(ModeEntry)) : 0;
+        if (count > kRNFbMaxModes) count = kRNFbMaxModes;
+        const bool changed = count && (count != modeCount || memcmp(modes, list->getBytesNoCopy(), count * sizeof(ModeEntry)));
+        if (changed) {
+            uint64_t index = modes[curMode].probeIndex;
+            readNumber(getProvider(), "fb-current-mode", &index);
+            memcpy(modes, list->getBytesNoCopy(), count * sizeof(ModeEntry));
+            modeCount = count;
+            curMode = 0;
+            for (uint32_t i = 0; i < count; i++) if (modes[i].probeIndex == index) { curMode = i; break; }
+            fbRefresh = modes[curMode].refresh;
+        }
+        if (held) held->release();
+        return changed;
+    }
+    // Every second: what changed on the card is passed on to macOS, which then asks kConnectionCheckEnable of every framebuffer of the card.
+    void followCard() {
+        const bool now = connected();                                   // read before the list: the probe publishes the list first
+        bool other = monitorChanged() && now;
+        if (other) adoptRate();
+        if (reloadModes()) other |= now;                                // macOS reads the list again when the connection changes
+        uint64_t hz = 0;
+        if (readNumber(getProvider(), "fb-refresh", &hz) && hz) fbRefresh = static_cast<uint32_t>(hz);      // the probe may carry a request out later
+        if ((now == told && !other) || !connProc) return;
+        told = now;
+        IOLog("RedNaviFB: head %u %s\n", headIndex, now ? "connected" : "disconnected");
+        connProc(connTarget, connRef);
+    }
+
+    // The kernel's text (a restart, a crash of WindowServer) goes into the framebuffer the family chose for it, which can be the second screen's, and that pipe is turned off before the
+    // text ends. So with two framebuffers the console gets the first screen right before the family gives the screen back to the kernel. Either one that closes says it.
+    IOMemoryMap *consoleMap {nullptr};                                  // never given back while the console may write through it
+    char consoleNote[64] {};                                            // for the start after it: NVRAM rednavi-trace-console, written by the timer (WindowServer, which closes, may not)
+    volatile bool consoleDirty {false};
+    void keepNote() {
+        if (!consoleDirty) return;
+        consoleDirty = false;
+        IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+        if (OSString *s = opt ? OSString::withCString(consoleNote) : nullptr) { opt->setProperty("rednavi-trace-console", s); s->release(); }
+        if (opt) opt->release();
+    }
+    void consoleFirst() {
+        if (!screens[0] || !hasHotplugHead()) return;
+        AMDRedNaviFB *const to = screens[0]->connected() ? screens[0] : screens[1];
+        snprintf(consoleNote, sizeof(consoleNote), "from %u, to %u %ux%u", headIndex, to->headIndex, to->fbWidth, to->fbHeight);
+        consoleDirty = true;
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(to->scanoutPhys, static_cast<IOByteCount>(to->fbPitch) * to->fbHeight, kIODirectionInOut);
+        IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
+        if (md) md->release();
+        IOPlatformExpert *platform = getPlatform();
+        if (!map || !platform) { if (map) map->release(); return; }
+        PE_Video v;
+        bzero(&v, sizeof(v));
+        v.v_baseAddr = map->getVirtualAddress();
+        v.v_rowBytes = to->fbPitch; v.v_width = to->fbWidth; v.v_height = to->fbHeight; v.v_depth = 32; v.v_scale = kPEScaleFactor1x;
+        v.v_display = kPEGraphicsMode;
+        platform->setConsoleInfo(&v, kPEEnableScreen);                  // as IOFramebuffer::findConsole; the text starts when close() acquires the screen
+        if (consoleMap) consoleMap->release();
+        consoleMap = map;
+        IOLog("RedNaviFB: console on screen %u\n", to->headIndex);
+    }
+    void close() APPLE_KEXT_OVERRIDE {
+        consoleFirst();
+        IOFramebuffer::close();
+    }
 
     static uint32_t pitchBytes(uint32_t w) { return ((w + 63u) & ~63u) * 4u; }       // matches rn_pitch_pixels in the probe
 
@@ -438,11 +541,16 @@ public:
             }
         }
         if (headIndex == 0) __atomic_store_n(&head0Started, 1u, __ATOMIC_RELEASE);
+        told = connected();
+        monitorChanged();
+        if (headIndex < 2) screens[headIndex] = this;
+        if (headIndex == 0) provider->callPlatformFunction("rednavi-head-publish", true, nullptr, nullptr, nullptr, nullptr);      // the second framebuffer comes after this one
         return true;
     }
 
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
         if (headIndex == 0) __atomic_store_n(&head0Started, 0u, __ATOMIC_RELEASE);
+        if (headIndex < 2 && screens[headIndex] == this) screens[headIndex] = nullptr;
         if (diagTimer) { diagTimer->cancelTimeout(); getWorkLoop()->removeEventSource(diagTimer); diagTimer->release(); diagTimer = nullptr; }
         stopVbl();
         if (diagMap) { diagMap->release(); diagMap = nullptr; }
@@ -643,7 +751,7 @@ public:
             case kConnectionControllerColorDepth:      *value = 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionControllerDepthsSupported: *value = 2; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionColorMode:                 *value = 1; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
-            case kConnectionCheckEnable:               *value = 1; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
+            case kConnectionCheckEnable:               *value = connected(); record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionDisplayFlags:              *value = 0; record(4, attr, kIOReturnSuccess, *value); return kIOReturnSuccess;
             case kConnectionSupportsHLDDCSense:        r = hasDDCConnect(c) ? kIOReturnSuccess : kIOReturnUnsupported; *value = 1; record(4, attr, r, *value); return r;
             case kConnectionSupportsLLDDCSense:
@@ -655,7 +763,7 @@ public:
         }
         switch (attr) {
         case kConnectionFlags:             *value = 0; r = kIOReturnSuccess; break;
-        case kConnectionEnable:            *value = 1; r = kIOReturnSuccess; break;
+        case kConnectionEnable:            *value = connected(); r = kIOReturnSuccess; break;
         case kConnectionSupportsHLDDCSense:
         case kConnectionSupportsLLDDCSense: *value = 1; r = kIOReturnSuccess; break;
         case kConnectionSupportsAppleSense: r = kIOReturnUnsupported; break;
@@ -676,12 +784,12 @@ public:
 
     bool hasDDCConnect(IOIndex) APPLE_KEXT_OVERRIDE {
         OSData *e = providerEdid();
-        return e && e->getLength() >= 128;
+        return e && e->getLength() >= 128 && connected();
     }
 
     IOReturn getDDCBlock(IOIndex, UInt32 block, IOSelect type, IOOptionBits, UInt8 *data, IOByteCount *length) APPLE_KEXT_OVERRIDE {
         OSData *e = providerEdid();
-        if (!e || !data || !length || type != kIODDCBlockTypeEDID || block == 0 || e->getLength() < block * 128u) return kIOReturnUnsupported;
+        if (!e || !connected() || !data || !length || type != kIODDCBlockTypeEDID || block == 0 || block > e->getLength() / 128) return kIOReturnUnsupported;
         if (*length > 128) *length = 128;
         memcpy(data, static_cast<const uint8_t *>(e->getBytesNoCopy()) + (block - 1) * 128, *length);
         return kIOReturnSuccess;
@@ -818,6 +926,7 @@ public:
         if (wl) {
             diagTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *t) {
                 AMDRedNaviFB *self = static_cast<AMDRedNaviFB *>(o);
+                if (hasHotplugHead()) { self->followCard(); self->keepNote(); }
                 if (!self->ghostGone && self->ghostTries < 300) {
                     self->ghostTries++;
                     if (self->removeBootFramebuffer(self->getProvider())) self->ghostGone = true;
@@ -1127,5 +1236,6 @@ public:
 
 rn_display::MatchGate AMDRedNaviFB::matchGate;
 volatile uint32_t AMDRedNaviFB::head0Started {0};
+AMDRedNaviFB *AMDRedNaviFB::screens[2];
 
 OSDefineMetaClassAndStructors(AMDRedNaviFB, IOFramebuffer)

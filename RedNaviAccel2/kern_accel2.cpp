@@ -897,6 +897,7 @@ public:
     // Logged: what the family answers; boot-arg rednavi_accel2_headless=1 keeps the family's answer, default is false (a head exists, the display is composed by this accelerator).
     bool configIsHeadless() override;
     void *createDisplayPipe(IOFramebuffer *fb, unsigned int index) override;
+    IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
     // Logged only: which client types the clients ask for (the display pipe's among them) and what the family answers.
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
     // The 17 pure virtuals, written out because each one logs its own arguments.
@@ -1133,6 +1134,24 @@ static void rnBringUp(thread_call_param_t, thread_call_param_t) {
         if (ready || !pipe || !gFb) rnTrace("bring-up: done");
 }
 
+
+// The probe says that a screen came to a head other than 0 (function "rednavi-head-on", the head in p1). The bring-up is head 0's; a pipe the family has not turned on by itself gets the
+// same three calls here.
+static IOReturn rnHeadOn(uint32_t head) {
+    if (!gMachine || !head || head >= gMachine->getFramebufferCount() || !gMachine->getDisplayPipe(head)) {
+        rnNote("head %u is on, but has no display pipe (machine %p, %u framebuffers)", head, (void *)gMachine, gMachine ? gMachine->getFramebufferCount() : 0);
+        return kIOReturnNotFound;
+    }
+    const bool was = gMachine->isFramebufferActive(head);
+    if (!was) {
+        gMachine->display_mode_will_change(head);
+        gMachine->display_mode_did_change(head);
+        gMachine->framebuffer_did_power_on(head);
+    }
+    const bool is = gMachine->isFramebufferActive(head);
+    rnNote("head %u is on: display pipe active %d, now %d", head, was, is);
+    return is ? kIOReturnSuccess : kIOReturnError;
+}
 
 // Starts the bring-up once, when the accelerator has started and the framebuffer has a display pipe (or there is no framebuffer to wait for).
 static void rnMaybeBringUp() {
@@ -1469,6 +1488,10 @@ void *RedNaviAccel2::newDisplayPipe() {
     }
     return p;
 }
+IOReturn RedNaviAccel2::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    if (name && name->isEqualTo("rednavi-head-on")) return rnHeadOn(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
+    return IOGraphicsAccelerator2::callPlatformFunction(name, wait, p1, p2, p3, p4);
+}
 void *RedNaviAccel2::createDisplayPipe(IOFramebuffer *fb, unsigned int index) {
     const uint32_t headIdx = fbHeadIndex(fb, index);
     rnNote("createDisplayPipe(%p %s, pipeIdx=%u head=%u)", (void *)fb, fb ? fb->getName() : "-", index, headIdx);
@@ -1502,7 +1525,7 @@ void *RedNaviAccel2::createDisplayPipe(IOFramebuffer *fb, unsigned int index) {
         }
         return r;
     }
-    if (r) {
+    if (r && headIdx == 0) {                                 // the bring-up is head 0's
         IOLockLock(gUpLock);
         gPipeMade = true;
         IOLockUnlock(gUpLock);
@@ -1609,6 +1632,12 @@ void RedNaviAccel2::populateAccelConfig(IOAccelConfig *cfg) {
         setProperty("display-abi-status", rn_accel::abiStatusName(st));
         rnNote("ordered-inherit native display client: %s (maxPipes=%u)", rn_accel::abiStatusName(st), kRNMaxPipes);
         return;
+    }
+    // +0x28 is how many framebuffers the family takes (found_framebuffer); it comes filled with 1.
+    uint32_t dual = 0;
+    if (cfg && bootArg("rednavi_dual_fb", &dual, sizeof(dual)) && dual == 1) {
+        reinterpret_cast<uint32_t *>(cfg)[0x28 / 4] = kRNMaxPipes;
+        rnNote("IOAccelConfig: room for %u framebuffers", kRNMaxPipes);
     }
     // The structure's size is unknown; 64 bytes is a read that stays inside any plausible one, to see whether the family pre-fills it.
     if (cfg) dumpWords("IOAccelConfig", cfg, 64);

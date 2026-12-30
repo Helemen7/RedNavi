@@ -10,6 +10,9 @@
 // High: when fewer than three fit there, surface 0 stays where it is and surfaces 1 and 2 go to the start of the free part of the aperture above the kernel tables. The CPU-visible pool never
 // owns that range, whatever the mode turns out to be, because the pool is set up before the mode is known and a mode change must not find buffers there. It has room for two surfaces of
 // 3440x1440, not of 4K.
+//
+// Two screens (rn_stage.h) share six surfaces of one size: surfaces 3 to 5 lie in the high range, for modes whose first three are packed. They exist whenever the mode
+// allows them, but are leased only while the second screen is on, and programs are not told about them (rn_uc_info.fb_surfaces stays 3: a swapchain draws into every surface it knows).
 #ifndef RN_SCANOUT_LAYOUT_H
 #define RN_SCANOUT_LAYOUT_H
 
@@ -43,8 +46,14 @@ static inline uint32_t rn_scanout_surfaces(uint64_t stride) {
     return rn_scanout_uses_high(stride) ? 3 : rn_scanout_packed(stride);
 }
 
+// All surfaces of the mode, those for the second screen included.
+static inline uint32_t rn_scanout_pool(uint64_t stride) {
+    return rn_scanout_packed(stride) == 3 ? 6 : rn_scanout_surfaces(stride);         // three that fit in the packed 34 MB fit in the high 38 MB
+}
+
 static inline uint64_t rn_scanout_offset(uint32_t surface, uint64_t stride) {
     if (surface && rn_scanout_uses_high(stride)) return kRNHighVramOff + (surface - 1) * stride;
+    if (surface >= 3) return kRNHighVramOff + (surface - 3) * stride;
     return kRNScanoutVramOff + surface * stride;
 }
 

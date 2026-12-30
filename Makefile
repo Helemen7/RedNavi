@@ -351,10 +351,15 @@ test:
 	./build/boot_args_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/scanout_layout_test.cpp -o build/scanout_layout_test
 	./build/scanout_layout_test
+	python3 -I -B tests/host/dual_train_extract.py build/stage_body.inc present scannedSurface flipLatched leaseStaged commitStaged presentStaged recordSurfHead lookupSurfHead isKnownSurfHead
+	clang++ -std=c++17 -O1 -Wall -Wextra -Werror -IRedNavi -Ibuild tests/host/stage_test.cpp -o build/stage_test
+	./build/stage_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/progress_test.cpp -o build/progress_test
 	./build/progress_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/fan_test.cpp -o build/fan_test
 	./build/fan_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -IRedNavi tests/host/display_log_test.cpp -o build/display_log_test
+	./build/display_log_test
 	python3 -I tests/host/boot_args_doc_test.py
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_modeset_test.cpp RedNavi/edid.cpp -o build/navi33_modeset_test
 	./build/navi33_modeset_test
@@ -368,5 +373,27 @@ test:
 	./build/rn_fb_attr_policy_test
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/dual_state_test.cpp -o build/dual_state_test
+	./build/dual_state_test
+	python3 -I -B tests/host/dual_train_extract.py build/dual_train_body.inc
+	python3 -I -B tests/host/dual_train_extract.py build/dp_program_body.inc dpProgram
+	clang++ -std=c++17 -O1 -Wall -Wextra -Werror -IRedNavi -Icompat/include -Ibuild tests/host/dual_train_test.cpp RedNavi/edid.cpp -o build/dual_train_test
+	./build/dual_train_test
+	python3 -I -B tests/host/dual_train_extract.py build/dual_boot_body.inc dualChoose dualBoot dualEarly dpModeIndex dpTries dpFirstSetRate
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi -Ibuild tests/host/dual_boot_test.cpp RedNavi/edid.cpp -o build/dual_boot_test
+	./build/dual_boot_test
+	python3 -I -B tests/host/dual_train_extract.py build/hdmi_program_body.inc hdmiProgram
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi -Ibuild tests/host/hdmi_program_test.cpp RedNavi/mode_regs.cpp -o build/hdmi_program_test
+	./build/hdmi_program_test
+	python3 -I -B tests/host/dual_train_extract.py build/hdmi_inherit_body.inc hdmiInherit
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi -Ibuild tests/host/hdmi_inherit_test.cpp RedNavi/edid.cpp RedNavi/mode_regs.cpp -o build/hdmi_inherit_test
+	./build/hdmi_inherit_test
+	clang++ -std=c++17 -O1 -Wall -Wextra -Werror -IRedNavi tests/host/hdmi_rates_test.cpp RedNavi/mode_regs.cpp -o build/hdmi_rates_test
+	./build/hdmi_rates_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/dual_modes_test.cpp RedNavi/mode_regs.cpp -o build/dual_modes_test
+	./build/dual_modes_test
+	python3 -I -B tests/host/desktop_extract.py build/desktop_body.inc build/desktop_fb.inc build/desktop_members.inc
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi -Ibuild tests/host/desktop_test.cpp -o build/desktop_test
+	./build/desktop_test
 
 .PHONY: all clean test mtl mtl-rt mtl-both audio FORCE
