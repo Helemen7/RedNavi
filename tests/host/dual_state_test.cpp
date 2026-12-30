@@ -59,4 +59,11 @@ int main() {
         assert(rn_dual::second_is_dp2(now, held, first, firstIsDp2, levels) == (held ? now : first ? firstIsDp2 : one ? false : two ? true : now));
     }
 
+    // The driver's decision itself needs the kernel. Check that it filters the levels before it reads them.
+    std::ifstream file("RedNavi/kern_probe.cpp");
+    const std::string source((std::istreambuf_iterator<char>(file)), {});
+    const size_t start = source.find("void RedNaviProbe::hdmiHotplug(uint32_t levels) {");
+    assert(start != std::string::npos);
+    const size_t filter = source.find("levels = rn_dual::primary_levels(dual, levels);", start);
+    assert(filter != std::string::npos && filter < source.find("levels &", start));
 }
