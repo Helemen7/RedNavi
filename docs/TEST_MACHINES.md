@@ -105,6 +105,20 @@ This machine is the contributor's hardware for the Navi 33 evidence under docs/l
 
 Result (2026-11-16): `RedNavi.kext` loaded and matched, `asic` property Navi 33 / AMD Radeon RX 7600, and the IP discovery table read on macOS agrees with the Linux capture of the same board in all 39 blocks (`tools/compare_discovery.py`: SAME). The VBIOS property of the original `ioreg` output is left out of the committed log.
 
+## RX 7600 macOS machine (Ryzen, no iGPU)
+
+| Item | Value |
+|---|---|
+| CPU | AMD Ryzen 5 5500F (6 cores, 12 threads), no integrated graphics |
+| RAM | 24 GB |
+| SMBIOS | `MacPro7,1`, OpenCore 1.0.8 |
+| Target GPU | AMD Radeon RX 7600, Navi 33, `1002:7480`, subsystem `1458:242B` (Gigabyte), rev `CF`, x8 link |
+| Display | One 1920x1080 monitor, up to 180 Hz, on DisplayPort (HBR2 x4). The card is the only display |
+| OS | macOS 26.7.5 (25G450) |
+| Role | Contributor hardware for the RX 7600 with the GPU-drawn desktop |
+
+Result (2026-12-30, kexts and Metal plug-in from 7d1b1804, built with only the Navi 33 firmware headers, no `rednavi_*` boot-arg): `rednavi-defaults` `Yes`, `ladder33` `rung4-done`, `gfx-test` `ok` 1, `gfx-queue-ready` `Yes`. macOS reports Metal 3 and `mtl_probe` lists the card; the desktop runs at 1920x1080 and 144 Hz (`dcn321-modeset-last` `ok` 1, `underflow` 0). Several starts came up. `vcn-skip` says that the build has no VCN firmware. Not run: the common release folder, the `rt_*` tests, hours of use, sleep, a second monitor, HDMI.
+
 ## Ryzen AI Max+ 395 / Radeon 8060S test machine
 
 | Item | Value |
