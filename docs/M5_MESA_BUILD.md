@@ -87,9 +87,11 @@ git apply mesa-bridge/patches/0002-ac-nir-meta-cs-copy-buffer-bounds.patch
 git apply mesa-bridge/patches/0003-radv-cs-grow-oom-return.patch
 PATH=<venv with mako, meson, ninja>:$PATH:/opt/local/bin \
 meson setup build -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled \
-  -Dplatforms= -Dvulkan-layers= -Dbuild-tests=false -Dbuildtype=release -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dvideo-codecs=
+  -Dplatforms= -Dvulkan-layers= -Dbuild-tests=false -Dbuildtype=release -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dvideo-codecs=all
 ninja -C build
 ```
+
+`-Dvideo-codecs=all` is needed for video decoding (it was empty here until 2026-12-30). Without it RADV still shows its video queues, but with no codec: the plug-in logs `VCN decode queue unavailable in RADV` and VideoToolbox answers -12906, although `vcn-ready` is `Yes`.
 
 Needs glslang (BVH shaders) from MacPorts. What the patch does: the `ac_drm_*` layer is `src/amd/common/apple/ac_apple_iokit.c` instead of `ac_linux_drm.c`; `apple/amdgpu.h` and `apple/xf86drm.h` stand in for libdrm; RADV enumerates its one device through `physical_devices.enumerate` with no DRM node (`RADV_DRM_DEVICE_APPLE_IOKIT`, fd -1); syncobjs come from the bridge's sync provider; buffers are mapped by `ac_drm_bo_cpu_map` as on virtio; addrlib is built with `-DHAVE_TSERVER` (the Apple branch wants a private header); weak layer entrypoints need `-Wl,-undefined,dynamic_lookup`. `libzstd` must be bundled next to the dylib (`tools/vk_run.sh` and `tools/rn_icd.json` run `vulkaninfo` with `VK_ICD_FILENAMES` and `DYLD_LIBRARY_PATH` pointing at the bundle).
 
