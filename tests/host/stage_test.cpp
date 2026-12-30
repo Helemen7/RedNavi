@@ -169,11 +169,11 @@ int main() {
     {   // The second head takes no flip: it goes, the first keeps its frames. The first takes none: everything back to surface 0.
         RedNaviProbe p; g = &p; p.start(0, 0); p.start(1, 3); p.stuck[1] = true; uint32_t sf = 9;
         for (uint32_t i = 0; i < 40 && p.stage.heads[1].on; i++) { assert(!p.leaseStaged(60 + i % 3, 1, &sf) && !p.commitStaged(sf, 60 + i % 3)); p.presentStaged(60 + i % 3, 1); }
-        assert(!p.stagedQuarantine && !p.lock.held);
+        assert(p.stops == 1 && !p.stage.heads[1].on && !p.stagedQuarantine && !p.lock.held);
         assert(!p.leaseStaged(1, 0, &sf) && sf < 3 && !p.commitStaged(sf, 1) && !p.presentStaged(1)); p.vblank(0); assert(p.scannedSurface() == static_cast<int>(sf));
         p.start(1, 3); p.stuck[0] = true; p.stops = 0;
         for (uint32_t i = 0; i < 40 && !p.stagedQuarantine; i++) { if (!p.leaseStaged(1 + i % 3, 0, &sf)) p.commitStaged(sf, 1 + i % 3); p.presentStaged(1 + i % 3); }
-        assert(p.stagedQuarantine && p.stage.heads[0].front == 0 && p.leaseStaged(1, 0, &sf) == kIOReturnUnsupported);
+        assert(p.stagedQuarantine && p.stops == 1 && p.stage.heads[0].front == 0 && p.leaseStaged(1, 0, &sf) == kIOReturnUnsupported);
     }
     {   // The rules one by one. No head's surface can be read here (-1), so the one before the front is kept out too.
         Pool p; const int unknown[2] = {-1, -1}, at2[2] = {2, -1}; int flips = 0;

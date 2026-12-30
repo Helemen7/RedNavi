@@ -375,6 +375,9 @@ test:
 	python3 -I tests/host/decode_discovery_test.py
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/dual_state_test.cpp -o build/dual_state_test
 	./build/dual_state_test
+	python3 -I -B tests/host/dual_train_extract.py build/hdmi_program_body.inc hdmiProgram
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi -Ibuild tests/host/hdmi_program_test.cpp RedNavi/mode_regs.cpp -o build/hdmi_program_test
+	./build/hdmi_program_test
 	clang++ -std=c++17 -O1 -Wall -Wextra -Werror -IRedNavi tests/host/hdmi_rates_test.cpp RedNavi/mode_regs.cpp -o build/hdmi_rates_test
 	./build/hdmi_rates_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/dual_modes_test.cpp RedNavi/mode_regs.cpp -o build/dual_modes_test

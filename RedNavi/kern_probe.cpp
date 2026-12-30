@@ -105,6 +105,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "gfx11.h"
+#include "hdmi_rates.h"
 #include "rn_uapi.h"
 #include "vram_pool.h"
 #include "vmid_sched.h"
@@ -514,6 +515,7 @@ private:
     uint32_t uclkTopMhz {0}, uclkLowMhz {0}, uclkReasserts {0};
     bool uclkAuto {false}, uclkLocked {false};
     bool uclkMustLock(const rn_mode &m) const;
+    volatile bool smuSilent {false};        // it did not answer the telemetry once: no second display pipe, which needs the clocks
     void uclkApply(bool lock);
     int uclkReassertLocked(const char *why);
     uint32_t uclkPinMhz {0}, gfxPinMhz {0};  // rednavi_uclk and rednavi_gfxclk, for clocksAgain; 0: not fixed
@@ -567,13 +569,20 @@ private:
     uint32_t dpDefers {0};                           // "ask again" answers of a DisplayPort monitor since boot
     // The other way round, by the root command dual-picture-ask only: DisplayPort is the first screen (HDMI was unplugged) and HDMI the second head.
     bool head2Tmds {false}, head2TxOn {false}, head2ClockOn {false};
+    rn_hdmi::Link head2Link {};
+    bool dualHdmiOn();
     const struct rn_dp_path &head2Dp() const { return head2Path ? *head2Path : board->dp; }
+    uint32_t head2Pin() const { return head2Tmds ? head2Link.hpd : head2Dp().hpd_sel - 1u; }
     IOReturn dualRead();
     IOReturn dualTrain();
     rn_dual::Train dualTrainOnce(uint32_t (&out)[8], bool keep);
     rn_dual::Train dualLink(bool keep);
     bool dualTxOff();
     uint32_t dualGuard(uint32_t i);                  // what guard register i of HDMI reads, without what the second head owns in it
+    rn_dual::Picture dualPrimary(const uint32_t (&before)[rn_dual::guard_count]);
+    rn_dual::Picture dualPipeOn();
+    rn_dual::Picture dualPlaneOn();
+    void dualStop(bool keepDesktop = false);
     rn_dual::Auto headAuto {};                       // modeLock, but powerChange() clears want without it
     bool headStarting {false};                       // a start is under way; its steps leave modeLock free in between
     bool dualCancelled() const { return headStarting && !headAuto.want; }
@@ -583,6 +592,11 @@ private:
     rn_mode head2Mode {rn_dual::mode_60};            // boot-arg rednavi_dual_hz, then headSetHz(); changes only while head2 is off
     // Between two rates the second desktop stays (stage.heads[1].on) while its pipe is off and must not be touched.
     bool headDark(uint32_t head) const { return head && head2 != rn_dual::head2_plane; }
+    // HDMI above 60 Hz with two HDMI monitors (rednavi_dual_hdmi=1 and rednavi_dual_hz): the rates of the first screen while HDMI has its pipe, and of the second.
+    bool hdmiFast {false}, hdmiKeep {false};         // hdmiKeep: hdmiProgram() leaves the second desktop to its caller
+    int headKeptPin {-1};                            // the connector of a second desktop whose picture dualStop(true) took down: it comes back there or not at all
+    const rn_dual::Capture *head2Capture {nullptr};  // nullptr at 60 Hz
+    uint32_t head2RateDiv {0}, head2DppCtrl {0}, head2Pstate {0}, head2Marks[rn_dual::two_head_count] {};     // what the shared registers held before
     bool dpQuick {false};          // dpStep without its pause: HDMI is on the screen and the cursor and the page flips wait for modeLock
     IOInterruptEventSource *msiSrc {nullptr};      // the message-signalled interrupt of the GPU (rednavi_msi_test)
     volatile uint32_t msiCount {0};
@@ -2206,6 +2220,7 @@ void RedNaviProbe::pipeTiming(const rn_hdmi::PipeRegs &r) {
 bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
     uint32_t b1 = 0, b2 = 0;
     if (!hdmiModeset || !ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    if (!hdmiKeep) dualStop();                              // the second head was admitted beside the mode that ends here
     const auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
     const auto W = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
     const auto waitFor = [&](const char *what, uint32_t d, uint32_t mask, uint32_t want, unsigned ms) { return settle(what, (b2 + d) * 4, mask, want, ms); };
@@ -2228,6 +2243,7 @@ bool RedNaviProbe::hdmiProgram(const rn_mode &m, const rn_hdmi::Link *moveTo) {
     } else if (moveTo) {
         step("hdmi: read stream encoder");
         for (size_t i = 0; i < sizeof(stream) / sizeof(stream[0]); i++) stream[i] = R(rn_hdmi::kStreamEncoderRegs[i] + hdmiLink.fe * 0x100);
+        if (!rn_hdmi::fromFirstPipe(stream[0])) memcpy(stream, rn_hdmi::kStreamEncoderValues, sizeof(stream));     // it was the second screen's: nothing to copy
     }
     const rn_hdmi::PipeRegs r = rn_hdmi::computeRegs(hdmiBase, m);
     static uint8_t cmd[64];
@@ -2534,6 +2550,7 @@ unsigned RedNaviProbe::dpTries(const rn_mode &m, rn_dp::Try out[3]) const {
 // A mode change on the DisplayPort pipe, modeLock held: each way to send the mode in turn, until the monitor reports a valid
 // stream (DPCD 205h bit 0, which this monitor sets with the firmware's picture). The attempts of the last change are in "dp-tries".
 bool RedNaviProbe::dpProgram(const rn_mode &m) {
+    if (head2Tmds) dualStop();                                              // the HDMI head was admitted beside the mode that ends here
     static char log[900];
     size_t at = strlen(log);
     if (at > sizeof(log) / 2) at = 0;                                        // keeps the change before a restore
@@ -2702,6 +2719,296 @@ IOReturn RedNaviProbe::dualTrain() {
     uint32_t base = 0;
     if (!dualBoard(&base)) return kIOReturnUnsupported;
     return dualLink(false) == rn_dual::train_ok ? kIOReturnSuccess : kIOReturnError;
+}
+
+// HDMI after a step of the second head: a new frame has started and its registers read as before. modeLock held.
+rn_dual::Picture RedNaviProbe::dualPrimary(const uint32_t (&before)[rn_dual::guard_count]) {
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return rn_dual::picture_primary_stopped;
+    const uint32_t last = rd((b2 + rn_dual::reg_frame_count) * 4);
+    bool moving = false;
+    for (int i = 0; i < 40 && !moving; i++) { IOSleep(1); moving = rd((b2 + rn_dual::reg_frame_count) * 4) != last; }
+    if (!moving) return rn_dual::picture_primary_stopped;
+    for (uint32_t i = 0; i < rn_dual::guard_count; i++) if (dualGuard(i) != before[i]) return rn_dual::picture_primary_changed;
+    return rn_dual::picture_ok;
+}
+
+// The HDMI link of the second head, with OTG1 running: the order of hdmiProgram() for a link that is built anew, which is also Linux's. modeLock held.
+bool RedNaviProbe::dualHdmiOn() {
+    using namespace rn_dual;
+    uint32_t b1 = 0, b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b1, 1) || !ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    const auto R = [&](uint32_t d) { return rd((b2 + d) * 4); };
+    const auto W = [&](uint32_t d, uint32_t v) { wr((b2 + d) * 4, v); };
+    const auto waitFor = [&](const char *what, uint32_t d, uint32_t mask, uint32_t want, unsigned ms) { return settle(what, (b2 + d) * 4, mask, want, ms); };
+    const uint32_t fe = head2Link.fe * 0x100u, beReg = 0x20b1 + head2Link.phy * 0x100u, fifoReg = 0x2091 + fe, feBit = 1u << (8 + head2Link.fe);
+    static uint8_t cmd[64];
+    traceKey("rednavi-trace-dual", "hdmi: stream encoder source");
+    W(rn_hdmi::kStreamEncoderRegs[0] + fe, hdmi_stream_values[0]);
+    const uint32_t symclk = (b1 + 0xa0 + head2Link.phy) * 4;
+    wr(symclk, rd(symclk) | 1u);
+    traceKey("rednavi-trace-dual", "hdmi: link encoder");
+    W(beReg, (R(beReg) & ~((7u << 28) | (7u << 16) | (0x7fu << 8))) | (static_cast<uint32_t>(head2Link.hpd) << 28) | (3u << 16));
+    rn_hdmi::encoderSetupCmd(cmd, head2Link, head2Mode.pclk_khz);
+    if (!hdmiCmd(cmd)) return false;
+    traceKey("rednavi-trace-dual", "hdmi: stream encoder");
+    for (size_t n = 1; n < sizeof(hdmi_stream_values) / sizeof(hdmi_stream_values[0]); n++) W(rn_hdmi::kStreamEncoderRegs[n] + fe, hdmi_stream_values[n]);
+    W(beReg, R(beReg) | feBit);
+    const auto resetFifo = [&]() {
+        const uint32_t fifo = ((R(fifoReg) & 0x1ffu & ~(0x7cu | 2u)) | (7u << 2));   // read start level 7
+        const auto symclkOn = [&] { return (R(0x208b + fe) & rn_hdmi::kFeSymclkOn) != 0; };     // see hdmiProgram()
+        W(fifoReg, fifo | 2u);
+        if (symclkOn()) waitFor("head 2 hdmi FIFO in reset", fifoReg, 1u << 20, 1u << 20, 20); else IODelay(10);
+        W(fifoReg, fifo);
+        if (symclkOn()) waitFor("head 2 hdmi FIFO out of reset", fifoReg, 1u << 20, 0, 20); else IODelay(10);
+        W(fifoReg, fifo | 1u);
+    };
+    resetFifo();
+    traceKey("rednavi-trace-dual", "hdmi: link on");
+    rn_hdmi::transmitterCmd(cmd, head2Link, true, head2Mode.pclk_khz);
+    head2TxOn = true;
+    if (!hdmiCmd(cmd)) return false;
+    W(beReg, R(beReg) & ~feBit);
+    W(beReg, R(beReg) | feBit);
+    W(fifoReg, R(fifoReg) & ~1u);
+    resetFifo();
+    IOSleep(60);
+    return !(R(fifoReg) & (1u << 28));                                      // as hdmiProgram() judges it
+}
+
+// Pipe 1 and the stream to DP-1 with the colour pattern of the output block. Reads no memory. The link is up (head2_link), modeLock held.
+// Order: clocks and timing, stream encoder, timing generator on, video on (Linux; the FIFO part as in dpEnter). A failure takes everything down again.
+rn_dual::Picture RedNaviProbe::dualPipeOn() {
+    using namespace rn_dual;
+    uint32_t base[4] = {};
+    for (uint32_t i = 1; i < 4; i++) if (!ipBase(kRNHwIdDmu, &base[i], i)) return picture_gone;
+    const auto R = [&](uint32_t d) { return rd((base[2] + d) * 4); };
+    const auto W = [&](uint32_t d, uint32_t v) { wr((base[2] + d) * 4, v); };
+    const auto waitFor = [&](const char *what, uint32_t d, uint32_t mask, uint32_t want, unsigned ms) { return settle(what, (base[2] + d) * 4, mask, want, ms); };
+    const auto failed = [&](Picture why) { dualStop(); return why; };
+    if (!head2Tmds && !mode_ok(selMode)) return failed(picture_mode);       // the primary may have changed since the training
+    const uint8_t dig = head2Dp().dig;
+    const auto S = [&](uint32_t d) { return rn_dig_off(d, dig); };          // a DIG4/DP4 register, on the block of this connector
+    if (!head2Tmds) {
+        if (!(rd((base[1] + 0xa0 + head2Dp().phy_id) * 4) & 1u)) return failed(picture_no_link);
+        if (mode_ready(head2Mode, head2Capture, head2Rate, head2Lanes) != ready) return failed(picture_rate);
+    }
+    if (head2Tmds && !mode_ok(head2Mode) && !head2Capture) return failed(picture_rate);
+    const auto forMode = [&](uint8_t b, uint16_t d) { uint32_t v = 0; value(head2Mode, head2Capture, b, d, head2Rate, &v); return head2Tmds ? hdmi_pipe_value(d, b, v) : v; };
+    if (head2Capture) {                                                     // Linux raises it under a running HDMI too
+        // shortcut: stays up when the second head goes, until the next boot; lower it again when the power it costs is measured.
+        if (!dispclkFloor(head2Mode)) return failed(picture_smu_silent);
+        dispclkRaise(head2Mode);
+    }
+    if (head2Tmds && !mode_ok(selMode)) {                                   // two pipes with DisplayPort above 60 Hz: the clock the other way round needs for it
+        if (!dispclkFloor(selMode)) return failed(picture_smu_silent);
+        dispclkRaise(selMode);
+    }
+    uint32_t before[guard_count];
+    for (uint32_t i = 0; i < guard_count; i++) before[i] = dualGuard(i);
+    traceKey("rednavi-trace-dual", "pipe: timing");
+    const uint32_t div = (base[1] + 0x6f) * 4;
+    head2RateDiv = rd(div) & rate_div_mask;
+    head2 = head2_pipe;
+    wr(div, (rd(div) & ~rate_div_mask) | (head2Tmds ? hdmi_rate_div : rate_div_value));
+    if (head2Tmds) {                                                        // the PHY's pixel clock first: OTG1 runs from it
+        static uint8_t cmd[64];
+        W(0x1adf, 3);                                                       // the clocks of what dualStop() writes, should a step below fail
+        W(0x1c05, 3);
+        W(0x18e6, 3);
+        wr((base[1] + 0x84) * 4, hdmi_otg1_rate);
+        rn_hdmi::setPixelClockCmd(cmd, head2Link, head2Mode.pclk_khz);
+        cmd[12] = 1;                                                        // for OTG1
+        head2ClockOn = true;
+        if (!hdmiCmd(cmd)) return failed(picture_no_timing);
+        wr((base[1] + rn_hdmi::kPllResyncRegs[head2Link.phy]) * 4, hdmi_pll_resync);
+    }
+    for (const RegValue &r : pipe_regs) {
+        if (head2Tmds && r.base == 1 && (r.dword == 0x85 || r.dword == 0x86)) continue;     // the DP DTO
+        wr((base[r.base] + r.dword) * 4, forMode(r.base, r.dword));
+    }
+    W(0x1ada, (R(0x1ada) & 0x300u) | (1u << 12));                           // OPTC1 underflow clear
+    traceKey("rednavi-trace-dual", "pipe: stream encoder");
+    if (!head2Tmds) for (const RegValue &r : stream_regs) wr((base[r.base] + S(r.dword)) * 4, stream_value(dig, head2Pin(), r.dword, forMode(r.base, r.dword)));
+    if (!head2Tmds) W(S(0x2512), forMode(2, 0x2512));                          // DP_VID_M
+    traceKey("rednavi-trace-dual", "pipe: timing generator on");
+    W(0x52f, forMode(2, 0x52f) | rn_hdmi::kVtgEnable);
+    W(0x1bc1, head2Tmds ? hdmi_otg1_cntl | 1u : 0x1201u);
+    if (!waitFor("head 2 OTG on", 0x1bc1, 1u << 16, 1u << 16, 400)) return failed(picture_no_timing);
+    const auto resetFifo = [&]() {
+        W(S(0x2491), 0x11e);
+        waitFor("head 2 dp FIFO in reset", S(0x2491), 1u << 20, 1u << 20, 20);
+        W(S(0x2491), 0x11c);
+        waitFor("head 2 dp FIFO out of reset", S(0x2491), 1u << 20, 0, 20);
+        W(S(0x2491), 0x11d);
+    };
+    traceKey("rednavi-trace-dual", "pipe: video on");
+    if (head2Tmds) {
+        if (!dualHdmiOn()) return failed(picture_no_video);
+    } else {
+    resetFifo();
+    W(S(0x250c), 0x00100200u);
+    W(S(0x250d), 0x3f000001u);
+    W(S(0x250d), 0x3f000000u);
+    resetFifo();
+    W(S(0x250c), 0x00100201u);
+    if (!waitFor("head 2 dp video on", S(0x250c), 1u << 16, 1u << 16, 200)) return failed(picture_no_video);
+    }
+    const uint32_t frame = R(0x1bcc);                                       // the frame count of OTG1
+    bool moving = false;
+    for (int i = 0; i < 40 && !moving; i++) { IOSleep(1); moving = R(0x1bcc) != frame; }
+    if (!moving) return failed(picture_no_frames);
+    const Picture primary = dualPrimary(before);
+    return primary == picture_ok ? picture_ok : failed(primary);
+}
+
+// The plane of pipe 1 on the image in VRAM, in place of the pattern. The pipe runs (head2_pipe), modeLock held. The watermarks for two heads go
+// in first, because from here on two planes share the memory. A failure takes the whole second head down.
+rn_dual::Picture RedNaviProbe::dualPlaneOn() {
+    using namespace rn_dual;
+    uint32_t base[4] = {};
+    for (uint32_t i = 1; i < 4; i++) if (!ipBase(kRNHwIdDmu, &base[i], i)) return picture_gone;
+    const auto R = [&](uint32_t d) { return rd((base[2] + d) * 4); };
+    const auto W = [&](uint32_t d, uint32_t v) { wr((base[2] + d) * 4, v); };
+    const auto failed = [&](Picture why) { dualStop(); return why; };
+    const auto forMode = [&](uint8_t b, uint16_t d) { uint32_t v = 0; value(head2Mode, head2Capture, b, d, head2Rate, &v); return v; };
+    if (!uclkLocked) return failed(picture_memory_clock);                   // no buffer outlasts a memory clock change with two heads
+    if (smuSilent) return failed(picture_smu_silent);
+    uint32_t values[read_count] = {};
+    if (read_once(values, [](const ReadReg &) {}, R) != read_count || admit_second(values) != admit_ok) return failed(picture_not_admitted);
+    uint32_t before[guard_count];
+    for (uint32_t i = 0; i < guard_count; i++) before[i] = dualGuard(i);
+    traceKey("rednavi-trace-dual", "plane: watermarks");
+    for (uint32_t i = 0; i < two_head_count; i++) head2Marks[i] = R(two_head_first + i);
+    const uint32_t dppCtrl = (base[1] + 0xb6) * 4;
+    head2DppCtrl = rd(dppCtrl) & dpp_dto1;
+    head2 = head2_plane;
+    for (uint32_t i = 0; i < two_head_count; i++) if (const uint32_t v = forMode(2, static_cast<uint16_t>(two_head_first + i)); v > head2Marks[i]) W(two_head_first + i, v);
+    // Two heads that are not in step are seldom in their vertical blanks together, so the hub never allows a memory clock change and the SMU stalls
+    // about a second after the plane starts (2026-12-25, twice). With the clock held, allow it always, as dramStateCntl() does for HDMI.
+    head2Pstate = R(0x4fc) & rn_hdmi::pstateForce;
+    W(0x4fc, R(0x4fc) | rn_hdmi::pstateForce);
+    traceKey("rednavi-trace-dual", "plane: clocks");
+    wr((base[1] + 0x9a) * 4, 0x00ff00ffu);                                  // DPPCLK1 at the full rate
+    wr(dppCtrl, rd(dppCtrl) | dpp_dto1);
+    W(0x6d0, 0x500001);                                                     // HUBP1 clock, before anything else of it
+    W(0x6cf, 0x800f000bu);                                                  // blank, underflow cleared
+    W(0xe30, 0x70000010);                                                   // DPP1 clock
+    W(0x6cf, 0xf001b);                                                      // blank, from OTG1
+    traceKey("rednavi-trace-dual", "plane: registers");
+    W(0x1c11, 0x2000000);
+    W(0x1c0a, 1);                                                           // OTG1 takes all of it over at once
+    for (const RegValue &r : plane_regs) wr((base[r.base] + r.dword) * 4, forMode(r.base, r.dword));
+    const uint64_t mc = kRNVramMcBase + (stage.heads[1].on ? scanoutOff(stage.heads[1].front) : kRNHighVramOff);
+    W(0x6e7, static_cast<uint32_t>(mc >> 32));
+    W(0x6e6, static_cast<uint32_t>(mc));
+    W(0x6cf, 0xf001a);
+    W(0x18ae, 0);                                                           // pattern off
+    W(0x1c0a, 0);
+    traceKey("rednavi-trace-dual", "plane: on");
+    const uint32_t frame = R(0x1bcc);
+    uint32_t frames = 0;
+    for (int i = 0; i < 100 && frames < 3; i++) { IOSleep(1); frames = (R(0x1bcc) - frame) & 0xffffffu; }
+    if (frames < 3) return failed(picture_no_frames);
+    const Picture primary = dualPrimary(before);
+    if (primary != picture_ok) return failed(primary);
+    // OPTC1 underflow now, or the plane's own underflow status.
+    if ((R(0x1ada) & (1u << 13)) || (R(0x6cf) & (7u << 28))) return failed(picture_underflow);
+    return picture_ok;
+}
+
+// Takes down whatever of the second head is up. modeLock held. Called before anything else reprograms the primary, when the monitor is gone, on
+// request and after a failure. Order as dpLeave, with the plane first (Linux). The watermarks go back last, with no second pipe left that needs them.
+// keepDesktop: only the picture goes, for a change of the rate; macOS keeps the screen and the frames stay.
+void RedNaviProbe::dualStop(bool keepDesktop) {
+    using namespace rn_dual;
+    uint32_t base[4] = {};
+    const auto desktopOff = [&] {
+        stage.heads[1] = {};
+    };
+    if (head2 == head2_off) {
+        if (stage.heads[1].on) desktopOff();                                // in the middle of a change of the rate
+        if (head2Tmds) { head2Tmds = false; dual.second = no_connector; }       // a start that got no further
+        return;
+    }
+    for (uint32_t i = 1; i < 4; i++) if (!ipBase(kRNHwIdDmu, &base[i], i)) return;
+    const auto R = [&](uint32_t d) { return rd((base[2] + d) * 4); };
+    const auto W = [&](uint32_t d, uint32_t v) { wr((base[2] + d) * 4, v); };
+    const uint32_t symclk = rd((base[1] + 0xa0 + (head2Tmds ? head2Link.phy : head2Dp().phy_id)) * 4);
+    const bool clocked = symclk != 0xffffffffu && (symclk & 1u);            // else its DIG block must not be touched
+    const auto S = [&](uint32_t d) { return rn_dig_off(d, head2Dp().dig); };
+    traceKey("rednavi-trace-dual", "off: start");
+    mark("second screen off", keepDesktop);
+    headKeptPin = keepDesktop ? static_cast<int>(head2Pin()) : -1;
+    if (head2 == head2_plane) {
+        if (cursor[1].attrsDone) {
+            W(0x754, R(0x754) & ~1u);                                       // the pointer of the second desktop
+            W(0xe5c, R(0xe5c) & ~1u);
+        }
+        W(0x1c11, 0x2000000);
+        W(0x1c0a, 1);
+        W(0x18ae, 0x41);                                                    // black
+        for (const RegValue &r : plane_off_regs) wr((base[r.base] + r.dword) * 4, r.value);
+        W(0x1c0a, 0);
+        const uint32_t frame = R(0x1bcc);
+        for (int i = 0; i < 40 && ((R(0x1bcc) - frame) & 0xffffffu) < 2; i++) IOSleep(1);
+        W(0x6cf, 0xf001b);                                                  // plane blank
+        settle("head 2 blank", (base[2] + 0x6cf) * 4, 0xau, 0xau, 100);      // in blank, no request outstanding
+    }
+    if (head2 >= head2_pipe && head2Tmds) {
+        static uint8_t cmd[64];
+        const bool talk = !dmubTimeouts && !getProperty("dp-tx-fail");     // a DMCUB that stands gets no more commands
+        if (clocked) {
+            const uint32_t fifoReg = 0x2091 + head2Link.fe * 0x100u, beReg = 0x20b1 + head2Link.phy * 0x100u;
+            W(fifoReg, R(fifoReg) & ~1u);
+            W(beReg, R(beReg) & ~((7u << 28) | (0x7fu << 8)));
+        }
+        traceKey("rednavi-trace-dual", "off: hdmi transmitter");
+        if (head2TxOn && talk) { rn_hdmi::transmitterCmd(cmd, head2Link, false, 0); hdmiCmd(cmd); }
+        traceKey("rednavi-trace-dual", "off: timing generator");
+        W(0x1bc1, (R(0x1bc1) & 0x00007300u) | (3u << 8));
+        uint32_t vtg = 0;
+        formula(head2Mode, 2, 0x52f, head2Rate, &vtg);
+        W(0x52f, vtg);
+        settle("head 2 OTG_BUSY", (base[2] + 0x1c05) * 4, 1u << 16, 0, 400);
+        if (head2ClockOn && talk) { rn_hdmi::pixelClockOffCmd(cmd, head2Link); hdmiCmd(cmd); }
+        W(0x18ae, 0);
+    } else if (head2 >= head2_pipe) {
+        if (clocked) {
+            W(S(0x250c), R(S(0x250c)) & ~1u);
+            settle("head 2 dp video off", (base[2] + S(0x250c)) * 4, 1u << 16, 0, 200);
+        }
+        traceKey("rednavi-trace-dual", "off: timing generator");
+        W(0x1bc1, (R(0x1bc1) & 0x00007300u) | (3u << 8));
+        uint32_t vtg = 0;
+        formula(head2Mode, 2, 0x52f, head2Rate, &vtg);
+        W(0x52f, vtg);                                                      // its enable off
+        settle("head 2 OTG_BUSY", (base[2] + 0x1c05) * 4, 1u << 16, 0, 400);
+        if (clocked) {
+            W(S(0x2491), R(S(0x2491)) & ~1u);
+            W(S(0x24b1), R(S(0x24b1)) & ~(0x7fu << 8));
+        }
+        W(0x18ae, 0);
+    }
+    traceKey("rednavi-trace-dual", "off: transmitter");
+    if (!head2Tmds && !dmubTimeouts && !getProperty("dp-tx-fail")) dualTxOff();           // a DMCUB that stands gets no more commands
+    if (head2 == head2_plane) {
+        const uint32_t dppCtrl = (base[1] + 0xb6) * 4;
+        wr(dppCtrl, (rd(dppCtrl) & ~dpp_dto1) | head2DppCtrl);
+        W(0x4fc, (R(0x4fc) & ~rn_hdmi::pstateForce) | head2Pstate);
+        for (uint32_t i = 0; i < two_head_count; i++) W(two_head_first + i, head2Marks[i]);
+    }
+    if (head2 >= head2_pipe) {
+        const uint32_t div = (base[1] + 0x6f) * 4;
+        wr(div, (rd(div) & ~rate_div_mask) | head2RateDiv);
+    }
+    head2 = head2_off;
+    head2Tmds = head2TxOn = head2ClockOn = false;
+    cursor[1].attrsDone = false;
+    if (!keepDesktop) desktopOff();
+    dual.second = no_connector;
+    traceKey("rednavi-trace-dual", "off: done");
+    setProperty("dual-head", static_cast<uint64_t>(head2), 32);
 }
 
 // Property dual-read-ask = 1 (root): the sizes of the display buffers and the power state of the four planes, read once and published as "dual-read".
@@ -3023,9 +3330,13 @@ IOReturn RedNaviProbe::powerChange(void *target, void *, UInt32 message, IOServi
     RedNaviProbe *const me = static_cast<RedNaviProbe *>(target);
     me->fanEnd();
     uint32_t b2 = 0;
-    if (!me->modeLock || !me->dscSink || !me->ipBase(kRNHwIdDmu, &b2, 2)) return kIOReturnSuccess;
+    me->headAuto.want = false;                              // also a start under way ends there
+    if (!me->modeLock || (!me->dscSink && !me->head2 && !me->headStarting) || !me->ipBase(kRNHwIdDmu, &b2, 2)) return kIOReturnSuccess;
+    for (int i = 0; i < 200 && me->headStarting; i++) IOSleep(5);
     bool locked = false;
     for (int i = 0; i < 200 && !(locked = IOLockTryLock(me->modeLock)); i++) IOSleep(5);
+    if (locked) me->dualStop();                             // the firmware of the next boot finds one screen lit, not two
+    if (!me->dscSink) { if (locked) IOLockUnlock(me->modeLock); return kIOReturnSuccess; }
     if (me->dpClocked()) {
         const uint32_t video = (b2 + rn_dig_off(0x250c, me->dpNow().dig)) * 4;
         me->wr(video, me->rd(video) & ~1u);
@@ -3507,6 +3818,7 @@ void RedNaviProbe::hdmiHotplug(uint32_t levels) {
         IOLockLock(modeLock);
         mark(dpSay("DP-1 is gone", "DP-2 is gone"));
         stepsRetried = false;
+        if (head2Tmds) dualStop();
         dpLeave();
         IOLockUnlock(modeLock);
         hdmiLost = true;
@@ -7339,6 +7651,7 @@ IOReturn RedNaviProbe::presentStaged(uint32_t id, uint32_t head) {
         for (int i = 0; i < 100 && !latched; i++) { IOLockLock(modeLock); const uint32_t prev = h.front; IOLockUnlock(modeLock); latched = flipLatched(prev, head); if (!latched) IOSleep(1); }
         if (!latched) {
             StageLock guard(modeLock);
+            if (stage.heads[1].on) dualStop();       // without staged frames there is one picture, and it is the first head's
             if (head) return kIOReturnSuccess;
             stagedQuarantine = true;
             rn_stage::drop(stage);
@@ -11296,7 +11609,7 @@ void RedNaviProbe::powerStep() {
     if (smuLock) IOLockLock(smuLock);
     const int rc = rn_smu13_read_metrics(&gpu, RN_SMU_DRIVER_TABLE_OFF, &m);
     if (smuLock) IOLockUnlock(smuLock);
-    if (rc) { IOLog("RedNavi: SMU metrics: %d, telemetry stops\n", rc); return; }   // an SMU that does not answer is left alone
+    if (rc) { smuSilent = true; IOLog("RedNavi: SMU metrics: %d, telemetry stops\n", rc); return; }   // an SMU that does not answer is left alone
     if (OSDictionary *out = OSDictionary::withCapacity(16)) {
         rnPublishOne(out, "socket_power_w", m.socketPower);
         rnPublishOne(out, "board_power_w", m.boardPower);
