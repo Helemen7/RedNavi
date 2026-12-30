@@ -1,0 +1,94 @@
+# smu-power by default: this branch alone, before, after, and turned off
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2027-01-01, three boots
+# Before: org.rednavi.RedNavi (0.0.1) 890894FA-41B9-3102-B27D-2DC3B2064E63, main 8d440ee with #149, rednavi boot-args: rednavi_dp_modes=1 rednavi_vm_map_noflush=1
+# After:  org.rednavi.RedNavi (0.0.1) 82DDAF87-405E-314A-97DC-2ABD1C5DA10C, main f798254 with this change, rednavi boot-args: rednavi_dp_modes=1
+# Off:    the kext of "After", rednavi boot-args: rednavi_dp_modes=1 rednavi_power_watch=0
+# All: RedNaviFB.kext 76DBAF68-6AB6-329E-BEAB-D1EC13C29F1A, RedNaviAccel2.kext 565317F3-A73C-3A69-BEC1-30B94D1AB632 (the code of main f798254). The Metal plug-in was the same in the three boots and has changes that are not in main
+# rednavi_power_watch was not given in the first two
+
+== Before (06:08, up 18 min)
+"smu-power-status" = "disabled"
+no smu-power on RedNaviProbe, and no "Device Utilization %" on the accelerator, at rest, under a compute load, while films are decoded and after that
+
+== After (06:28, up 17 min)
+"smu-power" = {"fan_override_allowed"=0,"temp_edge_c"=52,"driver_if_version"=64,"fan_target_pwm_pct"=33,"counter_mode"="per-interval","fan_mode"="pmfw-auto","fclk_mhz"=2178,"counter"=160,"uclk_current_mhz"=1124,"vcn_activity_pct"=0,"board_power_w"=37,"fan_rpm"=1343,"uclk_activity_pct"=1,"policy_band_name"="desktop","temp_mem_c"=70,"completed_jobs_pct"=5,"socket_power_w"=29,"policy_band"=1,"sample_uptime_ns"=1022143216807,"counter_drops"=1669,"gfxclk_mhz"=111,"telemetry_provisional"=1,"fan_pwm_pct"=33,"temp_hotspot_c"=55,"socclk_mhz"=1200,"gfx_activity_pct"=8,"uclk_mhz"=2238,"policy_mode"=0,"uclk_locked"=1}
+"smu-power-status" = "active"
+
+At rest, once a second:
+board_power_w=37 fan_rpm=1343 gfx_activity_pct=8 gfxclk_mhz=111 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=5
+board_power_w=38 fan_rpm=1341 gfx_activity_pct=11 gfxclk_mhz=143 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=8
+board_power_w=38 fan_rpm=1342 gfx_activity_pct=9 gfxclk_mhz=118 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=3
+board_power_w=37 fan_rpm=1344 gfx_activity_pct=6 gfxclk_mhz=74 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=3
+board_power_w=37 fan_rpm=1344 gfx_activity_pct=6 gfxclk_mhz=84 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=3
+board_power_w=39 fan_rpm=1343 gfx_activity_pct=16 gfxclk_mhz=215 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=11
+board_power_w=37 fan_rpm=1343 gfx_activity_pct=6 gfxclk_mhz=90 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=3
+board_power_w=42 fan_rpm=1345 gfx_activity_pct=30 gfxclk_mhz=402 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=16
+
+Under a compute load:
+board_power_w=82 fan_rpm=1340 gfx_activity_pct=85 gfxclk_mhz=2530 temp_edge_c=55 temp_hotspot_c=66 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=75
+board_power_w=83 fan_rpm=1339 gfx_activity_pct=85 gfxclk_mhz=2527 temp_edge_c=55 temp_hotspot_c=66 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=74
+board_power_w=82 fan_rpm=1340 gfx_activity_pct=85 gfxclk_mhz=2519 temp_edge_c=55 temp_hotspot_c=66 temp_mem_c=71 vcn_activity_pct=0  "Device Utilization %"=74
+board_power_w=83 fan_rpm=1341 gfx_activity_pct=85 gfxclk_mhz=2534 temp_edge_c=55 temp_hotspot_c=67 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=74
+board_power_w=84 fan_rpm=1341 gfx_activity_pct=86 gfxclk_mhz=2545 temp_edge_c=55 temp_hotspot_c=67 temp_mem_c=72 vcn_activity_pct=0  "Device Utilization %"=75
+board_power_w=84 fan_rpm=1338 gfx_activity_pct=85 gfxclk_mhz=2527 temp_edge_c=55 temp_hotspot_c=67 temp_mem_c=71 vcn_activity_pct=0  "Device Utilization %"=75
+board_power_w=83 fan_rpm=1340 gfx_activity_pct=85 gfxclk_mhz=2532 temp_edge_c=55 temp_hotspot_c=67 temp_mem_c=72 vcn_activity_pct=0  "Device Utilization %"=75
+board_power_w=83 fan_rpm=1340 gfx_activity_pct=85 gfxclk_mhz=2534 temp_edge_c=55 temp_hotspot_c=67 temp_mem_c=71 vcn_activity_pct=0  "Device Utilization %"=75
+
+While films (H.264, HEVC, HEVC 10 bit) are decoded, two programs at a time; films done so far at the end of each line:
+board_power_w=47 fan_rpm=1378 gfx_activity_pct=44 gfxclk_mhz=577 temp_edge_c=53 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=0  "Device Utilization %"=39 films=2
+board_power_w=48 fan_rpm=1359 gfx_activity_pct=27 gfxclk_mhz=368 temp_edge_c=54 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=48  "Device Utilization %"=24 films=4
+board_power_w=39 fan_rpm=1349 gfx_activity_pct=12 gfxclk_mhz=158 temp_edge_c=53 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=0  "Device Utilization %"=8 films=6
+board_power_w=59 fan_rpm=1345 gfx_activity_pct=49 gfxclk_mhz=664 temp_edge_c=54 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=100  "Device Utilization %"=53 films=8
+board_power_w=56 fan_rpm=1343 gfx_activity_pct=35 gfxclk_mhz=484 temp_edge_c=54 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=88  "Device Utilization %"=35 films=9
+board_power_w=59 fan_rpm=1341 gfx_activity_pct=58 gfxclk_mhz=761 temp_edge_c=54 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=91  "Device Utilization %"=64 films=12
+board_power_w=51 fan_rpm=1340 gfx_activity_pct=32 gfxclk_mhz=423 temp_edge_c=54 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=55  "Device Utilization %"=31 films=14
+board_power_w=52 fan_rpm=1341 gfx_activity_pct=31 gfxclk_mhz=399 temp_edge_c=53 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=79  "Device Utilization %"=31 films=15
+board_power_w=50 fan_rpm=1341 gfx_activity_pct=36 gfxclk_mhz=466 temp_edge_c=53 temp_hotspot_c=56 temp_mem_c=71 vcn_activity_pct=51  "Device Utilization %"=37 films=16
+board_power_w=51 fan_rpm=1339 gfx_activity_pct=33 gfxclk_mhz=450 temp_edge_c=53 temp_hotspot_c=56 temp_mem_c=71 vcn_activity_pct=67  "Device Utilization %"=31 films=18
+board_power_w=50 fan_rpm=1340 gfx_activity_pct=28 gfxclk_mhz=370 temp_edge_c=53 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=70  "Device Utilization %"=26 films=20
+board_power_w=43 fan_rpm=1340 gfx_activity_pct=16 gfxclk_mhz=205 temp_edge_c=54 temp_hotspot_c=56 temp_mem_c=71 vcn_activity_pct=20  "Device Utilization %"=27 films=22
+board_power_w=37 fan_rpm=1340 gfx_activity_pct=7 gfxclk_mhz=94 temp_edge_c=53 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=0  "Device Utilization %"=4 films=24
+board_power_w=38 fan_rpm=1341 gfx_activity_pct=5 gfxclk_mhz=76 temp_edge_c=53 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=0  "Device Utilization %"=2 films=26
+board_power_w=42 fan_rpm=1343 gfx_activity_pct=15 gfxclk_mhz=200 temp_edge_c=53 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=16  "Device Utilization %"=10 films=28
+board_power_w=56 fan_rpm=1344 gfx_activity_pct=50 gfxclk_mhz=662 temp_edge_c=54 temp_hotspot_c=56 temp_mem_c=72 vcn_activity_pct=70  "Device Utilization %"=52 films=30
+
+Cooling:
+board_power_w=38 fan_rpm=1341 gfx_activity_pct=11 gfxclk_mhz=143 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=7
+board_power_w=38 fan_rpm=1344 gfx_activity_pct=10 gfxclk_mhz=142 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=6
+board_power_w=38 fan_rpm=1343 gfx_activity_pct=12 gfxclk_mhz=170 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=7
+board_power_w=37 fan_rpm=1345 gfx_activity_pct=3 gfxclk_mhz=50 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=2
+board_power_w=37 fan_rpm=1343 gfx_activity_pct=3 gfxclk_mhz=51 temp_edge_c=52 temp_hotspot_c=55 temp_mem_c=70 vcn_activity_pct=0  "Device Utilization %"=2
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0
+
+== After: the readings against measurements of my own (the same boot)
+Clock: a chain of dependent fma in one SIMD group (an fma takes 5 cycles on this architecture), time from GPUStartTime and GPUEndTime
+chain 564.0 Mfma/s | gfxclk_mhz 2930 (2879 to 2948) | cycles per fma 5.195
+chain 579.2 Mfma/s | gfxclk_mhz 2955 (2951 to 2959) | cycles per fma 5.103
+chain 578.9 Mfma/s | gfxclk_mhz 2955 (2949 to 2959) | cycles per fma 5.104
+the same next to another compute load
+chain 579.1 Mfma/s | gfxclk_mhz 2943 (2926 to 2960) | cycles per fma 5.081
+chain 579.1 Mfma/s | gfxclk_mhz 2945 (2933 to 2956) | cycles per fma 5.085
+chain 579.0 Mfma/s | gfxclk_mhz 2956 (2952 to 2958) | cycles per fma 5.105
+
+Load: jobs with pauses between them, their own GPU time against the readings
+own GPU time 24% of the wall time | Device Utilization % 25 | gfx_activity_pct 27 | jobs of 16.4 ms
+own GPU time 47% of the wall time | Device Utilization % 47 | gfx_activity_pct 50 | jobs of 16.8 ms
+own GPU time 70% of the wall time | Device Utilization % 70 | gfx_activity_pct 73 | jobs of 7.1 ms
+own GPU time 92% of the wall time | Device Utilization % 93 | gfx_activity_pct 94 | jobs of 7.5 ms
+
+Decoder: one HEVC film again and again with pauses, the time spent decoding against the reading
+22 films | decoding 52% of the wall time | vcn_activity_pct 48 on average of 45 readings, 0 to 99
+13 films | decoding 30% of the wall time | vcn_activity_pct 30 on average of 46 readings, 0 to 98
+7 films | decoding 15% of the wall time | vcn_activity_pct 14 on average of 46 readings, 0 to 99
+
+== Off (06:39, up 5 min)
+"smu-power-status" = "disabled"
+no smu-power on RedNaviProbe and no "Device Utilization %" on the accelerator, at rest and under a compute load
+"vcn-ready" = Yes
+"ladder33" = "rung4-done"
+
+Two windows taking turns on the screen, frames a second and CPU time of WindowServer for a frame:
+with the readings:            176, 176, 176 | 3.9, 4.1, 4.0 ms
+with rednavi_power_watch=0:   176, 176 | 3.8, 4.2 ms

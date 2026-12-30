@@ -43,6 +43,7 @@ int main() {
     check("RX 7600: the whole ladder", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_ladder33", &v, sizeof(v)) && v == 4);
     check("RX 7600: ordered bring-up", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_gop_ordered", &v, sizeof(v)) && v == 1);
     check("RX 7600: clock gating", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_gfx_cg", &v, sizeof(v)) && v == 1);
+    check("RX 7600: SMU readings", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_power_watch", &v, sizeof(v)) && v == 1);
     check("RX 7600: video decoding", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_vcn", &v, sizeof(v)) && v == 3);
     check("RX 7600: vblank interrupts only", rn_boot_arg(RN_BOOT_NAVI33, "rednavi_fb_exp", &v, sizeof(v)) && v == 16);
     v = 77;

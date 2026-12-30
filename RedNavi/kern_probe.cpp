@@ -10530,7 +10530,7 @@ void RedNaviProbe::powerStart() {
     bootArg("rednavi_fan_mode", &fanArg, sizeof(fanArg));
     managedPower = ladderMode || monArg == 2 || thermalArg != 0 || fanArg != 0;
 
-    uint32_t arg = ladderMode ? 0 : 1;  // ladder profiles opt in explicitly via rednavi_power_watch=1
+    uint32_t arg = ladderMode ? 0 : 1;  // on the ladder only with rednavi_power_watch=1, which the RX 7600's table of defaults has
     bootArg("rednavi_power_watch", &arg, sizeof(arg));
     if (!smuEnabled || (managedPower && !smuLock) || arg == 0 || (managedPower && arg != 1)) {
         if (managedPower) powerStatus(arg != 1 ? "disabled" : "SMU unavailable");
