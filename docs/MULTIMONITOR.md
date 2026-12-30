@@ -1,6 +1,39 @@
-# Several monitors: starting notes
+# Several monitors
 
-For whoever takes on the next step: more than one monitor at a time on the RX 7800 XT. State of 2026-11-30, branch `feat/hdmi`. Nothing for a second display pipe has been written or run. The sections up to "What one pipe means in the code" describe what exists; the plan at the end is a proposal and is unverified.
+The RX 7800 XT can run two monitors at once, each with its own desktop. This is off by default. The second half of this page is about the single pipe that it builds on. State of 2026-12-30.
+
+## Two screens
+
+`rednavi_dual_fb=1` turns it on. The other arguments add ports, refresh rates and the start with both screens lit ([BOOT_ARGS.md](BOOT_ARGS.md)). The tests below ran with all of them:
+
+```
+rednavi_dual_fb=1 rednavi_dual_boot=2 rednavi_dual_hz=165 rednavi_dp_first=1 rednavi_dual_dp2=1 rednavi_dual_hdmi=1
+```
+
+Build the Vulkan driver with the current `mesa-bridge/patches/0001-radv-darwin-iokit.patch`. With an older one the second screen shows only the pointer, because the Metal plug-in gets no surface to draw on.
+
+All tests ran on one RX 7800 XT at 1920x1080, with a 165 Hz monitor (144 Hz over HDMI) and a 60 Hz one. "Earlier tree" is the development tree this code was ported from.
+
+| Pair | This code, 2026-12-30 | Earlier tree |
+|---|---|---|
+| DP-1 + HDMI | 165 + 60 Hz from a start, and again after DisplayPort was unplugged and plugged back in | 60, 144 and 165 Hz on DisplayPort |
+| HDMI + HDMI | 60 + 60 Hz from a start; 50, 60, 120 and 144 Hz offered, the faster ones not selected | 60, 120 and 144 Hz on one, 60 Hz on the other |
+| DP-2 + HDMI, DP-2 first | not run | 165 + 60 Hz, plugged in while macOS ran and from a start |
+| DP-2 + HDMI, DP-2 second | host tests only | not run |
+
+The driver counted no underflow and no missed wait in the runs of 2026-12-30. They were short.
+
+Not supported: two DisplayPort monitors at once, and anything above 1920x1080 on two screens. No other card has been tried.
+
+How it is built:
+
+- The first screen keeps pipe 0 (OTG0, HUBP0) and the second desktop gets pipe 1. The values for pipe 1 and the shared watermarks are in `RedNavi/dual_*.h` and come from Linux captures (`tests/fixtures/*747e*`). `dualBoot`, `dualEarly` and `dualChoose` in `kern_probe.cpp` decide which connector gets which pipe.
+- HDMI rates come from the monitor's EDID. The limit is the monitor's TMDS clock or 340 MHz, whichever is lower (`RedNavi/hdmi_rates.h`).
+- `RedNaviHead` provides the second framebuffer. It is a `RedNaviDisplayHead`, like the second head of the RX 7600, so `RedNaviFB`, `RedNaviAccel2` and the Vulkan driver find it the same way. It exists from the start, and `fb-connected` says whether a monitor is there.
+- Each head has three surfaces of its own (`RedNavi/rn_stage.h`). `rn_uapi.h` is unchanged.
+- At a shutdown the kernel's text goes to the first connected screen, in that monitor's row length.
+
+After a test, read these on the `RedNaviProbe` node: `display-timeline` (what happened when), `display-waits-list` (waits that ran out), `dual-boot`, `dual-watch` (underflows, and page flips of each head), `dual-hdmi`, `dp-log` and `hdmi-modeset-last`. If `flips1` in `dual-watch` stays at 0, the second screen gets no frames. `rednavi-trace-console` in NVRAM says where the last shutdown text went.
 
 ## What works with one monitor
 
@@ -32,26 +65,6 @@ All in `RedNavi/kern_probe.cpp`.
 - `dpSaved` holds what HDMI needs back after DisplayPort. A DisplayPort mode set writes registers an HDMI one never does, so the list must cover all of replay groups 1 to 4.
 - `setModeLive` serves the framebuffer's mode changes.
 - DMCUB VBIOS commands (type 128) drive the transmitters and the HDMI pixel clock; the DisplayPort pixel clock is the DTO in `DP_DTO0_PHASE` and `DP_DTO0_MODULO`.
-
-## What one pipe means in the code
-
-Everything below exists once and has to become per pipe or per output.
-
-- Probe state: `selMode`, `selIndex`, `selRate`, `selPitch`, `edidInfo`, `frontSurface`, `staged[]`, `hdmiLink`, `hdmiBase`, `dpPath`, `dpActive`, `hdmiRelink`, `hdmiFresh`, `dpSaved`.
-- Register offsets written as literals for instance 0: OTG0 (`0x1b..`), HUBP0/HUBPREQ0 (`0x05..`, `0x06..`), DSCL0 (`0x0d..`), ODM0, FMT0, the cursor plane, `OTG0_PIXEL_RATE_CNTL` and the DTO. Only DIG and DP offsets already move with the instance (`rn_dig_off`). Take the other instances' offsets from the DCN 3.2.0 headers; do not assume a stride.
-- `RedNavi/dcn_replay.h` and `mode_regs.cpp` name and program instance 0 only. The DCHUBBUB watermarks and arbitration values come from a one-display 1080p60 capture and will not cover two.
-- Scanout memory: one set of surfaces at VRAM `0x08000000`, up to three, packed below the cursor image at `0x0A200000`; the CPU-visible pool starts after that. A second display needs its own surfaces inside the 256 MB that BAR0 maps.
-- `RedNaviFB` matches the probe once and publishes one `IOFramebuffer` with one mode list, one VBL timer and one cursor. The probe's platform functions (`rednavi-set-mode`, `rednavi-cursor-image`, `rednavi-cursor-state`, `rednavi-gpu-present`, `rednavi-gpu-frames`) take no display index.
-- `RedNaviAccel2` and the Metal plug-in assume one display pipe for presents and flips. Not examined for this note.
-- The memory clock is held at the top for modes that cannot change it (`uclkApply`); with two displays assume it stays at the top.
-
-## Suggested order (unverified)
-
-1. Capture Linux with two monitors lit: the register and DMUB trace of the second one coming up, and a full dump of both pipes. `sudo bash tools/linux_hotplug_trace.sh dual` records this (not yet run on Linux). It saves the register writes and DMUB commands of each step and the driver's display state after it, not a dump of every register. The single-monitor recording of 2026-11-29 shows no second monitor. Work from the capture, not from guesses.
-2. In the kext, light a second pipe (OTG1 and its plane) with a test picture while the first keeps running. Use a boot-arg that is off by default.
-3. Move the per-display state into a structure and index the register offsets, keeping the one-monitor tests above passing.
-4. Bandwidth: watermarks, DISPCLK and DPPCLK for two displays.
-5. Publish a second `IOFramebuffer`, give the platform functions a display index, then cursor, VBL and Metal presents.
 
 ## Rules that cost time to learn
 
