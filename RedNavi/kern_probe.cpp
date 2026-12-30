@@ -612,6 +612,7 @@ private:
     IOReturn dualDesktopStart(bool boot = false);
     uint32_t headEarly {0}, headEarlyPolls {0};      // 1: DP-1 was lit before macOS started and the plug-in has not drawn yet; 2: it has, the accelerator is not told yet
     bool headOut {false};                            // the second framebuffer is registered
+    bool rateList {false};                           // the first screen's list holds the rates seen beside another screen, on the one size (rednavi_dual_fb)
     rn_dual::Auto headAuto {};                       // modeLock, but powerChange() clears want without it
     bool primaryTold {true};                         // what "fb-connected" of this probe says: HDMI's screen is there
     bool headStarting {false};                       // a start is under way; its steps leave modeLock free in between
@@ -633,11 +634,14 @@ private:
     rn_dual::RateHold otherHold {};                  // the same for the other screen: rateHold is the first one's while DisplayPort has its pipe (dpFirst), else the second one's
     rn_dual::RateHold &secondHold() { return dpFirst && dpActive ? otherHold : rateHold; }
     int headKeptPin {-1};                            // the connector of a second desktop whose picture dualStop(true) took down: it comes back there or not at all
+    unsigned firstModes(rn_dual::ListMode *list) const;
+    OSData *dpList {nullptr};                        // "fb-modes" as it was with DisplayPort on the first pipe
     bool hdmiFirst() const { return hdmiFast && hdmiPipe && !dpActive && hdmiRates[0].count; }
     bool firstOk() const { return dpActive ? rn_dual::first_rate(selMode) : rn_dual::mode_ok(selMode) || (hdmiFirst() && rn_dual::hdmi_rate(selMode, 0)); }      // the first pipe may have a second beside it
     void head2Use(const rn_mode &m, const rn_dual::Capture *c, bool tmds);
     uint32_t headBootHz {60};
     void headList(IOService *h);
+    void hdmiFirstMonitor(const uint8_t *edid, uint32_t len, const rn_edid_info &info);
     void listPublish(IOService *to, const void *list, uint32_t bytes);
     bool hdmiFirstSetRate(uint32_t hz);
     bool headRelight();
@@ -2592,9 +2596,10 @@ void RedNaviProbe::dpCaps(uint32_t eng) {
     setProperty("dp-modes", list);
 }
 
-// How a mode can be sent (rn_dp::tries), nothing for a mode above the HDMI limit unless rednavi_dp_modes=1.
+// How a mode can be sent (rn_dp::tries), nothing for a mode above the HDMI limit unless rednavi_dp_modes=1. As the first screen beside HDMI (rednavi_dp_first=1)
+// DisplayPort also has the rates Linux ran there, with exactly that timing: 165 Hz is above the limit.
 unsigned RedNaviProbe::dpTries(const rn_mode &m, rn_dp::Try out[3]) const {
-    unsigned n = dpFast || rn_hdmi::modeSupported(m) ? rn_dp::tries(m, dpMaxRate, out, dpLanes) : 0;
+    unsigned n = dpFast || rn_hdmi::modeSupported(m) || (dpFirst && rn_dual::first_rate(m)) ? rn_dp::tries(m, dpMaxRate, out, dpLanes) : 0;
     if (dpDsc && dpLanes == 4 && rn_dsc::find(m.hactive, m.vactive, dpDsc & 0xffu)) n = rn_dp::compressedFirst(out, n, static_cast<uint8_t>(dpDsc & 0xffu));
     return n;
 }
@@ -4240,6 +4245,24 @@ bool RedNaviProbe::hdmiInherit(bool look) {
 // One entry of the "fb-modes" property, the layout RedNaviFB reads (ModeEntry there): probeIndex is what the platform function rednavi-set-mode takes.
 struct RNFbMode { uint32_t w, h, refresh, probeIndex; };
 
+// The first screen's list beside another screen: the rate that runs and, on DisplayPort, the other rates seen beside HDMI.
+unsigned RedNaviProbe::firstModes(rn_dual::ListMode *list) const {
+    struct { uint32_t hz, index; } rates[2] = {{selMode.refresh_hz, static_cast<uint32_t>(selIndex)}, {}};
+    unsigned n = 1;
+    rn_dp::Try ways[3];
+    const int fast = dpFirst ? dpModeIndex(165) : -1;
+    if (dpFirst) {                                                      // the other rate seen beside HDMI, for the menu
+        if (selMode.refresh_hz == 165) { const int m = dpModeIndex(144) >= 0 ? 144 : 60; rates[0] = {static_cast<uint32_t>(m), static_cast<uint32_t>(dpModeIndex(static_cast<uint32_t>(m)))}; }
+        const uint32_t hz = rates[0].hz == 144 ? 60 : 144;
+        const int i = dpModeIndex(hz);
+        if (i >= 0 && dpTries(edidInfo.modes[i], ways)) rates[n++] = {hz, static_cast<uint32_t>(i)};
+    }
+    unsigned nModes = 0;
+    for (unsigned r = 0; r < n; r++) list[nModes++] = {selMode.hactive, selMode.vactive, rates[r].hz, rates[r].index};
+    if (fast >= 0 && (fast == selIndex || dpTries(edidInfo.modes[fast], ways))) list[nModes++] = {selMode.hactive, selMode.vactive, 165, static_cast<uint32_t>(fast)};
+    return nModes;
+}
+
 void RedNaviProbe::publishFramebuffer() {
     uint32_t arg = 0, replay = 0;
     if (!bootArg("rednavi_fb", &arg, sizeof(arg)) || arg != 1) {
@@ -4257,7 +4280,7 @@ void RedNaviProbe::publishFramebuffer() {
     IOLog("RedNavi: framebuffer: BAR0 phys 0x%llx, %llu MB\n", phys, len >> 20);
     uint64_t need = static_cast<uint64_t>(selPitch) * 4 * selMode.vactive;
     if (kRNScanoutVramOff + need > len) { IOLog("RedNavi: framebuffer: mode does not fit in BAR0\n"); return; }
-    RNFbMode list[RN_EDID_MAX_MODES];
+    rn_dual::ListMode list[RN_EDID_MAX_MODES + 1];
     unsigned nModes = 0;
     for (unsigned i = 0; i < edidInfo.mode_count; i++) {                        // modes the link can carry and that fit the scanout area
         const rn_mode &m = edidInfo.modes[i];
@@ -4268,11 +4291,20 @@ void RedNaviProbe::publishFramebuffer() {
         if (kRNScanoutVramOff + static_cast<uint64_t>(rn_pitch_pixels(m.hactive)) * 4 * m.vactive > len) continue;
         list[nModes++] = {m.hactive, m.vactive, m.refresh_hz, i};
     }
+    // Beside a second desktop only the rates seen there: another signal would be refused, and macOS would move its windows all the same.
+    uint32_t dual = 0;
+    rateList = hdmiPipe && (!dpActive || dpFirst) && selIndex >= 0 && (dpFirst ? rn_dual::first_rate(selMode) : rn_dual::mode_ok(selMode)) && bootArg("rednavi_dual_fb", &dual, sizeof(dual)) && dual == 1;
+    if (rateList) nModes = firstModes(list);
     if (nModes) {
-        OSData *d = OSData::withBytes(list, nModes * sizeof(RNFbMode));
-        if (d) { setProperty("fb-modes", d); d->release(); }
+        OSData *d = OSData::withBytes(list, nModes * sizeof(list[0]));
+        if (d) {
+            setProperty("fb-modes", d);
+            if (rateList && dpActive && !dpList) { dpList = d; dpList->retain(); }       // for when DisplayPort takes the pipe
+            d->release();
+        }
     }
     setProperty("fb-current-mode", static_cast<uint64_t>(selIndex < 0 ? 0 : selIndex), 32);
+    if (!dpActive) hdmiFirstMonitor(nullptr, 0, edidInfo);                      // its data is out already
     setProperty("fb-width", selMode.hactive, 32);
     setProperty("fb-height", selMode.vactive, 32);
     setProperty("fb-pitch", selPitch * 4, 32);
@@ -7566,8 +7598,22 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     if (rn_dcn_is_321(asic) && dcn321ModesetReady) return dcn321SetModeLive(index);
     if (inheritPipe) return kIOReturnUnsupported;      // the GOP's timing is the only one: the pipe is not programmed
     if (!pipeReady || !modeLock) return kIOReturnNotReady;
+    if (index >= rn_dual::first_tag) {                       // from the list of an HDMI monitor, see hdmiFirstMonitor()
+        const uint32_t hz = index - rn_dual::first_tag;
+        if (dpActive && !dpFirst) return hz == selMode.refresh_hz ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+        return dpFirstRateLive(hz);
+    }
     if (index >= edidInfo.mode_count) return kIOReturnBadArgument;
-    if (hdmiPipe && static_cast<int>(index) == selIndex) return kIOReturnSuccess;
+    if (hdmiFirst()) return dpFirstRateLive(edidInfo.modes[index].refresh_hz);      // from the list before this monitor's: its own timing of that rate, or refused
+    if (hdmiPipe && static_cast<int>(index) == selIndex) {
+        if (dpFirst) { IOLockLock(modeLock); rateHold.hz = 0; IOLockUnlock(modeLock); }      // back to what runs: a rate held back is off the table
+        return kIOReturnSuccess;
+    }
+    if (dpFirst) {                                           // DP-1's list, also while HDMI has its pipe: that monitor runs 60 Hz only
+        const uint32_t hz = edidInfo.modes[index].refresh_hz;
+        if (!dpActive && hz != 60) return kIOReturnUnsupportedMode;
+        if (dpActive) for (uint32_t menu : rn_dual::menu_hz) if (static_cast<int>(index) == dpModeIndex(menu)) return dpFirstRateLive(hz);
+    }
     if (!dpActive && hdmiRelink) return kIOReturnNotReady;     // between two connectors: nothing drives the pipe
     const rn_mode m = edidInfo.modes[index];
     int rate = rn_min_dp_link_rate(&m, 4);
@@ -7577,6 +7623,11 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
     } else if (hdmiPipe ? !hdmiModeset || !linkCarries(m) : rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
     IOLockLock(modeLock);
     IOReturn rc = kIOReturnSuccess;
+    if (stage.heads[1].on || headStarting) {                 // programming HDMI takes the second desktop down, and its pictures lie where a larger one of HDMI would go
+        IOLog("RedNavi: live mode change to %ux%u@%u refused: the second desktop is on\n", m.hactive, m.vactive, m.refresh_hz);
+        IOLockUnlock(modeLock);
+        return kIOReturnUnsupportedMode;
+    }
     if (dpActive && static_cast<int>(index) != selIndex && !dispclkFloor(m)) {
         IOLog("RedNavi: live mode change to %ux%u@%u refused: no display clock\n", m.hactive, m.vactive, m.refresh_hz);
         IOLockUnlock(modeLock);
@@ -8187,6 +8238,17 @@ void RedNaviProbe::head2Use(const rn_mode &m, const rn_dual::Capture *c, bool tm
 
 void RedNaviProbe::listPublish(IOService *to, const void *list, uint32_t bytes) {
     if (OSData *d = bytes ? OSData::withBytes(list, bytes) : nullptr) { to->setProperty("fb-modes", d); d->release(); }
+}
+
+// The monitor of the HDMI connector on the first pipe, with its own list of rates (RedNaviFB reads the list again when it changes). modeLock held once macOS runs. The list before the monitor data.
+void RedNaviProbe::hdmiFirstMonitor(const uint8_t *edid, uint32_t len, const rn_edid_info &info) {
+    static rn_dual::ListMode list[rn_dual::hdmi_list_max];                  // large for the stack
+    if (hdmiFast && rateList) {
+        rn_dual::hdmi_rates(info, true, hdmiRates[0]);
+        listPublish(this, list, rn_dual::hdmi_list(hdmiRates[0], rn_dual::first_tag, list) * static_cast<uint32_t>(sizeof(list[0])));
+        dpFirstPublish();
+    }
+    if (OSData *e = edid ? OSData::withBytes(edid, len) : nullptr) { setProperty("edid", e); e->release(); }
 }
 
 // RedNaviFB passes both on to macOS within a second. One of the two screens is always there: HDMI's counts as back before DP-1's goes.

@@ -382,5 +382,8 @@ test:
 	./build/hdmi_rates_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/dual_modes_test.cpp RedNavi/mode_regs.cpp -o build/dual_modes_test
 	./build/dual_modes_test
+	python3 -I -B tests/host/desktop_extract.py build/desktop_body.inc build/desktop_fb.inc build/desktop_members.inc
+	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi -Ibuild tests/host/desktop_test.cpp -o build/desktop_test
+	./build/desktop_test
 
 .PHONY: all clean test mtl mtl-rt mtl-both audio FORCE
