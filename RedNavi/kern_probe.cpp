@@ -88,6 +88,10 @@
 #include "dcn_replay.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOPlatformExpert.h>
+#include "rn_dual_state.h"
+#include "dual_read.h"
+#include "dual_train.h"
+#include "dual_rates.h"
 #include "edid.h"
 #include "rn_fan.h"
 #include "mode_regs.h"
@@ -113,6 +117,7 @@
 #include "display_log.h"
 #include "rn_progress.h"
 #include "rn_scanout_layout.h"
+#include "rn_stage.h"
 #include "rn_dp_stream.h"
 #include "rn_audio.h"
 #include "rn_monitor.h"
@@ -282,6 +287,7 @@ static void rnPublish(IOService *svc, const char *property, const char *const *n
 }
 
 static uint64_t gMesBaseUsed = 0x0C400000;   // base of the MES working area of this boot (a VRAM offset, or the logical offset of the host buffer)
+
 static void rnPublishOne(OSDictionary *d, const char *key, uint64_t v) {
     OSNumber *n = OSNumber::withNumber(v, 64);
     if (n) { d->setObject(key, n); n->release(); }
@@ -313,7 +319,8 @@ class RedNaviProbe : public IOService {
     int createVramBo(uint32_t size, bool visible);
     bool fbReady {false};                          // the display surface exists (rednavi_fb=1)
     int createScanoutBo(uint32_t surface);
-    uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
+    uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit, for programs
+    uint32_t scanoutPool() const { return inheritPipe ? scanoutSurfaces() : rn_scanout_pool(scanoutStride()); }      // with those for a second head
     uint64_t scanoutStride() const;
     uint64_t scanoutOff(uint32_t surface) const {
         if (inheritPipe && dcn321FlipEnabled)
@@ -387,8 +394,7 @@ class RedNaviProbe : public IOService {
     rn_mode dcn321ModeTimings[RN_EDID_MAX_MODES] {};
     struct Dcn321FbMode { uint32_t w, h, refresh, probeIndex; };
     Dcn321FbMode dcn321FbModes[RN_EDID_MAX_MODES] {};
-    uint32_t frontSurface {0};                     // the one the display was last told to scan out
-    int present(uint32_t surface, bool wait);      // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
+    int present(uint32_t surface, bool wait, uint32_t head = 0);      // HUBP page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
     static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
     static constexpr uint32_t kBoMaxBytes = 1u << 30;     // one buffer
     RNBo *bos {nullptr};
@@ -555,6 +561,11 @@ private:
     void hpdStep();
     const char *dpSay(const char *dp1, const char *dp2) const { return &dpNow() == &board->dp_other ? dp2 : dp1; }
     uint32_t dpDefers {0};                           // "ask again" answers of a DisplayPort monitor since boot
+    // The second head (dualPicture). modeLock guards these.
+    uint32_t head2 {rn_dual::head2_off};             // rn_dual::Head2: what dualStop() has to take down
+    rn_mode head2Mode {rn_dual::mode_60};            // boot-arg rednavi_dual_hz, then headSetHz(); changes only while head2 is off
+    // Between two rates the second desktop stays (stage.heads[1].on) while its pipe is off and must not be touched.
+    bool headDark(uint32_t head) const { return head && head2 != rn_dual::head2_plane; }
     IOInterruptEventSource *msiSrc {nullptr};      // the message-signalled interrupt of the GPU (rednavi_msi_test)
     volatile uint32_t msiCount {0};
     volatile uint32_t msiLastWptr {0};
@@ -679,23 +690,16 @@ private:
     uint32_t dpLanes {4};          // lanes of the link the firmware trained
     uint32_t selPitch {1920};      // scanout pitch in pixels
     void selectMode();
-    // Staged frames (RN_PRESENT_LEASE / RN_PRESENT_COMMIT): which display surface holds the finished frame of which IOSurface. modeLock guards them.
-    struct StagedFrame { uint32_t id; uint32_t committed; uint64_t stamp; };
-    StagedFrame staged[3] {};                      // index = display surface number; id 0 = free
-    uint64_t stagedClock {0};
-    uint32_t prevFront {0};                        // the surface the display scanned before frontSurface (a non-waiting flip may not have latched yet)
-    uint32_t showPending {0};                      // an IOSurface WindowServer showed before its frame was committed: the commit flips to it
-    uint32_t frontId {0};                          // the IOSurface whose frame is on the display (0: none known); a later commit for it is the rest of that frame
-    uint32_t stagedStats[6] {};
-    uint32_t stagedExpiries {0};                   // transactions in a row whose wait for the previous flip ran out
-    bool stagedQuarantine {false};                 // the display did not take a flip: staged frames are off until the plug-in reconnects, surface 0 is shown                    // transactions: flipped at once, frame still on the card, nothing leased; commits: flipped as pending, flipped as the rest of the shown frame; waits that ran out
+    // Staged frames (RN_PRESENT_LEASE / RN_PRESENT_COMMIT) and what each head shows. modeLock guards them.
+    rn_stage::Pool stage;
+    bool stagedQuarantine {false};                 // the display did not take a flip: staged frames are off until the plug-in reconnects, surface 0 is shown
     void publishStagedStats();
-    int scannedSurface();                          // the surface the display engine reads now (its earliest address in use), -1 if unknown
-    bool flipLatched(uint32_t surface);            // the display engine has taken surface's address (no flip pending, earliest address in use is it)
-    IOReturn leaseStaged(uint32_t id, uint32_t *surface);
+    int scannedSurface(uint32_t head = 0);                          // the surface the display engine reads now (its earliest address in use), -1 if unknown
+    bool flipLatched(uint32_t surface, uint32_t head = 0);            // the display engine has taken surface's address (no flip pending, earliest address in use is it)
+    IOReturn leaseStaged(uint32_t id, uint32_t head, uint32_t *surface);
     IOReturn commitStaged(uint32_t surface, uint32_t id);
-    IOReturn presentStaged(uint32_t id);
-    StagedFrame p1Staged[3] {};
+    IOReturn presentStaged(uint32_t id, uint32_t head = 0);
+    rn_stage::Frame p1Staged[3] {};
     uint64_t p1StagedClock {0};
     uint32_t p1FrontSurface {0}, p1PrevFront {0};
     uint32_t p1ShowPending {0}, p1FrontId {0};
@@ -744,7 +748,7 @@ private:
     void progressBeat();
     bool programLive(const rn_mode &m);
     IOReturn setModeLive(uint32_t index);
-    // Hardware cursor for Pipe 0 (HUBP0/DPP0 at kRNCursorVramOff) and Pipe 1 (HUBP1/DPP1 at kRNCursor1VramOff),
+    // Hardware cursor for Pipe 0 (HUBP0/DPP0 at kRNCursorVramOff) and Pipe 1 (HUBP1/DPP1, cursorOff()),
     // fed by RedNaviFB through "rednavi-cursor-image" and "rednavi-cursor-state". Each image is 64x64 pre-multiplied ARGB8888.
     struct CursorPlane {
         IOMemoryDescriptor *md {nullptr};
@@ -757,6 +761,10 @@ private:
         uint32_t images {0}, moves {0};
     };
     CursorPlane cursor[2] {};
+    bool cursorActive(uint32_t head) const;                    // that pipe runs: its registers may be read and written
+    // The second image: 64 KB behind the first on a board that inherits the GOP's pipe, else in the same 64 KB, because the CPU-visible pool starts right after them.
+    uint64_t cursorOff(uint32_t head) const { return !head ? kRNCursorVramOff : inheritPipe ? kRNCursor1VramOff : kRNCursorVramOff + kRNCursorBytes; }
+    static constexpr uint32_t kRNCursorBytes = 64 * 64 * 4;
     IOReturn cursorImage(uint32_t head, const uint32_t *argb, uint32_t w, uint32_t h);
     IOReturn cursorState(uint32_t head, int32_t x, int32_t y, bool visible);
     void cursorProgram(uint32_t head, bool attributes);        // modeLock held
@@ -3455,7 +3463,7 @@ bool RedNaviProbe::hdmiInherit(bool look) {
     selIndex = static_cast<int>(pick - edidInfo.modes);
     selMode = *pick;
     selPitch = pitch;
-    frontSurface = 0;
+    stage.heads[0].front = 0;
     if (look) return finish(true);
     // 5. The splash into surface 0, then the plane's address (the low half latches the pair at the next vertical update).
     step = 5;
@@ -3565,6 +3573,8 @@ void RedNaviProbe::publishFramebuffer() {
     if (kRNCursorVramOff + kRNCursorVramSize <= len) {                          // the hardware cursor image, mapped write-combined
         cursor[0].md = IODeviceMemory::withSubRange(bar0, kRNCursorVramOff, kRNCursorVramSize);
         cursor[0].map = cursor[0].md ? cursor[0].md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        cursor[1].md = IODeviceMemory::withSubRange(bar0, cursorOff(1), kRNCursorBytes);
+        cursor[1].map = cursor[1].md ? cursor[1].md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
         if (cursor[0].map) setProperty("cursor-hw", kOSBooleanTrue);
         else IOLog("RedNavi: framebuffer: no mapping for the cursor image, the software cursor stays\n");
     }
@@ -4989,8 +4999,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
               prev.hactive, prev.vactive, prev.refresh_hz);
         if (dcn321ProgramMode(prev, &meas, resChange, true)) {
             if (meas.pclk_khz) selMode = meas;
-            prevFront = 0; showPending = 0; frontId = 0; stagedExpiries = 0;
-            for (auto &f : staged) f = {};
+            rn_stage::drop(stage); stage.heads[0].prev = 0; stage.heads[0].expiries = 0;
             gpuDirect = 0;
             (void)present(0, false);
             setProperty("dcn321-modeset-resets", ++dcn321ModeResets, 32);
@@ -5019,8 +5028,7 @@ IOReturn RedNaviProbe::dcn321SetModeLive(uint32_t index) {
         if (OSData *t = OSData::withBytes(&selMode, sizeof(selMode))) { setProperty("fb-timing", t); t->release(); }
         if (cursor[0].have) cursorProgram(0, true);
         // Reset staged-flip state and return scanout to surface 0 so live refresh/resolution switches never stall flips.
-        prevFront = 0; showPending = 0; frontId = 0; stagedExpiries = 0;
-        for (auto &f : staged) f = {};
+        rn_stage::drop(stage); stage.heads[0].prev = 0; stage.heads[0].expiries = 0;
         gpuDirect = 0;
         (void)present(0, false);
         setProperty("dcn321-modeset-resets", ++dcn321ModeResets, 32);
@@ -6619,8 +6627,8 @@ void RedNaviProbe::applyMode(const rn_mode &m) {
     bool isBase = selMode.pclk_khz == base->pclk_khz && selMode.hactive == base->hactive && selMode.vactive == base->vactive && selMode.htotal == base->htotal;
     selRate = isBase ? 0x06 : static_cast<uint32_t>(rate < 0x06 ? 0x06 : rate);    // the base state was captured at RBR
     selPitch = rn_pitch_pixels(selMode.hactive);
-    frontSurface = 0;                                                         // the replay points the plane at surface 0
-    prevFront = 0; showPending = 0; for (auto &f : staged) f = {};
+    rn_stage::drop(stage);
+    stage.heads[0].front = stage.heads[0].prev = 0;                           // the replay points the plane at surface 0; the second head was stopped before
     gpuDirect = 0;                              // the display pipe copies surfaces until the plug-in has put a frame of this size into the new scanout
     IOLog("RedNavi: mode %ux%u@%u pclk %u kHz, link rate 0x%02x, pitch %u pixels\n", selMode.hactive, selMode.vactive, selMode.refresh_hz, selMode.pclk_khz, selRate, selPitch);
     uint32_t vals[6] = {selMode.hactive, selMode.vactive, selMode.refresh_hz, selMode.pclk_khz, selRate, selPitch};
@@ -6902,19 +6910,25 @@ IOReturn RedNaviProbe::setModeLive(uint32_t index) {
 //   Pipe 0: HUBP0 CURSOR0_0_* 0x678..0x67f, HUBPREQ0_CURSOR_SETTINGS 0x65b; DPP0 CNVC_CUR0_CURSOR0_CONTROL 0xcf1, FP_SCALE_BIAS 0xcf4.
 //   Pipe 1: HUBP1 (+0x0dc: 0x754..0x75b, 0x737); DPP1 (+0x16b: 0xe5c, 0xe5f).
 // attributes: also the image address, size, format and pitch (after a new image or a mode change); otherwise only the position and the enable bits.
+// Whether the pipe of a head runs. Off, or between two rates, its registers are not touched: the second pipe's blocks have no power then.
+bool RedNaviProbe::cursorActive(uint32_t head) const {
+    if (!head) return pipeReady || fbReady;
+    return head == 1u && (inheritPipe ? dcn321Pipe1Active : pipeReady && stage.heads[1].on && !headDark(1));
+}
+
+static constexpr uint32_t kRNHubpStep = 0xdc;        // dwords from a register of HUBP0/HUBPREQ0 to the same one of HUBP1
+static constexpr uint32_t kRNDppStep = 0x16b;        // and from DPP0 to DPP1
+
 void RedNaviProbe::cursorProgram(uint32_t head, bool attributes) {
     if (head >= 2u) return;
     CursorPlane &c = cursor[head];
     uint32_t b2 = 0;
-    const bool active = (head == 0u) ? (pipeReady || fbReady) : dcn321Pipe1Active;
-    if (!c.map || !active || !ipBase(kRNHwIdDmu, &b2, 2)) return;
-    const uint32_t hubpOff = (head == 1u) ? 0x0dcu : 0u;
-    const uint32_t dppOff = (head == 1u) ? 0x16bu : 0u;
-    const uint64_t vramOff = (head == 1u) ? kRNCursor1VramOff : kRNCursorVramOff;
-    const rn_mode &mode = (head == 1u) ? dcn321Pipe1Mode : selMode;
+    if (!c.map || !cursorActive(head) || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const uint32_t hubpOff = head * kRNHubpStep, dppOff = head * kRNDppStep;
+    const rn_mode &mode = !head ? selMode : inheritPipe ? dcn321Pipe1Mode : head2Mode;
     const uint32_t ctlOff = (b2 + 0x678u + hubpOff) * 4u, cnvcOff = (b2 + 0xcf1u + dppOff) * 4u;
     if (attributes) {
-        const uint64_t mc = kRNVramMcBase + vramOff;
+        const uint64_t mc = kRNVramMcBase + cursorOff(head);
         wr((b2 + 0x67au + hubpOff) * 4u, static_cast<uint32_t>(mc >> 32));
         wr((b2 + 0x679u + hubpOff) * 4u, static_cast<uint32_t>(mc));
         wr((b2 + 0x67bu + hubpOff) * 4u, (64u << 16) | 64u);                                     // CURSOR_SIZE: width 31:16, height 15:0 (padded to 64x64)
@@ -6949,12 +6963,14 @@ void RedNaviProbe::cursorProgram(uint32_t head, bool attributes) {
 
 void RedNaviProbe::cursorSnapshot(uint32_t head, uint32_t vals[13]) {
     uint32_t b2 = 0;
-    if (head >= 2u || !ipBase(kRNHwIdDmu, &b2, 2)) { memset(vals, 0, 13 * sizeof(uint32_t)); return; }
+    memset(vals, 0, 13 * sizeof(uint32_t));
+    if (head >= 2u || !ipBase(kRNHwIdDmu, &b2, 2)) return;
     const CursorPlane &c = cursor[head];
-    const uint32_t hubpOff = (head == 1u) ? 0x0dcu : 0u;
-    const uint32_t dppOff = (head == 1u) ? 0x16bu : 0u;
+    const uint32_t hubpOff = head * kRNHubpStep;
+    const uint32_t dppOff = head * kRNDppStep;
     vals[0] = c.images; vals[1] = c.moves; vals[2] = static_cast<uint32_t>(c.x); vals[3] = static_cast<uint32_t>(c.y);
     vals[4] = c.visible; vals[5] = c.w; vals[6] = c.h;
+    if (!cursorActive(head)) return;
     vals[7] = rd((b2 + 0x678u + hubpOff) * 4u); vals[8] = rd((b2 + 0x679u + hubpOff) * 4u);
     vals[9] = rd((b2 + 0x67au + hubpOff) * 4u); vals[10] = rd((b2 + 0x67cu + hubpOff) * 4u);
     vals[11] = rd((b2 + 0xcf1u + dppOff) * 4u); vals[12] = rd((b2 + 0x65bu + hubpOff) * 4u);
@@ -7002,68 +7018,40 @@ IOReturn RedNaviProbe::cursorState(uint32_t head, int32_t x, int32_t y, bool vis
 
 struct StageLock { IOLock *l; explicit StageLock(IOLock *lock) : l(lock) { IOLockLock(l); } ~StageLock() { IOLockUnlock(l); } };
 
-// A display surface for the next frame of IOSurface `id`: the one it already holds if it is not on the display, else a free one, else the oldest staged frame of another IOSurface
-// (a frame that was never shown is superseded). The scanned-out surface and the one before it are never given.
-IOReturn RedNaviProbe::leaseStaged(uint32_t id, uint32_t *surface) {
+// A display surface for the next frame of IOSurface `id` (rn_stage::lease). The surface the engine reads now is never given. With non-waiting flips that is not always the previous one: two
+// flips inside one frame leave the engine on the surface before both, and a lease of it had the next frame written while it was on the screen (flicker and black bands, 2026-11-22).
+IOReturn RedNaviProbe::leaseStaged(uint32_t id, uint32_t head, uint32_t *surface) {
     if (!modeLock || !fbReady || liveSwitch || !id) return kIOReturnNotReady;
-    const uint32_t n = scanoutSurfaces();
-    if (n < 3 || stagedQuarantine) return kIOReturnUnsupported;
+    if (scanoutPool() < (head + 1) * rn_stage::one_head || stagedQuarantine) return kIOReturnUnsupported;
     StageLock guard(modeLock);
-    // The surface the engine reads now is never given. With non-waiting flips that is not always prevFront: two flips inside one frame leave the engine on the surface before both,
-    // and a lease of it had the next frame written while it was on the screen (flicker and black bands, 2026-11-22). When it cannot be read, frontSurface and prevFront are kept out.
-    const int scanned = scannedSurface();
-    int best = -1;
-    for (uint32_t i = 0; i < n; i++) {
-        if (i == frontSurface || static_cast<int>(i) == scanned || (scanned < 0 && i == prevFront)) continue;
-        if (staged[i].id == id) { best = static_cast<int>(i); break; }
-        if (best < 0) { best = static_cast<int>(i); continue; }
-        if (staged[i].id == 0 && staged[best].id != 0) { best = static_cast<int>(i); continue; }
-        if (staged[i].id != 0 && staged[best].id != 0) {
-            const bool ki = isKnownSurfHead(staged[i].id, 0u), kb = isKnownSurfHead(staged[best].id, 0u);
-            if ((!ki && kb) || (ki == kb && staged[i].stamp < staged[best].stamp)) best = static_cast<int>(i);
-        }
-    }
+    const int scanned[] = {scannedSurface(), stage.heads[1].on ? scannedSurface(1) : -1};
+    const int best = rn_stage::lease(stage, id, head, scanned, [&](uint32_t other) { return isKnownSurfHead(other, head); });
     if (best < 0) return kIOReturnNoResources;
-    for (uint32_t i = 0; i < n; i++) if (i != static_cast<uint32_t>(best) && staged[i].id == id) staged[i] = {};
-    staged[best] = {id, 0, ++stagedClock};
     *surface = static_cast<uint32_t>(best);
     return kIOReturnSuccess;
 }
 
 IOReturn RedNaviProbe::commitStaged(uint32_t surface, uint32_t id) {
     if (progressLock) OSIncrementAtomic(&progressFlips);
-    if (!modeLock || surface >= 3) return kIOReturnBadArgument;
+    if (!modeLock || surface >= rn_stage::surface_max) return kIOReturnBadArgument;
     StageLock guard(modeLock);
-    if (staged[surface].id != id) return kIOReturnNotFound;      // evicted since the lease
-    staged[surface].committed = 1;
-    staged[surface].stamp = ++stagedClock;
-    // WindowServer showed this IOSurface before the frame was committed (its transaction can come before the plug-in's command buffer has finished): the flip it asked for happens now.
-    // A commit for the IOSurface already on the display is the rest of that frame: CoreDisplay draws one frame in about three command buffers, and the transaction comes before
-    // the later ones finish. Without this flip the display kept the frame as it was after its first command buffer until the next transaction (suspected cause of the lag with
-    // staged frames, 2026-11-22; not verified, stagedStats[4] counts these flips). WindowServer does not draw into a ring surface that is shown again before another one is shown.
-    const bool pending = showPending == id, rest = !pending && frontId == id;
-    if (pending || rest) {
-        showPending = 0;
-        if (surface != frontSurface && present(surface, false) < 0) return kIOReturnIOError;
-        staged[surface] = {};
-        frontId = id;
-        stagedStats[pending ? 3 : 4]++;
-    }
-    return kIOReturnSuccess;
+    const rn_stage::Result r = rn_stage::commit(stage, surface, id, [&](uint32_t head, uint32_t to) { return present(to, false, head) >= 0; });
+    return r == rn_stage::done ? kIOReturnSuccess : r == rn_stage::not_staged ? kIOReturnNotFound : kIOReturnIOError;
 }
 
 void RedNaviProbe::publishStagedStats() {
     static const char *const names[] = {"tx-flipped", "tx-pending", "tx-nothing", "commit-pending-flip", "commit-rest-flip", "tx-wait-timeout"};
     uint32_t v[6];
     IOLockLock(modeLock);
-    memcpy(v, stagedStats, sizeof(v));
+    memcpy(v, stage.stats, sizeof(v));
     IOLockUnlock(modeLock);
     rnPublish(this, "staged-stats", names, v, 6);
 }
 
-bool RedNaviProbe::flipLatched(uint32_t surface) {
+bool RedNaviProbe::flipLatched(uint32_t surface, uint32_t head) {
     uint32_t b2 = 0;
-    if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return true;
+    if (!fbReady || liveSwitch || headDark(head) || surface >= scanoutPool() || !ipBase(kRNHwIdDmu, &b2, 2)) return true;
+    b2 += head * kRNHubpStep;
     const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
     return !(rd((b2 + 0x61b) * 4) & (1u << 8)) && rd((b2 + 0x624) * 4) == static_cast<uint32_t>(mc) && (rd((b2 + 0x625) * 4) & 0xffffu) == static_cast<uint32_t>((mc >> 32) & 0xffffu);
 }
@@ -7121,24 +7109,25 @@ bool RedNaviProbe::isKnownSurfHead(uint32_t id, uint32_t head) const {
     return false;
 }
 
-IOReturn RedNaviProbe::presentStaged(uint32_t id) {
-    if (!modeLock || !fbReady || liveSwitch || !id) return kIOReturnNotReady;
-    recordSurfHead(id, 0u);
+IOReturn RedNaviProbe::presentStaged(uint32_t id, uint32_t head) {
+    if (!modeLock || !fbReady || liveSwitch || !id || head >= rn_stage::head_max || !stage.heads[head].on) return kIOReturnNotReady;
+    recordSurfHead(id, head);
     if (inheritPipe && !dcn321FlipEnabled) return kIOReturnSuccess;
+    rn_stage::Head &h = stage.heads[head];
     {
         StageLock guard(modeLock);
         if (stagedQuarantine) return kIOReturnSuccess;
     }
-    const uint32_t hz = selMode.refresh_hz ? selMode.refresh_hz : 60;
+    const uint32_t own = head ? head2Mode.refresh_hz : selMode.refresh_hz, hz = own ? own : 60;
     const uint64_t budgetNs = (1250000000ull + hz - 1) / hz;   // 1.25 refresh periods (~8.68 ms at 144 Hz, ~20.8 ms at 60 Hz)
     const uint64_t startNs = rn_now_ns();
     const uint64_t deadline = startNs + budgetNs;
     bool timedOut = true;
     for (;;) {
         IOLockLock(modeLock);
-        const uint32_t prev = frontSurface;
+        const uint32_t prev = h.front;
         IOLockUnlock(modeLock);
-        if (flipLatched(prev)) { timedOut = false; break; }
+        if (flipLatched(prev, head)) { timedOut = false; break; }
         const uint64_t now = rn_now_ns();
         if (now >= deadline) break;
         const uint64_t rem = deadline - now;
@@ -7150,42 +7139,29 @@ IOReturn RedNaviProbe::presentStaged(uint32_t id) {
     // Stall detection (suggested by the author of a Navi 33 driver, who uses it): an expiry now and then is harmless, the next flip supersedes the pending one. Eight in a row
     // mean the display may not be taking flips at all, while every transaction reports success: one long wait, and if the flip still has not latched, staged frames are turned
     // off (the plug-in then copies into surface 0, which is shown again). Unverified on hardware: no expiry has happened yet.
-    if (timedOut && ++stagedExpiries >= 30) {
-        stagedExpiries = 0;
+    if (timedOut && ++h.expiries >= 30) {
+        h.expiries = 0;
         bool latched = false;
-        for (int i = 0; i < 100 && !latched; i++) { IOLockLock(modeLock); const uint32_t prev = frontSurface; IOLockUnlock(modeLock); latched = flipLatched(prev); if (!latched) IOSleep(1); }
+        for (int i = 0; i < 100 && !latched; i++) { IOLockLock(modeLock); const uint32_t prev = h.front; IOLockUnlock(modeLock); latched = flipLatched(prev, head); if (!latched) IOSleep(1); }
         if (!latched) {
             StageLock guard(modeLock);
+            if (head) return kIOReturnSuccess;
             stagedQuarantine = true;
-            for (auto &f : staged) f = {};
-            showPending = 0; frontId = 0;
+            rn_stage::drop(stage);
             present(0, false);
             IOLog("RedNavi: staged frames: the display did not take a flip in 100 ms after 8 expired waits; staged frames off, surface 0 shown\n");
             setProperty("staged-quarantine", true);
             return kIOReturnSuccess;
         }
-    } else if (!timedOut) stagedExpiries = 0;
+    } else if (!timedOut) h.expiries = 0;
     uint32_t total = 0;
     {
         StageLock guard(modeLock);
         if (stagedQuarantine) return kIOReturnSuccess;
-        if (timedOut) stagedStats[5]++;
-        total = stagedStats[0] + stagedStats[1] + stagedStats[2] + 1;
-        int best = -1;
-        for (uint32_t i = 0; i < 3; i++) if (staged[i].id == id && staged[i].committed && (best < 0 || staged[i].stamp > staged[best].stamp)) best = static_cast<int>(i);
-        if (best < 0) {                              // its frame is still on the card: commitStaged flips when it arrives
-            bool leased = false;
-            for (uint32_t i = 0; i < 3; i++) if (staged[i].id == id) leased = true;
-            showPending = leased ? id : 0;
-            if (!leased) frontId = id;               // nothing new for it: the frame on the display is already it
-            stagedStats[leased ? 1 : 2]++;
-        } else {
-            showPending = 0;
-            if (static_cast<uint32_t>(best) != frontSurface && present(static_cast<uint32_t>(best), false) < 0) return kIOReturnIOError;
-            staged[best] = {};
-            frontId = id;
-            stagedStats[0]++;
-        }
+        if (!h.on) return kIOReturnNotReady;         // stopped during the wait
+        if (timedOut) stage.stats[rn_stage::tx_timeout]++;
+        total = stage.stats[rn_stage::tx_flipped] + stage.stats[rn_stage::tx_pending] + stage.stats[rn_stage::tx_nothing] + 1;
+        if (rn_stage::show(stage, head, id, [&](uint32_t to, uint32_t surface) { return present(surface, false, to) >= 0; }) != rn_stage::done) return kIOReturnIOError;
     }
     if ((total & 511) == 0) publishStagedStats();
     return kIOReturnSuccess;
@@ -8175,6 +8151,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
     static constexpr uint32_t kMaxHandles = 32768;
     uint32_t stageIdLo {0}, stageIdHi {0};          // the IOSurface the next lease or commit is for (RN_PRESENT_ID_LO / _HI)
+    bool flipped {false};                          // this connection flipped the display itself (RN_UC_PRESENT with a surface number)
     bool setDirect {false};                        // this connection set RedNaviProbe::gpuDirect
     bool isCompositor {false};                     // WindowServer connection (scanout / present): may draw from the reserved host-BO cushion
     RedNaviProbe *gpuOwner {nullptr};
@@ -8639,8 +8616,20 @@ public:
             while (waiters > 0) { IOLockUnlock(lock); IOSleep(1); IOLockLock(lock); }
             freeAll();                                  // the PTEs go invalid before the pages are released, so a late GPU access faults instead of corrupting memory
             IOLockUnlock(lock);
-            if (setDirect) { gpuOwner->gpuDirect = 0; setDirect = false; for (auto &f : gpuOwner->staged) f = {}; gpuOwner->stagedQuarantine = false; }       // the plug-in is gone: the display pipe copies surfaces again
-            if (gpuOwner->frontSurface != 0) gpuOwner->present(0, false); if (gpuOwner->p1FrontSurface != 0) gpuOwner->presentPipe1(0, false);   // a program that flipped to its own surface and went away: the desktop's surface is shown again
+            const bool plugin = setDirect;
+            if (setDirect) { gpuOwner->gpuDirect = 0; setDirect = false; gpuOwner->stagedQuarantine = false; }       // the plug-in is gone: the display pipe copies surfaces again
+            // The plug-in, or a program that flipped to its own surface, went away: the desktop's surface is shown again. Not for any other program: surface 0 is one of the staged
+            // ones, with an old frame, or the other screen's.
+            if ((plugin || flipped) && gpuOwner->modeLock) {
+                StageLock guard(gpuOwner->modeLock);
+                if (plugin) rn_stage::drop(gpuOwner->stage);
+                for (uint32_t i = 0; i < rn_stage::head_max; i++) {
+                    const rn_stage::Head &h = gpuOwner->stage.heads[i];
+                    if (h.on && h.front != rn_stage::home(i) && (plugin || !gpuOwner->stage.heads[1].on)) gpuOwner->present(rn_stage::home(i), false, i);
+                }
+                flipped = false;
+            }
+            if (gpuOwner->p1FrontSurface != 0) gpuOwner->presentPipe1(0, false);
         }
         if (!isInactive()) terminate();
         return kIOReturnSuccess;
@@ -8937,20 +8926,25 @@ public:
                         else rc = kIOReturnNotFound;
                     } else if (in->surface == RN_PRESENT_LEASE) {
                         uint32_t sf = 0;
-                        rc = gpuOwner->leaseStaged(sid, &sf);
+                        rc = gpuOwner->leaseStaged(sid, 0, &sf);
                         if (rc == kIOReturnSuccess) o->status = sf;
                     } else if (in->surface == RN_PRESENT_LEASE_P1) {
                         uint32_t sf = 0;
-                        rc = gpuOwner->leaseStagedPipe1(sid, &sf);
+                        if (gpuOwner->inheritPipe) rc = gpuOwner->leaseStagedPipe1(sid, &sf);
+                        else { rc = gpuOwner->leaseStaged(sid, 1, &sf); sf -= rn_stage::home(1); }
                         if (rc == kIOReturnSuccess) o->status = sf;
                     } else if ((in->surface & ~0x0Fu) == RN_PRESENT_COMMIT_P1) {
-                        rc = gpuOwner->commitStagedPipe1(in->surface & 0x0Fu, sid);
+                        const uint32_t slot = in->surface & 0x0Fu;
+                        if (gpuOwner->inheritPipe) rc = gpuOwner->commitStagedPipe1(slot, sid);
+                        else if (slot < rn_stage::one_head) rc = gpuOwner->commitStaged(rn_stage::home(1) + slot, sid);
                     } else rc = gpuOwner->commitStaged(in->surface & 0xFFu, sid);
                     break;
                 }
                 if ((in->flags & ~RN_PRESENT_WAIT) != 0) break;
+                if (in->surface >= gpuOwner->scanoutSurfaces()) break;               // the ones above are for a second screen
                 const int pr = gpuOwner->present(in->surface, (in->flags & RN_PRESENT_WAIT) != 0);
                 if (pr < 0) break;
+                flipped = true;
                 rn_uc_present_result *o = static_cast<rn_uc_present_result *>(args->structureOutput);
                 memset(o, 0, sizeof(*o));
                 o->status = static_cast<uint32_t>(pr);
@@ -9774,17 +9768,18 @@ uint32_t RedNaviProbe::scanoutSurfaces() const {
 // A page flip, as hubp1_program_surface_flip_and_addr does it: vsync flip type (SURFACE_FLIP_TYPE 0, the value the pipe has), the high half of the address first and then the low
 // half, which latches the pair for the next vertical update. Done when SURFACE_FLIP_PENDING is clear and the earliest address in use is the new one
 // (hubp1_is_flip_pending). The pitch, size and format of the surface are those of the mode, which is why only surfaces of the current mode exist.
-int RedNaviProbe::present(uint32_t surface, bool wait) {
+int RedNaviProbe::present(uint32_t surface, bool wait, uint32_t head) {
     uint32_t b2 = 0;
     if (inheritPipe && !dcn321FlipEnabled) return fbReady && surface == 0 ? 0 : -EINVAL;
-    if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
+    if (!fbReady || liveSwitch || head >= rn_stage::head_max || !stage.heads[head].on || surface >= scanoutPool() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
+    if (headDark(head)) { rn_stage::flipped(stage.heads[head], surface); return 0; }      // dualPlaneOn() starts with it
+    b2 += head * kRNHubpStep;
     const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
     const uint32_t flipCtl = (b2 + 0x61b) * 4, addr = (b2 + 0x60a) * 4, addrHi = (b2 + 0x60b) * 4, earliest = (b2 + 0x624) * 4, earliestHi = (b2 + 0x625) * 4;
     wr(flipCtl, rd(flipCtl) & ~(1u << 1));
     wr(addrHi, static_cast<uint32_t>(mc >> 32));
     wr(addr, static_cast<uint32_t>(mc));
-    if (surface != frontSurface) prevFront = frontSurface;
-    frontSurface = surface;
+    rn_stage::flipped(stage.heads[head], surface);
     if (inheritPipe && dcn321FlipEnabled) {
         const uint32_t fc = ++inheritFlipCount;
         if (fc == 1u || !(fc & 63u)) setProperty("inherit-flip-count", fc, 32);
@@ -9797,12 +9792,13 @@ int RedNaviProbe::present(uint32_t surface, bool wait) {
     return 1;
 }
 
-// The surface HUBP0 reads now: its earliest address in use (HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE, the register present() waits on). -1 when it is none of the scanout surfaces.
-int RedNaviProbe::scannedSurface() {
+// The surface a head's HUBP reads now: its earliest address in use (HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE, the register present() waits on). -1 when it is none of the scanout surfaces.
+int RedNaviProbe::scannedSurface(uint32_t head) {
     uint32_t b2 = 0;
-    if (!fbReady || liveSwitch || !ipBase(kRNHwIdDmu, &b2, 2)) return -1;
+    if (!fbReady || liveSwitch || headDark(head) || !ipBase(kRNHwIdDmu, &b2, 2)) return -1;
+    b2 += head * kRNHubpStep;
     const uint64_t inUse = (static_cast<uint64_t>(rd((b2 + 0x625) * 4) & 0xffffu) << 32) | rd((b2 + 0x624) * 4);
-    for (uint32_t i = 0; i < scanoutSurfaces(); i++) if (inUse == kRNVramMcBase + scanoutOff(i)) return static_cast<int>(i);
+    for (uint32_t i = 0; i < scanoutPool(); i++) if (inUse == kRNVramMcBase + scanoutOff(i)) return static_cast<int>(i);
     return -1;
 }
 
@@ -9812,14 +9808,14 @@ int RedNaviProbe::createScanoutBo(uint32_t surface) {
     for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
     if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
     uint64_t off = 0, bytes = 0;
-    if (surface >= 3u && surface <= 5u) {
+    if (inheritPipe && surface >= 3u && surface <= 5u) {
         const uint32_t p1 = surface - 3u;
         if (!dcn321Pipe1Active || !dcn321Pipe1Pitch || !dcn321Pipe1Mode.vactive) return -1;
         if (p1 > 0u && !dcn321Pipe1FlipEnabled) return -1;
         off = pipe1SurfaceOff(p1);
         bytes = (static_cast<uint64_t>(dcn321Pipe1Pitch) * 4 * dcn321Pipe1Mode.vactive + 4095) & ~4095ull;
     } else {
-        if (surface >= scanoutSurfaces()) return -1;
+        if (surface >= scanoutPool()) return -1;               // 3 to 5: the second screen's, of the same size
         off = scanoutOff(surface);
         bytes = (static_cast<uint64_t>(selPitch) * 4 * selMode.vactive + 4095) & ~4095ull;
     }

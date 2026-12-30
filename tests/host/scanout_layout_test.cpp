@@ -22,6 +22,7 @@ int main() {
         check("how many fit below the cursor", rn_scanout_packed(stride) == m.packed);
         check("how many there are", rn_scanout_surfaces(stride) == m.surfaces);
         check("the high range is used only where it is needed", rn_scanout_uses_high(stride) == (m.packed != m.surfaces));
+        check("six surfaces for two screens where they fit, else the same as for one", rn_scanout_pool(stride) == (m.packed == 3 ? 6 : m.surfaces));
         check("surface 0 never moves", rn_scanout_offset(0, stride) == kRNScanoutVramOff);
         const Range taken[] = {
             {kRNCursorVramOff, kRNCursorVramOff + kRNCursorVramSize},
@@ -29,7 +30,7 @@ int main() {
             {kRNKernelVramOff, kRNHighVramOff},                                       // rings, page table, SMU tables, MES
             {kRNVisPoolHighOff, kRNApertureEnd},                                      // CPU-visible pool, upper range
         };
-        for (uint32_t i = 0; i < rn_scanout_surfaces(stride); i++) {
+        for (uint32_t i = 0; i < rn_scanout_pool(stride); i++) {
             const uint64_t off = rn_scanout_offset(i, stride);
             const Range me = {off, off + stride};
             check("inside the aperture", me.from >= kRNScanoutVramOff && me.to <= kRNApertureEnd);
@@ -38,6 +39,7 @@ int main() {
         }
     }
     check("1080p stays packed", rn_scanout_offset(1, 0x00800000ull) == 0x08800000ull && rn_scanout_offset(2, 0x00800000ull) == 0x09000000ull);
+    check("the second screen starts in the high range", rn_scanout_offset(3, 0x00800000ull) == 0x0D000000ull && rn_scanout_offset(5, 0x00800000ull) == 0x0E000000ull);
     check("3440x1440 is 19 MB a surface", rn_scanout_stride(3456, 1440) == 0x01300000ull);
     check("3440x1440 surface 1", rn_scanout_offset(1, 0x01300000ull) == 0x0D000000ull);
     check("3440x1440 surface 2", rn_scanout_offset(2, 0x01300000ull) == 0x0E300000ull);

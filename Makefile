@@ -351,6 +351,9 @@ test:
 	./build/boot_args_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/scanout_layout_test.cpp -o build/scanout_layout_test
 	./build/scanout_layout_test
+	python3 -I -B tests/host/dual_train_extract.py build/stage_body.inc present scannedSurface flipLatched leaseStaged commitStaged presentStaged recordSurfHead lookupSurfHead isKnownSurfHead
+	clang++ -std=c++17 -O1 -Wall -Wextra -Werror -IRedNavi -Ibuild tests/host/stage_test.cpp -o build/stage_test
+	./build/stage_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/progress_test.cpp -o build/progress_test
 	./build/progress_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/fan_test.cpp -o build/fan_test
