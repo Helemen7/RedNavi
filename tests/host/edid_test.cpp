@@ -3,6 +3,7 @@
 
 // Host tests for RedNavi/edid.cpp. Run with `make test`.
 #include "../../RedNavi/edid.h"
+#include <initializer_list>
 #include <stdio.h>
 #include <string.h>
 
@@ -197,7 +198,28 @@ static void testLinkCarries() {
     CHECK(!rn_dp_link_carries(&m, 0x1E, 4));
 }
 
+// The TMDS limit in the vendor blocks of a CTA extension. Synthetic data: no monitor's own.
+static void testTmdsLimit() {
+    const auto limit = [](std::initializer_list<uint8_t> blocks, uint8_t end = 0) {
+        uint8_t e[256] = {}; static rn_edid_info info;
+        for (int i = 1; i < 7; i++) e[i] = 0xff;
+        e[18] = 1; e[19] = 3; e[126] = 1; e[128] = 2; e[129] = 3;
+        size_t n = 4; for (uint8_t b : blocks) e[128 + n++] = b;
+        e[130] = end ? end : static_cast<uint8_t>(n);
+        for (int b = 0; b < 2; b++) { unsigned sum = 0; for (int i = 0; i < 127; i++) sum += e[b * 128 + i]; e[b * 128 + 127] = static_cast<uint8_t>(0u - sum); }
+        rn_edid_parse(e, sizeof(e), &info);
+        return info.max_tmds_mhz * 1000;
+    };
+    CHECK(limit({}) == 0);
+    CHECK(limit({0x67, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x2d}) == 225000);                                        // HDMI 1.x: byte 7
+    CHECK(limit({0x66, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x00}) == 0);                                                   // too short to name one
+    CHECK(limit({0x67, 0xd8, 0x5d, 0xc4, 0x01, 0x78, 0x80, 0x00}) == 600000);                                        // the HDMI Forum's: byte 5
+    CHECK(limit({0x67, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x44, 0x65, 0xd8, 0x5d, 0xc4, 0x01, 0x78}) == 600000);    // both: the higher one
+    CHECK(limit({0x67, 0x01, 0x02, 0x03, 0x10, 0x00, 0x00, 0x2d}) == 0 && limit({0x47, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x2d}) == 0);      // another vendor, another kind of block
+}
+
 int main() {
+    testTmdsLimit();
     testParse();
     testDisplayId();
     testSize();
