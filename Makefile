@@ -355,6 +355,8 @@ test:
 	./build/progress_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/fan_test.cpp -o build/fan_test
 	./build/fan_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -IRedNavi tests/host/display_log_test.cpp -o build/display_log_test
+	./build/display_log_test
 	python3 -I tests/host/boot_args_doc_test.py
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi tests/host/navi33_modeset_test.cpp RedNavi/edid.cpp -o build/navi33_modeset_test
 	./build/navi33_modeset_test
