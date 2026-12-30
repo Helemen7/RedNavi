@@ -113,6 +113,10 @@ int main() {
     uint32_t dv = rn_dispclk_register(0x54195454, &m144, &changed);
     CHECK(changed && (dv >> 24) == 0x34 && ((dv >> 8) & 0x7F) == 0x34 && (dv & 0x7F) == 0x34 && ((dv >> 16) & 0xFF) == 0x19);
     CHECK((rn_dispclk_register(0x341f3434, &m144, &changed) == 0x341f3434) && !changed);       // already fast enough
+    rn_mode m180 = m144;                                                                        // 1920x1080 at 180 Hz: 411 MHz, under the 430 MHz of kDispclkFastDpKhz
+    m180.pclk_khz = 404320;
+    dv = rn_dispclk_register(0x341f3434, &m180, &changed);
+    CHECK(changed && rn_dispclk_khz(dv) >= 411396 && rn_dispclk_khz(dv) <= 430000);
     printf(failures ? "%d FAILED\n" : "all mode register tests passed\n", failures);
     return failures ? 1 : 0;
 }

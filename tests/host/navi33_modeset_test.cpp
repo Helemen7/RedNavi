@@ -229,6 +229,22 @@ static void testDpSst() {
     check(dpDtoPhase(link.dp, 228700) == 228700000 && dpVideoM(0x0a, 228700) == 27755,
           "compute new DTO phase and seed the stream M/N ratio");
     check(modeSupportedOnLink(link, kHundred, 8294400, 300000), "1080p100 fits the trained HBR x4 link");
+    {   // The 165 and 180 Hz detailed timings of a 1080p DisplayPort monitor, on the HBR2 x4 link it trains.
+        const rn_mode k165 = mkMode(371730, 1920, 48, 32, 26, 2026, 1080, 3, 5, 24, 1112, 1, 0, 0, 0, 165);
+        const rn_mode k180 = mkMode(404320, 1920, 48, 32, 20, 2020, 1080, 3, 5, 24, 1112, 1, 0, 0, 0, 180);
+        const rn_mode k1440p180 = mkMode(808000, 2560, 48, 32, 80, 2720, 1440, 3, 5, 202, 1650, 1, 0, 0, 0, 180);
+        const uint32_t normal = dispclkCeilingKhz(352000, false), fast = dispclkCeilingKhz(352000, true);
+        ActiveLink hbr2 = link;
+        hbr2.dp.rate = 0x14;
+        check(!modeSupportedOnLink(hbr2, k165, 8294400, normal) && !modeSupportedOnLink(hbr2, k180, 8294400, normal),
+              "165 and 180 Hz stay hidden by default");
+        check(modeSupportedOnLink(hbr2, k165, 8294400, fast) && modeSupportedOnLink(hbr2, k180, 8294400, fast),
+              "rednavi_dp_modes offers 165 and 180 Hz");
+        check(!modeSupportedOnLink(hbr2, k1440p180, 0, fast), "808 MHz stays above the raised limit");
+        check(!modeSupportedOnLink(link, k180, 8294400, fast), "HBR x4 does not carry 1080p180");
+        check(dispclkCeilingKhz(500000, false) == 500000 && dispclkCeilingKhz(500000, true) == 500000,
+              "a pipe that already runs faster keeps its clock");
+    }
     link.dp.rate = 0x06;
     check(!modeSupportedOnLink(link, kHundred, 8294400, 300000), "1080p100 exceeds the trained RBR x4 link");
     check(modeSupportedOnLink(link, kWire, 8294400, 300000), "1080p60 fits RBR x4");
