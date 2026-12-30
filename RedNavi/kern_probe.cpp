@@ -297,12 +297,14 @@ static void rnPublishOne(OSDictionary *d, const char *key, uint64_t v) {
 class IOAccelRedNaviClient;
 
 class RedNaviDisplayHead;
+class RedNaviHead;
 
 static uint64_t uptimeNs() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns; }
 static uint32_t rnUptimeMs() { return static_cast<uint32_t>(uptimeNs() / 1000000u); }
 
 class RedNaviProbe : public IOService {
     OSDeclareDefaultStructors(RedNaviProbe)
+    friend class RedNaviHead;
 
     IOPCIDevice *pci {nullptr};
     IOMemoryMap *regs {nullptr};
@@ -568,9 +570,15 @@ private:
     bool dualHdmi {false};                           // boot-arg rednavi_dual_hdmi=1: without a DisplayPort monitor the two HDMI connectors are the two screens
     bool dualPair(uint32_t levels) const;
     uint32_t hpdSensed();
+    bool head2Pair() const { return head2Tmds && !dpActive; }
     bool pairMode {false};                           // the pair set the second head to 60 Hz; what it had is kept here for DisplayPort
     rn_mode pairKept {};
     const rn_dual::Capture *pairKeptCapture {nullptr};
+    rn_dual::RateHold rateHold {};                   // a lower rate that macOS asks for right after a screen appears
+    bool headGo {false}, headAgain {false};          // what headWork() is to do: start the second desktop, light its HDMI picture again
+    uint32_t headAgains {0}, headAgainMs {0};
+    void headWork();
+    void dualAgain();
     const char *dpSay(const char *dp1, const char *dp2) const { return &dpNow() == &board->dp_other ? dp2 : dp1; }
     uint32_t dpDefers {0};                           // "ask again" answers of a DisplayPort monitor since boot
     // The other way round, by the root command dual-picture-ask only: DisplayPort is the first screen (HDMI was unplugged) and HDMI the second head.
@@ -593,24 +601,47 @@ private:
     rn_dual::Picture dualPlaneOn();
     void dualStop(bool keepDesktop = false);
     IOReturn dualPicture(uint32_t want, bool black = false);
+    // The second desktop: the provider of the second framebuffer (boot-arg rednavi_dual_fb=1), made once and never taken away.
+    RedNaviHead *headObj {nullptr};
+    void headMake();
+    void headPublish();
+    void headConnected(bool yes);
+    void primaryConnected(bool yes);
+    void headTellAccelerator();
+    IOReturn dualDesktop(bool on);
+    IOReturn dualDesktopStart(bool boot = false);
+    uint32_t headEarly {0}, headEarlyPolls {0};      // 1: DP-1 was lit before macOS started and the plug-in has not drawn yet; 2: it has, the accelerator is not told yet
+    bool headOut {false};                            // the second framebuffer is registered
     rn_dual::Auto headAuto {};                       // modeLock, but powerChange() clears want without it
+    bool primaryTold {true};                         // what "fb-connected" of this probe says: HDMI's screen is there
     bool headStarting {false};                       // a start is under way; its steps leave modeLock free in between
     bool dualCancelled() const { return headStarting && !headAuto.want; }
+    thread_call_t headCall {nullptr};                // the start takes seconds: not on the work loop of the HPD poll
     // The second head (dualPicture). modeLock guards these.
     uint32_t head2 {rn_dual::head2_off};             // rn_dual::Head2: what dualStop() has to take down
     uint32_t head2Rate {0}, head2Lanes {0}, head2Gone {0};      // its link rate code and lanes; polls without its monitor
     rn_mode head2Mode {rn_dual::mode_60};            // boot-arg rednavi_dual_hz, then headSetHz(); changes only while head2 is off
+    bool headMenu {false};                           // that boot-arg is there: macOS is offered all of rn_dual::menu_hz
+    uint32_t headRates {0}, headFails {0};           // which of them the monitor has; changes of the rate that failed since boot
     // Between two rates the second desktop stays (stage.heads[1].on) while its pipe is off and must not be touched.
     bool headDark(uint32_t head) const { return head && head2 != rn_dual::head2_plane; }
+    IOReturn headSetHz(uint32_t hz);
     // HDMI above 60 Hz with two HDMI monitors (rednavi_dual_hdmi=1 and rednavi_dual_hz): the rates of the first screen while HDMI has its pipe, and of the second.
     bool hdmiFast {false}, hdmiKeep {false};         // hdmiKeep: hdmiProgram() leaves the second desktop to its caller
     rn_dual::HdmiRates hdmiRates[2] {};
     rn_dual::HdmiValues hdmiValues {};               // head2Capture of an HDMI rate
+    rn_dual::RateHold otherHold {};                  // the same for the other screen: rateHold is the first one's while DisplayPort has its pipe (dpFirst), else the second one's
+    rn_dual::RateHold &secondHold() { return dpFirst && dpActive ? otherHold : rateHold; }
     int headKeptPin {-1};                            // the connector of a second desktop whose picture dualStop(true) took down: it comes back there or not at all
     bool hdmiFirst() const { return hdmiFast && hdmiPipe && !dpActive && hdmiRates[0].count; }
     bool firstOk() const { return dpActive ? rn_dual::first_rate(selMode) : rn_dual::mode_ok(selMode) || (hdmiFirst() && rn_dual::hdmi_rate(selMode, 0)); }      // the first pipe may have a second beside it
     void head2Use(const rn_mode &m, const rn_dual::Capture *c, bool tmds);
+    uint32_t headBootHz {60};
+    void headList(IOService *h);
+    void listPublish(IOService *to, const void *list, uint32_t bytes);
     bool hdmiFirstSetRate(uint32_t hz);
+    bool headRelight();
+    void headShowMode(IOService *h);
     const rn_dual::Capture *head2Capture {nullptr};  // nullptr at 60 Hz
     uint32_t head2RateDiv {0}, head2DppCtrl {0}, head2Pstate {0}, head2Marks[rn_dual::two_head_count] {};     // what the shared registers held before
     bool dpQuick {false};          // dpStep without its pause: HDMI is on the screen and the cursor and the page flips wait for modeLock
@@ -659,7 +690,11 @@ private:
     void dpInit();
     void dpTrain(bool requested = false);      // requested: run without boot-arg rednavi_dp_train
     void dpProbe();
+    uint32_t dpFirstHz {60};                         // the rate chosen for DP-1, one of rn_dual::menu_hz; kept while it is unplugged
+    int dpModeIndex(uint32_t hz) const;
+    bool dpFirstSetRate(uint32_t hz);
     void dpFirstPublish();
+    IOReturn dpFirstRateLive(uint32_t hz);
     void dpAuxPads(const struct rn_dp_path &dp, uint32_t old[3]);
     void dpStep(const char *what);
     unsigned dpPresent {0};        // HPD polls the DisplayPort monitor has been there with HDMI gone
@@ -3002,6 +3037,7 @@ void RedNaviProbe::dualStop(bool keepDesktop) {
     uint32_t base[4] = {};
     const auto desktopOff = [&] {
         stage.heads[1] = {};
+        headConnected(false);                                               // RedNaviFB tells macOS within a second
     };
     if (head2 == head2_off) {
         if (stage.heads[1].on) desktopOff();                                // in the middle of a change of the rate
@@ -3225,6 +3261,10 @@ IOReturn RedNaviProbe::setProperties(OSObject *properties) {
         if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
         headAuto.want = false;                                               // a test by hand: the desktop does not come back by itself before dual-desktop-ask 1
         return ask->unsigned32BitValue() <= 2 ? dualPicture(ask->unsigned32BitValue()) : kIOReturnBadArgument;
+    }
+    if (OSNumber *ask = d && d->getCount() == 1 ? OSDynamicCast(OSNumber, d->getObject("dual-desktop-ask")) : nullptr) {
+        if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+        return ask->unsigned32BitValue() <= 1 ? dualDesktop(ask->unsigned32BitValue() != 0) : kIOReturnBadArgument;
     }
     if (OSNumber *dsc = d && d->getCount() == 1 ? OSDynamicCast(OSNumber, d->getObject("dp-dsc")) : nullptr) {
         const uint32_t v = dsc->unsigned32BitValue();
@@ -8006,6 +8046,7 @@ IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFu
     }
     if (name && name->isEqualTo("rednavi-gpu-present")) return presentStaged(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
     if (name && name->isEqualTo("rednavi-gpu-frames")) { if (p1) *static_cast<uint32_t *>(p1) = gpuDirect; return kIOReturnSuccess; }
+    if (name && name->isEqualTo("rednavi-head-publish")) { headPublish(); return kIOReturnSuccess; }
     if (name && name->isEqualTo("rednavi-vblank-time")) return p1 ? nextVblank(static_cast<uint64_t *>(p1)) : kIOReturnBadArgument;
     return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
 }
@@ -8026,10 +8067,99 @@ IOReturn RedNaviProbe::nextVblank(uint64_t *ns) {
     return kIOReturnSuccess;
 }
 
+// The provider of the second framebuffer. It has the properties RedNaviFB and the accelerator read from the probe, for DP-1, and answers for head 1 only: no call goes on to the probe's own
+// head. It stays for good (a framebuffer cannot be taken away); "fb-connected" says whether there is a screen.
+// It is a RedNaviDisplayHead, the class by which RedNaviFB, the accelerator and the Vulkan driver know the second head.
+class RedNaviHead : public RedNaviDisplayHead {
+    OSDeclareDefaultStructors(RedNaviHead)
+public:
+    RedNaviProbe *probe {nullptr};                                          // not the provider, see headPublish()
+    IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) override {
+        if (!name || !probe) return kIOReturnNotReady;
+        const uint32_t v1 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)), v2 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2));
+        if (name->isEqualTo("rednavi-record-surface")) { probe->recordSurfHead(v1, 1); return kIOReturnSuccess; }
+        if (name->isEqualTo("rednavi-gpu-present")) return probe->presentStaged(v1, 1);
+        // Without the head, or before the plug-in has drawn, nothing is copied either: the memory is not this head's then.
+        if (name->isEqualTo("rednavi-gpu-frames")) { if (p1) *static_cast<uint32_t *>(p1) = 1; return kIOReturnSuccess; }
+        if (name->isEqualTo("rednavi-cursor-image")) return probe->cursorImage(1, static_cast<const uint32_t *>(p1), v2 >> 16, v2 & 0xFFFF);
+        if (name->isEqualTo("rednavi-cursor-state")) return probe->cursorState(1, static_cast<int32_t>(v1), static_cast<int32_t>(v2), p3 != nullptr);
+        if (name->isEqualTo("rednavi-set-mode")) return probe->headSetHz(v1);
+        if (!strncmp(name->getCStringNoCopy(), "rednavi-", 8)) return kIOReturnUnsupported;
+        return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
+    }
+};
+OSDefineMetaClassAndStructors(RedNaviHead, RedNaviDisplayHead)
+
+// The EDID index of the DisplayPort monitor's 1080p mode at hz (60 or 144), or -1.
+int RedNaviProbe::dpModeIndex(uint32_t hz) const {
+    const rn_dual::Rate *const r = rn_dual::rate(hz);
+    for (unsigned i = 0; i < edidInfo.mode_count; i++)
+        if (r ? rn_dual::same_timing(edidInfo.modes[i], r->mode) : rn_dual::mode_ok(edidInfo.modes[i])) return static_cast<int>(i);
+    return -1;
+}
+
+// modeLock held, DisplayPort on the first pipe and no second pipe: DP-1 to hz. What runs stays when that cannot be done.
+bool RedNaviProbe::dpFirstSetRate(uint32_t hz) {
+    const int i = dpModeIndex(hz);
+    if (i < 0) return false;
+    const rn_mode m = edidInfo.modes[i], prevMode = selMode;
+    if (rn_dual::same_timing(m, prevMode)) { selIndex = i; return true; }
+    rn_dp::Try ways[3];
+    if (!dpTries(m, ways) || !dispclkFloor(m)) return false;
+    const int prevIndex = selIndex;
+    uclkApply(true);                                                // at the top before the timing changes
+    selIndex = i;
+    if (dpProgram(m)) return true;
+    selIndex = prevIndex;
+    dpProgram(prevMode);
+    return false;
+}
+
 void RedNaviProbe::dpFirstPublish() {
     setProperty("fb-refresh", selMode.refresh_hz, 32);
     { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }
     setProperty("fb-current-mode", static_cast<uint64_t>(hdmiFirst() ? rn_dual::first_tag | selMode.refresh_hz : selIndex < 0 ? 0 : static_cast<uint32_t>(selIndex)), 32);
+}
+
+// A rate chosen for DP-1 while it is the first screen. A running HDMI pipe goes and comes back around it; its desktop stays.
+IOReturn RedNaviProbe::dpFirstRateLive(uint32_t hz) {
+    using namespace rn_dual;
+    IOLockLock(modeLock);
+    const bool second = stage.heads[1].on, hdmi = hdmiFirst();
+    RateHold &hold = hdmi ? otherHold : rateHold;
+    if (hdmi && hz == selMode.refresh_hz) { hold.hz = 0; IOLockUnlock(modeLock); return kIOReturnSuccess; }
+    if (hdmi ? !hdmiRates[0].find(hz) : dpActive && dpModeIndex(hz) < 0) { IOLockUnlock(modeLock); return kIOReturnUnsupportedMode; }
+    if ((dpActive || hdmi) && hold_ask(hold, rnUptimeMs(), selMode.refresh_hz, hz)) { mark("rate held back", hz); IOLockUnlock(modeLock); return kIOReturnSuccess; }
+    if ((!dpActive && (!hdmi || hdmiLost || hdmiRelink)) || headStarting || (second && (head2 != head2_plane || !head2Tmds))) { IOLockUnlock(modeLock); return kIOReturnNotReady; }
+    mark(hdmi ? "first HDMI rate asked" : dpSay("DP-1 rate asked", "DP-2 rate asked"), hz);
+    if (second) { headStarting = true; dualStop(true); }
+    const bool ok = hdmi ? hdmiFirstSetRate(hz) : dpFirstSetRate(hz);
+    if (ok && !hdmi) dpFirstHz = hz;
+    dpFirstPublish();
+    if (cursor[0].have) cursorProgram(0, true);
+    uclkApply(uclkMustLock(selMode));
+    IOLockUnlock(modeLock);
+    if (second) headRelight();
+    IOLog("RedNavi: %s to %u Hz: %s\n", hdmi ? "first HDMI screen" : dpSay("DP-1", "DP-2"), hz, ok ? "done" : "failed");
+    return ok ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+// The second desktop's picture after dualStop(true), with headStarting set and modeLock free: macOS kept the screen.
+bool RedNaviProbe::headRelight() {
+    using namespace rn_dual;
+    const bool lit = dualPicture(2, true) == kIOReturnSuccess;              // "dual-picture" says why not
+    IOLockLock(modeLock);
+    if (lit && stage.heads[1].on && head2 == head2_plane) {
+        if (cursor[1].have) cursorProgram(1, true);
+        headShowMode(headObj);
+    } else {
+        dualStop();                                                         // the automatic start tries again
+        headAuto.arrived = true;
+    }
+    headStarting = false;
+    mark(lit ? "HDMI on again" : "HDMI not on again");
+    IOLockUnlock(modeLock);
+    return lit;
 }
 
 // modeLock held, HDMI on the first pipe and no second pipe: that monitor to hz. What runs is set again when that cannot be done.
@@ -8053,6 +8183,268 @@ void RedNaviProbe::head2Use(const rn_mode &m, const rn_dual::Capture *c, bool tm
     if (!tmds || rn_dual::mode_ok(m)) return;
     if (rn_dual::hdmi_values(m, hdmiValues)) head2Capture = &hdmiValues.capture;
     else { head2Mode = rn_dual::mode_60; head2Capture = nullptr; }
+}
+
+void RedNaviProbe::listPublish(IOService *to, const void *list, uint32_t bytes) {
+    if (OSData *d = bytes ? OSData::withBytes(list, bytes) : nullptr) { to->setProperty("fb-modes", d); d->release(); }
+}
+
+// RedNaviFB passes both on to macOS within a second. One of the two screens is always there: HDMI's counts as back before DP-1's goes.
+void RedNaviProbe::headConnected(bool yes) {
+    if (!headObj) return;
+    if (!yes) primaryConnected(true);
+    headObj->setProperty("fb-connected", yes);
+}
+
+void RedNaviProbe::primaryConnected(bool yes) {
+    if (primaryTold == yes) return;
+    primaryTold = yes;
+    setProperty("fb-connected", yes);
+}
+
+// Called by RedNaviFB when the framebuffer of HDMI is registered. The second one has to come right after it: before macOS opens the first (that is when it links the framebuffers of a card), but
+// not before HDMI's is there, which must be number 0. It hangs on the PCI device, next to this probe: the accelerator family looks for framebuffers among the children of the device and their
+// children only. One level deeper it got no display pipe (2026-12-25).
+void RedNaviProbe::headPublish() {
+    headMake();
+    if (!headObj || headOut) return;
+    headOut = true;
+    headObj->setProperty("rednavi-fb-ready", true);
+    headObj->registerService();
+    IOLog("RedNavi: second framebuffer published, %s\n", stage.heads[1].on ? "connected" : "not connected");
+}
+
+void RedNaviProbe::headMake() {
+    uint32_t want = 0, b2 = 0;
+    if (headObj || !fbReady || !bootArg("rednavi_dual_fb", &want, sizeof(want)) || want != 1 || !dualBoard(&b2)) return;
+    const rn_mode &m = head2Mode;
+    IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    if (!rn_dual::mode_ok(*rn_base_mode()) || !bar0 || kRNHighVramOff + kRNScanoutHighBytes > bar0->getLength()) return;
+    RedNaviHead *h = OSTypeAlloc(RedNaviHead);
+    if (!h || !h->initWithOwner(this, 1) || !h->attach(pci)) { OSSafeReleaseNULL(h); return; }
+    const uint32_t pitch = rn_pitch_pixels(m.hactive) * 4;
+    headBootHz = m.refresh_hz;
+    headList(h);
+    headShowMode(h);
+    h->setProperty("fb-width", m.hactive, 32);
+    h->setProperty("fb-height", m.vactive, 32);
+    h->setProperty("fb-pitch", pitch, 32);
+    h->setProperty("fb-scanout-phys", static_cast<uint64_t>(bar0->getPhysicalAddress()) + rn_scanout_offset(rn_stage::home(1), rn_scanout_stride(pitch / 4, m.vactive)), 64);
+    h->setProperty("head-index", 1ull, 32);
+    h->setProperty("controller-registry-id", getRegistryEntryID(), 64);
+    h->setProperty("fb-connected", false);
+    h->setProperty(kRNBootSetKey, static_cast<uint64_t>(bootDefaults), 32);
+    h->setProperty(kRNDefaultsKey, getProperty(kRNDefaultsKey) == kOSBooleanTrue);
+    if (cursor[1].map) h->setProperty("cursor-hw", true);
+    h->probe = this;
+    headCall = thread_call_allocate([](thread_call_param_t self, thread_call_param_t) { static_cast<RedNaviProbe *>(self)->headWork(); }, this);
+    headAuto.want = true;
+    headObj = h;                                                            // kept for good
+}
+
+// What dualAuto() found to do, on a thread of its own because it takes seconds.
+void RedNaviProbe::headWork() {
+    IOLockLock(modeLock);
+    const bool start = headGo, again = headAgain;
+    headGo = headAgain = false;
+    const uint32_t hz = headStarting ? 0 : rn_dual::hold_take(rateHold, rnUptimeMs());
+    const bool first = dpFirst && dpActive;
+    const uint32_t otherHz = headStarting || !(first || hdmiFirst()) ? 0 : rn_dual::hold_take(otherHold, rnUptimeMs());
+    IOLockUnlock(modeLock);
+    if (hz) { if (first) dpFirstRateLive(hz); else headSetHz(hz); }
+    if (otherHz) { if (first) headSetHz(otherHz); else dpFirstRateLive(otherHz); }
+    if (again) dualAgain();
+    if (start) dualDesktopStart();
+}
+
+// The monitor of the second HDMI screen let go for a moment: its picture is built again, macOS keeps the screen. Twice within half a minute at most, then the normal way (dualAuto).
+void RedNaviProbe::dualAgain() {
+    using namespace rn_dual;
+    IOLockLock(modeLock);
+    if (headStarting || !stage.heads[1].on || head2 != head2_plane || !head2Pair() || !headAuto.want) { IOLockUnlock(modeLock); return; }
+    const uint32_t now = rnUptimeMs();
+    if (now - headAgainMs > 30000) headAgains = 0;
+    headAgainMs = now;
+    if (++headAgains > 2) { dualStop(); headAuto.arrived = true; IOLockUnlock(modeLock); return; }
+    mark("second HDMI again", headAgains);
+    headStarting = true;
+    dualStop(true);
+    IOLockUnlock(modeLock);
+    const bool lit = dualPicture(2, true) == kIOReturnSuccess;              // "dual-picture" says why not
+    IOLockLock(modeLock);
+    if (lit && stage.heads[1].on && head2 == head2_plane) {
+        if (cursor[1].have) cursorProgram(1, true);
+        headShowMode(headObj);
+    } else {
+        dualStop();
+        headAuto.arrived = true;                                            // the automatic start tries again
+    }
+    headStarting = false;
+    mark(lit ? "HDMI on again" : "HDMI not on again");
+    IOLockUnlock(modeLock);
+}
+
+// The modes of the second desktop. The rate stands for the mode. The one at boot comes first: RedNaviFB calls the first one the default.
+// Before a monitor is known, and without hdmiFast for good, every rate is in the list and headSetHz() refuses what the monitor has not.
+void RedNaviProbe::headList(IOService *h) {
+    using namespace rn_dual;
+    ListMode list[hdmi_list_max > menu_count ? hdmi_list_max : menu_count];
+    uint32_t count = 0;
+    if (hdmiFast && head2Tmds) count = hdmi_list(hdmiRates[1], 0, list);
+    else {
+        const auto has = [&](uint32_t hz) { return hz == headBootHz || !hdmiFast || !headRates || has_rate(headRates, hz); };
+        list[count++] = {image_width, image_height, headBootHz, headBootHz};
+        if (headMenu) for (uint32_t hz : menu_hz) if (hz != headBootHz && has(hz)) list[count++] = {image_width, image_height, hz, hz};
+    }
+    listPublish(h, list, count * static_cast<uint32_t>(sizeof(list[0])));
+}
+
+void RedNaviProbe::headShowMode(IOService *h) {
+    if (OSData *d = OSData::withBytes(&head2Mode, sizeof(head2Mode))) { h->setProperty("fb-timing", d); d->release(); }
+    h->setProperty("fb-current-mode", static_cast<uint64_t>(head2Mode.refresh_hz), 32);
+    h->setProperty("fb-refresh", static_cast<uint64_t>(head2Mode.refresh_hz), 32);
+}
+
+// macOS wants another refresh rate for the second desktop. The picture goes, link included, and starts anew at that rate; the desktop and its frames stay. If it does not come, the desktop
+// is taken away and dualAuto() starts it at the old rate. RedNaviFB waits meanwhile, and with it HDMI's desktop: they share a work loop.
+IOReturn RedNaviProbe::headSetHz(uint32_t hz) {
+    using namespace rn_dual;
+    const Rate *const r = rate(hz);
+    const uint32_t start = rnUptimeMs();
+    IOLockLock(modeLock);
+    const rn_mode oldMode = head2Mode;
+    const Capture *const oldCapture = head2Capture;
+    const bool tmds = head2Tmds;
+    const rn_mode *const hdmi = tmds ? hdmiRates[1].find(hz) : nullptr;
+    const rn_mode next = hdmi ? *hdmi : r ? r->mode : mode_60;
+    IOReturn rc = kIOReturnSuccess;
+    if (hz == oldMode.refresh_hz) { secondHold().hz = 0; IOLockUnlock(modeLock); return rc; }
+    const bool menu = tmds ? hdmiFast : headMenu;
+    if (menu && stage.heads[1].on && hold_ask(secondHold(), start, oldMode.refresh_hz, hz)) { mark("rate held back", hz); IOLockUnlock(modeLock); return rc; }
+    if (!menu || !(tmds ? hdmi != nullptr : has_rate(headRates, hz)) || headFails >= auto_tries) rc = kIOReturnUnsupportedMode;
+    else if (!stage.heads[1].on || head2 != head2_plane || headStarting || !headAuto.want) rc = kIOReturnNotReady;
+    else if (!mode_ok(next) && !dispclkFloor(next)) rc = kIOReturnNotResponding;      // the SMU is silent: leave what runs
+    if (rc != kIOReturnSuccess) { IOLockUnlock(modeLock); return rc; }
+    headStarting = true;
+    dualStop(true);
+    head2Use(next, r && !tmds ? &r->capture : nullptr, tmds);
+    IOLockUnlock(modeLock);
+    const bool lit = dualPicture(2, true) == kIOReturnSuccess;              // "dual-picture" says why not
+    IOLockLock(modeLock);
+    if (lit && stage.heads[1].on && head2 == head2_plane && head2Mode.refresh_hz == hz) {
+        if (cursor[1].have) cursorProgram(1, true);
+        headShowMode(headObj);
+    } else {
+        dualStop();
+        head2Use(oldMode, oldCapture, tmds);
+        headFails++;
+        headAuto.arrived = true;
+        rc = kIOReturnIOError;
+    }
+    headStarting = false;
+    const char *const n[] = {"hz", "from", "ok", "fails", "ms"};
+    const uint32_t v[] = {hz, oldMode.refresh_hz, rc == kIOReturnSuccess, headFails, rnUptimeMs() - start};
+    IOLockUnlock(modeLock);
+    rnPublish(this, "dual-rate", n, v, sizeof(v) / sizeof(v[0]));
+    IOLog("RedNavi: second desktop from %u to %u Hz: %s\n", oldMode.refresh_hz, hz, rc == kIOReturnSuccess ? "done" : "failed");
+    return rc;
+}
+
+// The accelerator checks that the display pipe of the second screen is active, and turns it on if the family has not.
+void RedNaviProbe::headTellAccelerator() {
+    OSIterator *it = getProvider() ? getProvider()->getClientIterator() : nullptr;
+    while (OSObject *o = it ? it->getNextObject() : nullptr) {
+        IOService *accel = OSDynamicCast(IOService, o);
+        if (accel && !strcmp(accel->getMetaClass()->getClassName(), "RedNaviAccel2")) accel->callPlatformFunction("rednavi-head-on", true, reinterpret_cast<void *>(1), nullptr, nullptr, nullptr);
+    }
+    OSSafeReleaseNULL(it);
+}
+
+// Property dual-desktop-ask (root): 0 takes the second desktop away until 1 is asked for or the next boot; 1 starts it now, and lets it come back by itself again.
+IOReturn RedNaviProbe::dualDesktop(bool on) {
+    uint32_t b2 = 0;
+    if (!headObj || !dualBoard(&b2)) return kIOReturnUnsupported;
+    IOLockLock(modeLock);
+    headAuto.want = on;
+    headAuto.arrived |= on;
+    if (on) headAuto.tries = 0;
+    else dualStop();
+    IOLockUnlock(modeLock);
+    return on ? dualDesktopStart() : kIOReturnSuccess;
+}
+
+// Lights DP-1 in black, reads its EDID and tells macOS that a second screen is there.
+// boot: before macOS and the plug-in run. The screen stays black until the plug-in draws; if it never does, dualAuto() takes the desktop away again.
+IOReturn RedNaviProbe::dualDesktopStart(bool boot) {
+    using namespace rn_dual;
+    Desktop result = desktop_ok;
+    IOLockLock(modeLock);
+    if (headStarting || !headAuto.want) { IOLockUnlock(modeLock); return kIOReturnBusy; }
+    const bool there = stage.heads[1].on;
+    headStarting = !there;
+    rn_stage::sweep(stage);
+    if (stagedQuarantine || scanoutPool() < rn_stage::surface_max || (!boot && !gpuDirect)) result = desktop_no_plugin;
+    else if (head2 != head2_off) result = desktop_busy;                      // the test image or pattern is on
+    const bool tell = there && headEarly == 2;
+    if (tell) headEarly = 0;
+    IOLockUnlock(modeLock);
+    if (tell) headTellAccelerator();
+    if (there) return kIOReturnSuccess;
+    IOLockLock(modeLock);
+    mark("second screen starts");
+    IOLockUnlock(modeLock);
+    if (result == desktop_ok) {
+        if (dualPicture(2, true) != kIOReturnSuccess) result = desktop_no_picture;      // "dual-picture" says why
+        static uint8_t edid[512];                                           // only one start runs at a time (headStarting); too large for the stack
+        static rn_edid_info info;
+        uint32_t len = 0;
+        bool got = false, fits = false;
+        for (int i = 0; result == desktop_ok && i < 3 && !got; i++) {        // HDMI's frames and pointer wait for the lock: free in between
+            IOLockLock(modeLock);
+            if (head2 == head2_plane) got = head2Tmds ? readEdidI2c(head2Link.hpd, edid, sizeof(edid), &len) : readEdidAux(head2Dp().aux, edid, sizeof(edid), &len);
+            IOLockUnlock(modeLock);
+            const uint32_t all = (edid[126] + 1u) * 128u;
+            if (got && i < 2 && len < all && len < sizeof(edid)) got = false;      // cut short: macOS would take it for another monitor
+        }
+        IOLockLock(modeLock);
+        if (got && !rn_edid_parse(edid, len, &info)) {
+            fits = has_rate(headRates = monitor_rates(info) & (head2Tmds ? 1u : ~0u), head2Mode.refresh_hz);
+            if (head2Tmds) hdmi_rates(info, hdmiFast, hdmiRates[1]);
+        }
+        if (result != desktop_ok) {}
+        else if (head2 != head2_plane || !headAuto.want) result = desktop_gone;      // or taken back meanwhile
+        else if (!got) result = desktop_no_edid;
+        else if (!fits) result = desktop_no_mode;
+        else if (!rn_stage::head_on(stage, scannedSurface())) result = desktop_busy;
+        else {
+            headShowMode(headObj);                                          // before the list: RedNaviFB looks this rate up in it. The screen before may have had another
+            if (hdmiFast) headList(headObj);
+            if (OSData *e = OSData::withBytes(edid, len)) { headObj->setProperty("edid", e); e->release(); }
+            headObj->setProperty("monitor-width-mm", info.width_mm, 32);
+            headObj->setProperty("monitor-height-mm", info.height_mm, 32);
+            headConnected(true);
+            headEarly = boot;
+            headEarlyPolls = 0;
+        }
+        if (result != desktop_ok) dualStop();
+        IOLockUnlock(modeLock);
+    }
+    IOLockLock(modeLock);
+    headStarting = false;
+    if (result == desktop_ok && !stage.heads[1].on) result = desktop_gone;
+    if (result == desktop_ok) {
+        RateHold *const holds[] = {&rateHold, &otherHold};
+        for (RateHold *h : holds) { if (boot) hold_boot(*h); else hold_open(*h, rnUptimeMs(), hold_plug_ms); }
+    }
+    const uint32_t tries = headAuto.tries;                                  // 0: root asked for this one
+    mark(result == desktop_ok ? "second screen on" : "second screen failed", result);
+    IOLockUnlock(modeLock);
+    const char *const n[] = {"result", "surfaces", "at_ms", "auto_try"};
+    const uint32_t v[] = {result, scanoutPool(), rnUptimeMs(), tries};
+    rnPublish(this, "dual-desktop", n, v, sizeof(v) / sizeof(v[0]));
+    if (result != desktop_ok) return kIOReturnError;
+    headTellAccelerator();
+    return kIOReturnSuccess;
 }
 
 // Interpret the EDID and publish the modes as "modes" (strings like "1920x1080@60 148500 kHz"), plus the monitor name.
@@ -12669,6 +13061,8 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
 void RedNaviProbe::stop(IOService *provider) {
     displayRemove();
     if (powerNote) { powerNote->remove(); powerNote = nullptr; }
+    headAuto.want = false;
+    if (headCall) { thread_call_cancel_wait(headCall); thread_call_free(headCall); headCall = nullptr; }
     progressStop = true;
     if (progressCall) { thread_call_cancel_wait(progressCall); thread_call_cancel(progressCall); thread_call_free(progressCall); progressCall = nullptr; }
     if (bootBeatCall) { bootBeats = 36; thread_call_cancel_wait(bootBeatCall); }
