@@ -10686,7 +10686,7 @@ void RedNaviProbe::notifySubmitBurst(bool isCompositorClient, bool gfx, uint32_t
 void RedNaviProbe::boostStart() {
     // The RX 7600 has the governor of rednavi_thermal_mode for this, and a fixed clock needs none of it.
     if (boostTimer || asic != &kRNAsicNavi32 || !board || !smuEnabled || !smuLock || !queueLock || gfxPinRequested) return;
-    uint32_t arg = board->clock_boost;
+    uint32_t arg = 1;
     bootArg("rednavi_boost", &arg, sizeof(arg));
     if (arg != 1) return;
     boostLoop = IOWorkLoop::workLoop();

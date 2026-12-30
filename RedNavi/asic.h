@@ -84,7 +84,6 @@ struct rn_asic_board {
     // 1: the kext takes over the display pipe the GOP lit at boot (read-only: timing and surface are read from the live pipe, nothing is programmed)
     // and publishes that surface as the framebuffer. Used for boards with no display replay of their own. 0 (the default): it does not.
     uint8_t inherit_gop;
-    uint8_t clock_boost;      // default of rednavi_boost on this board (rn_boost.h): 1 where it has run
 };
 
 // How the probe sequences command-processor startup during the opt-in GC/GFX ring test.
