@@ -375,6 +375,9 @@ test:
 	python3 -I tests/host/decode_discovery_test.py
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/dual_state_test.cpp -o build/dual_state_test
 	./build/dual_state_test
+	python3 -I -B tests/host/dual_train_extract.py build/dual_train_body.inc
+	clang++ -std=c++17 -O1 -Wall -Wextra -Werror -IRedNavi -Icompat/include -Ibuild tests/host/dual_train_test.cpp RedNavi/edid.cpp -o build/dual_train_test
+	./build/dual_train_test
 	python3 -I -B tests/host/dual_train_extract.py build/dual_boot_body.inc dualChoose dualBoot dualEarly dpModeIndex dpTries dpFirstSetRate
 	clang++ -std=c++17 -Wall -Wextra -Werror -IRedNavi -Ibuild tests/host/dual_boot_test.cpp RedNavi/edid.cpp -o build/dual_boot_test
 	./build/dual_boot_test
