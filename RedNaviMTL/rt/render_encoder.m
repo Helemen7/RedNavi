@@ -3,6 +3,7 @@
 
 // The render command encoder, the parallel one, and the pass they are made from.
 #import "rt.h"
+#import <objc/message.h>
 
 #define REFUSE(call) do { if (!(call)) rn_refused(sel_getName(_cmd)); } while (0)
 #define UNSUPPORTED(why) do { rn_log("-[MTLRenderCommandEncoder %s]: %s", sel_getName(_cmd), why); } while (0)
@@ -19,15 +20,37 @@ static void rn_attachment(rn_rt_attachment *a, MTLRenderPassAttachmentDescriptor
     a->load_action = rn_u32(x.loadAction); a->store_action = rn_u32(x.storeAction);
 }
 
-// The runtime's encoder for a pass. size: the render target's, which a viewport and a scissor start as.
-static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDescriptor *d, NSUInteger size[2], BOOL *openGL) {
+// A private property of a pass descriptor; 0 where this macOS has none. The getter itself, as key-value coding looks it up by name and boxes the answer: WindowServer begins dozens
+// of passes for one frame of an animation.
+static NSUInteger rn_pass_flag(MTLRenderPassDescriptor *d, SEL getter) {
+    return [d respondsToSelector:getter] ? ((BOOL (*)(id, SEL))objc_msgSend)(d, getter) : 0;
+}
+static NSUInteger rn_pass_value(MTLRenderPassDescriptor *d, SEL getter) {
+    return [d respondsToSelector:getter] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(d, getter) : 0;
+}
+
+// A color attachment, nil where the descriptor has none yet: its subscript would make one, seven for a pass with a single target. Metal's own accessor, the subscript where it is absent.
+static MTLRenderPassColorAttachmentDescriptor *rn_pass_color(MTLRenderPassColorAttachmentDescriptorArray *colors, NSUInteger i) {
+    static SEL held;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ held = sel_registerName("_descriptorAtIndex:"); });
+    return [colors respondsToSelector:held] ? ((id (*)(id, SEL, NSUInteger))objc_msgSend)(colors, held, i) : colors[i];
+}
+
+// The runtime's encoder for a pass. size: the render target's, which a viewport and a scissor start as. used: a bit for each color attachment with a texture.
+static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDescriptor *d, NSUInteger size[2], BOOL *openGL, uint32_t *used) {
     rn_rt_pass pass = {0};
-    pass.open_gl = [d respondsToSelector:NSSelectorFromString(@"openGLModeEnabled")] && [[(id)d valueForKey:@"openGLModeEnabled"] boolValue];
+    static SEL openGLMode, visibilityType;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ openGLMode = sel_registerName("openGLModeEnabled"); visibilityType = sel_registerName("visibilityResultType"); });
+    pass.open_gl = rn_pass_flag(d, openGLMode) != 0;
     id<MTLTexture> any = nil;
     NSUInteger level = 0;
+    MTLRenderPassColorAttachmentDescriptorArray *colors = d.colorAttachments;
     for (NSUInteger i = 0; i < 8; i++) {
-        MTLRenderPassColorAttachmentDescriptor *x = d.colorAttachments[i];
+        MTLRenderPassColorAttachmentDescriptor *x = rn_pass_color(colors, i);
         if (!x.texture) continue;
+        *used |= 1u << i;
         rn_attachment(&pass.color[i], x);
         const MTLClearColor k = x.clearColor;
         pass.color[i].clear[0] = k.red; pass.color[i].clear[1] = k.green; pass.color[i].clear[2] = k.blue; pass.color[i].clear[3] = k.alpha;
@@ -46,7 +69,7 @@ static rn_rt_render_encoder *rn_begin(rn_rt_command_buffer *c, MTLRenderPassDesc
     pass.width = rn_u32(d.renderTargetWidth); pass.height = rn_u32(d.renderTargetHeight);
     pass.sample_count = rn_u32(d.defaultRasterSampleCount); pass.array_length = rn_u32(d.renderTargetArrayLength);
     pass.visibility = BUF(d.visibilityResultBuffer);
-    if ([d respondsToSelector:sel_registerName("visibilityResultType")]) pass.visibility_type = rn_u32([[(id)d valueForKey:@"visibilityResultType"] unsignedIntegerValue]);
+    pass.visibility_type = rn_u32(rn_pass_value(d, visibilityType));
     MTLSamplePosition positions[64];
     const NSUInteger n = [d getSamplePositions:NULL count:0];
     float held[64][2];
@@ -510,11 +533,14 @@ STAGE_CALLS(Mesh, RN_RT_MESH)
 id rn_render_encoder(RedNaviMTLCommandBuffer *cb, MTLRenderPassDescriptor *d, BOOL parallel) {
     NSUInteger size[2] = {0, 0};
     BOOL openGL = NO;
-    rn_rt_render_encoder *e = rn_begin(cb->c, d, size, &openGL);
+    uint32_t used = 0;
+    rn_rt_render_encoder *e = rn_begin(cb->c, d, size, &openGL, &used);
     if (!e) { rn_refused(parallel ? "parallelRenderCommandEncoder" : "renderCommandEncoder"); return nil; }
     RNPassSlot slots[10] = {0};
+    MTLRenderPassColorAttachmentDescriptorArray *colors = d.colorAttachments;
     for (NSUInteger i = 0; i < 8; i++) {
-        MTLRenderPassColorAttachmentDescriptor *color = d.colorAttachments[i];
+        if (!(used & (1u << i))) continue;
+        MTLRenderPassColorAttachmentDescriptor *color = rn_pass_color(colors, i);
         slots[i] = (RNPassSlot){color.texture, color.resolveTexture, rn_u32(color.level), rn_u32(color.slice),
                                 rn_u32(color.depthPlane), 0, rn_u32(color.storeAction), color.loadAction == MTLLoadActionClear};
         const BOOL writesOnEmpty = color.loadAction == MTLLoadActionClear && color.storeAction != MTLStoreActionDontCare;

@@ -1,0 +1,18 @@
+# render pass setup, before and after perf/plugin-pass-setup (the two plug-ins differ in this change alone, loaded by the test program)
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2026-12-31 11:59
+# RedNavi.kext: main 3324346 with ten pull request branches merged. org.rednavi.RedNavi (0.0.1) 567B9BA6-BE50-3028-B9ED-E4D2370CC842
+# RedNaviFB.kext and RedNaviAccel2.kext: from 7d1b1804. Metal plug-in: main 3324346 with perf/plugin-pass-setup, newer metal2vulkan (6d23d863, PGO), RADV with -Dvideo-codecs=all (PGO)
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_vm_fragments=1 rednavi_boost=1 rednavi_accel2_exp=64 rednavi_vm_map_noflush=1
+# uptime:11:59  up 44 mins
+
+before begin a pass 5.36 us | draw 1.58 us | end 0.88 us | commit 7.6 us | frame of 40 passes 0.57 ms
+after  begin a pass 3.24 us | draw 1.52 us | end 0.86 us | commit 7.6 us | frame of 40 passes 0.48 ms
+before begin a pass 5.59 us | draw 1.62 us | end 0.93 us | commit 7.8 us | frame of 40 passes 0.59 ms
+after  begin a pass 3.29 us | draw 1.50 us | end 0.90 us | commit 7.5 us | frame of 40 passes 0.48 ms
+before begin a pass 5.36 us | draw 1.57 us | end 0.85 us | commit 7.5 us | frame of 40 passes 0.57 ms
+after  begin a pass 3.15 us | draw 1.49 us | end 0.82 us | commit 7.4 us | frame of 40 passes 0.46 ms
+before begin a pass 5.34 us | draw 1.56 us | end 0.89 us | commit 7.9 us | frame of 40 passes 0.57 ms
+after  begin a pass 3.28 us | draw 1.53 us | end 0.82 us | commit 7.7 us | frame of 40 passes 0.48 ms
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0
