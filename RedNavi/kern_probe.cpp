@@ -10225,8 +10225,10 @@ void RedNaviProbe::sdmaTest() {
             if (gcAwake == 1) rn_gc_safe_mode(&gpu, 1);
             uint32_t mesClean = 0;    // rednavi_mes_clean=1: no hand-programmed queue at all, only the MEC running and the doorbells mapped; the MES maps the queue
             bootArg("rednavi_mes_clean", &mesClean, sizeof(mesClean));
-            if (mesClean == 1 || mesClean == 2) {
+            const bool noHandQueue = mesClean == 1 || mesClean == 2;
+            if (noHandQueue) {
                 memset(&cr, 0, sizeof(cr));
+                setProperty("compute-test-skip", "rednavi_mes_clean: the MES maps the queue, none is made by hand");
                 if (!init33) rn_mec_enable(&gpu);
             } else {
                 rn_compute_ring_test(&gpu, kRNVramMcBase, 0x0C020000, 4096, &cr);
@@ -10242,7 +10244,7 @@ void RedNaviProbe::sdmaTest() {
                                cr.trace[2][0], cr.trace[2][1], cr.trace[2][2], cr.trace[3][0], cr.trace[3][1], cr.trace[3][2],
                                cr.trace[4][0], cr.trace[4][1], cr.trace[4][2], cr.trace[5][0], cr.trace[5][1], cr.trace[5][2],
                                cr.trace[6][0], cr.trace[7][0]};
-            rnPublish(this, "compute-test", cn, cv, 33);
+            if (!noHandQueue) rnPublish(this, "compute-test", cn, cv, 33);   // all zero would read as a failed test
 
             // Opt-in (rednavi_dispatch_test=1, after the compute test, whose queue it reuses): a first shader dispatch, an s_endpgm,
             // finished by a RELEASE_MEM fence. Written from the Linux headers, not yet run on hardware.

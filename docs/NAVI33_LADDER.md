@@ -98,7 +98,7 @@ Linux reference for the GFXHUB registers of this card: `docs/logs/navi33/rx7600-
 Run it in steps, one boot each, adding to the rung 3 boot-args (keep `rednavi_mmhub` unset):
 
 - 4a: `rednavi_ladder33=4 rednavi_gc_init=1 rednavi_gfx_test=1`. Properties: `gfx-test` (`ok` 1, `scratch`), `gfx-trace`.
-- 4b: 4a plus `rednavi_compute_test=1 rednavi_gc_awake=1`. Property `compute-test` (`ok` 1).
+- 4b: 4a plus `rednavi_compute_test=1 rednavi_gc_awake=1`. Property `compute-test` (`ok` 1). With `rednavi_mes_clean=1` the test does not run and `compute-test-skip` says so instead.
 - 4c: 4b plus `rednavi_mes_clean=1 rednavi_mes_step=5`. Properties `mes-progress`, `mes-state` and the MES result properties (the compute queue is mapped by the MES, `ok` set when the queue is active).
 
 On Navi 33 with both `rednavi_gc_init=1` and `rednavi_gfx_test=1`, the ring test now holds PFP, ME and MEC halted until the RS64 entries and the direct queue are ready. `gfx-init-rs64` records the halt, entry mask, MEC resume and idle checks. Inspect `gfx-init-error` before interpreting a missing downstream result. Step 4 in `gfx-test` alone does not prove success: check `ok`, scratch and the pointer shadow. The optional MES graphics queue has its own step counter.

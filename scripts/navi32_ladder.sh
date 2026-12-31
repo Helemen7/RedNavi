@@ -68,7 +68,7 @@ collect)
         done
         grep -E '^== rn_test|PASS|FAIL|exit status' "$out" || true
     fi
-    grep -E '"(model|write-stages|ladder32|smu-info|gc-load|gc-status-late|smu-power|gfx-cg|ladder32-args|sdma-skip|sdma-test|gfx-test|compute-test|mes-start|mes-skip|gfx-queue|hdmi-inherit)" = ' "$out" || echo "no RedNaviProbe result: the kext did not load"
+    grep -E '"(model|write-stages|ladder32|smu-info|gc-load|gc-status-late|smu-power|gfx-cg|ladder32-args|sdma-skip|sdma-test|gfx-test|compute-test|compute-test-skip|mes-start|mes-skip|gfx-queue|hdmi-inherit)" = ' "$out" || echo "no RedNaviProbe result: the kext did not load"
     echo "Send this file: $out"
     ;;
 *) usage ;;
