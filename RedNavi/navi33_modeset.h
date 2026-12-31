@@ -596,6 +596,17 @@ inline uint32_t dpVideoM(uint8_t linkRate, uint32_t pixelClockKhz) {
     return linkRate ? static_cast<uint32_t>(static_cast<uint64_t>(kDpVideoN) * pixelClockKhz / (linkRate * 27000u)) : 0;
 }
 
+// The DISPCLK a mode of the list may ask for, in kHz. `now` is what the pipe runs at. By default nothing goes above the
+// value of the Linux capture of an RX 7600 (DENTIST_DISPCLK_CNTL 0x2e192d2d in rx7600-gigabyte/dcn_pipe.txt).
+// fastDp (rednavi_dp_modes=1, DisplayPort only) allows one step more, enough for 1920x1080 at 165 and 180 Hz
+// (404 MHz of pixel clock needs 411 MHz). Only the divider changes, the SMU is not asked for a voltage.
+constexpr uint32_t kDispclkCaptureKhz = 373913u;
+constexpr uint32_t kDispclkFastDpKhz = 430000u;
+inline uint32_t dispclkCeilingKhz(uint32_t now, bool fastDp) {
+    const uint32_t cap = fastDp ? kDispclkFastDpKhz : kDispclkCaptureKhz;
+    return now > cap ? now : cap;
+}
+
 // Whether `link` carries m and its surface fits into maxSurfaceBytes (0: no limit). dispclk is the DISPCLK of
 // the pipe in kHz (0: not checked); the pixel clock needs 1.75% of headroom below it, as Linux keeps.
 inline bool modeSupportedOnLink(const ActiveLink &link, const rn_mode &m, uint64_t maxSurfaceBytes, uint32_t dispclk = 0) {

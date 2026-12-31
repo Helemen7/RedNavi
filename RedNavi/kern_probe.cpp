@@ -4263,8 +4263,6 @@ void RedNaviProbe::dcn321PublishModeset(uint32_t reason) {
 void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi33::modeset::ActiveLink &link,
                                         uint8_t ddcLine, uint32_t edidBytes) {
     using namespace rn_navi33::modeset;
-    // Verified Linux RX 7600 capture value (DENTIST_DISPCLK_CNTL 0x2e192d2d in rx7600-gigabyte/dcn_pipe.txt).
-    constexpr uint32_t kDcn321SafeDispclkKhz = 373913u;
     static_assert(sizeof(Dcn321FbMode) == sizeof(RNFbMode), "fb mode entry layout mismatch");
     uint32_t arg = 0;
     if (!bootArg("rednavi_dcn321_modeset", &arg, sizeof(arg)) || arg == 0u) return;
@@ -4360,9 +4358,9 @@ void RedNaviProbe::dcn321PrepareModeset(uint32_t b1, uint32_t b2, const rn_navi3
     dcn321Baseline.dentistDispclk = R1(reg::kDentistDispclkCntl);
     const bool dentistValid = dcn321Baseline.dentistDispclk != 0xffffffffu;
     dcn321DispclkKhz = dentistValid ? dispclkKhz(dcn321Baseline.dentistDispclk) : 0u;
-    const uint32_t availDispclkKhz = dentistValid
-        ? (dcn321DispclkKhz > kDcn321SafeDispclkKhz ? dcn321DispclkKhz : kDcn321SafeDispclkKhz)
-        : 0u;
+    uint32_t fastArg = 0;                  // opt-in: macOS applies the chosen mode again at every start, before the login
+    const bool fastDp = isDp && bootArg("rednavi_dp_modes", &fastArg, sizeof(fastArg)) && fastArg == 1u;
+    const uint32_t availDispclkKhz = dentistValid ? dispclkCeilingKhz(dcn321DispclkKhz, fastDp) : 0u;
 
     int matched = -1;
     for (unsigned i = 0; i < edidInfo.mode_count; i++) {
