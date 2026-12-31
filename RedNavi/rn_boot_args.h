@@ -50,7 +50,7 @@ static const struct rn_boot_default kRNBootDefaults[] = {
 // The RX 7600 (Navi 33), from release/rx7600 (4c22a22a). Up to rednavi_accel2 this is the set darrenintr's RX 7600 has booted with since the bring-up ladder. The last three
 // lines came with the ordered bring-up and the DCN 3.2.1 mode changes and are read off the code. Left out on purpose: rednavi_fb=1 (it forces the legacy bring-up; the inherited GOP
 // pipe does not need it), rednavi_accel2_exp=127 of the RX 7800 XT (bit 5 keeps the display pipe's capabilities unpublished in the ordered bring-up), rednavi_mmhub, and every fan,
-// voltage, overdrive and clock policy option. Not booted on hardware in this tree.
+// voltage, overdrive and clock policy option. Booted as a whole on one RX 7600 (2026-12-30, docs/TEST_MACHINES.md).
 static const struct rn_boot_default kRNBootDefaultsNavi33[] = {
     // The bring-up ladder, all of it: the board has no write_ok
     {"rednavi_ladder33", 4},
