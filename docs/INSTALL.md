@@ -9,7 +9,7 @@ What each card has seen:
 | Card | State |
 |---|---|
 | RX 7800 XT | The development machine: Sapphire card, ASUS Z490-G, i7-10700K, macOS 26.7.3 (earlier versions also on 15.8.2). |
-| RX 7700 XT | Runs on one tester's card with this common folder: macOS 26.7.5, 3440x1440 at 60 Hz on DisplayPort (2026-12-27). The driver waits 30 seconds before it starts the accelerator, because the start hung there without the wait. Until you log in and run `sudo killall -9 WindowServer` once, the CPU draws the desktop. That command ends the session, so save your work first. |
+| RX 7700 XT | Runs on one tester's card with this common folder: macOS 26.7.5, 3440x1440 at 60 Hz on DisplayPort (2026-12-27). Since 2027-01 the driver no longer waits 30 seconds before it starts the accelerator, and the GPU draws the desktop from the login screen on. If the start hangs, the boot-arg `rednavi_accel2_delay=30` brings the wait back: the CPU then draws the desktop until you log in and run `sudo killall -9 WindowServer` once. That command ends the session, so save your work first. |
 | RX 7600 | Builds made for this card alone run on testers' cards, the last one from 7d1b1804 on macOS 26.7.5, 1920x1080 at 144 Hz on DisplayPort (2026-12-30). Hardware video decoding was not in those builds; H.264, HEVC, VP9 and AV1 were checked on one card with kexts from this tree (2026-12-31). |
 | RX 7600 XT | Runs on one tester's card on macOS 26.7.5, two 1080p monitors, built from bf5988f with #144 and #145 (2026-12-31). Their EFI sets `rednavi_dcn321_dp=1 rednavi_multipipe=2`; a start without boot-args is not confirmed. |
 
