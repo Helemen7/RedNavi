@@ -121,6 +121,29 @@ int main() {
     memcpy(gTable, &badTemp, sizeof(badTemp));
     assert(mon.sample(&dev, out) == SampleResult::Invalid);
 
+    // The fields that programs read: the decoder's load, left out when it is no percentage.
+    {
+        u32 vcn = ~0u;
+        bool stuckClock = false;
+        auto read = [&](const rn_smu13_metrics &m) {
+            vcn = ~0u;
+            publishFields(m, 1, mon, [&](const char *key, u64 v) {
+                if (!strcmp(key, "vcn_activity_pct")) vcn = static_cast<u32>(v);
+                if (!strcmp(key, "gfxclk_current_mhz")) stuckClock = true;
+            });
+        };
+        rn_smu13_metrics p = makeSample(11, 50, 58, 40, 1500, 900, 32);
+        read(p);
+        assert(vcn == 0);
+        p.vcn0Activity = 12;
+        p.vcn1Activity = 30;
+        read(p);
+        assert(vcn == 30);
+        p.vcn0Activity = 0xffff;
+        read(p);
+        assert(vcn == ~0u && !stuckClock);
+    }
+
     // 4. Transfer error stops monitor and records errno.
     assert(!mon.start(dev, kVramMcBase, 0x35, readSetup));
     gFailMsg = PPSMC_MSG_SetDriverDramAddrLow;

@@ -65,6 +65,7 @@ static_assert(offsetof(rn_smu13_metrics, socketPower) == 0x74);
 static_assert(offsetof(rn_smu13_metrics, boardPower) == 0x76);
 static_assert(offsetof(rn_smu13_metrics, temperature) == 0x78);
 static_assert(offsetof(rn_smu13_metrics, fanPwm) == 0x96);
+static_assert(offsetof(rn_smu13_metrics, vcn0Activity) == 0x6c);
 static_assert(offsetof(rn_smu13_metrics, fanRpm) == 0x98);
 
 template <class Read>
@@ -245,12 +246,14 @@ inline void publishFields(const rn_smu13_metrics &m, u64 now, const MetricsMonit
     add("uclk_mhz", m.uclkPostDs);
     add("fclk_mhz", m.fclkPostDs);
     add("socclk_mhz", m.currClock[1]);
-    if (m.currClock[0] <= 6000) add("gfxclk_current_mhz", m.currClock[0]);
+    // currClock[0] is left out: on an RX 7600 (PMFW 0x526100) it reads 1200 at rest and under load alike.
     if (m.currClock[2] <= 6000) add("uclk_current_mhz", m.currClock[2]);
     if (m.fanRpm <= 20000) add("fan_rpm", m.fanRpm);
     if (m.fanPwm <= 100) add("fan_pwm_pct", m.fanPwm);
     if (m.gfxActivity <= 100) add("gfx_activity_pct", m.gfxActivity);
     if (m.uclkActivity <= 100) add("uclk_activity_pct", m.uclkActivity);
+    const u32 vcn = m.vcn0Activity > m.vcn1Activity ? m.vcn0Activity : m.vcn1Activity;
+    if (vcn <= 100) add("vcn_activity_pct", vcn);
 }
 
 enum class ThermalBand : u32 {
