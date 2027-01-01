@@ -1,6 +1,6 @@
 # The runtime plug-in: what works and what does not
 
-The Metal plug-in in `RedNaviMTL/rt/` (GPL-3.0-only) runs on `rn-m2rt` in the translator repository ([rn-air2spirv](https://github.com/Helemen7/rn-air2spirv), branch `main`), which wraps steelbrain's metal2vulkan runtime. It is meant to replace the old plug-in (`RedNaviMTL/compute.m` and `librn_air2spirv.dylib`) for every application. This file is the inventory of what is still in the way. Keep it current: a part is "works" only after a run on hardware.
+The Metal plug-in in `RedNaviMTL/rt/` (GPL-3.0-only) runs on `rn-m2rt` in the translator repository ([rn-air2spirv](https://github.com/rednavi-devs/rn-air2spirv), branch `main`), which wraps steelbrain's metal2vulkan runtime. It is meant to replace the old plug-in (`RedNaviMTL/compute.m` and `librn_air2spirv.dylib`) for every application. This file is the inventory of what is still in the way. Keep it current: a part is "works" only after a run on hardware.
 
 `tools/rt_features_test.m` produces most of the table below. Each part runs in a process of its own and checks values, so one crash is one line.
 

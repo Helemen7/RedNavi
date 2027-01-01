@@ -63,7 +63,7 @@ If the machine hangs or resets: after the power cycle, `nvram rednavi-trace` is 
 
 ## Original rung-1 follow-up plan (superseded by the results below)
 
-The original plan was to bring up GC, SDMA, MES and compute after rung 1; the subsequent sections record those RX 7600 runs. The remaining Navi 33 milestone is native display bring-up, starting with a source-backed, read-only capture of the **PowerColor board's active DisplayPort path**. The existing Gigabyte capture is HDMI-only and must not be used to infer the PowerColor DP PHY / DIG / AUX / HPD mapping. Track the capture and review in [issue #26](https://github.com/Helemen7/RedNavi/issues/26). Until that evidence is reviewed, keep `write_ok = 0` and `replay = nullptr`; do not reuse the RX 7800 XT's `dcn_replay.h`.
+The original plan was to bring up GC, SDMA, MES and compute after rung 1; the subsequent sections record those RX 7600 runs. The remaining Navi 33 milestone is native display bring-up, starting with a source-backed, read-only capture of the **PowerColor board's active DisplayPort path**. The existing Gigabyte capture is HDMI-only and must not be used to infer the PowerColor DP PHY / DIG / AUX / HPD mapping. Track the capture and review in [issue #26](https://github.com/rednavi-devs/RedNavi/issues/26). Until that evidence is reviewed, keep `write_ok = 0` and `replay = nullptr`; do not reuse the RX 7800 XT's `dcn_replay.h`.
 
 ## Rung 2: GC firmware and the RLC autoload (ran on the RX 7600 2026-11-18: GC boots)
 

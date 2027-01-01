@@ -75,7 +75,7 @@ Public forks are welcome. A fork that is published or distributed, as source or 
 
 - use a different name: not "RedNavi", and not a name that can be taken for it;
 - not present itself or its builds as official RedNavi builds, and not use the RedNavi logo as its own;
-- say that it is a fork of RedNavi and link to `github.com/Helemen7/RedNavi`.
+- say that it is a fork of RedNavi and link to `github.com/rednavi-devs/RedNavi`.
 
 This is a request about names, not an extra licence term: the GPL still governs the code. Official builds and support addresses are only the ones listed in `README.md`.
 
