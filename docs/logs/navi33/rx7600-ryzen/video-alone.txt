@@ -1,0 +1,74 @@
+# this pull request alone, built with navi33/vcn_fw.h: the default rednavi_vcn=3 starts the VCN
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2026-12-31 14:31
+# RedNavi.kext: main 7a89ff6 and this change, nothing else. org.rednavi.RedNavi (0.0.1) 5DD77B42-B91F-38D4-A2D0-1ED1A2F45B0C
+# RedNaviFB.kext and RedNaviAccel2.kext: from 7d1b1804. Metal plug-in: main 3324346 with perf/plugin-pass-setup, newer metal2vulkan (6d23d863, PGO), RADV with -Dvideo-codecs=all (PGO)
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_vm_fragments=1 rednavi_boost=1 rednavi_accel2_exp=64 rednavi_vm_map_noflush=1
+# (rednavi_vm_fragments and rednavi_vm_map_noflush are not in this build, rednavi_boost does nothing on this card in it)
+# uptime:14:31  up 5 mins
+
+"vcn-ready" = Yes
+"mmhub-gart" = {"b_fault"=0,"a_tlb"=6233,"a_end"=33570815,"a_ptb"=202375169,"b_tlb"=1281,"b_end"=0,"b_ptb"=0,"a_start"=33554432,"a_faddr"=0,"b_ctx0"=33553920,"a_l2"=527873,"a_ctx0"=33553921,"b_start"=0,"b_faddr"=0,"a_fault"=0,"b_l2"=525826}
+"ladder33" = "rung4-done"
+"vcn-init" = {"ring_ok"=1,"gfx10_addr_config"=835,"ib_status"=3735928559,"smu_dpm_flag"=1,"ib_rptr"=128,"ib_power_status"=261,"doorbell"=1,"tmr_lo"=4227858432,"smu_powerup_resp"=1,"status_before"=4294967295,"ring_rptr_after"=64,"sram_psp_fence"=1,"sram_psp_status"=0,"mmhub_fault_status"=0,"fwlog_wptr"=20,"pgfsm_status_before"=4294967295,"ib_mmhub_flush"=0,"ib_cgc_ctrl"=3735928559,"psp_fence"=1,"power_status_boot"=261,"ungate"=0,"sram_bytes"=216,"s2a_entry4"=1074890761,"mmhub_fault_addr_hi"=0,"instance"=0,"power_status_before"=4294967295,"mmhub_fault_addr_lo"=0,"ring_rptr_before"=0,"smu_powerup_rc"=0,"ring_ms"=1,"status_boot"=3735928559,"base"=32256,"tmr_hi"=129,"ib_ms"=1,"psp_status"=0,"status_after"=3735928559,"ib_reg_kick"=0,"ib_fence"=3,"pgfsm_status_powered"=715827882,"ib_gart"=1,"ib_cgc_gate"=3735928559,"ib_ok"=1,"mode_dpg"=1}
+"gfx-queue-ready" = Yes
+"firmware-navi33" = "RedNavi firmware for Navi 33: psp smu gc vcn."
+
+$ system_profiler SPDisplaysDataType | grep -E 'Chipset|Metal|UI Looks'
+      Chipset Model: AMD Radeon RX 7600
+      Metal Support: Metal 3
+          UI Looks like: 1920 x 1080 @ 180.00Hz
+
+$ ./vcn_5codec_verify --require-all
+  RedNaviProbe: uapi-version=11, vcn-ready=YES, vtdec-off=NO
+| Codec | Description  | HW Before | HW After | RequireHW Create | UsingHW | Default Create   | Result |
+| avc1  | H.264 / AVC1 | NO        | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| hvc1  | HEVC  / HVC1 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| hev1  | HEVC  / HEV1 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| vp09  | VP9   / VP09 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| av01  | AV1   / AV01 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+
+$ decode h264 on the card
+hw    1920x1080 samples 180 frames out 180 errors 0 on the card=yes | 795 frames a second, CPU 0.22 s
+every frame equal to Apple's software decoder
+
+$ decode h264p on the card
+hw    1366x768 samples 90 frames out 90 errors 0 on the card=yes | 956 frames a second, CPU 0.12 s
+every frame equal to Apple's software decoder
+
+$ decode hevc on the card
+hw    1920x1080 samples 180 frames out 180 errors 0 on the card=yes | 740 frames a second, CPU 0.26 s
+every frame equal to Apple's software decoder
+
+$ decode hevc10 on the card
+hw    1920x1080 samples 120 frames out 120 errors 0 on the card=yes | 501 frames a second, CPU 0.22 s
+every frame equal to Apple's software decoder
+
+# VP9 and AV1 against the software decoders of Chromium 156, as in video.txt
+$ decv vp9-1080
+VP9 1920x1080 8-bit packets 120 x 1, frames out 120, errors 0 (last 0), hardware=yes, compared 120, different 0
+$ decv vp9-768
+VP9 1366x768 8-bit packets 90 x 1, frames out 90, errors 0 (last 0), hardware=yes, compared 90, different 0
+$ decv av1-1080
+AV1 1920x1080 8-bit packets 120 x 1, frames out 120, errors 0 (last 0), hardware=yes, compared 120, different 0
+$ decv av1-768
+AV1 1366x768 8-bit packets 90 x 1, frames out 90, errors 0 (last 0), hardware=yes, compared 90, different 0
+$ decv vp9-2160
+VP9 3840x2160 8-bit packets 60 x 1, frames out 60, errors 0 (last 0), hardware=yes, compared 60, different 0
+$ decv av1-2160
+AV1 3840x2160 8-bit packets 60 x 1, frames out 60, errors 0 (last 0), hardware=yes, compared 60, different 0
+$ decv vp9-10bit
+VP9 1920x1080 10-bit packets 60 x 1, frames out 60, errors 0 (last 0), hardware=yes, compared 60, different 0
+
+# Five films at once for 45 s, every frame compared
+VP9 1920x1080 8-bit packets 120 x 57, frames out 6840, errors 0 (last 0), hardware=yes, compared 6840, different 0
+AV1 1920x1080 8-bit packets 120 x 57, frames out 6840, errors 0 (last 0), hardware=yes, compared 6840, different 0
+VP9 3840x2160 8-bit packets 60 x 29, frames out 1740, errors 0 (last 0), hardware=yes, compared 1740, different 0
+AV1 3840x2160 8-bit packets 60 x 29, frames out 1740, errors 0 (last 0), hardware=yes, compared 1740, different 0
+VP9 1920x1080 10-bit packets 60 x 56, frames out 3360, errors 0 (last 0), hardware=yes, compared 3360, different 0
+
+$ remap 8      # Metal: private buffers made, filled, checked and freed
+buffers 5640 (89.0 GB), checked 538.2 GB, failed to create 0, wrong words 0
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0

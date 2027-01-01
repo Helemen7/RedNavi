@@ -10,7 +10,7 @@ What each card has seen:
 |---|---|
 | RX 7800 XT | The development machine: Sapphire card, ASUS Z490-G, i7-10700K, macOS 26.7.3 (earlier versions also on 15.8.2). |
 | RX 7700 XT | Runs on one tester's card with this common folder: macOS 26.7.5, 3440x1440 at 60 Hz on DisplayPort (2026-12-27). The driver waits 30 seconds before it starts the accelerator, because the start hung there without the wait. Until you log in and run `sudo killall -9 WindowServer` once, the CPU draws the desktop. That command ends the session, so save your work first. |
-| RX 7600 | Builds made for this card alone run on testers' cards, the last one from 7d1b1804 on macOS 26.7.5, 1920x1080 at 144 Hz on DisplayPort (2026-12-30). No hardware video decoding. |
+| RX 7600 | Builds made for this card alone run on testers' cards, the last one from 7d1b1804 on macOS 26.7.5, 1920x1080 at 144 Hz on DisplayPort (2026-12-30). Hardware video decoding was not in those builds; H.264, HEVC, VP9 and AV1 were checked on one card with kexts from this tree (2026-12-31). |
 
 **The common folder has run on the RX 7800 XT and the RX 7700 XT (2026-12-27), not yet on the RX 7600.** On the development machine the kexts were approved over SSH (see [Without the Allow button](#without-the-allow-button)), so the Allow button of step 3 is **not tested** either.
 
@@ -129,7 +129,7 @@ Replace `RedNavi.kext` in `EFI/OC/Kexts`, run `sudo sh install.sh` from the new 
 For developers. Needs the Xcode command-line tools and these files from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) (`amdgpu/`), put in a folder `fw`:
 
 - RX 7800 XT and RX 7700 XT (Navi 32): `psp_13_0_10_sos.bin`, `smu_13_0_10.bin`, `dcn_3_2_0_dmcub.bin`, `vcn_4_0_0.bin`, `sdma_6_0_3.bin`, `gc_11_0_3_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin`;
-- RX 7600 (Navi 33), in a folder `fw33`: `psp_13_0_7_sos.bin`, `smu_13_0_7.bin`, `sdma_6_0_2.bin`, `gc_11_0_2_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin`.
+- RX 7600 (Navi 33), in a folder `fw33`: `psp_13_0_7_sos.bin`, `smu_13_0_7.bin`, `vcn_4_0_4.bin`, `sdma_6_0_2.bin`, `gc_11_0_2_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin`.
 
 ```
 sh scripts/bootstrap.sh
@@ -142,6 +142,7 @@ mkdir -p RedNavi/navi33
 python3 tools/gen_psp_fw_header.py  fw33/psp_13_0_7_sos.bin          RedNavi/navi33/psp_fw.h
 python3 tools/gen_smu_fw_header.py  fw33/smu_13_0_7.bin              RedNavi/navi33/smu_fw.h
 GC_FW=11_0_2 SDMA_FW=6_0_2 python3 tools/gen_gc_fw_header.py fw33   RedNavi/navi33/gc_fw.h
+python3 tools/gen_vcn_fw_header.py  fw33/vcn_4_0_4.bin               RedNavi/navi33/vcn_fw.h
 make && make test
 make mtl-both RN_M2RT=... RN_RADV=... RN_OLDVK=... RT_FFMPEG=... RN_VULKAN_HEADERS=... RN_FFMPEG_DIR=...
 scripts/package_release.sh build/Release/both/RedNaviMTLDriver.bundle RedNavi-release

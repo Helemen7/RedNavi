@@ -27,7 +27,7 @@ if grep -q 'NOT CONFIRMED YET' "$GUIDE"; then fail "$GUIDE still has something m
 [ ! -e "$OUT" ] || fail "$OUT exists"
 for k in RedNavi RedNaviFB RedNaviAccel2; do [ -d "$B/$k.kext" ] || fail "$B/$k.kext is not built (make)"; done
 # Without its firmware the kext takes no defaults and stays read-only on that card: useless as a release. The lines are RedNavi/firmware.cpp's.
-for w in "Navi 32: psp smu gc vcn dmub." "Navi 33: psp smu gc."; do
+for w in "Navi 32: psp smu gc vcn dmub." "Navi 33: psp smu gc vcn."; do
   LC_ALL=C grep -aqF "RedNavi firmware for $w" "$B/RedNavi.kext/Contents/MacOS/RedNavi" || fail "RedNavi.kext was not built with the firmware \"$w\""
 done
 RT="$PLUGIN/Contents/Resources/rt.bundle"
