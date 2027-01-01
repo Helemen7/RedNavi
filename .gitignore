@@ -1,0 +1,21 @@
+MacKernelSDK/
+build/
+RedNavi/psp_*.h
+RedNavi/dmub_*.h
+
+# Personal notes and local agent state, not for the public repo
+*.local.md
+RedNavi/smu_*.h
+!RedNavi/smu13.h
+RedNavi/gc_*.h
+!RedNavi/gc_regs.h
+rn_test_x86
+mesa-bridge/bridge_test
+__pycache__/
+RedNavi/vcn_fw.h
+
+# Local downloaded AMD firmware blobs (never commit)
+fw/
+
+# The headers of the other die (RN_FW33_DIR in the Makefile)
+RedNavi/navi33/

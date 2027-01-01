@@ -1,0 +1,37 @@
+# rednavi_boost=1 on the RX 7600
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2026-12-31 11:57
+# RedNavi.kext: main 3324346 with ten pull request branches merged. org.rednavi.RedNavi (0.0.1) 567B9BA6-BE50-3028-B9ED-E4D2370CC842
+# RedNaviFB.kext and RedNaviAccel2.kext: from 7d1b1804. Metal plug-in: main 3324346 with perf/plugin-pass-setup, newer metal2vulkan (6d23d863, PGO), RADV with -Dvideo-codecs=all (PGO)
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_vm_fragments=1 rednavi_boost=1 rednavi_accel2_exp=64 rednavi_vm_map_noflush=1
+# uptime:11:57  up 42 mins
+
+"clock-boost" = {"slowest_message_us"=792,"state"="off","count"=72,"total_ms"=45341}
+
+$ ramp
+41 jobs after    0 ms: wall 44.8 [43.6..45.9] ms gpu 40.6 | per job ms: 1.09 1.09 1.09 1.09 1.09 0.92 0.92 0.93 0.93 0.93 0.97 0.96 0.98 0.99 0.99 0.99 0.99
+41 jobs after   10 ms: wall 43.2 [42.6..45.9] ms gpu 39.2 | per job ms: 0.98 0.98 0.98 0.97 0.96 0.94 0.93 0.92 0.92 0.92 0.93 0.94 0.96 0.98 0.98 0.99 0.99
+41 jobs after   30 ms: wall 40.1 [38.9..41.4] ms gpu 35.7 | per job ms: 0.75 0.74 0.74 0.73 0.73 0.73 0.73 0.73 0.74 0.79 0.85 0.90 0.94 0.98 0.98 0.97 0.96
+41 jobs after  100 ms: wall 39.3 [39.0..40.2] ms gpu 35.7 | per job ms: 0.67 0.67 0.67 0.67 0.67 0.67 0.68 0.69 0.71 0.85 0.88 0.91 0.95 0.98 0.98 0.98 0.97
+41 jobs after  400 ms: wall 41.7 [41.1..43.3] ms gpu 38.3 | per job ms: 1.52 1.51 1.51 1.51 1.44 0.70 0.67 0.67 0.68 0.72 0.83 0.85 0.89 0.93 0.96 0.96 0.97
+41 jobs after 1500 ms: wall 41.7 [41.6..42.4] ms gpu 38.1 | per job ms: 1.53 1.51 1.51 1.51 1.42 0.71 0.67 0.67 0.67 0.70 0.85 0.86 0.87 0.93 0.95 0.96 0.96
+"clock-boost" = {"slowest_message_us"=816,"state"="on","count"=83,"total_ms"=50206}
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0
+
+## Before: the same program on 2026-12-30, kext from 7d1b1804 (6E897B6A-0ACD-3D05-B629-5F8E6D5E399B), without rednavi_boost
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_accel2_exp=64 rednavi_vcn=3 rednavi_power_watch=1
+# 13:38:41 ./diag ramp
+41 jobs after    0 ms: wall 43.8 [43.0..44.8] ms gpu 40.0 | per job ms: 1.08 1.08 1.08 1.08 1.09 1.09 1.09 1.09 1.09 0.93 0.92 0.92 0.93 0.95 0.95 0.97 0.98
+41 jobs after   10 ms: wall 45.7 [44.3..47.5] ms gpu 42.1 | per job ms: 1.02 1.13 1.29 1.41 1.46 1.47 1.48 1.48 1.47 1.11 0.83 0.83 0.85 0.88 0.91 0.94 0.95
+41 jobs after   30 ms: wall 51.2 [51.0..51.3] ms gpu 47.3 | per job ms: 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.17 0.74 0.69 0.74 0.86 0.85
+41 jobs after  100 ms: wall 53.4 [46.0..53.6] ms gpu 49.3 | per job ms: 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.37 1.35 1.37 0.96 0.77 0.77 0.84 0.85
+41 jobs after  400 ms: wall 45.6 [45.3..45.8] ms gpu 41.6 | per job ms: 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 0.75 0.71 0.73 0.81 0.86 0.93 0.98 1.00
+41 jobs after 1500 ms: wall 49.6 [49.4..50.3] ms gpu 42.2 | per job ms: 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 0.78 0.71 0.71 0.77 0.87 0.91 0.96 0.99
+# 13:38:53 ./diag ramp
+41 jobs after    0 ms: wall 45.2 [44.2..46.7] ms gpu 41.5 | per job ms: 1.11 1.11 1.11 1.11 1.11 1.11 1.10 1.10 1.10 0.95 0.93 0.94 0.97 0.97 1.00 1.01 1.01
+41 jobs after   10 ms: wall 46.7 [44.4..48.3] ms gpu 42.5 | per job ms: 1.02 1.10 1.22 1.31 1.38 1.41 1.42 1.41 1.38 1.05 0.87 0.88 0.89 0.92 0.95 0.97 0.98
+41 jobs after   30 ms: wall 51.4 [51.0..51.6] ms gpu 47.4 | per job ms: 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.19 0.75 0.70 0.76 0.84 0.87
+41 jobs after  100 ms: wall 53.1 [46.7..53.8] ms gpu 49.1 | per job ms: 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.37 1.36 1.36 0.95 0.75 0.79 0.82 0.88
+41 jobs after  400 ms: wall 45.7 [45.3..45.9] ms gpu 41.7 | per job ms: 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 0.75 0.70 0.71 0.80 0.84 0.92 0.96 0.98
+41 jobs after 1500 ms: wall 49.7 [49.5..50.1] ms gpu 42.1 | per job ms: 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 1.52 0.82 0.72 0.70 0.79 0.84 0.92 0.95 0.99

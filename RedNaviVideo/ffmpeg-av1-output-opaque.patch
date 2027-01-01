@@ -1,0 +1,19 @@
+--- a/libavcodec/av1dec.c
++++ b/libavcodec/av1dec.c
+@@ -1191,6 +1191,16 @@
+         }
+     }
+ 
++    /* show_existing_frame displays a reference picture on behalf of the
++     * current packet. Return its callback token alongside its timestamps. */
++    if (avctx->flags & AV_CODEC_FLAG_COPY_OPAQUE) {
++        ret = av_buffer_replace(&frame->opaque_ref, pkt->opaque_ref);
++        if (ret < 0) {
++            av_frame_unref(frame);
++            return ret;
++        }
++        frame->opaque = pkt->opaque;
++    }
+     frame->pts = pkt->pts;
+     frame->pkt_dts = pkt->dts;
+ 

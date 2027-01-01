@@ -1,0 +1,5 @@
+Original local checkout default header inventory; not copied into diagnostic build. Contents, versions and signatures not verified.
+psp_fw.h: missing
+smu_fw.h: missing
+gc_fw.h: missing
+dmub_fw.h: missing

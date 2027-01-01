@@ -1,0 +1,22 @@
+Additional permission under GNU GPL version 3 section 7
+
+Copyright (c) 2026 Helemen7
+
+This applies to the files of RedNavi that are Copyright (c) 2026 Helemen7 and licensed under GPL-3.0-only, and to later contributions to the project under GPL-3.0-only.
+
+If you modify this Program, or any covered work, by linking or combining it with
+
+  (a) firmware for AMD graphics processors, in binary form, as published by
+      Advanced Micro Devices, Inc. in the linux-firmware repository under
+      LICENSE.amdgpu, or a later version of that firmware under the terms AMD
+      publishes it with; or
+
+  (b) the headers and the static support libraries (such as libkmod) that
+      Apple's software development kits or MacKernelSDK provide to build kernel
+      extensions,
+
+the licensors of this Program grant you additional permission to convey the resulting work. The Corresponding Source for a non-source form of such a combination does not have to include the source of (a) or (b).
+
+This permission covers only the licence of RedNavi. It gives no rights in the firmware or in Apple's files: whoever conveys them must follow their own licences. For the firmware that means passing on LICENSE.amdgpu, and no reverse engineering, decompilation or disassembly.
+
+If you modify RedNavi, you may extend this permission to your version, but you are not obliged to. If you do not want to, delete this file and the references to it from your version.

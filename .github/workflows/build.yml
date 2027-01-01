@@ -1,0 +1,32 @@
+name: build
+on: [push, pull_request]
+
+jobs:
+  kext:
+    runs-on: macos-15
+    strategy:
+      matrix:
+        config: [Debug, Release]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Bootstrap SDK
+        run: sh scripts/bootstrap.sh
+      - name: Build
+        run: |
+          if [ "${{ matrix.config }}" = "Debug" ]; then make DEBUG=1; else make; fi
+      - name: Host tests (compat layer)
+        if: matrix.config == 'Release'
+        run: make test
+      - uses: actions/upload-artifact@v5
+        with:
+          name: RedNavi-${{ matrix.config }}
+          path: |
+            build/${{ matrix.config }}/RedNavi.kext
+            build/${{ matrix.config }}/RedNaviFB.kext
+
+  host-tests-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Host tests (compat layer, EDID, modes, ASIC table)
+        run: make test

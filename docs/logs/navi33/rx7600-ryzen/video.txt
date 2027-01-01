@@ -1,0 +1,82 @@
+# video decoding with the default rednavi_vcn=3 (no boot-arg)
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2026-12-31 13:50
+# RedNavi.kext: main 3324346 with ten pull request branches merged. org.rednavi.RedNavi (0.0.1) 567B9BA6-BE50-3028-B9ED-E4D2370CC842
+# RedNaviFB.kext and RedNaviAccel2.kext: from 7d1b1804. Metal plug-in: main 3324346 with perf/plugin-pass-setup, newer metal2vulkan (6d23d863, PGO), RADV with -Dvideo-codecs=all (PGO)
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_accel2_exp=64
+# uptime:13:50  up 20 mins
+
+"vcn-ready" = Yes
+"mmhub-gart" = {"b_fault"=0,"a_tlb"=6233,"a_end"=33570815,"a_ptb"=202375169,"b_tlb"=1281,"b_end"=0,"b_ptb"=0,"a_start"=33554432,"a_faddr"=0,"b_ctx0"=33553920,"a_l2"=527873,"a_ctx0"=33553921,"b_start"=0,"b_faddr"=0,"a_fault"=0,"b_l2"=525826}
+"vcn-init" = {"ring_ok"=1,"gfx10_addr_config"=835,"ib_status"=3735928559,"smu_dpm_flag"=1,"ib_rptr"=128,"ib_power_status"=261,"doorbell"=1,"tmr_lo"=4227858432,"smu_powerup_resp"=1,"status_before"=4294967295,"ring_rptr_after"=64,"sram_psp_fence"=1,"sram_psp_status"=0,"mmhub_fault_status"=0,"fwlog_wptr"=20,"pgfsm_status_before"=4294967295,"ib_mmhub_flush"=0,"ib_cgc_ctrl"=3735928559,"psp_fence"=1,"power_status_boot"=261,"ungate"=0,"sram_bytes"=216,"s2a_entry4"=1074890761,"mmhub_fault_addr_hi"=0,"instance"=0,"power_status_before"=4294967295,"mmhub_fault_addr_lo"=0,"ring_rptr_before"=0,"smu_powerup_rc"=0,"ring_ms"=1,"status_boot"=3735928559,"base"=32256,"tmr_hi"=129,"ib_ms"=1,"psp_status"=0,"status_after"=3735928559,"ib_reg_kick"=0,"ib_fence"=3,"pgfsm_status_powered"=715827882,"ib_gart"=1,"ib_cgc_gate"=3735928559,"ib_ok"=1,"mode_dpg"=1}
+"firmware-navi33" = "RedNavi firmware for Navi 33: psp smu gc vcn."
+
+$ ./vcn_5codec_verify --require-all
+RedNavi VCN 5-Codec Hardware Decode Verification
+  RedNaviProbe: uapi-version=11, vcn-ready=YES, vtdec-off=NO
+  MTLDevice   : AMD Radeon RX 7600 (RADV NAVI33)
+
++-------+--------------+-----------+----------+------------------+---------+------------------+--------+
+| Codec | Description  | HW Before | HW After | RequireHW Create | UsingHW | Default Create   | Result |
++-------+--------------+-----------+----------+------------------+---------+------------------+--------+
+| avc1  | H.264 / AVC1 | NO        | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| hvc1  | HEVC  / HVC1 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| hev1  | HEVC  / HEV1 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| vp09  | VP9   / VP09 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| av01  | AV1   / AV01 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
++-------+--------------+-----------+----------+------------------+---------+------------------+--------+
+Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+
+$ decode h264 on the card
+hw    1920x1080 samples 180 frames out 180 errors 0 on the card=yes | 811 frames a second, CPU 0.22 s
+every frame equal to Apple's software decoder
+
+$ decode h264p on the card
+hw    1366x768 samples 90 frames out 90 errors 0 on the card=yes | 947 frames a second, CPU 0.12 s
+every frame equal to Apple's software decoder
+
+$ decode hevc on the card
+hw    1920x1080 samples 180 frames out 180 errors 0 on the card=yes | 757 frames a second, CPU 0.26 s
+every frame equal to Apple's software decoder
+
+$ decode hevc10 on the card
+hw    1920x1080 samples 120 frames out 120 errors 0 on the card=yes | 501 frames a second, CPU 0.22 s
+every frame equal to Apple's software decoder
+
+# VP9 and AV1: made with the encoders of Chromium 156 (WebCodecs), reference decoded there in software. decv requires the hardware decoder and compares the SHA-256 of every frame.
+$ decv vp9-1080
+VP9 1920x1080 packets 120 x 1, frames out 120, errors 0 (last 0), hardware=yes, compared 120, different 0
+$ decv vp9-768
+VP9 1366x768 packets 90 x 1, frames out 90, errors 0 (last 0), hardware=yes, compared 90, different 0
+$ decv av1-1080
+AV1 1920x1080 packets 120 x 1, frames out 120, errors 0 (last 0), hardware=yes, compared 120, different 0
+$ decv av1-768
+AV1 1366x768 packets 90 x 1, frames out 90, errors 0 (last 0), hardware=yes, compared 90, different 0
+$ decv vp9-1080, with the reference of av1-1080 (must differ)
+VP9 1920x1080 packets 120 x 1, frames out 120, errors 0 (last 0), hardware=yes, compared 120, different 120
+
+# The four at once, again and again for 60 s, every frame compared (vcn_activity_pct 90 to 99)
+VP9 1920x1080 packets 120 x 73, frames out 8760, errors 0 (last 0), hardware=yes, compared 8760, different 0
+VP9 1366x768 packets 90 x 190, frames out 17100, errors 0 (last 0), hardware=yes, compared 17100, different 0
+AV1 1920x1080 packets 120 x 74, frames out 8880, errors 0 (last 0), hardware=yes, compared 8880, different 0
+AV1 1366x768 packets 90 x 191, frames out 17190, errors 0 (last 0), hardware=yes, compared 17190, different 0
+
+# 4K and 10-bit, the same way
+$ decv vp9-2160
+VP9 3840x2160 8-bit packets 60 x 1, frames out 60, errors 0 (last 0), hardware=yes, compared 60, different 0
+$ decv av1-2160
+AV1 3840x2160 8-bit packets 60 x 1, frames out 60, errors 0 (last 0), hardware=yes, compared 60, different 0
+$ decv vp9-10bit
+VP9 1920x1080 10-bit packets 60 x 1, frames out 60, errors 0 (last 0), hardware=yes, compared 60, different 0
+$ decv vp9-10bit, with the reference of vp9-1080 (must differ)
+VP9 1920x1080 10-bit packets 60 x 1, frames out 60, errors 0 (last 0), hardware=yes, compared 60, different 60
+
+# Five films at once for 15 minutes without a pause, 13:57 to 14:12, every frame compared
+VP9 1920x1080 8-bit packets 120 x 935, frames out 112200, errors 0 (last 0), hardware=yes, compared 112200, different 0
+AV1 1920x1080 8-bit packets 120 x 942, frames out 113040, errors 0 (last 0), hardware=yes, compared 113040, different 0
+VP9 3840x2160 8-bit packets 60 x 427, frames out 25620, errors 0 (last 0), hardware=yes, compared 25620, different 0
+AV1 3840x2160 8-bit packets 60 x 432, frames out 25920, errors 0 (last 0), hardware=yes, compared 25920, different 0
+VP9 1920x1080 10-bit packets 60 x 908, frames out 54480, errors 0 (last 0), hardware=yes, compared 54480, different 0
+57 samples, one every 15 s: vcn_activity_pct 81 on average and 95 at most, hotspot 59 C at most, memory of the five programs 424 MB at first and 437 MB at the end, no gfx-hang
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0
