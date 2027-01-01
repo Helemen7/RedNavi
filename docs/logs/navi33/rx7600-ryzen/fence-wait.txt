@@ -1,0 +1,88 @@
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 3 rounds each, 2027-01-01
+# before: kext of main ecddb1c (82DDAF87), rednavi_dp_modes=1 rednavi_power_watch=0
+# after:  kext of main ecddb1c with three changes (E4264C17), rednavi_dp_modes=1: the video memory in PerformanceStatistics,
+#         the shorter walk over the mappings, the fence poll that sleeps sooner. No run with one of them alone.
+# Another difference: a Safari window was open in the background before, not after.
+
+n is the length of the shader's loop. CPU is the whole program's, for one job.
+
+One job at a time, commit and waitUntilCompleted:
+  before:
+    n     1: commit to completion, median    50.2 us p95    54.3 | card     5.6 us | CPU   55.6 us
+    n   400: commit to completion, median    58.4 us p95    61.7 | card    13.3 us | CPU   63.8 us
+    n  1000: commit to completion, median    72.7 us p95    75.7 | card    24.8 us | CPU   77.4 us
+    n  2000: commit to completion, median    83.8 us p95   102.3 | card    37.8 us | CPU   91.5 us
+    n  4000: commit to completion, median    84.4 us p95   108.7 | card    43.8 us | CPU   94.4 us
+    n 10000: commit to completion, median   135.9 us p95   144.3 | card    95.4 us | CPU  143.9 us
+    n 24000: commit to completion, median   261.7 us p95   273.9 | card   215.0 us | CPU  237.4 us
+    n     1: commit to completion, median    50.4 us p95    54.3 | card     5.6 us | CPU   55.8 us
+    n   400: commit to completion, median    58.8 us p95    62.1 | card    13.3 us | CPU   64.2 us
+    n  1000: commit to completion, median    72.8 us p95    76.1 | card    24.8 us | CPU   76.8 us
+    n  2000: commit to completion, median    91.7 us p95   102.9 | card    39.8 us | CPU   94.0 us
+    n  4000: commit to completion, median    84.9 us p95   110.4 | card    43.3 us | CPU   95.7 us
+    n 10000: commit to completion, median   136.2 us p95   144.2 | card    95.6 us | CPU  144.0 us
+    n 24000: commit to completion, median   262.0 us p95   275.8 | card   213.8 us | CPU  238.2 us
+    n     1: commit to completion, median    50.3 us p95    54.7 | card     5.6 us | CPU   56.0 us
+    n   400: commit to completion, median    58.3 us p95    61.3 | card    13.3 us | CPU   63.0 us
+    n  1000: commit to completion, median    72.4 us p95    75.7 | card    24.8 us | CPU   76.9 us
+    n  2000: commit to completion, median    83.3 us p95   103.2 | card    37.7 us | CPU   91.9 us
+    n  4000: commit to completion, median    85.1 us p95   104.8 | card    43.6 us | CPU   95.5 us
+    n 10000: commit to completion, median   137.6 us p95   143.9 | card    96.2 us | CPU  144.2 us
+    n 24000: commit to completion, median   261.9 us p95   276.0 | card   215.8 us | CPU  238.1 us
+  after:
+    n     1: commit to completion, median    51.0 us p95    56.7 | card     5.6 us | CPU   57.1 us
+    n   400: commit to completion, median    58.8 us p95    62.2 | card    13.1 us | CPU   63.9 us
+    n  1000: commit to completion, median    73.2 us p95    77.8 | card    24.5 us | CPU   78.8 us
+    n  2000: commit to completion, median    89.5 us p95    95.7 | card    43.5 us | CPU   95.3 us
+    n  4000: commit to completion, median    85.6 us p95   118.7 | card    44.6 us | CPU   94.0 us
+    n 10000: commit to completion, median   148.0 us p95   152.7 | card    95.0 us | CPU  116.9 us
+    n 24000: commit to completion, median   263.9 us p95   275.8 | card   213.5 us | CPU  129.0 us
+    n     1: commit to completion, median    51.1 us p95    55.5 | card     5.6 us | CPU   56.7 us
+    n   400: commit to completion, median    58.9 us p95    63.4 | card    13.2 us | CPU   64.2 us
+    n  1000: commit to completion, median    73.5 us p95    78.3 | card    24.6 us | CPU   79.5 us
+    n  2000: commit to completion, median    89.9 us p95    96.1 | card    43.6 us | CPU   95.8 us
+    n  4000: commit to completion, median    85.8 us p95   133.3 | card    44.6 us | CPU   94.8 us
+    n 10000: commit to completion, median   148.0 us p95   153.2 | card    95.3 us | CPU  117.7 us
+    n 24000: commit to completion, median   264.1 us p95   276.3 | card   213.8 us | CPU  128.3 us
+    n     1: commit to completion, median    51.3 us p95    56.9 | card     5.6 us | CPU   57.3 us
+    n   400: commit to completion, median    59.1 us p95    63.6 | card    13.1 us | CPU   64.6 us
+    n  1000: commit to completion, median    73.2 us p95    78.9 | card    24.5 us | CPU   79.2 us
+    n  2000: commit to completion, median    90.3 us p95    99.5 | card    43.5 us | CPU   97.0 us
+    n  4000: commit to completion, median    88.9 us p95   133.4 | card    45.2 us | CPU   96.4 us
+    n 10000: commit to completion, median   148.7 us p95   153.6 | card    95.3 us | CPU  116.9 us
+    n 24000: commit to completion, median   266.7 us p95   286.0 | card   214.2 us | CPU  133.3 us
+
+The waits of a layer animation, 400 frames (SYNC_WAIT is the fence wait; the CPU of the last line is the drawing thread's, which does not wait):
+  before:
+    SYNC_WAIT: 3338.00 calls, mean 197.5 us, CPU 102.4 us
+    CPU 2980 us a frame (p90 3244) | wall 3569 us, 269 frames/s
+    SYNC_WAIT: 3342.00 calls, mean 197.5 us, CPU 101.9 us
+    CPU 3001 us a frame (p90 3263) | wall 3606 us, 271 frames/s
+    SYNC_WAIT: 3370.00 calls, mean 195.2 us, CPU 101.2 us
+    CPU 2927 us a frame (p90 3157) | wall 3519 us, 277 frames/s
+  after:
+    SYNC_WAIT: 3358.00 calls, mean 189.7 us, CPU 51.6 us
+    CPU 2955 us a frame (p90 3216) | wall 3546 us, 276 frames/s
+    SYNC_WAIT: 3352.00 calls, mean 190.8 us, CPU 51.9 us
+    CPU 2964 us a frame (p90 3230) | wall 3585 us, 275 frames/s
+    SYNC_WAIT: 3345.00 calls, mean 191.2 us, CPU 52.0 us
+    CPU 2988 us a frame (p90 3277) | wall 3574 us, 273 frames/s
+
+Switches between two windows; CPU is WindowServer's. The first three without effects, the other two with 12 glass views:
+  before:
+    12 switches, mean 168 frames/s | CPU 66%, 3.9 ms a frame
+    12 switches, mean 184 frames/s | CPU 68%, 3.7 ms a frame
+    12 switches, mean 176 frames/s | CPU 68%, 3.9 ms a frame
+    12 switches, mean 120 frames/s | CPU 88%, 7.4 ms a frame
+    12 switches, mean 120 frames/s | CPU 90%, 7.5 ms a frame
+  after:
+    12 switches, mean 168 frames/s | CPU 56%, 3.3 ms a frame
+    12 switches, mean 176 frames/s | CPU 61%, 3.5 ms a frame
+    12 switches, mean 184 frames/s | CPU 57%, 3.1 ms a frame
+    12 switches, mean 112 frames/s | CPU 84%, 7.5 ms a frame
+    12 switches, mean 112 frames/s | CPU 86%, 7.7 ms a frame
+
+Window switches with 12 glass views, 6 more rounds after the change: 112 136 112 112 136 128 frames/s.
+
+Afterwards, with all three: the compute, texture, render, archive, protected, present, present_order and OpenGL tests pass, 5 of 5 codecs decode on
+the card, 4 films (H.264 twice, HEVC, HEVC 10 bit) decode to the same frames as on the CPU, no gfx-hang, no uclk_reasserts.

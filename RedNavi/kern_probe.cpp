@@ -100,6 +100,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include "fence_wait.h"
 #include "gfx11.h"
 #include "rn_uapi.h"
 #include "vram_pool.h"
@@ -8116,17 +8117,11 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 // through the GART, a way to hand the compute queue a command buffer, and a fence wait. Every buffer belongs to the connection that
 // created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. The caller is still trusted
 // with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
-// Adaptive GPU fence poll (2042 us of spinning before 1 ms sleeps; `ms` counts only sleeps):
-//   0..15: 16 x 2 us (32 us), 16..47: 32 x 5 us (192 us), 48..87: 40 x 15 us (792 us), 88..137: 50 x 25 us (2042 us).
-// The ceiling matters: jobs of 1 to 2 ms are common, and at 992 us they slept a whole millisecond or more. Geekbench 7 on the RX 7800 XT: 101000 with 992 us, 110700 with 2042 us.
-#define RN_WAIT_SPIN_LIMIT 138u
-#define RN_WAIT_STEP(spins, ms) do { \
-    if ((spins) < 16)                      { IODelay(2);  (spins)++; } \
-    else if ((spins) < 48)                 { IODelay(5);  (spins)++; } \
-    else if ((spins) < 88)                 { IODelay(15); (spins)++; } \
-    else if ((spins) < RN_WAIT_SPIN_LIMIT) { IODelay(25); (spins)++; } \
-    else                                   { IOSleep(1);  (ms)++;    } \
-} while (0)
+// One pause of the GPU fence poll: the short steps of fence_wait.h, then sleeps of 1 ms; `ms` counts only those.
+static void fenceWaitPause(uint32_t &steps, uint32_t &ms) {
+    if (const uint32_t us = rn_fence_wait_us(steps)) { IODelay(us); steps++; }
+    else { IOSleep(1); ms++; }
+}
 
 class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
@@ -8529,16 +8524,16 @@ class IOAccelRedNaviClient : public IOUserClient {
             : nullptr;
         waiters++;
         IOLockUnlock(lock);
-        if (fenceBase && spins < RN_WAIT_SPIN_LIMIT) {
+        if (fenceBase && spins < kFenceWaitSteps) {
             const volatile uint32_t *const fw = reinterpret_cast<const volatile uint32_t *>(fenceBase + ringOf(waitSeq) * 8);
-            for (uint32_t k = 0; k < 8 && spins < RN_WAIT_SPIN_LIMIT; ++k) {
-                RN_WAIT_STEP(spins, ms);
+            for (uint32_t k = 0; k < 8 && spins < kFenceWaitSteps; ++k) {
+                fenceWaitPause(spins, ms);
                 if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE) ||
                     !__atomic_load_n(&gpuOwner->gpuLive, __ATOMIC_ACQUIRE) ||
                     seqDone(*fw, waitSeq)) break;
             }
         } else {
-            RN_WAIT_STEP(spins, ms);
+            fenceWaitPause(spins, ms);
         }
         IOLockLock(lock);
         waiters--;
