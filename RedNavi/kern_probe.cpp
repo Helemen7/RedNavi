@@ -4070,6 +4070,24 @@ void RedNaviProbe::dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2) {
         uint32_t speed[5] {};
         for (uint32_t i = 0; i < 5; i++) speed[i] = read(b2, reg::kDcI2cDdcSpeedBase + i * 2);
         ddc = pickDdcLine(read(b2, reg::kDcI2cControl), speed);
+        if (ddc >= 5u) {
+            if (!vbiosCopy) dumpVbios();
+            rn_navi33::vbios::ConnectorTable tbl {};
+            if (vbiosCopy && rn_navi33::vbios::parseDisplayObjects(
+                    static_cast<const uint8_t *>(vbiosCopy->getBytesNoCopy()),
+                    vbiosCopy->getLength(), &tbl) && tbl.valid) {
+                for (uint32_t i = 0; i < tbl.count && ddc >= 5u; i++) {
+                    const auto &c = tbl.entries[i];
+                    if (c.valid && c.linkType == LinkType::Hdmi && c.ddcLine < 5u && c.dig == found.dig && c.hpdSel == found.hpdSel)
+                        ddc = c.ddcLine;
+                }
+                for (uint32_t i = 0; i < tbl.count && ddc >= 5u; i++) {
+                    const auto &c = tbl.entries[i];
+                    if (c.valid && c.linkType == LinkType::Hdmi && c.ddcLine < 5u && (c.hpdSel == found.hpdSel || c.dig == found.dig))
+                        ddc = c.ddcLine;
+                }
+            }
+        }
         if (ddc >= 5u) return;
         ok = dcn321I2cReadBlock(b2, ddc, 0, 0, raw, 128) || dcn321I2cReadBlock(b2, ddc, 0, 0, raw, 128);
         uint8_t sum = 0;
