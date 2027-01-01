@@ -94,6 +94,11 @@ Verified on the desktop (branch `feat/metal3-metal4`): a public `VTDecompression
 `WallpaperAerialsExtension` creates VCN sessions while the aerial plays, with `VTDecoderXPCService` at 0%. The aerial on the screen itself was not
 seen from SSH (screencapture has no permission there). Not done: Brave, other codecs through VideoToolbox (VP9, AV1), interrupts.
 
+VP9 and AV1 (2027-01-01, RX 7700 XT): `tools/vt_vector_test.m` compares every frame with the sums published for the conformance clips
+(`docs/logs/navi32/rx7700xt-gigabyte/macOS/vt-vector-test.txt`). AV1 was right; VP9 had three faults, in the plug-in (a repeated frame hung the client), in RADV
+(10-bit at some widths, `mesa-bridge/patches/0004`) and in FFmpeg (a crash, `RedNaviVideo/ffmpeg-vulkan-frames-context.patch`). Still open: after a change of size
+without a key frame the pictures of VP9 are wrong.
+
 ## The release build, and a hang when a program is killed (2026-12-23)
 
 Verified on the RX 7800 XT with `rednavi_vcn=3` as a built-in default, macOS 26.7.3, no `rednavi_*` boot-arg: `vcn-ready` is set on every boot, a

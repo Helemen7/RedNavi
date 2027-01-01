@@ -63,7 +63,7 @@ system_profiler SPDisplaysDataType
 
 The first must say `"rednavi-defaults" = Yes`. The second must show your card with Metal support and your monitor. Resolution and refresh rate are in System Settings > Displays.
 
-Hardware video decoding (H.264 and HEVC; VP9 and AV1 were checked on the RX 7600; not tried on the RX 7600 XT) needs nothing more: `ioreg -rn RedNaviProbe -l | grep vcn-ready` says `Yes` when it is available.
+Hardware video decoding (H.264 and HEVC; VP9 and AV1 were checked on the RX 7600 and the RX 7700 XT; not tried on the RX 7600 XT) needs nothing more: `ioreg -rn RedNaviProbe -l | grep vcn-ready` says `Yes` when it is available.
 
 ## If something goes wrong
 
