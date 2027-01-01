@@ -1,0 +1,50 @@
+RADV: align the reference pictures of VP9 to 64, as ac_vcn_dec_dpb_alignment() says.
+radv_video_get_profile_alignments() knew the 64 only for HEVC Main 10, and VP9 got 32. A 10-bit stream
+whose width, rounded up to 32, is an odd multiple of 32 (854, 1366, 1440) then decoded wrong.
+Against Mesa bd830ce. Licence: Mesa's (MIT).
+
+diff --git a/src/amd/vulkan/radv_video.c b/src/amd/vulkan/radv_video.c
+index 568dbaf..bdce164 100644
+--- a/src/amd/vulkan/radv_video.c
++++ b/src/amd/vulkan/radv_video.c
+@@ -43,9 +43,9 @@ set_reg(struct radv_cmd_buffer *cmd_buffer, unsigned reg, uint32_t val)
+ }
+ 
+ static uint32_t
+-radv_video_get_db_alignment(struct radv_physical_device *pdev, int width, bool is_h265_main_10_or_av1)
++radv_video_get_db_alignment(struct radv_physical_device *pdev, int width, bool needs_64)
+ {
+-   if (pdev->info.vcn_ip_version >= VCN_2_0_0 && width > 32 && is_h265_main_10_or_av1)
++   if (pdev->info.vcn_ip_version >= VCN_2_0_0 && width > 32 && needs_64)
+       return 64;
+    return 32;
+ }
+@@ -2065,7 +2065,7 @@ radv_video_get_profile_alignments(struct radv_physical_device *pdev, const VkVid
+                                   uint32_t *width_align_out, uint32_t *height_align_out)
+ {
+    vk_video_get_profile_alignments(profile_list, width_align_out, height_align_out);
+-   bool is_h265_main_10 = false;
++   bool needs_64 = false;
+ 
+    if (profile_list) {
+       for (unsigned i = 0; i < profile_list->profileCount; i++) {
+@@ -2073,13 +2073,16 @@ radv_video_get_profile_alignments(struct radv_physical_device *pdev, const VkVid
+             const struct VkVideoDecodeH265ProfileInfoKHR *h265_profile =
+                vk_find_struct_const(profile_list->pProfiles[i].pNext, VIDEO_DECODE_H265_PROFILE_INFO_KHR);
+             if (h265_profile->stdProfileIdc == STD_VIDEO_H265_PROFILE_IDC_MAIN_10)
+-               is_h265_main_10 = true;
++               needs_64 = true;
++         } else if (profile_list->pProfiles[i].videoCodecOperation == VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) {
++            /* As ac_vcn_dec_dpb_alignment(). With a pitch of an odd multiple of 32, 10-bit streams decode wrong. */
++            needs_64 = true;
+          }
+       }
+    } else
+-      is_h265_main_10 = true;
++      needs_64 = true;
+ 
+-   uint32_t db_alignment = radv_video_get_db_alignment(pdev, 64, is_h265_main_10);
++   uint32_t db_alignment = radv_video_get_db_alignment(pdev, 64, needs_64);
+    *width_align_out = MAX2(*width_align_out, db_alignment);
+    *height_align_out = MAX2(*height_align_out, db_alignment);
+ }
