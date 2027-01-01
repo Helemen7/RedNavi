@@ -1,7 +1,7 @@
 # The AIR to SPIR-V translator: licence options and the decision
 
 The plug-in receives Metal kernels as AIR (LLVM bitcode with Apple's metadata, in a `.metallib` container, read by `RedNaviMTL/metallib.c`) and RADV wants SPIR-V.
-**Decision (2026-11-05, project owner): use NullMoth's fork of metal2vulkan, kept in a repository of its own, [Helemen7/rn-air2spirv](https://github.com/Helemen7/rn-air2spirv)** (private for now), written in Rust, loaded by the plug-in at run time. The rest of this page is the reasoning. Something has to translate. `RedNaviMTL/rn_air.h` is the seam: the translator is a separate shared library, `librn_air2spirv.dylib`, found next to RADV and loaded with `dlopen`,
+**Decision (2026-11-05, project owner): use NullMoth's fork of metal2vulkan, kept in a repository of its own, [Helemen7/rn-air2spirv](https://github.com/rednavi-devs/rn-air2spirv)** (private for now), written in Rust, loaded by the plug-in at run time. The rest of this page is the reasoning. Something has to translate. `RedNaviMTL/rn_air.h` is the seam: the translator is a separate shared library, `librn_air2spirv.dylib`, found next to RADV and loaded with `dlopen`,
 with a four-line C interface. **Nothing of a translator is in this repository today.** (Of NullMoth's repository only the declaration headers of the Apple classes were looked at, once, and not used; see the project notes.) This page is what has to be decided before one is.
 
 ## What each candidate brings

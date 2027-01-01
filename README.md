@@ -30,7 +30,7 @@ Radeon RX 7800 XT, RX 7700 XT and RX 7600: native display, Vulkan through RADV, 
 
 No other card works: on those the driver only reads.
 
-**Join the community:** [Discord](https://discord.gg/7G3bVnKgQM) for questions, test results and hardware support (RX 7600, RX 7700 XT, APUs), and the [issues](https://github.com/Helemen7/RedNavi/issues) for the work itself. Testers with a Linux or Hackintosh machine are welcome: the first step, a read-only capture, is in [docs/ADDING_A_GPU.md](docs/ADDING_A_GPU.md).
+**Join the community:** [Discord](https://discord.gg/7G3bVnKgQM) for questions, test results and hardware support (RX 7600, RX 7700 XT, APUs), and the [issues](https://github.com/rednavi-devs/RedNavi/issues) for the work itself. Testers with a Linux or Hackintosh machine are welcome: the first step, a read-only capture, is in [docs/ADDING_A_GPU.md](docs/ADDING_A_GPU.md).
 
 **Support:** the [RedNavi Discord server](https://discord.gg/7G3bVnKgQM) is the only place where support for this driver is offered, and the only official place to ask for help with it, for any reason. No other Discord server, group or channel is affiliated with RedNavi or supports it.
 
@@ -62,7 +62,7 @@ RedNavi is built from scratch in my spare time. If this driver saves you time or
 > **Claiming the role:** after donating, DM me your transaction hash (TXID) on Discord (**@Helemen7**), and tell me whether and how you want to be listed.
 
 > [!WARNING]
-> The addresses above, in this README on `github.com/Helemen7/RedNavi`, are the **only** official ones. Nobody from the project will ever send you a different address in a DM.
+> The addresses above, in this README on `github.com/rednavi-devs/RedNavi`, are the **only** official ones. Nobody from the project will ever send you a different address in a DM.
 
 > [!CAUTION]
 > Beta builds are experimental, like the rest of the driver: they can hang or crash your machine, and supporting does not change that. Keep a backup EFI. The source code stays open for everyone under the licences described in [License](#license).
@@ -73,7 +73,7 @@ RedNavi is built from scratch in my spare time. If this driver saves you time or
 
 - **Display:** our own kext drives the DCN 3.2 display engine, with no GOP/VESA framebuffer; DisplayPort and HDMI, modes from the EDID up to 1920x1080 at 144 Hz, changed live from System Settings.
 - **Acceleration:** PSP, SMU, GFX, MES and SDMA firmware loaded by the kext; compute and graphics queues; Mesa's RADV (Vulkan) runs on top.
-- **Metal:** the plug-in in `RedNaviMTL/rt/` runs on steelbrain's [metal2vulkan](https://github.com/steelbrain/metal2vulkan) runtime, through [rn-air2spirv](https://github.com/Helemen7/rn-air2spirv). What works is in [docs/RUNTIME_PLUGIN.md](docs/RUNTIME_PLUGIN.md); the state before the change is on the branch [`legacy`](https://github.com/Helemen7/RedNavi/tree/legacy). WindowServer composes the desktop on the GPU through our plug-in; Brave with WebGL, Geekbench and DaVinci Resolve run. Not stable and not complete.
+- **Metal:** the plug-in in `RedNaviMTL/rt/` runs on steelbrain's [metal2vulkan](https://github.com/steelbrain/metal2vulkan) runtime, through [rn-air2spirv](https://github.com/rednavi-devs/rn-air2spirv). What works is in [docs/RUNTIME_PLUGIN.md](docs/RUNTIME_PLUGIN.md); the state before the change is on the branch [`legacy`](https://github.com/rednavi-devs/RedNavi/tree/legacy). WindowServer composes the desktop on the GPU through our plug-in; Brave with WebGL, Geekbench and DaVinci Resolve run. Not stable and not complete.
 - **Video:** VCN 4.0 decoding for applications that call VideoToolbox.
 
 Full status, milestone table, dates and known problems: [docs/STATUS.md](docs/STATUS.md).
