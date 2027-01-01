@@ -1,0 +1,73 @@
+# rednavi_vm_map_noflush=1: this branch alone, before and after
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2026-12-31, two boots
+# Before: RedNavi.kext 5F7E3DE3-4A5C-3B6B-A52E-76AD7F889AAB, main 8d440ee with the OpenGL default (#148), rednavi boot-args: rednavi_dp_modes=1
+# After:  RedNavi.kext 890894FA-41B9-3102-B27D-2DC3B2064E63, main 8d440ee with this branch (c58fc7a), rednavi boot-args: rednavi_dp_modes=1 rednavi_vm_map_noflush=1
+# Both: RedNaviFB.kext and RedNaviAccel2.kext of #148. Metal plug-in: main 3324346 with perf/plugin-pass-setup, newer metal2vulkan (6d23d863, PGO), RADV with -Dvideo-codecs=all (PGO)
+
+Before: newBufferWithBytesNoCopy and release, in a loop, three runs
+== imp 1
+     4 KB: create p50 381 p95 425 us | release p50 1 p95 7 us
+    64 KB: create p50 385 p95 432 us | release p50 1 p95 6 us
+   256 KB: create p50 403 p95 451 us | release p50 1 p95 3 us
+  1024 KB: create p50 460 p95 516 us | release p50 1 p95 2 us
+  8100 KB: create p50 1106 p95 1133 us | release p50 1 p95 5 us
+ 32768 KB: create p50 3635 p95 3819 us | release p50 2 p95 7 us
+newBuffer 64K+ shared: p50 11 p95 18 us
+newBuffer 64K+ private: p50 2 p95 1278 us
+== imp 2
+     4 KB: create p50 379 p95 417 us | release p50 1 p95 7 us
+    64 KB: create p50 384 p95 420 us | release p50 1 p95 6 us
+   256 KB: create p50 401 p95 464 us | release p50 1 p95 2 us
+  1024 KB: create p50 461 p95 523 us | release p50 1 p95 2 us
+  8100 KB: create p50 1105 p95 1145 us | release p50 1 p95 3 us
+ 32768 KB: create p50 3635 p95 3789 us | release p50 2 p95 4 us
+newBuffer 64K+ shared: p50 11 p95 19 us
+newBuffer 64K+ private: p50 3 p95 1304 us
+== imp 3
+     4 KB: create p50 380 p95 419 us | release p50 1 p95 8 us
+    64 KB: create p50 384 p95 421 us | release p50 1 p95 6 us
+   256 KB: create p50 395 p95 444 us | release p50 1 p95 6 us
+  1024 KB: create p50 459 p95 515 us | release p50 1 p95 2 us
+  8100 KB: create p50 1105 p95 1142 us | release p50 1 p95 2 us
+ 32768 KB: create p50 3635 p95 3860 us | release p50 2 p95 8 us
+newBuffer 64K+ shared: p50 11 p95 20 us
+newBuffer 64K+ private: p50 3 p95 2106 us
+
+After: the same
+== imp 1
+     4 KB: create p50 268 p95 304 us | release p50 1 p95 7 us
+    64 KB: create p50 265 p95 307 us | release p50 1 p95 6 us
+   256 KB: create p50 288 p95 331 us | release p50 1 p95 5 us
+  1024 KB: create p50 316 p95 530 us | release p50 1 p95 2 us
+  8100 KB: create p50 1086 p95 1114 us | release p50 1 p95 2 us
+ 32768 KB: create p50 3370 p95 4811 us | release p50 2 p95 8 us
+newBuffer 64K+ shared: p50 11 p95 21 us
+newBuffer 64K+ private: p50 2 p95 211 us
+== imp 2
+     4 KB: create p50 268 p95 312 us | release p50 1 p95 7 us
+    64 KB: create p50 272 p95 302 us | release p50 1 p95 6 us
+   256 KB: create p50 290 p95 343 us | release p50 1 p95 3 us
+  1024 KB: create p50 316 p95 537 us | release p50 1 p95 2 us
+  8100 KB: create p50 1085 p95 1153 us | release p50 1 p95 7 us
+ 32768 KB: create p50 3364 p95 3809 us | release p50 1 p95 9 us
+newBuffer 64K+ shared: p50 11 p95 19 us
+newBuffer 64K+ private: p50 3 p95 183 us
+== imp 3
+     4 KB: create p50 268 p95 312 us | release p50 1 p95 7 us
+    64 KB: create p50 273 p95 315 us | release p50 1 p95 6 us
+   256 KB: create p50 288 p95 334 us | release p50 1 p95 2 us
+  1024 KB: create p50 316 p95 530 us | release p50 1 p95 2 us
+  8100 KB: create p50 1084 p95 1145 us | release p50 1 p95 2 us
+ 32768 KB: create p50 3367 p95 3771 us | release p50 2 p95 10 us
+newBuffer 64K+ shared: p50 11 p95 20 us
+newBuffer 64K+ private: p50 2 p95 875 us
+
+After: remap 12     # private buffers made, filled, checked and freed for 12 s
+buffers 8816 (139.8 GB), checked 844.6 GB, failed to create 0, wrong words 0
+
+After: remap 10, two programs at once
+buffers 5592 (87.5 GB), checked 513.4 GB, failed to create 0, wrong words 0
+buffers 5488 (87.2 GB), checked 517.7 GB, failed to create 0, wrong words 0
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0

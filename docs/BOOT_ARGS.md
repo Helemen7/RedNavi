@@ -117,7 +117,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 | `rednavi_power_watch` | 0: no `smu-power` readings (watts, clocks, temperatures) once a second. | on |
 | `rednavi_vm_fragments` | 1: the page tables tell the card which parts of a video memory buffer are contiguous, up to 2 MB, so that one entry of its address cache (TLB) covers more than 4 KB. Meant for work that reads all over a large buffer. Run on one RX 7600: random reads of one cache line per 4 KB page over 64 MB went from 1.7 to 12.3 billion a second, copies did not change. | 0, every page on its own |
 | `rednavi_userptr_uc` | 1: host memory mapped uncached for the GPU; atomics other than add, exchange and compare-exchange are then lost. 0: cached. | 0 |
-| `rednavi_vm_map_noflush` | 1: no TLB flush after a mapping that only fills empty page table entries, as Linux does since GFX9; removing a mapping still flushes. Registering memory with the card takes less time: 233 instead of 395 us for one page in a loop on one RX 7600, where a test of 28200 buffers found no wrong word. | 0 |
+| `rednavi_vm_map_noflush` | 1: no TLB flush after a mapping that only fills empty page table entries, as Linux does since GFX9; removing a mapping still flushes. Registering memory with the card takes less time: 268 instead of 380 us for one page in a loop on one RX 7600, where a test of 19896 buffers found no wrong word. | 0 |
 | `rednavi_hdmi_modes` | 0: keep the mode the firmware chose. | modes from the EDID |
 | `rednavi_hdmi_switch` | 0: do not follow the cable to the other HDMI connector. | on |
 | `rednavi_kill_boot_fb` | What to do with a leftover firmware framebuffer (a second, nameless display). 0: keep it. **1 and 3 panic.** | 4, remove it |
