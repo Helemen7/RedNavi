@@ -409,6 +409,7 @@ struct rn_vk_video_session {
     AVFrame             *hw_frame;
     AVFrame             *sw_frame;
     AVFrame             *early_frame;       // the picture FFmpeg allocated for the packet being decoded, output at once (see rn_vk_get_buffer2)
+    AVBufferRef         *shown_token;       // AV1 and VP9, while the frames of a packet are received: that packet's opaque token
     rn_vk_video_picture_fn picture_output;
     void                *picture_ctx;
     uint8_t             *pkt_buf;
@@ -2122,8 +2123,9 @@ static int rn_output_frame_locked(rn_vk_video_session_t *s, AVFrame *f, rn_vk_vi
     if (f->format != AV_PIX_FMT_VULKAN) return -ENOTSUP;
 
     void *opaque = NULL;
-    if (f->opaque_ref && f->opaque_ref->data) {
-        rn_opaque_box_t *box = (rn_opaque_box_t *)f->opaque_ref->data;
+    const AVBufferRef *token = s->shown_token ? s->shown_token : f->opaque_ref;
+    if (token && token->data) {
+        rn_opaque_box_t *box = (rn_opaque_box_t *)token->data;
         opaque = box->frame_opaque;
     }
 
@@ -2164,8 +2166,8 @@ static int rn_output_early_locked(rn_vk_video_session_t *s, rn_vk_video_emit_fn 
 }
 
 // H.264 and HEVC: the frames FFmpeg returns were output already when their packet was decoded; only receive them, so that it can release its
-// references. AV1 and VP9: output each frame received (its opaque token is the packet's; for an AV1 show_existing_frame through
-// ffmpeg-av1-output-opaque.patch).
+// references. AV1 and VP9: output each frame received, for the packet just sent (shown_token). The token on the frame itself is the one of the packet that
+// decoded the picture: FFmpeg's VP9 decoder returns a show_existing_frame with it, and the client then never got the frame it was waiting for.
 static int rn_drain_frames_locked(rn_vk_video_session_t *s,
                                   rn_vk_video_emit_fn emit_cb,
                                   void *user_ctx,
@@ -2253,6 +2255,10 @@ int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
             rc = ctx->ff.avcodec_send_packet(session->avctx, session->pkt);
         }
     }
+    if (rc >= 0 && !rn_early_output(session) && session->pkt->opaque_ref) {
+        session->shown_token = ctx->ff.av_buffer_ref(session->pkt->opaque_ref);
+        if (!session->shown_token) rc = -ENOMEM;
+    }
     ctx->ff.av_packet_unref(session->pkt);
 
     if (rc < 0) {
@@ -2263,6 +2269,7 @@ int rn_vk_video_decode_submit_timed(rn_vk_video_session_t *session,
 
     rc = rn_output_early_locked(session, emit_cb, user_ctx);
     int rc2 = rn_drain_frames_locked(session, emit_cb, user_ctx, NULL);
+    ctx->ff.av_buffer_unref(&session->shown_token);
     pthread_mutex_unlock(&session->lock);
     return rc ? rc : rc2;
 }
