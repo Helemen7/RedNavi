@@ -22,7 +22,7 @@ One download, `RedNavi`, for all three cards, with one guide: [INSTALL.md](INSTA
 
 ## Differences on the other cards
 
-- **RX 7700 XT:** the accelerator no longer waits 30 seconds, so the GPU draws the desktop from the login screen on. If the start hangs, see [INSTALL.md](INSTALL.md). The tester ran DisplayPort up to 3440x1440 at 240 Hz; modes above 340 MHz pixel clock, that one included, need the boot-arg `rednavi_dp_modes=1`. HDMI, moving the cable and video decoding have not been reported there.
+- **RX 7700 XT:** the accelerator no longer waits 30 seconds, so the GPU draws the desktop from the login screen on. If the start hangs, see [INSTALL.md](INSTALL.md). The tester ran DisplayPort up to 3440x1440 at 240 Hz; modes above 340 MHz pixel clock, that one included, need the boot-arg `rednavi_dp_modes=1`. The card decodes VP9 and AV1 clips, and a 3840x2160 VP9 film at 60 frames per second in Brave. HDMI and moving the cable have not been reported there.
 - **RX 7600:** no video decoding.
 - On the RX 7600 only earlier builds have run, not the common one.
 
