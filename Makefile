@@ -319,6 +319,8 @@ test:
 	./build/navi33_fb_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/vram_pool_test.cpp -o build/vram_pool_test
 	./build/vram_pool_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/va_maps_test.cpp -o build/va_maps_test
+	./build/va_maps_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/vmid_sched_test.cpp -o build/vmid_sched_test
 	./build/vmid_sched_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/boost_test.cpp -o build/boost_test
