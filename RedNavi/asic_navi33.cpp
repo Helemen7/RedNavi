@@ -13,6 +13,10 @@ static const struct rn_asic_board kNavi33Boards[] = {
     // inherit_gop 1: the probe reads the pipe the GOP lit (navi33_dcn321.h) and publishes its surface as the framebuffer (RedNaviProbe::inheritGopPipe).
     {0x7480, "AMD Radeon RX 7600", 8192, nullptr, 0, {0, 0, 0, 0, 0, 0}, 8128, 0, {0, 0, 0, 0, 0, 0},
      nullptr, 0, {{0, 0, 0}, {0, 0, 0}}, 0, 1},
+    // RX 7600 XT (16 GB Navi 33): same PCI ID 1002:7480 and Navi 33 IP blocks as the 8 GB RX 7600, 16384 MB VRAM (~16368 MB via RCC_CONFIG_MEMSIZE).
+    // PSP TMR placed 64 MB below nominal top of VRAM (16320 MB = 0x3fc000000, mirroring the 8 GB RX 7600 layout; override via rednavi_psp_tmr_off_mb if needed).
+    {0x7480, "AMD Radeon RX 7600 XT", 16384, nullptr, 0, {0, 0, 0, 0, 0, 0}, 16320, 0, {0, 0, 0, 0, 0, 0},
+     nullptr, 0, {{0, 0, 0}, {0, 0, 0}}, 0, 1},
     {0, nullptr, 0, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0},
 };
 
