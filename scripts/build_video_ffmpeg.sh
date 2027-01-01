@@ -17,6 +17,7 @@ echo "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3  $archive
 tar xf "$archive"
 cd "ffmpeg-$version"
 patch -p1 < "$root/RedNaviVideo/ffmpeg-av1-output-opaque.patch"
+patch -p1 < "$root/RedNaviVideo/ffmpeg-vulkan-frames-context.patch"
 ./configure --prefix="$prefix" --install-name-dir=@loader_path --cc=clang \
     --disable-autodetect --disable-everything --disable-programs --disable-doc \
     --disable-network --disable-avdevice --disable-avformat --disable-avfilter \
