@@ -18,3 +18,38 @@ static inline uint32_t rn_fence_wait_us(uint32_t step) {
     if (step < 76) return 15;
     return step < kFenceWaitSteps ? 25 : 0;
 }
+
+// When the job of a longer wait ended, in us from the first look: after `from`, the last look that found it running, and by `to`, the one that found it done.
+struct FenceWaitEnd {
+    uint32_t from {0}, to {0};
+    bool near(const FenceWaitEnd &o) const { return from <= o.to + 6 && o.from <= to + 6; }
+};
+
+// The last two longer waits of a connection. A program that waits for one job after the other often waits for the same time again; a sleep of 12 us, about 14.5 in fact, would then
+// miss the end of the job by the same amount every time. Waits that end in the busy part do not count.
+struct FenceWaitHistory {
+    FenceWaitEnd last, before;
+    void note(const FenceWaitEnd &e) { if (e.to > 72) { before = last; last = e; } }
+    FenceWaitEnd guess() const { return before.to && last.near(before) ? last : FenceWaitEnd(); }     // to == 0: the two do not agree
+};
+
+// One wait. With a guess the sleeps end 4 us before it and the fence is looked at every 3 us from there until 10 us after it. That costs up to 25 us of CPU, 35 when the guess is
+// wrong, and 45 the first time, when it comes from two sleeps. These pauses are extra, the steps go on afterwards where they were.
+struct FenceWait {
+    uint64_t startNs {0};
+    uint32_t steps {0}, looked {0};
+    FenceWaitEnd guess;
+    // The next pause in us after a look `elapsed` us into the wait; 0 when the short steps are used up.
+    uint32_t pause(uint32_t elapsed) {
+        looked = elapsed;
+        const uint32_t us = rn_fence_wait_us(steps);
+        if (guess.to && us >= 12) {
+            const uint32_t from = guess.from > 4 ? guess.from - 4 : 0;
+            if (elapsed >= from && elapsed < guess.to + 10) return 3;
+            if (elapsed < from && elapsed + us + 3 > from) return from - elapsed >= 15 ? from - elapsed - 3 : 5;     // the sleep ends about 3 us late
+        }
+        if (us) steps++;
+        return us;
+    }
+    FenceWaitEnd end(uint32_t elapsed) const { return {looked, elapsed}; }
+};
