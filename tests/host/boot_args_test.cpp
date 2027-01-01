@@ -54,6 +54,12 @@ int main() {
     check("RX 7600: no defaults off the board", !rn_boot_arg(RN_BOOT_NONE, "rednavi_ladder33", &v, sizeof(v)) && v == 77);
     check("Navi 32: no ladder33", !rn_boot_arg(RN_BOOT_NAVI32, "rednavi_ladder33", &v, sizeof(v)) && v == 77);
     check("Navi 32: rednavi_fb", rn_boot_arg(RN_BOOT_NAVI32, "rednavi_fb", &v, sizeof(v)) && v == 1);
+    check("Navi 32: rednavi_vm_fragments", rn_boot_arg(RN_BOOT_NAVI32, "rednavi_vm_fragments", &v, sizeof(v)) && v == 1);
+    given["rednavi_vm_fragments"] = 0;
+    check("Navi 32: rednavi_vm_fragments=0 turns it off", rn_boot_arg(RN_BOOT_NAVI32, "rednavi_vm_fragments", &v, sizeof(v)) && v == 0);
+    given.clear();
+    v = 77;
+    check("RX 7600: rednavi_vm_fragments stays opt-in", !rn_boot_arg(RN_BOOT_NAVI33, "rednavi_vm_fragments", &v, sizeof(v)) && v == 77);
     for (const auto &a : kRNBootDefaultsNavi33)
         for (const auto &b : kRNBootDefaultsNavi33)
             if (&a != &b && !strcmp(a.name, b.name)) check(a.name, false);

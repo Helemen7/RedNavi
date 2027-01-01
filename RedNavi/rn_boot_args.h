@@ -39,8 +39,8 @@ static const struct rn_boot_default kRNBootDefaults[] = {
     {"rednavi_gfx_queue", 1}, {"rednavi_gfx_cg", 1},
     // Video decoding (VCN); needs vcn_fw.h, without which only this stage is missing
     {"rednavi_vcn", 3},
-    // Programs: who may open the GPU, and how much host memory it may wire
-    {"rednavi_uc_anyone", 1}, {"rednavi_bo_budget_mb", 4096},
+    // Programs: who may open the GPU, how much host memory it may wire, and one TLB entry for up to 2 MB of a video memory buffer
+    {"rednavi_uc_anyone", 1}, {"rednavi_bo_budget_mb", 4096}, {"rednavi_vm_fragments", 1},
     // Display: inherit the pipe the firmware lit, all four connectors with hot plug, the framebuffer for macOS
     {"rednavi_hdmi", 1}, {"rednavi_dp_switch", 3}, {"rednavi_hpd_watch", 1}, {"rednavi_fb", 1}, {"rednavi_fb_exp", 63}, {"rednavi_fb_pmreg", 2},
     // Accelerator: these were verified together, not one by one
