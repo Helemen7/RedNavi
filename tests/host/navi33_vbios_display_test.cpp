@@ -4,6 +4,7 @@
 // Host tests for RedNavi/navi33_vbios_display.h (ATOM BIOS display object table parser).
 // Run with `make test`.
 
+#include "navi33_ddc_vbios.h"
 #include "navi33_vbios_display.h"
 
 #include <cstdint>
@@ -138,6 +139,27 @@ int main() {
     check(buildActiveLinkForConnector(*hdmi, false, &link) && link.type == LinkType::Dvi && link.digMode == 2u,
           "HDMI port with DVI sink drops to DVI mode");
     check(!buildActiveLinkForConnector(*dp, true, &link), "DP connector refused by TMDS builder");
+
+    // The I2C line of an HDMI connector (navi33_ddc_vbios.h): the HDMI port here is DIG 0, HPD 2, line 0.
+    check(hdmiDdcLine(t, 0u, 2u) == 0u, "DDC line from DIG and HPD");
+    check(hdmiDdcLine(t, 0xffu, 2u) == 0u && hdmiDdcLine(t, 0u, 0xffu) == 0u, "DDC line from one of the two");
+    check(hdmiDdcLine(t, 1u, 0u) == 0xffu, "no DDC line for a DisplayPort connector");
+    check(hdmiDdcLine(t, 0xffu, 0xffu) == 0xffu, "no DDC line for an unknown connector");
+    check(hdmiDdcLine(ConnectorTable {}, 0u, 2u) == 0xffu, "no DDC line from an invalid table");
+    {
+        ConnectorTable two {};
+        two.valid = true;
+        two.count = 2u;
+        for (uint8_t i = 0; i < 2u; i++) {
+            two.entries[i].valid = true;
+            two.entries[i].linkType = LinkType::Hdmi;
+            two.entries[i].dig = i;
+            two.entries[i].hpdSel = i;
+            two.entries[i].ddcLine = static_cast<uint8_t>(i + 1u);
+        }
+        check(hdmiDdcLine(two, 1u, 1u) == 2u, "the connector that agrees on both wins");
+        check(hdmiDdcLine(two, 0u, 1u) == 0xffu, "two connectors with different lines are ambiguous");
+    }
 
     // 4. Parse v1.4 ROM with separate encoder record.
     buildSyntheticRom(rom, 4u);
