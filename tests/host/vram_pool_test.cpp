@@ -29,13 +29,17 @@ int main() {
 
     VramPool none;
     none.add(0, MB);
-    CHECK(!none.alloc(4096, &off) && none.totalPages == 0);
+    CHECK(!none.alloc(4096, &off) && none.totalPages == 0 && none.usedBytes() == 0 && none.freeBytes() == 0);
 
     VramPool p = fresh();                                 // ranges added in any order, touching ones merge
     p.add(64 * MB, 64 * MB); p.add(0, 16 * MB); p.add(128 * MB, 64 * MB);
     check(p);
     CHECK(p.n == 2 && p.totalPages == 144 * MB / 4096);
+    CHECK(p.usedBytes() == 0 && p.freeBytes() == 144 * MB);
     CHECK(p.alloc(128 * MB, &off) && off == 64 * MB);
+    CHECK(p.usedBytes() == 128 * MB && p.freeBytes() == 16 * MB);
+    p.release(off, 128 * MB);
+    CHECK(p.usedBytes() == 0 && p.freeBytes() == 144 * MB);
 
     p = fresh();                                          // 2 MB alignment keeps the skipped pages; without an aligned place the plain first fit serves
     p.add(4096, 8 * MB);

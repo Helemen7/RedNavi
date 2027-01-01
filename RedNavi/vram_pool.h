@@ -26,6 +26,9 @@ struct VramPool {
     uint32_t n {0};
     uint64_t totalPages {0}, freePages {0};
 
+    uint64_t freeBytes() const { return freePages * 4096; }
+    uint64_t usedBytes() const { return (totalPages - freePages) * 4096; }
+
     void add(uint64_t base, uint64_t bytes) {
         if (!seg || !bytes) return;
         totalPages += bytes / 4096;
