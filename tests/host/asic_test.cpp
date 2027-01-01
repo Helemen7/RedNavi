@@ -184,7 +184,9 @@ static void testRealNavi33() {
     CHECK(rn_mmhub_is_302(t.data(), len));
     CHECK(board && board->write_ok == 0 && !board->replay && board->psp_tmr_mb == 8128 && (uint64_t)board->psp_tmr_mb < board->vram_mb);
     CHECK(a && a->drm_info && a->drm_info->dev_info[0] == 0x80 && a->drm_info->dev_info[1] == 0x74 && a->drm_info->fw_count == 16);
-    CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 16368));       // right ID, the memory of another card
+    const rn_asic_board *board16 = nullptr;
+    const rn_asic *a16 = rn_asic_lookup(t.data(), len, 0x7480, &board16, 16368);
+    CHECK(a16 && !strcmp(a16->name, "Navi 33") && board16 && !strcmp(board16->model, "AMD Radeon RX 7600 XT") && board16->vram_mb == 16384 && board16->psp_tmr_mb == 16320 && board16->write_ok == 0 && board16->inherit_gop == 1);
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 4080));
 }
 

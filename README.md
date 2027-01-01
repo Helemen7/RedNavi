@@ -142,6 +142,7 @@ Please post decoded output in an issue, together with your board and BIOS settin
 - **merika** ([@szaaamerik](https://github.com/szaaamerik)) - RX 7800 XT (Sapphire). Found the cause of the boot hangs, captured an HDMI to VGA adapter on Linux, wrote the coding rules. "Big thanks to @merika for finding out the cause for the boot hangs, I have had this problem for months. Deserved that contributor role." (Helemen7)
 - **vv1raq** — OpenGL probe for fixed-function point size, geometry shaders and transform feedback (#79).
 - **Felipe Eliseu** — RX 7600 (Navi 33) on macOS 26.7.5: the probe says when the compute ring test was skipped instead of publishing a result of zeros, tested on their card.
+- **Omar Hany Kasban** ([@SteavenGamerYT](https://github.com/SteavenGamerYT)) — RX 7600 XT 16 GB (Navi 33) on macOS 26.7.5: 16 GB Navi 33 ASIC row, DCN 3.2.1 VBIOS HDMI DDC line fallback, and hardware testing on dual 1080p displays.
 
 
 ## Contributing
