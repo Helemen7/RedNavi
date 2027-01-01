@@ -8461,7 +8461,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         case AMDGPU_INFO_VRAM_USAGE: case AMDGPU_INFO_VIS_VRAM_USAGE: {
             const VramPool &p = r->query == AMDGPU_INFO_VIS_VRAM_USAGE ? gpuOwner->visPool : gpuOwner->devPool;
             const uint64_t v = r->query == AMDGPU_INFO_VIS_VRAM_USAGE ? (p.totalPages - p.freePages) * 4096
-                                                                      : (gpuOwner->devPool.totalPages - gpuOwner->devPool.freePages + gpuOwner->visPool.totalPages - gpuOwner->visPool.freePages) * 4096;
+                                                                      : gpuOwner->devPool.usedBytes() + gpuOwner->visPool.usedBytes();
             putOut(out, outSize, &v, sizeof(v));
             return kIOReturnSuccess;
         }
@@ -11047,6 +11047,8 @@ void RedNaviProbe::powerStepManaged() {
 // framework's session on macOS 15.7.3), and the family does not fill that key. It is the finished jobs' GPU time over the last interval, so the two queues together can pass 100
 // and are cut there, and a long job counts in the interval it ends in. The SMU's own activity figure is not used: it covers the whole block and it read 100
 // on an idle desktop until the second SDMA engine was started (rn_gfx_clock_gating).
+// vramUsedBytes and vramFreeBytes are the VRAM that programs have and can still get, as AMDGPU_INFO_VRAM_USAGE answers Vulkan. What the kext keeps for itself is in neither, so the
+// two together are less than the card has. The pools are read without boLock, like there: a buffer that comes or goes meanwhile is in the next reading.
 void RedNaviProbe::publishUtilization() {
     uint64_t t, now;
     clock_get_uptime(&t);
@@ -11065,6 +11067,10 @@ void RedNaviProbe::publishUtilization() {
         OSDictionary *stats = old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(1);
         if (stats) {
             rnPublishOne(stats, "Device Utilization %", pct);
+            if (devPool.totalPages + visPool.totalPages) {
+                rnPublishOne(stats, "vramUsedBytes", devPool.usedBytes() + visPool.usedBytes());
+                rnPublishOne(stats, "vramFreeBytes", devPool.freeBytes() + visPool.freeBytes());
+            }
             accel->setProperty("PerformanceStatistics", stats);
             stats->release();
         }
