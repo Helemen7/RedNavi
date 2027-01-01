@@ -24,7 +24,7 @@ Radeon RX 7800 XT, RX 7700 XT and RX 7600: native display, Vulkan through RADV, 
 | Card | State | Guide |
 |---|---|---|
 | **RX 7800 XT** | The development card. Starts without boot-args; GPU-drawn desktop, Metal, video decoding | [INSTALL.md](docs/INSTALL.md) |
-| **RX 7700 XT** | Runs on one tester's card, up to 3440x1440 at 240 Hz (with `rednavi_dp_modes=1`). The accelerator starts 30 seconds late, because the start hung there without the wait | [INSTALL.md](docs/INSTALL.md) |
+| **RX 7700 XT** | Runs on one tester's card, up to 3440x1440 at 240 Hz (with `rednavi_dp_modes=1`) | [INSTALL.md](docs/INSTALL.md) |
 | **RX 7600** | Earlier builds run on testers' cards. Video decoding checked on one of them | [INSTALL.md](docs/INSTALL.md) |
 | **RX 7600 XT** | Runs on one tester's card, two 1080p monitors on macOS 26.7.5 | [INSTALL.md](docs/INSTALL.md) |
 
