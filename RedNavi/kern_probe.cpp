@@ -100,6 +100,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include "fence_wait.h"
 #include "gfx11.h"
 #include "rn_uapi.h"
 #include "va_maps.h"
@@ -8117,17 +8118,12 @@ int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
 // through the GART, a way to hand the compute queue a command buffer, and a fence wait. Every buffer belongs to the connection that
 // created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. The caller is still trusted
 // with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
-// Adaptive GPU fence poll (2042 us of spinning before 1 ms sleeps; `ms` counts only sleeps):
-//   0..15: 16 x 2 us (32 us), 16..47: 32 x 5 us (192 us), 48..87: 40 x 15 us (792 us), 88..137: 50 x 25 us (2042 us).
-// The ceiling matters: jobs of 1 to 2 ms are common, and at 992 us they slept a whole millisecond or more. Geekbench 7 on the RX 7800 XT: 101000 with 992 us, 110700 with 2042 us.
-#define RN_WAIT_SPIN_LIMIT 138u
-#define RN_WAIT_STEP(spins, ms) do { \
-    if ((spins) < 16)                      { IODelay(2);  (spins)++; } \
-    else if ((spins) < 48)                 { IODelay(5);  (spins)++; } \
-    else if ((spins) < 88)                 { IODelay(15); (spins)++; } \
-    else if ((spins) < RN_WAIT_SPIN_LIMIT) { IODelay(25); (spins)++; } \
-    else                                   { IOSleep(1);  (ms)++;    } \
-} while (0)
+static uint32_t fenceWaitElapsed(const FenceWait &w) { return static_cast<uint32_t>((rn_now_ns() - w.startNs) / 1000); }
+// One pause of the GPU fence poll: the short steps of fence_wait.h, then sleeps of 1 ms; `ms` counts only those.
+static void fenceWaitPause(FenceWait &w, uint32_t &ms) {
+    if (const uint32_t us = w.pause(fenceWaitElapsed(w))) IODelay(us);
+    else { IOSleep(1); ms++; }
+}
 
 class IOAccelRedNaviClient : public IOUserClient {
     OSDeclareDefaultStructors(IOAccelRedNaviClient)
@@ -8139,6 +8135,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     IOLock *lock {nullptr};
     bool closing {false};
     uint32_t waiters {0};
+    FenceWaitHistory waitHistory;                  // under `lock`
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
     uint32_t boUsed {0};
     VaMaps maps;                                   // what is mapped in this connection's address space
@@ -8522,30 +8519,34 @@ class IOAccelRedNaviClient : public IOUserClient {
 
     // Unlocked micro-poll of the wired fence page: while waiters > 0, clientClose() blocks before freeAll()
     // can release bos[fenceIdx], cutting IOLock contention between wait and submit threads.
-    void waitFenceStep(bool haveSeq, uint32_t waitSeq, uint32_t &spins, uint32_t &ms) {
+    void waitFenceStep(bool haveSeq, uint32_t waitSeq, FenceWait &w, uint32_t &ms) {
         const uint8_t *const fenceBase = (haveSeq && fenceIdx >= 0 && gpuOwner && gpuOwner->bos[fenceIdx].md)
             ? static_cast<const uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy())
             : nullptr;
+        if (!w.startNs) { w.startNs = rn_now_ns(); if (fenceBase) w.guess = waitHistory.guess(); }
+        FenceWaitEnd end;
         waiters++;
         IOLockUnlock(lock);
-        if (fenceBase && spins < RN_WAIT_SPIN_LIMIT) {
+        if (fenceBase && w.steps < kFenceWaitSteps) {
             const volatile uint32_t *const fw = reinterpret_cast<const volatile uint32_t *>(fenceBase + ringOf(waitSeq) * 8);
-            for (uint32_t k = 0; k < 8 && spins < RN_WAIT_SPIN_LIMIT; ++k) {
-                RN_WAIT_STEP(spins, ms);
+            for (uint32_t k = 0; k < 8 && w.steps < kFenceWaitSteps; ++k) {
+                fenceWaitPause(w, ms);
                 if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE) ||
-                    !__atomic_load_n(&gpuOwner->gpuLive, __ATOMIC_ACQUIRE) ||
-                    seqDone(*fw, waitSeq)) break;
+                    !__atomic_load_n(&gpuOwner->gpuLive, __ATOMIC_ACQUIRE)) break;
+                if (seqDone(*fw, waitSeq)) { end = w.end(fenceWaitElapsed(w)); break; }
             }
         } else {
-            RN_WAIT_STEP(spins, ms);
+            fenceWaitPause(w, ms);
         }
         IOLockLock(lock);
         waiters--;
+        waitHistory.note(end);                     // nothing when it is not over
     }
 
     // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
     IOReturn syncWaitOne(uint32_t handle, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
-        uint32_t ms = 0, spins = 0;
+        uint32_t ms = 0;
+        FenceWait w;
         for (;;) {
             if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) return kIOReturnNotOpen;
             Syncobj *sp = findSync(handle);
@@ -8555,7 +8556,7 @@ class IOAccelRedNaviClient : public IOUserClient {
             if (ms >= timeoutMs) return kIOReturnTimeout;
             uint32_t waitSeq = 0;
             const bool haveSeq = !availableOnly && pendingSeqFor(*sp, point, &waitSeq);
-            waitFenceStep(haveSeq, waitSeq, spins, ms);
+            waitFenceStep(haveSeq, waitSeq, w, ms);
         }
     }
 
@@ -8838,10 +8839,11 @@ public:
                 const uint32_t half = ring ? 0x20000000u : 0x40000000u;
                 if ((in->seq & mask) == 0 || (ring && !submitted) || ((submitted - in->seq) & mask) >= half) break;   // never submitted
                 const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
-                uint32_t ms = 0, spins = 0, nextCheck = 50;
+                uint32_t ms = 0, nextCheck = 50;
+                FenceWait w;
                 bool aborted = false;
                 while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
-                    waitFenceStep(true, in->seq, spins, ms);
+                    waitFenceStep(true, in->seq, w, ms);
                     if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { aborted = true; break; }   // the connection is being closed on another thread, or the GPU went away, while the lock was dropped
                     if (ms >= nextCheck && ring != 2) {                      // the VCN has no reset yet: the wait times out
                         nextCheck = ms + 100;
@@ -9007,7 +9009,8 @@ public:
                 const bool all = in->flags & RN_UC_SYNCOBJ_WAIT_ALL, forSubmit = in->flags & RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, availOnly = in->flags & RN_UC_SYNCOBJ_WAIT_AVAILABLE;
                 const uint64_t ns = static_cast<uint64_t>(in->timeout_nsec) > 10000000000ull ? 10000000000ull : static_cast<uint64_t>(in->timeout_nsec);
                 const uint32_t timeoutMs = static_cast<uint32_t>(ns / 1000000);
-                uint32_t ms = 0, spins = 0, nextCheck = 50;
+                uint32_t ms = 0, nextCheck = 50;
+                FenceWait w;
                 for (;;) {
                     if (closing || !gpuOwner || !gpuOwner->gpuLive || fenceIdx < 0) { rc = kIOReturnNotOpen; break; }
                     uint32_t nDone = 0, first = 0xffffffffu;
@@ -9034,7 +9037,7 @@ public:
                         Syncobj *s0 = findSync(in->handles[0]);
                         if (s0 && s0->used) haveSeq = pendingSeqFor(*s0, in->points[0], &waitSeq);
                     }
-                    waitFenceStep(haveSeq, waitSeq, spins, ms);
+                    waitFenceStep(haveSeq, waitSeq, w, ms);
                     if (ms >= nextCheck && !closing && gpuOwner && gpuOwner->gpuLive) {
                         nextCheck = ms + 100;
                         IOLockLock(gpuOwner->queueLock);

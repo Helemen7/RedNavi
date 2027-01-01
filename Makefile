@@ -307,6 +307,8 @@ test:
 	./build/core_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Wold-style-cast -fsanitize=address,undefined -Icompat/include tests/host/wait_test.cpp -pthread -o build/wait_test
 	./build/wait_test
+	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/fence_wait_test.cpp -o build/fence_wait_test
+	./build/fence_wait_test
 	python3 -I tests/host/core_misuse_test.py
 	clang++ -std=c++17 -Wall -DRN_HOST_TEST -Icompat/include tests/host/compat_test.cpp tests/host/host_hooks.cpp \
 		compat/src/rn_slab.cpp compat/src/rn_firmware.cpp compat/src/rn_reg.cpp -o build/compat_test
