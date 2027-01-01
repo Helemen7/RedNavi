@@ -1011,6 +1011,20 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
     meta->emitted = NO;
     meta->outputHandler = outputHandler ? _Block_copy((__bridge const void *)outputHandler) : NULL;
 
+    // For asynchronous decodes, copy the compressed packet bytes synchronously before returning:
+    // clients such as VLC wrap caller-owned buffers in CMBlockBufferCreateWithMemoryBlock(..., kCFAllocatorNull)
+    // and free the backing memory immediately after VTDecompressionSessionDecodeFrame returns.
+    NSMutableData *asyncCopy = nil;
+    if (async) {
+        asyncCopy = [NSMutableData dataWithLength:totalLen];
+        if (!asyncCopy ||
+            CMBlockBufferCopyDataBytes(blockBuf, 0, totalLen, asyncCopy.mutableBytes) != noErr) {
+            meta->emitted = YES;
+            rn_vt_meta_release(meta);
+            return kVTVideoDecoderBadDataErr;
+        }
+    }
+
     __block OSStatus status = noErr;
     void (^work)(void) = ^{
         if (atomic_load(&s->_invalidated) || !s->_vkSession) {
@@ -1018,14 +1032,21 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
             rn_vt_meta_release(meta);
             return;
         }
-        char *data = NULL;
+        const char *data = NULL;
         size_t contiguous = 0;
         __attribute__((objc_precise_lifetime)) NSMutableData *copy = nil;
-        if (CMBlockBufferGetDataPointer(blockBuf, 0, &contiguous, NULL, &data) || contiguous != totalLen) {
-            copy = [NSMutableData dataWithLength:totalLen];
-            if (copy && CMBlockBufferCopyDataBytes(blockBuf, 0, totalLen, copy.mutableBytes) == noErr)
-                data = copy.mutableBytes;
-            else data = NULL;
+        if (asyncCopy) {
+            data = (const char *)asyncCopy.bytes;
+        } else {
+            char *ptr = NULL;
+            if (CMBlockBufferGetDataPointer(blockBuf, 0, &contiguous, NULL, &ptr) == noErr &&
+                contiguous == totalLen) {
+                data = ptr;
+            } else {
+                copy = [NSMutableData dataWithLength:totalLen];
+                if (copy && CMBlockBufferCopyDataBytes(blockBuf, 0, totalLen, copy.mutableBytes) == noErr)
+                    data = (const char *)copy.bytes;
+            }
         }
         s->_pendingOutputs = [NSMutableArray array];
         if (data) {
@@ -1044,11 +1065,7 @@ static OSStatus rn_vt_decode_common(RedNaviVTSession *s,
     };
 
     if (async) {
-        CFRetain(sampleBuffer);
-        dispatch_async(s->_decodeQueue, ^{
-            work();
-            CFRelease(sampleBuffer);
-        });
+        dispatch_async(s->_decodeQueue, work);
         return noErr;
     }
 
