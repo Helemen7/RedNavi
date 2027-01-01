@@ -203,7 +203,7 @@ For work on the driver. They publish properties on the `RedNaviProbe` node or ch
 | `rednavi_accel2_pipe_retain` | 0: leaves out the extra reference of the hand-made client. WindowServer's exit then panicked the kernel. |
 | `rednavi_accel2_legacy_pipe` | Apple's legacy pipe class. Only with `rednavi_accel2_pipe_class=0`. |
 | `rednavi_accel2_headless` | 1: reports the family's own answer to "headless?". |
-| `rednavi_accel2_delay` | Seconds to wait before the display bring-up. Not given: 30 on the RX 7700 XT, where the start hung without the wait on 2026-12-23, and 0 on the RX 7800 XT. With a wait WindowServer has already chosen to draw the desktop with the CPU: `sudo killall -9 WindowServer` (it ends the session) makes it use the GPU. The default for the RX 7700 XT has not been booted yet; the same value as a boot-arg has. |
+| `rednavi_accel2_delay` | Seconds to wait before the display bring-up. Not given: 0. Until 2027-01 it was 30 on the RX 7700 XT, where the start hung without the wait on 2026-12-23; with `rednavi_accel2_delay=0` the same card started 10 times out of 10 on 2027-01-01 (`docs/logs/navi32/rx7700xt-gigabyte/macOS/start-without-the-wait.txt`). With a wait WindowServer has already chosen to draw the desktop with the CPU: `sudo killall -9 WindowServer` (it ends the session) makes it use the GPU. |
 | `rednavi_accel2_wait` | 1: start only after the probe has finished. |
 | `rednavi_accel2_regwait` | 1: register only after the probe has finished. |
 | `rednavi_accel2_wsaa` | Walks through the WindowServer transitions and logs them. |

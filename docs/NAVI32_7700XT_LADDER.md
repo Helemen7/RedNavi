@@ -4,7 +4,11 @@ State (2026-12-22): **all five rungs pass on the RX 7700 XT** (Gigabyte 1458:241
 
 The ladder is finished, and the row of the board now has `write_ok` 1: the board starts like an RX 7800 XT, and `rednavi_ladder32` no longer does anything. **The first full start (2026-12-23, 3440x1440 at 60 Hz on DisplayPort) stopped on the splash screen.** The splash was drawn at the right size, so the display takeover worked; the bar stayed on LOADING for more than two minutes and the machine did not answer over the network. The cause is not known: there was no panic report, and the NVRAM of that machine still held the trace of an older boot, so the last step is not known either. `rednavi_safe=1` brought the desktop back. `rednavi_progress` puts the steps or the panic text on the screen (tested by the host tests only so far).
 
-Later the same day, reported by the tester: without `debug=0x100` the machine restarts by itself in each of 5 boots, about 30 s from the handover to the next OpenCore screen, so a panic is likely; no panic report was found. With `rednavi_accel2_delay=30` it reaches the desktop at 3440x1440 at 60 Hz and `rn_test` passes, but WindowServer has already chosen the software compositor. After `sudo killall -9 WindowServer` the desktop is composited by the GPU. So the card, the queues and the Metal path work, and what fails depends on the accelerator being registered early in the boot. What follows is how it got there, in builds where `write_ok` was 0 and the probe only read. `rednavi_ladder32=N` opened the write stages up to rung N, one boot at a time, without changing the picture. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
+Later the same day, reported by the tester: without `debug=0x100` the machine restarts by itself in each of 5 boots, about 30 s from the handover to the next OpenCore screen, so a panic is likely; no panic report was found. With `rednavi_accel2_delay=30` it reaches the desktop at 3440x1440 at 60 Hz and `rn_test` passes, but WindowServer has already chosen the software compositor. After `sudo killall -9 WindowServer` the desktop is composited by the GPU. So the card, the queues and the Metal path work, and what fails depends on the accelerator being registered early in the boot.
+
+**2027-01-01: the wait is gone.** With `rednavi_accel2_delay=0` the same card started 10 times out of 10, each time with the desktop drawn by the GPU from the first WindowServer on (`docs/logs/navi32/rx7700xt-gigabyte/macOS/start-without-the-wait.txt`). On 2026-12-26 a test build that waited 1 s had hung on the splash screen in its second start; its `RedNaviAccel2.kext` was from before 61e9f19 (the display bring-up waits for the pipe, not for 1 ms). That change is the likely cure, not a proven one: no trace of a hang names the step.
+
+What follows is how it got there, in builds where `write_ok` was 0 and the probe only read. `rednavi_ladder32=N` opened the write stages up to rung N, one boot at a time, without changing the picture. It is the ladder of the RX 7600 (`docs/NAVI33_LADDER.md`, same code: `runLadder`) under another name.
 
 ## What is the same as the RX 7800 XT, and what is not
 
@@ -122,7 +126,7 @@ Reported by them on 2026-12-23 and 2026-12-24, on macOS 26.7.5 with `rednavi_acc
 - DisplayPort mode changes between 1920x1080 at 60 Hz and 3440x1440 at 60, 120 and 240 Hz (#53), and 240 Hz with DSC at 10 bits per colour (#56).
 - H.264 and HEVC encoding through VideoToolbox at 1920x1080, with the plug-in of #51.
 
-With the default boot-args the start hung on this card on 2026-12-23. The cause is not proven.
+With the default boot-args the start hung on this card on 2026-12-23. The cause is not proven. On 2027-01-01 it started 10 times out of 10 without the wait.
 
 Not run on the board, as far as reported: the driver's own DMCUB, hot plug, HDMI, video decoding, sleep.
 

@@ -137,7 +137,7 @@ static void testDrivesDisplay() {
     CHECK(!rn_board_drives_display(0x747E, 0));       // unread size: not a wildcard
     CHECK(!rn_board_drives_display(0x747E, 0xFFFFFFFF));   // a dead read of the register
     CHECK(rn_board_accel2_delay(0x747E, 16368) == 0);  // RX 7800 XT: registers at once
-    CHECK(rn_board_accel2_delay(0x747E, 12272) == 30); // RX 7700 XT
+    CHECK(rn_board_accel2_delay(0x747E, 12272) == 0);  // RX 7700 XT: the same
     CHECK(rn_board_accel2_delay(0x747E, 0) == 0);
     CHECK(rn_board_accel2_delay(0x7480, 8176) == 0);
     CHECK(rn_board_display(0x747E, 16368) == RN_DISPLAY_OWN);       // RX 7800 XT, RCC_CONFIG_MEMSIZE as read on the card

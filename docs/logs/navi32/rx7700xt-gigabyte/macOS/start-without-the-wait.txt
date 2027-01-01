@@ -1,0 +1,51 @@
+# The RX 7700 XT with and without the 30 s wait of the accelerator (rednavi_accel2_delay), 14 starts on 2027-01-01
+# Gigabyte RX 7700 XT (1002:747E), Ryzen 5 7500F, macOS 26.7.5, 3440x1440 at 240 Hz on DP-1
+# RedNavi.kext: the commit in the table; "a19a541+" is a19a541 with two DisplayPort commits that are not in main (shorter pauses in a mode change; in the last
+# four starts also the last mode set before WindowServer asks). RedNaviFB.kext and RedNaviAccel2.kext: release of 2026-12-27, which has 61e9f19;
+# their own source files are the same at 6edbe19, the boot-arg table they are built with is newer there.
+# Boot-args besides the one in the table: rednavi_dp_modes=1, rednavi_fan, rednavi_brightness=1; rednavi_vm_fragments=1 and rednavi_vm_map_noflush=1 in the
+# first start; rednavi_progress=1 in the ten starts without the wait, and the arguments of the two DisplayPort commits in the last five.
+
+# start     the kernel's first line in the system log
+# wait      "bring-up in N s" of RedNaviAccel2
+# bring-up  "display bring-up" of RedNaviAccel2, seconds on the kernel's clock
+# first     what the first WindowServer of the boot chose: "Software compositor activated" (CPU) or "Metal compositor activated" (GPU)
+# GPU       seconds from the start to the first "Metal compositor activated" (+/- 1 s)
+# killall   sudo killall -9 WindowServer needed before the GPU drew the desktop
+
+   start    RedNavi.kext  boot-arg                 wait  bring-up  first     GPU  killall
+15:57:16  f798254       (not given)              30 s    40.3 s  Software  50 s  yes
+16:21:17  f798254       (not given)              30 s    38.9 s  Software  49 s  yes
+18:20:37  f798254       (not given)              30 s    40.3 s  Software  61 s  yes
+18:27:24  a19a541       (not given)              30 s    39.9 s  Software  54 s  yes
+19:34:22  a19a541       rednavi_accel2_delay=0    0 s     9.2 s  Metal     11 s  no
+19:51:48  a19a541       rednavi_accel2_delay=0    0 s     9.8 s  Metal     10 s  no
+19:53:16  a19a541       rednavi_accel2_delay=0    0 s    10.2 s  Metal     11 s  no
+19:54:24  a19a541       rednavi_accel2_delay=0    0 s    10.0 s  Metal     10 s  no
+19:56:18  a19a541       rednavi_accel2_delay=0    0 s     9.7 s  Metal     10 s  no
+20:04:11  a19a541+      rednavi_accel2_delay=0    0 s    10.4 s  Metal     11 s  no
+20:07:02  a19a541+      rednavi_accel2_delay=0    0 s    10.5 s  Metal     11 s  no
+20:07:56  a19a541+      rednavi_accel2_delay=0    0 s    10.0 s  Metal     12 s  no
+20:14:46  a19a541+      rednavi_accel2_delay=0    0 s    10.4 s  Metal     12 s  no
+20:21:50  a19a541+      rednavi_accel2_delay=0    0 s    11.0 s  Metal     12 s  no
+
+Waiting 30 s (the board's default up to 6edbe19): 4 of 4 starts reached the desktop, all drawn by the CPU until WindowServer was killed by hand.
+Waiting 0 s: 10 of 10 starts reached the desktop, all drawn by the GPU from the first WindowServer on, which was not restarted. No GPU reset, no crash report of WindowServer or the kernel.
+
+The lines of one start without the wait (19:51:48):
+
+19:51:57.192 kernel: RedNaviAccel2: [9.622] IOAccelConfig filled as the reference driver does (rednavi_accel2_exp bit 4)
+19:51:57.416 kernel: RedNaviAccel2: [9.846] bring-up in 0 s
+19:51:57.418 kernel: RedNaviAccel2: [9.849] display bring-up
+19:51:57.459 kernel: RedNaviAccel2: [9.890] published IOGLBundleName and VRAM,totalMB (rednavi_accel2_exp bit 6)
+19:51:58.445 WindowServer: Metal compositor activated.
+
+and of one with it (18:27:24):
+
+18:27:33.158 kernel: RedNaviAccel2: [9.721] IOAccelConfig filled as the reference driver does (rednavi_accel2_exp bit 4)
+18:27:33.378 kernel: RedNaviAccel2: [9.941] bring-up in 30 s
+18:27:35.869 WindowServer: Software compositor activated.
+18:28:05.703 kernel: RedNaviAccel2: [39.946] display bring-up
+18:28:05.704 kernel: RedNaviAccel2: [39.947] published IOGLBundleName and VRAM,totalMB (rednavi_accel2_exp bit 6)
+18:28:05.704 kernel: RedNaviAccel2: [39.947] registerService called (after bring-up)
+18:28:17.671 WindowServer: Metal compositor activated.
