@@ -427,7 +427,7 @@ class RedNaviProbe : public IOService {
     const Job *oldestJob(bool gfx);
     void checkHang(bool gfx, uint64_t limitMs, int space = 0);   // resets the queue when the same job has been the oldest for limitMs (space: only when it is this program's)
     bool justReset(bool gfx) const { return resetDoneNs[gfx] && uptimeNs() - resetDoneNs[gfx] < 1500000000ull; }   // several programs ask for the same hang: only the first may reset, a second reset would drop healthy jobs
-    bool vmPtb(int space, uint64_t vaPage, bool create, uint64_t *ptbOff);
+    bool vmPtb(int space, uint64_t vaPage, bool create, uint64_t *ptbOff, bool *made = nullptr);
     uint64_t vmPageAlloc(int space);                 // a zeroed pool page (VRAM offset) that belongs to the space, 0 when the pool is empty
     const struct rn_asic *asic {nullptr};            // the card's row of the ASIC table (RedNavi/asic.cpp); NULL: read-only
     const struct rn_asic_board *board {nullptr};
@@ -9400,7 +9400,7 @@ uint64_t RedNaviProbe::vmPageAlloc(int space) {
 
 // The page table (PTB) that holds the PTE of the 4 KB page `vaPage`, walking PDB2, PDB1, PDB0 from the root; with `create` the missing directories
 // and the table are made. A directory entry is the VRAM offset of the next table with the VALID bit (amdgpu_vm_pde_update, gmc_v11_0_get_vm_pde).
-bool RedNaviProbe::vmPtb(int vmid, uint64_t vaPage, bool create, uint64_t *ptbOff) {   // vmid here is the address space
+bool RedNaviProbe::vmPtb(int vmid, uint64_t vaPage, bool create, uint64_t *ptbOff, bool *made) {   // vmid here is the address space
     uint64_t table = vmSpace[vmid].root;
     uint64_t badSlot = 0, badEntry = 0; int badShift = 0;
     for (int shift = 27; shift >= 9; shift -= 9) {
@@ -9412,6 +9412,7 @@ bool RedNaviProbe::vmPtb(int vmid, uint64_t vaPage, bool create, uint64_t *ptbOf
             const uint64_t next = vmPageAlloc(vmid);
             if (!next) return false;
             entry = next | 1;
+            if (made) *made = true;
             rn_vm_write_pte(&gpu, slot - ((vaPage >> shift) & 0x1ff) * 8, static_cast<uint32_t>((vaPage >> shift) & 0x1ff), entry);
         }
         table = entry & 0x0000FFFFFFFFF000ull;
@@ -9535,9 +9536,16 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     const bool ncData = !ucUserptr;
     // Opt-in (rednavi_vm_fragments=1): the entries of a VRAM buffer say how large the aligned, contiguous block around them is (AMDGPU_PTE_FRAG, amdgpu_vm_pte_fragment), so that one
     // TLB entry can cover up to 2 MB. Every page of a block carries the same value. A mapping is only ever removed whole, so no block loses a part of its pages.
+    // A large entry cannot outlive its buffer either: vmUnmap flushes the whole VMID before unmapSlot gives the range back, and a space without a VMID is flushed when it gets one.
     static int vmFragments = -1;
     if (vmFragments < 0) { uint32_t v = 0; bootArg("rednavi_vm_fragments", &v, sizeof(v)); vmFragments = v == 1; }
     uint32_t fragment = 0, blockEnd = 0;
+    // Opt-in (rednavi_vm_map_noflush=1): no TLB flush after a mapping that only fills empty entries of tables that were there. The TLBs of GFX9 and later keep no invalid entry
+    // (amdgpu_vm_update_range asks for the flush on GFX8 and older alone), and vmUnmap has flushed the address since it was last in use. A flush waits 100 us or more of the
+    // caller's time, with boLock held. A new table still gets one: a directory entry changed.
+    static int mapNoFlush = -1;
+    if (mapNoFlush < 0) { uint32_t v = 0; bootArg("rednavi_vm_map_noflush", &v, sizeof(v)); mapNoFlush = v == 1; }
+    bool newTable = false;
     bool ok = true;
     {
         RNLockGuard pg(vmPtLock);
@@ -9547,7 +9555,7 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
         while (done < pages) {
             const uint64_t vp = vaPage + done;
             const uint32_t idx = static_cast<uint32_t>(vp & 0x1ffu);
-            if (done == 0 || idx == 0) { if (!vmPtb(vmid, vp, true, &ptb)) { ok = false; break; } }
+            if (done == 0 || idx == 0) { if (!vmPtb(vmid, vp, true, &ptb, &newTable)) { ok = false; break; } }
             uint32_t run = 512u - idx;
             if (run > pages - done) run = pages - done;
             if (run > 64u) run = 64u;
@@ -9562,6 +9570,7 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
             rn_vram_wr_ptes(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, ptes, run);
             done += run;
         }
+        if (mapNoFlush && ok && done) (void)rn_vram_rd32(&gpu, ptb + ((vaPage + done - 1) & 0x1ffu) * 8u);   // the writes are posted: the read returns after they have landed
         if (!ok) {                                       // leave nothing half mapped
             uint32_t p = 0;
             while (p < done) {
@@ -9576,7 +9585,7 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     }
     RNLockGuard g(boLock);
     if (boIdx >= 0 && boIdx < static_cast<int>(kBoCap) && bos[boIdx].mapRefs > 0) bos[boIdx].mapRefs--;
-    if (vmSpace[vmid].vmid > 0) rn_vm_flush(&gpu, vmSpace[vmid].vmid);         // an unbound space is flushed when a VMID is bound to it
+    if (vmSpace[vmid].vmid > 0 && (!mapNoFlush || newTable || !ok)) rn_vm_flush(&gpu, vmSpace[vmid].vmid);         // an unbound space is flushed when a VMID is bound to it
     return ok;
 }
 

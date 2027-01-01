@@ -1,0 +1,26 @@
+# rednavi_vm_map_noflush=1
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2026-12-31 11:59
+# RedNavi.kext: main 3324346 with ten pull request branches merged. org.rednavi.RedNavi (0.0.1) 567B9BA6-BE50-3028-B9ED-E4D2370CC842
+# RedNaviFB.kext and RedNaviAccel2.kext: from 7d1b1804. Metal plug-in: main 3324346 with perf/plugin-pass-setup, newer metal2vulkan (6d23d863, PGO), RADV with -Dvideo-codecs=all (PGO)
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_vm_fragments=1 rednavi_boost=1 rednavi_accel2_exp=64 rednavi_vm_map_noflush=1
+# uptime:11:59  up 44 mins
+
+$ newBufferWithBytesNoCopy and release, in a loop
+     4 KB: create p50 289 p95 331 us | release p50 1 p95 7 us
+    64 KB: create p50 290 p95 331 us | release p50 1 p95 6 us
+   256 KB: create p50 309 p95 348 us | release p50 1 p95 2 us
+  1024 KB: create p50 322 p95 534 us | release p50 1 p95 2 us
+  8100 KB: create p50 1097 p95 1135 us | release p50 1 p95 2 us
+ 32768 KB: create p50 3434 p95 4802 us | release p50 2 p95 11 us
+newBuffer 64K+ shared: p50 10 p95 16 us
+newBuffer 64K+ private: p50 2 p95 177 us
+
+$ remap 12     # private buffers made, filled, checked and freed for 12 s
+buffers 8912 (141.3 GB), checked 854.5 GB, failed to create 0, wrong words 0
+
+$ remap 10, two programs at once
+buffers 5584 (87.3 GB), checked 512.6 GB, failed to create 0, wrong words 0
+buffers 5384 (85.5 GB), checked 507.6 GB, failed to create 0, wrong words 0
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0
