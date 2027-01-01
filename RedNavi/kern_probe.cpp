@@ -10711,11 +10711,13 @@ void RedNaviProbe::notifySubmitBurst(bool isCompositorClient, bool gfx, uint32_t
 }
 
 void RedNaviProbe::boostStart() {
-    // The RX 7600 has the governor of rednavi_thermal_mode for this, and a fixed clock needs none of it.
-    if (boostTimer || asic != &kRNAsicNavi32 || !board || !smuEnabled || !smuLock || !queueLock || gfxPinRequested) return;
-    uint32_t arg = 1;
+    // A fixed clock needs none of it. On the RX 7600 it is opt-in, and stays off beside the governor of rednavi_thermal_mode, which moves the same clock.
+    const bool navi33 = asic == &kRNAsicNavi33;
+    if (boostTimer || (asic != &kRNAsicNavi32 && !navi33) || !board || !smuEnabled || !smuLock || !queueLock || gfxPinRequested) return;
+    uint32_t arg = navi33 ? 0 : 1, governor = 0;
     bootArg("rednavi_boost", &arg, sizeof(arg));
-    if (arg != 1) return;
+    if (navi33) bootArg("rednavi_thermal_mode", &governor, sizeof(governor));
+    if (arg != 1 || governor) return;
     boostLoop = IOWorkLoop::workLoop();
     boostTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
         if (RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o)) self->boostStep();
@@ -11938,6 +11940,7 @@ void RedNaviProbe::runLadder(uint32_t rung, const char *key) {
         }
     }
     powerStart();   // from rung 2 on: "smu-power", with the temperatures, the clocks and the fan. Returns at once when the SMU features are off
+    if (asic == &kRNAsicNavi33) boostStart();   // with rednavi_boost=1; the RX 7700 XT gets it in its full start, not on the ladder
     step("done");
 }
 

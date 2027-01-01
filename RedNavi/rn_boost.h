@@ -18,7 +18,7 @@ constexpr uint64_t kHoldNs = 300000000ull;      // after the last such stretch
 // this soon after that, it is held twice as long the next time.
 constexpr uint64_t kSoonNs = 100000000ull, kHoldMaxNs = 5000000000ull;
 
-enum class Profile : uint32_t { Automatic = 1u << 0, Compute = 1u << 5 };      // PPSMC_MSG_SetWorkloadMask, WORKLOAD_PPLIB_*_BIT in smu13_driver_if_v13_0_0.h
+enum class Profile : uint32_t { Automatic = 1u << 0, Compute = 1u << 5 };      // PPSMC_MSG_SetWorkloadMask, WORKLOAD_PPLIB_*_BIT in smu13_driver_if_v13_0_0.h and _7.h
 
 struct Boost {
     uint32_t history = 0;
