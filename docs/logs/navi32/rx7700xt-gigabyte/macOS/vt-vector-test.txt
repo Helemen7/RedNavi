@@ -1,0 +1,171 @@
+# tools/vt_vector_test.m: VP9 and AV1 through VideoToolbox, every frame compared with the published MD5
+# RX 7700 XT (1002:747E), VCN 4.0.0, Ryzen 5 7500F, macOS 26.7.5, 2027-01-01. The card was not reset in any of these runs.
+# RedNavi.kext: main a19a541 (E285B44D-D0AB-341E-B2C1-2838FD3A4EF6). Plug-in: main a19a541. RADV, libavcodec and libavutil: release of 2026-12-27.
+#
+# "With the fixes" is the same plug-in with the changed rn_vk_video.c, RADV with patch 0004 and FFmpeg 8.1.3 with ffmpeg-vulkan-frames-context.patch, loaded
+# only in the test program through RN_BUNDLE (rt_redirect.dylib), not installed.
+#
+#                                                  before                          with the fixes
+#   28 ordinary public clips                       25 right, 2 hang, 1 wrong       28 right
+#   18 clips of 10-bit VP9 (17 of our own)         8 wrong                         18 right
+#   8-bit VP9 and AV1, 13 clips of our own         13 right                        13 right
+#   vp90-2-05-resize.ivf                           the program crashes             no crash, wrong after the change of size
+#   vp90-2-02-size-08x08.webm                      not run                         refused: below the smallest size of the decoder
+#
+# Our own clips are 24 frames of a moving pattern, encoded with libvpx 1.15.2 and libaom 3.13.1 with hidden frames in between (--lag-in-frames=20 --auto-alt-ref=1);
+# the sums are those of vpxdec and aomdec. They are not in the repository: vp92-2-20-10bit-yuv420.webm shows the same fault. 10-bit VP9 is wrong exactly where the width,
+# rounded up to 32, is an odd multiple of 32.
+
+## Before: the ordinary public clips, one process for each
+ok   av1-1-b10-00-quantizer-00.ivf                AV1 10-bit,   2 of   2 frames, different 0, hardware yes, 22 ms, 640x360 x420
+ok   av1-1-b10-00-quantizer-63.ivf                AV1 10-bit,   2 of   2 frames, different 0, hardware yes, 20 ms, 640x360 x420
+ok   av1-1-b10-23-film_grain-50.ivf               AV1 10-bit,  10 of  10 frames, different 0, hardware yes, 30 ms, 352x288 x420
+ok   av1-1-b8-00-quantizer-00.ivf                 AV1  8-bit,   2 of   2 frames, different 0, hardware yes, 18 ms, 352x288 420v
+ok   av1-1-b8-00-quantizer-63.ivf                 AV1  8-bit,   2 of   2 frames, different 0, hardware yes, 18 ms, 352x288 420v
+ok   av1-1-b8-01-size-196x198.ivf                 AV1  8-bit,   2 of   2 frames, different 0, hardware yes, 17 ms, 196x198 420v
+ok   av1-1-b8-01-size-226x226.ivf                 AV1  8-bit,   2 of   2 frames, different 0, hardware yes, 17 ms, 226x226 420v
+ok   av1-1-b8-02-allintra.ivf                     AV1  8-bit,  39 of  39 frames, different 0, hardware yes, 60 ms, 352x288 420v
+ok   av1-1-b8-05-mv.ivf                           AV1  8-bit,   4 of   4 frames, different 0, hardware yes, 21 ms, 352x288 420v
+ok   av1-1-b8-06-mfmv.ivf                         AV1  8-bit,   4 of   4 frames, different 0, hardware yes, 21 ms, 352x288 420v
+ok   av1-1-b8-22-svc-L1T2.ivf                     AV1  8-bit,   8 of   8 frames, different 0, hardware yes, 28 ms, 640x360 420v
+ok   av1-1-b8-23-film_grain-50.ivf                AV1  8-bit,  10 of  10 frames, different 0, hardware yes, 27 ms, 352x288 420v
+ok   vp90-2-00-quantizer-00.webm                  VP9  8-bit,   2 of   2 frames, different 0, hardware yes, 11 ms, 352x288 420v
+ok   vp90-2-00-quantizer-63.webm                  VP9  8-bit,   2 of   2 frames, different 0, hardware yes, 11 ms, 352x288 420v
+ok   vp90-2-01-sharpness-7.webm                   VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 20 ms, 352x288 420v
+ok   vp90-2-03-deltaq.webm                        VP9  8-bit,   2 of   2 frames, different 0, hardware yes, 11 ms, 352x240 420v
+ok   vp90-2-03-size-196x198.webm                  VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 18 ms, 196x198 420v
+ok   vp90-2-03-size-226x226.webm                  VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 19 ms, 226x226 420v
+ok   vp90-2-06-bilinear.webm                      VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 20 ms, 352x288 420v
+ok   vp90-2-09-lf_deltas.webm                     VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 38 ms, 352x240 420v
+HANG vp90-2-10-show-existing-frame.webm           no result after 20 s, stopped
+HANG vp90-2-10-show-existing-frame2.webm          no result after 20 s, stopped
+ok   vp90-2-15-segkey_adpq.webm                   VP9  8-bit, 150 of 150 frames, different 0, hardware yes, 271 ms, 852x480 420v
+ok   vp90-2-2pass-akiyo.webm                      VP9  8-bit,  50 of  50 frames, different 0, hardware yes, 56 ms, 352x288 420v
+ok   vp90-2-parallelmode-akiyo.webm               VP9  8-bit,  25 of  25 frames, different 0, hardware yes, 33 ms, 352x288 420v
+ok   vp90-2-segmentation-aq-akiyo.webm            VP9  8-bit,  25 of  25 frames, different 0, hardware yes, 32 ms, 352x288 420v
+ok   vp90-2-tiling-pedestrian.webm                VP9  8-bit,   2 of   2 frames, different 0, hardware yes, 22 ms, 1920x1080 420v
+BAD  vp92-2-20-10bit-yuv420.webm                  VP9 10-bit,  10 of  10 frames, different 9 (first 1), hardware yes, 18 ms, 160x90 x420
+
+## Before: does the test notice a wrong picture? (--wrong changes one bit of every frame, so every frame must differ)
+BAD  vp90-2-tiling-pedestrian.webm                VP9  8-bit,   2 of   2 frames, different 2 (first 0), hardware yes, 22 ms, 1920x1080 420v
+BAD  av1-1-b10-23-film_grain-50.ivf               AV1 10-bit,  10 of  10 frames, different 10 (first 0), hardware yes, 27 ms, 352x288 x420
+
+## Before: two programs at once, --loop 8
+48 clips decoded, 3648 frames, BAD 0
+167 clips decoded, 3442 frames, BAD 0
+
+## Before: 10-bit VP9 (RADV built from the same source as below, without patch 0004; the release's RADV gives the same for these clips)
+BAD  vp92-2-20-10bit-yuv420.webm                  VP9 10-bit,  10 of  10 frames, different 9 (first 1), hardware yes, 42 ms, 160x90 x420
+ok   vp9-10bit-128x128.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 35 ms, 128x128 x420
+BAD  vp9-10bit-1366x768.ivf                       VP9 10-bit,  24 of  24 frames, different 22 (first 1), hardware yes, 282 ms, 1366x768 x420
+BAD  vp9-10bit-1440x1080.ivf                      VP9 10-bit,  24 of  24 frames, different 22 (first 1), hardware yes, 403 ms, 1440x1080 x420
+BAD  vp9-10bit-160x128.ivf                        VP9 10-bit,  24 of  24 frames, different 3 (first 6), hardware yes, 38 ms, 160x128 x420
+BAD  vp9-10bit-160x90.ivf                         VP9 10-bit,  24 of  24 frames, different 2 (first 12), hardware yes, 34 ms, 160x90 x420
+ok   vp9-10bit-192x128.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 36 ms, 192x128 x420
+ok   vp9-10bit-192x96.ivf                         VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 36 ms, 192x96 x420
+ok   vp9-10bit-256x144.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 39 ms, 256x144 x420
+ok   vp9-10bit-256x90.ivf                         VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 38 ms, 256x90 x420
+ok   vp9-10bit-320x180.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 45 ms, 320x180 x420
+BAD  vp9-10bit-352x288.ivf                        VP9 10-bit,  24 of  24 frames, different 2 (first 12), hardware yes, 53 ms, 352x288 x420
+ok   vp9-10bit-384x216.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 52 ms, 384x216 x420
+ok   vp9-10bit-426x240.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 56 ms, 426x240 x420
+ok   vp9-10bit-640x360.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 84 ms, 640x360 x420
+ok   vp9-10bit-64x64.ivf                          VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 36 ms, 64x64 x420
+BAD  vp9-10bit-854x480.ivf                        VP9 10-bit,  24 of  24 frames, different 4 (first 12), hardware yes, 145 ms, 854x480 x420
+BAD  vp9-10bit-96x64.ivf                          VP9 10-bit,  24 of  24 frames, different 3 (first 10), hardware yes, 36 ms, 96x64 x420
+18 clips decoded, 418 frames, BAD 8
+
+## With the fixes: our own clips
+ok   vp92-2-20-10bit-yuv420.webm                  VP9 10-bit,  10 of  10 frames, different 0, hardware yes, 39 ms, 160x90 x420
+ok   av1-10bit-160x90.ivf                         AV1 10-bit,  24 of  24 frames, different 0, hardware yes, 42 ms, 160x90 x420
+ok   av1-10bit-192x96.ivf                         AV1 10-bit,  24 of  24 frames, different 0, hardware yes, 42 ms, 192x96 x420
+ok   av1-10bit-256x144.ivf                        AV1 10-bit,  24 of  24 frames, different 0, hardware yes, 47 ms, 256x144 x420
+ok   av1-10bit-320x180.ivf                        AV1 10-bit,  24 of  24 frames, different 0, hardware yes, 51 ms, 320x180 x420
+ok   av1-10bit-352x288.ivf                        AV1 10-bit,  24 of  24 frames, different 0, hardware yes, 82 ms, 352x288 x420
+ok   av1-10bit-384x216.ivf                        AV1 10-bit,  24 of  24 frames, different 0, hardware yes, 58 ms, 384x216 x420
+ok   av1-10bit-426x240.ivf                        AV1 10-bit,  24 of  24 frames, different 0, hardware yes, 64 ms, 426x240 x420
+ok   av1-8bit-160x90.ivf                          AV1  8-bit,  24 of  24 frames, different 0, hardware yes, 43 ms, 160x90 420v
+ok   av1-8bit-256x144.ivf                         AV1  8-bit,  24 of  24 frames, different 0, hardware yes, 43 ms, 256x144 420v
+ok   vp9-10bit-128x128.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 36 ms, 128x128 x420
+ok   vp9-10bit-1366x768.ivf                       VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 282 ms, 1366x768 x420
+ok   vp9-10bit-1440x1080.ivf                      VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 397 ms, 1440x1080 x420
+ok   vp9-10bit-160x128.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 37 ms, 160x128 x420
+ok   vp9-10bit-160x90.ivf                         VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 36 ms, 160x90 x420
+ok   vp9-10bit-192x128.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 36 ms, 192x128 x420
+ok   vp9-10bit-192x96.ivf                         VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 36 ms, 192x96 x420
+ok   vp9-10bit-256x144.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 39 ms, 256x144 x420
+ok   vp9-10bit-256x90.ivf                         VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 37 ms, 256x90 x420
+ok   vp9-10bit-320x180.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 45 ms, 320x180 x420
+ok   vp9-10bit-352x288.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 53 ms, 352x288 x420
+ok   vp9-10bit-384x216.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 50 ms, 384x216 x420
+ok   vp9-10bit-426x240.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 54 ms, 426x240 x420
+ok   vp9-10bit-640x360.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 84 ms, 640x360 x420
+ok   vp9-10bit-64x64.ivf                          VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 35 ms, 64x64 x420
+ok   vp9-10bit-854x480.ivf                        VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 140 ms, 854x480 x420
+ok   vp9-10bit-96x64.ivf                          VP9 10-bit,  24 of  24 frames, different 0, hardware yes, 35 ms, 96x64 x420
+ok   vp9-8bit-160x90.ivf                          VP9  8-bit,  24 of  24 frames, different 0, hardware yes, 34 ms, 160x90 420v
+ok   vp9-8bit-256x144.ivf                         VP9  8-bit,  24 of  24 frames, different 0, hardware yes, 38 ms, 256x144 420v
+ok   vp9-8bit-320x180.ivf                         VP9  8-bit,  24 of  24 frames, different 0, hardware yes, 42 ms, 320x180 420v
+ok   vp9-8bit-384x216.ivf                         VP9  8-bit,  24 of  24 frames, different 0, hardware yes, 46 ms, 384x216 420v
+31 clips decoded, 730 frames, BAD 0
+
+## With the fixes: the public clips, all but two
+ok   av1-1-b10-00-quantizer-00.ivf                AV1 10-bit,   2 of   2 frames, different 0, hardware yes, 37 ms, 640x360 x420
+ok   av1-1-b10-00-quantizer-63.ivf                AV1 10-bit,   2 of   2 frames, different 0, hardware yes, 23 ms, 640x360 x420
+ok   av1-1-b10-23-film_grain-50.ivf               AV1 10-bit,  10 of  10 frames, different 0, hardware yes, 35 ms, 352x288 x420
+ok   av1-1-b8-00-quantizer-00.ivf                 AV1  8-bit,   2 of   2 frames, different 0, hardware yes, 22 ms, 352x288 420v
+ok   av1-1-b8-00-quantizer-63.ivf                 AV1  8-bit,   2 of   2 frames, different 0, hardware yes, 21 ms, 352x288 420v
+ok   av1-1-b8-01-size-196x198.ivf                 AV1  8-bit,   2 of   2 frames, different 0, hardware yes, 20 ms, 196x198 420v
+ok   av1-1-b8-01-size-226x226.ivf                 AV1  8-bit,   2 of   2 frames, different 0, hardware yes, 20 ms, 226x226 420v
+ok   av1-1-b8-01-size-66x66.ivf                   AV1  8-bit,   2 of   2 frames, different 0, hardware yes, 20 ms, 66x66 420v
+ok   av1-1-b8-02-allintra.ivf                     AV1  8-bit,  39 of  39 frames, different 0, hardware yes, 63 ms, 352x288 420v
+ok   av1-1-b8-03-sizedown.mkv                     AV1  8-bit,  20 of  20 frames, different 0, hardware yes, 86 ms, 1280x720 420v + 352x288 420v
+ok   av1-1-b8-03-sizeup.mkv                       AV1  8-bit,  20 of  20 frames, different 0, hardware yes, 86 ms, 1280x720 420v + 352x288 420v
+ok   av1-1-b8-05-mv.ivf                           AV1  8-bit,   4 of   4 frames, different 0, hardware yes, 24 ms, 352x288 420v
+ok   av1-1-b8-06-mfmv.ivf                         AV1  8-bit,   4 of   4 frames, different 0, hardware yes, 26 ms, 352x288 420v
+ok   av1-1-b8-22-svc-L1T2.ivf                     AV1  8-bit,   8 of   8 frames, different 0, hardware yes, 33 ms, 640x360 420v
+ok   av1-1-b8-23-film_grain-50.ivf                AV1  8-bit,  10 of  10 frames, different 0, hardware yes, 33 ms, 352x288 420v
+ok   vp90-2-00-quantizer-00.webm                  VP9  8-bit,   2 of   2 frames, different 0, hardware yes, 15 ms, 352x288 420v
+ok   vp90-2-00-quantizer-63.webm                  VP9  8-bit,   2 of   2 frames, different 0, hardware yes, 14 ms, 352x288 420v
+ok   vp90-2-01-sharpness-7.webm                   VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 23 ms, 352x288 420v
+ok   vp90-2-02-size-66x66.webm                    VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 22 ms, 66x66 420v
+ok   vp90-2-03-deltaq.webm                        VP9  8-bit,   2 of   2 frames, different 0, hardware yes, 14 ms, 352x240 420v
+ok   vp90-2-03-size-196x198.webm                  VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 23 ms, 196x198 420v
+ok   vp90-2-03-size-226x226.webm                  VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 22 ms, 226x226 420v
+ok   vp90-2-06-bilinear.webm                      VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 23 ms, 352x288 420v
+ok   vp90-2-09-lf_deltas.webm                     VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 41 ms, 352x240 420v
+ok   vp90-2-10-show-existing-frame.webm           VP9  8-bit,  13 of  13 frames, different 0, hardware yes, 25 ms, 352x288 420v
+ok   vp90-2-10-show-existing-frame2.webm          VP9  8-bit,  16 of  16 frames, different 0, hardware yes, 27 ms, 352x288 420v
+ok   vp90-2-15-segkey_adpq.webm                   VP9  8-bit, 150 of 150 frames, different 0, hardware yes, 269 ms, 852x480 420v
+ok   vp90-2-16-intra-only.webm                    VP9  8-bit,   7 of   7 frames, different 0, hardware yes, 21 ms, 352x288 420v
+ok   vp90-2-2pass-akiyo.webm                      VP9  8-bit,  50 of  50 frames, different 0, hardware yes, 61 ms, 352x288 420v
+ok   vp90-2-parallelmode-akiyo.webm               VP9  8-bit,  25 of  25 frames, different 0, hardware yes, 37 ms, 352x288 420v
+ok   vp90-2-segmentation-aq-akiyo.webm            VP9  8-bit,  25 of  25 frames, different 0, hardware yes, 38 ms, 352x288 420v
+ok   vp90-2-tiling-pedestrian.webm                VP9  8-bit,   2 of   2 frames, different 0, hardware yes, 25 ms, 1920x1080 420v
+ok   vp92-2-20-10bit-yuv420.webm                  VP9 10-bit,  10 of  10 frames, different 0, hardware yes, 22 ms, 160x90 x420
+33 clips decoded, 513 frames, BAD 0
+
+## With the fixes: repeated frames, --async
+ok   vp90-2-10-show-existing-frame.webm           VP9  8-bit,  13 of  13 frames, different 0, hardware yes, 32 ms, 352x288 420v
+ok   vp90-2-10-show-existing-frame2.webm          VP9  8-bit,  16 of  16 frames, different 0, hardware yes, 24 ms, 352x288 420v
+2 clips decoded, 29 frames, BAD 0
+
+## With the fixes: tools/vcn_5codec_verify.m
+| Codec | Description  | HW Before | HW After | RequireHW Create | UsingHW | Default Create   | Result |
+| avc1  | H.264 / AVC1 | NO        | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| hvc1  | HEVC  / HVC1 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| hev1  | HEVC  / HEV1 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| vp09  | VP9   / VP09 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+| av01  | AV1   / AV01 | YES       | YES      | 0 (OK)           | YES     | 0 (HW=YES)       | PASS   |
+Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+
+## With the fixes: a clip below the smallest size. Every frame is reported as an error, nothing hangs
+BAD  vp90-2-02-size-08x08.webm                    VP9  8-bit,   0 of  10 frames, different 0, refused 0 (0), errors 10, without a picture 0, hardware yes, 9 ms, 
+1 clips decoded, 0 frames, BAD 1
+
+## vp90-2-05-resize.ivf, 352x288 to 282x173 at frame 3 and back at frame 6, without a key frame. Before: segmentation fault in libavutil.
+## With the fixes, without and with --async. Frames 3 to 5 cannot be compared, since the published sums are of scaled pictures; frames 6 to 9 are wrong.
+BAD  vp90-2-05-resize.ivf                         VP9  8-bit,  10 of  10 frames, different 7 (first 3), hardware yes, 63 ms, 282x173 420v + 352x288 420v
+1 clips decoded, 10 frames, BAD 1
+BAD  vp90-2-05-resize.ivf                         VP9  8-bit,  10 of  10 frames, different 7 (first 3), hardware yes, 56 ms, 282x173 420v + 352x288 420v
+1 clips decoded, 10 frames, BAD 1

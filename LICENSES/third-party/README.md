@@ -23,7 +23,7 @@ The bundle holds two plug-ins: the new one, with its libraries in `Contents/Reso
 | `librn_air2spirv.dylib` | AIR to SPIR-V translator: metal2vulkan by Anees Iqbal, with the changes of NullMoth Systems, darrenintr and Helemen7 | LGPL-3.0-or-later | `LGPL-3.0.txt` and the GPL (`LICENSE`) |
 | `librn_m2rt.dylib` | Rust crates and standard library compiled into it | MIT, ISC | `Rust-crates-m2rt.txt`, `Rust-crates.txt` |
 | `librn_air2spirv.dylib` | Rust crates and standard library compiled into it | MIT, Apache-2.0 | `Rust-crates.txt`, `Apache-2.0.txt` |
-| `libavcodec.62.dylib`, `libavutil.60.dylib` | FFmpeg 8.1.3, with `RedNaviVideo/ffmpeg-av1-output-opaque.patch`, built by `scripts/build_video_ffmpeg.sh` without GPL or nonfree parts | LGPL-2.1-or-later | `LGPL-2.1.txt`, `FFmpeg-LICENSE.md` |
+| `libavcodec.62.dylib`, `libavutil.60.dylib` | FFmpeg 8.1.3, with the patches `RedNaviVideo/ffmpeg-*.patch`, built by `scripts/build_video_ffmpeg.sh` without GPL or nonfree parts | LGPL-2.1-or-later | `LGPL-2.1.txt`, `FFmpeg-LICENSE.md` |
 | `libelf.0.dylib` | libelf 0.8.13, Copyright (C) 1995-2008 Michael Riepe | LGPL-2.0-or-later | `LGPL-2.0.txt` |
 | `libiconv.2.dylib` | GNU libiconv 1.19, Copyright (C) 1999-2026 Free Software Foundation, Inc. | LGPL-2.1-or-later | `LGPL-2.1.txt` |
 | `libLLVM.dylib` | LLVM 19.1.7 | Apache-2.0 with LLVM exceptions | `LLVM.txt` |

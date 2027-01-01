@@ -1,0 +1,50 @@
+avutil/vulkan: keep the frames context of a dependency frame alive
+FFmpeg commit 21f25ce1cc87 (2026-12-24, Marcos Ashton Iglesias), carried back to 8.1.3: there the list of dependencies
+grows with ARR_REALLOC. Drop it with the first release that has the commit. Licence: FFmpeg's (LGPL-2.1-or-later).
+
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -3121,6 +3121,10 @@
+     if (err)
+         return err;
+ 
++    fp->compute_exec.owner  = hwfc;
++    fp->upload_exec.owner   = hwfc;
++    fp->download_exec.owner = hwfc;
++
+     /* Test to see if allocation will fail */
+     err = create_frame(hwfc, &f, hwctx->tiling, hwctx->usage, hwctx->img_flags,
+                        hwctx->nb_layers, hwctx->create_pnext);
+--- a/libavutil/vulkan.c
++++ b/libavutil/vulkan.c
+@@ -818,6 +818,18 @@
+             return AVERROR(ENOMEM);
+         }
+         e->nb_buf_deps++;
++
++        /* Freeing the frame needs its frames context, so hold that after it
++         * (deps are released in order), unless this pool belongs to it */
++        if (e->parent->owner != hwfc) {
++            ARR_REALLOC(e, buf_deps, &e->buf_deps_alloc_size, e->nb_buf_deps);
++            e->buf_deps[e->nb_buf_deps] = av_buffer_ref(f->hw_frames_ctx);
++            if (!e->buf_deps[e->nb_buf_deps]) {
++                ff_vk_exec_discard_deps(s, e);
++                return AVERROR(ENOMEM);
++            }
++            e->nb_buf_deps++;
++        }
+     }
+ 
+     e->frame_deps[e->nb_frame_deps] = f;
+--- a/libavutil/vulkan.h
++++ b/libavutil/vulkan.h
+@@ -307,6 +307,9 @@
+     /* Registered shaders' data */
+     FFVulkanShaderData reg_shd[FF_VK_MAX_SHADERS];
+     int nb_reg_shd;
++
++    /* Frames context the pool belongs to, if any */
++    const AVHWFramesContext *owner;
+ } FFVkExecPool;
+ 
+ typedef struct FFVulkanContext {
