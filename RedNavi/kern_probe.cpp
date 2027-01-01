@@ -102,6 +102,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "gfx11.h"
 #include "rn_uapi.h"
+#include "va_maps.h"
 #include "vram_pool.h"
 #include "vmid_sched.h"
 #include "rn_boost.h"
@@ -8140,9 +8141,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     uint32_t waiters {0};
     int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
     uint32_t boUsed {0};
-    struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; };
-    static constexpr uint32_t kMaxMaps = 65536;
-    Map *maps {nullptr};                           // what is mapped in this connection's address space
+    VaMaps maps;                                   // what is mapped in this connection's address space
     task_t ownerTask {nullptr};                    // the process that opened the connection (RN_UC_BO_USERPTR wires its memory)
     int space {0};                                 // its address space (RedNaviProbe::vmAlloc); the VMID comes with each submit
     int fenceIdx {-1};                             // the context's fence: a kernel-owned page, the GPU writes the sequence number of each finished submit to its first dword
@@ -8237,7 +8236,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
     // Is [va, va + len) inside one mapping of this connection's address space?
     bool inMap(uint64_t va, uint64_t len) const {
-        for (uint32_t i = 0; i < kMaxMaps; i++) {
+        for (uint32_t i = 0; i < maps.top; i++) {
             if (!maps[i].used) continue;
             if (va >= maps[i].va && len <= maps[i].size && va - maps[i].va <= maps[i].size - len) return true;
         }
@@ -8245,7 +8244,7 @@ class IOAccelRedNaviClient : public IOUserClient {
     }
     void unmapSlot(uint32_t i) {
         gpuOwner->vmUnmap(space, maps[i].va / 4096, static_cast<uint32_t>(maps[i].size / 4096));
-        maps[i].used = false;
+        maps.clear(i);
     }
     void freeAll() {
         // A program that goes away while it draws leaves jobs on the shared queues. They must finish before their pages, the fence page and the VMID are released. The VCN does not
@@ -8266,7 +8265,7 @@ class IOAccelRedNaviClient : public IOUserClient {
         if (!idle()) gpuOwner->bootMark("client closed, job still running");
         if (!idle()) IOLog("RedNavi: a job was still running when its program closed (compute %d, graphics %d, video %d)\n", seqSubmitted && !reached(seqSubmitted),
                               gfxSeqSubmitted && !reached(gfxSeqSubmitted), vcnSeqSubmitted && !reached(vcnSeqSubmitted));
-        for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used) unmapSlot(i);   // the GPU must not reach a page after it is released
+        for (uint32_t i = 0; i < maps.top; i++) if (maps[i].used) unmapSlot(i);   // the GPU must not reach a page after it is released
         if (space > 0) {
             IOLockLock(gpuOwner->queueLock);
             for (auto &q : gpuOwner->jobs) for (auto &job : q) if (job.space == space) job.space = 0;   // the number of the space goes to another program
@@ -8287,8 +8286,8 @@ class IOAccelRedNaviClient : public IOUserClient {
     uint32_t readVa(uint64_t va, uint32_t count, uint32_t *out) {
         if (!lock || !IOLockTryLock(lock)) return 0;
         uint32_t n = 0;
-        if (!closing && gpuOwner && maps && boIdx) {
-            for (uint32_t i = 0; i < kMaxMaps; i++) {
+        if (!closing && gpuOwner && maps.map && boIdx) {
+            for (uint32_t i = 0; i < maps.top; i++) {
                 if (!maps[i].used || va < maps[i].va || va >= maps[i].va + maps[i].size) continue;
                 const int idx = boOf(maps[i].handle);
                 if (idx < 0) break;
@@ -8565,12 +8564,12 @@ public:
         gpuOwner = OSDynamicCast(RedNaviProbe, provider);
         lock = IOLockAlloc();
         boIdx = static_cast<int *>(IOMalloc(sizeof(int) * kMaxHandles));
-        maps = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
+        maps.map = static_cast<VaMaps::Map *>(IOMalloc(sizeof(VaMaps::Map) * VaMaps::kMax));
         sync = static_cast<Syncobj *>(IOMalloc(sizeof(Syncobj) * kMaxSync));
-        if (!boIdx || !maps || !sync) return false;
+        if (!boIdx || !maps.map || !sync) return false;
         for (uint32_t i = 0; i < kMaxHandles; i++) boIdx[i] = -1;
         if (!gpuOwner || !lock) return false;
-        memset(maps, 0, sizeof(Map) * kMaxMaps);
+        memset(maps.map, 0, sizeof(VaMaps::Map) * VaMaps::kMax);
         memset(sync, 0, sizeof(Syncobj) * kMaxSync);
         space = gpuOwner->vmAlloc();
         if (space < 0) { space = 0; return false; }    // kVmSpaces connections are open
@@ -8582,10 +8581,10 @@ public:
         return IOUserClient::start(provider);
     }
     void free() APPLE_KEXT_OVERRIDE {
-        if (lock && gpuOwner && boIdx && maps) freeAll();                // normally clientClose did it already
+        if (lock && gpuOwner && boIdx && maps.map) freeAll();                // normally clientClose did it already
         if (lock) { IOLockFree(lock); lock = nullptr; }
         if (boIdx) { IOFree(boIdx, sizeof(int) * kMaxHandles); boIdx = nullptr; }
-        if (maps) { IOFree(maps, sizeof(Map) * kMaxMaps); maps = nullptr; }
+        if (maps.map) { IOFree(maps.map, sizeof(VaMaps::Map) * VaMaps::kMax); maps.map = nullptr; }
         if (sync) { IOFree(sync, sizeof(Syncobj) * kMaxSync); sync = nullptr; }
         IOUserClient::free();
     }
@@ -8644,7 +8643,7 @@ public:
                 o->vm_va_start = RedNaviProbe::kVmMin;
                 o->vm_va_bytes = (1ull << 47) - RedNaviProbe::kVmMin;                // the lower half; the upper half is 0xffff800000000000 up to 2^64 - 4 MB
                 o->vmid = static_cast<uint32_t>(space);          // the address space; the VMID changes from submit to submit
-                o->va_map_limit = kMaxMaps;
+                o->va_map_limit = VaMaps::kMax;
                 o->gfx_queue = gpuOwner->gfxQueueOk ? RN_GFX_QUEUE_MAPPED | RN_GFX_QUEUE_GANG : 0;
                 if (gpuOwner->fbReady) { o->fb_width = gpuOwner->gopScaled ? gpuOwner->gopFbWidth : gpuOwner->selMode.hactive; o->fb_height = gpuOwner->gopScaled ? gpuOwner->gopFbHeight : gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; o->fb_surfaces = gpuOwner->scanoutSurfaces(); }
                 o->vram_bytes = gpuOwner->devPool.totalPages * 4096; o->vram_free = gpuOwner->devPool.freePages * 4096;
@@ -8703,7 +8702,7 @@ public:
                 const uint32_t handle = static_cast<const rn_uc_bo_free *>(args->structureInput)->handle;
                 const int idx = boOf(handle);
                 if (idx < 0) break;
-                for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used && maps[i].handle == handle) unmapSlot(i);
+                for (uint32_t i = 0; i < maps.top; i++) if (maps[i].used && maps[i].handle == handle) unmapSlot(i);
                 gpuOwner->destroyBo(idx);
                 boIdx[handle - 1] = -1;
                 boUsed--;
@@ -8948,16 +8947,11 @@ public:
                 if (idx < 0 || in->flags != 0 || in->size == 0 || ((in->va | in->offset | in->size) & 4095) || !canonical(in->va, in->size, &va)) break;
                 if (va < RedNaviProbe::kVmMin || in->size > RedNaviProbe::kVmEnd - va) break;
                 if (in->offset > gpuOwner->bos[idx].size || in->size > gpuOwner->bos[idx].size - in->offset) break;
-                bool clash = false;
-                uint32_t slot = kMaxMaps;
-                for (uint32_t i = 0; i < kMaxMaps; i++) {
-                    if (!maps[i].used) { if (slot == kMaxMaps) slot = i; continue; }
-                    if (va < maps[i].va + maps[i].size && maps[i].va < va + in->size) clash = true;
-                }
-                if (clash) break;
-                if (slot == kMaxMaps) { rc = kIOReturnNoResources; break; }
+                uint32_t slot = 0;
+                if (!maps.place(va, in->size, &slot)) break;
+                if (slot == VaMaps::kMax) { rc = kIOReturnNoResources; break; }
                 if (!gpuOwner->vmMap(space, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096))) { rc = kIOReturnNoResources; break; }
-                maps[slot] = {va, in->size, in->handle, true};
+                maps.set(slot, va, in->size, in->handle);
                 rc = kIOReturnSuccess;
             }
             break;
@@ -8966,7 +8960,7 @@ public:
                 const rn_uc_va_unmap *in = static_cast<const rn_uc_va_unmap *>(args->structureInput);
                 uint64_t va = 0;
                 if (!canonical(in->va, in->size, &va)) break;
-                for (uint32_t i = 0; i < kMaxMaps; i++)
+                for (uint32_t i = 0; i < maps.top; i++)
                     if (maps[i].used && maps[i].va == va && maps[i].size == in->size) { unmapSlot(i); rc = kIOReturnSuccess; break; }
             }
             break;
