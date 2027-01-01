@@ -1,0 +1,161 @@
+# OpenGL by default, longer and wider use: same boot, kexts and plug-in as opengl-alone.txt
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2026-12-31 20:01 to 20:14 (compare: 20:14)
+#   org.rednavi.RedNavi (0.0.1) 5F7E3DE3-4A5C-3B6B-A52E-76AD7F889AAB
+#   org.rednavi.RedNaviFB (0.0.1) 76DBAF68-6AB6-329E-BEAB-D1EC13C29F1A
+#   org.rednavi.RedNaviAccel2 (0.0.3) 565317F3-A73C-3A69-BEC1-30B94D1AB632
+# rednavi boot-args: rednavi_dp_modes=1
+# gl_uso is a program of the author, not in the tree
+
+$ gl_uso compare      # ten OpenGL 2.1 scenes, 512x512, the card against the Apple software renderer
+card     AMD Radeon RX 7600 (RADV NAVI33), 2.1 Metal - 90.5
+UNSUPPORTED (log once): setProvokingVertexMode: unsupported!
+software Apple Software Renderer, 2.1 APPLE-23.1.1
+ok   flat triangles and quads         drawn  27.4%, pixels more than 8 off: 0 (0.00%), largest 1
+ok   smooth colours                   drawn  49.7%, pixels more than 8 off: 0 (0.00%), largest 1
+ok   lit boxes with depth             drawn  21.9%, pixels more than 8 off: 5 (0.00%), largest 153
+ok   textured boxes, nearest          drawn  21.9%, pixels more than 8 off: 15 (0.01%), largest 192
+ok   textured box, linear + mipmaps   drawn  21.9%, pixels more than 8 off: 39 (0.01%), largest 107
+ok   blending                         drawn  33.2%, pixels more than 8 off: 0 (0.00%), largest 1
+ok   fog                              drawn  21.9%, pixels more than 8 off: 5 (0.00%), largest 101
+ok   stencil and scissor              drawn  45.9%, pixels more than 8 off: 0 (0.00%), largest 1
+ok   display list, 400 boxes          drawn  29.6%, pixels more than 8 off: 22 (0.01%), largest 200
+ok   GLSL 1.20 program                drawn  21.9%, pixels more than 8 off: 5 (0.00%), largest 103
+10 of 10 scenes match
+
+$ gl_uso run 600 1     # a window, 2500 boxes, swap interval 1, 180 Hz display; a fixed pose is compared every 300 frames
+AMD Radeon RX 7600 (RADV NAVI33), 4.1 Metal - 90.5, window 1280x720, 4 samples, swap interval 1
+UNSUPPORTED (log once): setProvokingVertexMode: unsupported!
+    60 s: 7598 frames, checks 26, different 0, GL errors 0, memory 144 MB
+   120 s: 14677 frames, checks 49, different 0, GL errors 0, memory 145 MB
+   180 s: 21962 frames, checks 74, different 0, GL errors 0, memory 145 MB
+   240 s: 29752 frames, checks 100, different 0, GL errors 0, memory 145 MB
+   300 s: 36990 frames, checks 124, different 0, GL errors 0, memory 145 MB
+   360 s: 43328 frames, checks 145, different 0, GL errors 0, memory 145 MB
+   420 s: 50327 frames, checks 168, different 0, GL errors 0, memory 145 MB
+   480 s: 57091 frames, checks 191, different 0, GL errors 0, memory 145 MB
+   540 s: 63143 frames, checks 211, different 0, GL errors 0, memory 145 MB
+600 s, 69533 frames, 115.9 fps; frame time p50 11.08 p99 15.28 max 74.8 ms, over twice p50: 14
+fixed pose: 232 checks, 0 different from the first; 2318 textures made and dropped; GL errors 0; memory 144 MB at frame 600, 145 MB at the end
+
+$ gl_uso run 8 0
+AMD Radeon RX 7600 (RADV NAVI33), 4.1 Metal - 90.5, window 1280x720, 4 samples, swap interval 0
+UNSUPPORTED (log once): setProvokingVertexMode: unsupported!
+8 s, 7461 frames, 932.6 fps; frame time p50 1.02 p99 2.08 max 4.1 ms, over twice p50: 104
+fixed pose: 25 checks, 0 different from the first; 249 textures made and dropped; GL errors 0; memory 144 MB at frame 600, 144 MB at the end
+
+$ gl_browser_p0_verify
+
+=== Suite 1: Device SPI Caps Probe ===
+[INFO] device                                   name='AMD Radeon RX 7600 (RADV NAVI33)' class=RedNaviMTLDevice
+[PASS] cap.supportsSRGBwrites                   responds=1 value=1 (expected 1)
+[PASS] cap.supportsPrimitiveRestartOverride     responds=1 value=1 (expected 1)
+[PASS] cap.supportsBlackOrWhiteSamplerBorderColors responds=1 value=1 (expected 1)
+[PASS] cap.supportsRenderMemoryBarrier          responds=1 value=1 (expected 1)
+[PASS] cap.supportsComputeMemoryBarrier         responds=1 value=1 (expected 1)
+[PASS] cap.supportsDynamicAttributeStride       cap=1 concreteMethod=1 (must not claim YES without method)
+[INFO] cap.supportsCountingOcclusionQuery       cap=1 concreteMethod=1 (note: check visibilityResultBuffer)
+[PASS] spi.setPrimitiveRestartEnabled:index:    concrete=1
+[PASS] spi.setProvokingVertexMode:              concrete=1
+[PASS] spi.setColorResolveTexture:...yInvert:   concrete=1
+[PASS] spi.renderEnc.updateFence:afterStages:   concrete=1
+
+=== Suite 2: MTLTexture Metadata, Views & SNORM Formats ===
+[PASS] tex.textureType(TextureBuffer)           tex=0x7ff42200b980 type=9 (expected 9)
+[PASS] tex.2DMultisampleArray                   tex=0x7ff42200b980 type=8 arrayLength=2 (expected type=8 len=2)
+[PASS] tex.CubeArray.arrayLength                tex=0x7ff42200b980 type=6 arrayLength=2 (expected type=6 len=2)
+[PASS] tex.storageMode(Private)                 storageMode=2 resourceOpts=0x220 (expected Private=2)
+[PASS] tex.storageMode(Shared)                  storageMode=0 resourceOpts=0x200 (expected Shared=0)
+[PASS] tex.view(Cube->2DArray)                  cube=0x7ff422009f00 view=0x7ff422011100 type=3 len=6
+[PASS] tex.snorm6Formats                        6/6 created
+
+=== Suite 3: Guard-Page BC7 Compressed replaceRegion:/getBytes: ===
+[PASS] bc7.guardPageReplaceGetBytes             child exited 0 (no OOB, readback exact)
+
+=== Suite 4: MTLFence & Sandbox-Safe MTLEvent ===
+[PASS] sync.MTLFence                            hasNewFence=1 fence=0x7ff421715520
+[PASS] sync.MTLEvent.sameCBSignalWait           completed in 65.1 ms
+[PASS] sync.MTLEvent.seatbeltNoShm              newEvent + signal/wait succeeded under deny ipc-posix-shm*
+
+=== Suite 5: OpenGL 4.1 & Metal OpenGL-Mode Rendering Checks ===
+[INFO] gl.renderer                              AMD | AMD Radeon RX 7600 (RADV NAVI33) | 4.1 Metal - 90.5
+UNSUPPORTED (log once): setProvokingVertexMode: unsupported!
+[PASS] gl.primitiveRestart(customIdx=8)         L=1 C=(0,0,255) R=1 (expect L=G C=B R=G)
+[PASS] gl.polygonOffsetFill(setDepthBias)       center=(0,255,0) (expect green 0,255,0)
+[PASS] gl.depthClamp(z=2.0)                     center=(0,255,0) (expect green 0,255,0)
+[PASS] gl.polygonMode(GL_LINE)                  interior=(0,0,255) greenPx=254 (expect interior=B, 20<green<1500)
+[PASS] gl.provokingVertex(FIRST vs LAST)        FIRST=(255,0,0) LAST=(0,255,0) (expect R, G)
+[PASS] gl.msaaDeferredResolve(4x)               in=(0,255,0) out=(0,0,255) edgeBlendedPx=100
+[PASS] gl.depthNegZ(z=-0.8,-0.5,-0.9)           center=(0,255,0)[expect G] UR=(255,255,0)[expect Y]
+[PASS] mtl.openGLDefaultViewport(z=-0.8)        center=(0,255,0) (expect green 0,255,0 without setViewport:)
+
+=== SUMMARY: PASSED=29  FAILED=0  INFO=3 ===
+
+$ gl_webrender_test
+UNSUPPORTED (log once): setProvokingVertexMode: unsupported!
+AMD Radeon RX 7600 (RADV NAVI33)
+fbo 8cd5
+ok   integer attributes, instance 0                 got   3 255 255 255 want   3 255 255 255
+ok   integer attributes, instance 1                 got   5 255   0 255 want   5 255   0 255
+ok   RGBA32F read in the vertex shader              got  76 102 128 255 want  76 102 128 255
+ok   RGBA32F, instance 1                            got   0  76 128 255 want   0  76 128 255
+ok   texelFetchOffset                               got 102   0 128 255 want 102   0 128 255
+ok   RGBA32I read in the vertex shader              got   8  54  54 255 want   8  54  54 255
+ok   RGBA32I after an upload from a pixel buffer    got   8  77  54 255 want   8  77  54 255
+ok   RGBA32F after an upload at an offset           got  51 102 128 255 want  51 102 128 255
+ok   R8 atlas, sub-rectangle from a pixel buffer    got 200   0   0 255 want 200   0   0 255
+ok   R8 atlas, right half                           got  40   0   0 255 want  40   0   0 255
+ok   R8 with a red swizzle                          got 200 200 200 200 want 200 200 200 200
+ok   BGRA upload                                    got 220  90  10 255 want 220  90  10 255
+ok   BGRA upload, right half                        got 220  90  10 128 want 220  90  10 128
+ok   premultiplied blend                            got 255 168  34 255 want 255 168  34 255
+ok   dual source blend (subpixel text)              got  64 230  51 255 want  64 230  51 255
+ok   depth, behind is hidden                        got   0 255   0 255 want   0 255   0 255
+ok   depth, in front is drawn                       got   0   0 255 255 want   0   0 255 255
+ok   negative depth is visible                      got 255 255   0 255 want 255 255   0 255
+iosurface 0
+BAD  drawing into a surface                         got   0   0   0   0 want 220  90  10 255
+ok   the surface's own bytes 220 90 10 255
+ok   drawing into a surface                         got 220  90  10 255 want 220  90  10 255
+ok   the surface's own bytes 220 90 10 255
+ok   drawing into a surface                         got 220  90  10 255 want 220  90  10 255
+ok   the surface's own bytes 220 90 10 255
+BAD  points into RGBA32F (size not written, program size off)  0 0 0 0 want 0.3 0.4 .5 1
+BAD    and read in the vertex shader                got   0   0   0   0 want  76 102 128 255
+ok   points into RGBA32F (size written, program size off)  0.3 0.4 0.5 1 want 0.3 0.4 .5 1
+ok     and read in the vertex shader                got  76 102 128 255 want  76 102 128 255
+BAD  points into RGBA32F (size not written, program size on)  0 0 0 0 want 0.3 0.4 .5 1
+BAD    and read in the vertex shader                got   0   0   0   0 want  76 102 128 255
+ok   points into RGBA32F (size written, program size on)  0.3 0.4 0.5 1 want 0.3 0.4 .5 1
+ok     and read in the vertex shader                got  76 102 128 255 want  76 102 128 255
+BAD  depth kept over a framebuffer switch           got 220  90  10 255 want   0 255   0 255
+BAD  and still tested                               got   0 255   0 255 want   0   0 255 255
+ok   blit                                           got   0   0 255 255 want   0   0 255 255
+7 bad
+
+$ gl_missing_probe
+UNSUPPORTED (log once): setProvokingVertexMode: unsupported!
+FALLBACK (log once): Fallback to SW vertex processing because buildPipelineState failed
+FALLBACK (log once): Fallback to SW fragment processing because buildPipelineState failed
+FALLBACK (log once): Fallback to SW vertex processing, m_disable_code: 1000
+FALLBACK (log once): Fallback to SW fragment processing, m_disable_code: 1000000
+FALLBACK (log once): Fallback to SW vertex processing in drawCore, m_disable_code: 1000
+FALLBACK (log once): Fallback to SW fragment processing in drawCore, m_disable_code: 1000000
+2 renderer(s)
+renderer 0: id 0x01027f00 accelerated 1 online 1 vram 0 MB
+  GL_VENDOR   AMD
+  GL_RENDERER AMD Radeon RX 7600 (RADV NAVI33)
+  GL_VERSION  4.1 Metal - 90.5
+  GLSL        4.10
+  point size 8.0: lit pixels in 13x13 around center = 0, center=(0,0,0), +3px=(0,0,0)
+  point size: FAIL (needs setPointSize wired through runtime)
+  geometry shader: left=(0,0,0) right=(0,0,0)
+  geometry shader: FAIL (not supported / not wired)
+  transform feedback: got [3.0 5.0 7.0 9.0], want [3.0 5.0 7.0 9.0]
+  transform feedback: PASS
+  FAIL
+renderer 1: id 0x01020400 accelerated 0 online 1 vram 0 MB
+  no 3.2 core pixel format: invalid pixel format
+1 context(s) made, 1 failed
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0
