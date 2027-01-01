@@ -4,6 +4,15 @@
 #pragma once
 #include <stdint.h>
 
+// The FRAGMENT of a page table entry for local VRAM: log2 of the number of 4 KB pages, from this one on, that the TLB may hold as one. The block has to start on a multiple of its
+// size both in the address space and in VRAM, and to lie inside the mapping: `left` pages, this one included. At most 2 MB, which is one page table (512 entries).
+static constexpr uint32_t kVmMaxFragment = 9;
+static inline uint32_t rn_vm_fragment(uint64_t vaPage, uint64_t vramPage, uint32_t left) {
+    uint32_t f = 0;
+    while (f < kVmMaxFragment && !((vaPage | vramPage) & (1ull << f)) && (2ull << f) <= left) f++;
+    return f;
+}
+
 // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
 // system: buffers come in any size up to 2 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
 // No locking: the caller holds the buffer table's lock. The host test is tests/host/vram_pool_test.cpp.
@@ -24,7 +33,7 @@ struct VramPool {
     }
 
     // An allocation of 2 MB or more starts on a 2 MB boundary of VRAM when a free range has room for that: RADV puts such buffers at 2 MB aligned addresses
-    // (pte_fragment_size), and vmMap can give a page the 2 MB FRAGMENT only when its VRAM offset is aligned like its address. The pages skipped in front stay free.
+    // (pte_fragment_size), and vmMap can give a page the 2 MB FRAGMENT (rednavi_vm_fragments) only when its VRAM offset is aligned like its address. The pages skipped in front stay free.
     bool alloc(uint64_t bytes, uint64_t *off) {
         const uint64_t pages = bytes / 4096;
         if (!pages) return false;

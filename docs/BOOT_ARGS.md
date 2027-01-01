@@ -115,6 +115,7 @@ Not needed. "If absent" is what happens without the boot-arg.
 | `rednavi_hwcursor` | 0: cursor drawn by software. | hardware cursor |
 | `rednavi_hang_ms` | Time before a GPU job counts as hung, 100 to 9000 ms. | 8000 |
 | `rednavi_power_watch` | 0: no `smu-power` readings (watts, clocks, temperatures) once a second. | on |
+| `rednavi_vm_fragments` | 1: the page tables tell the card which parts of a video memory buffer are contiguous, up to 2 MB, so that one entry of its address cache (TLB) covers more than 4 KB. Meant for work that reads all over a large buffer. Run on one RX 7600: random reads of one cache line per 4 KB page over 64 MB went from 1.7 to 12.3 billion a second, copies did not change. | 0, every page on its own |
 | `rednavi_userptr_uc` | 1: host memory mapped uncached for the GPU; atomics other than add, exchange and compare-exchange are then lost. 0: cached. | 0 |
 | `rednavi_hdmi_modes` | 0: keep the mode the firmware chose. | modes from the EDID |
 | `rednavi_hdmi_switch` | 0: do not follow the cable to the other HDMI connector. | on |

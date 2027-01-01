@@ -84,5 +84,23 @@ int main() {
     for (const Buf &b : bufs) p.release(b.off, b.pages * 4096);
     check(p);
     CHECK(p.n == 2 && p.freePages == total);
+
+    // The FRAGMENT of a page table entry.
+    CHECK(rn_vm_fragment(0, 0, 1) == 0 && rn_vm_fragment(0, 0, 2) == 1 && rn_vm_fragment(0, 0, 3) == 1);
+    CHECK(rn_vm_fragment(512, 1024, 512) == 9 && rn_vm_fragment(0, 0, 1u << 18) == 9);                 // no more than 2 MB
+    CHECK(rn_vm_fragment(512, 1024, 511) == 8);                                                        // the mapping ends before the block would
+    CHECK(rn_vm_fragment(512, 1025, 512) == 0 && rn_vm_fragment(16, 512, 512) == 4 && rn_vm_fragment(512, 16, 512) == 4);
+    // As vmMap walks a mapping: the blocks cover it without a gap, each is aligned on both sides, inside the mapping and inside one page table.
+    for (int i = 0; i < 20000; i++) {
+        const uint64_t va = rng() % 4096 * (rng() % 2 ? 1 : 512), pa = rng() % 4096 * (rng() % 2 ? 1 : 512);
+        const uint32_t pages = 1 + rng() % 3000;
+        uint32_t at = 0;
+        while (at < pages) {
+            const uint64_t block = 1ull << rn_vm_fragment(va + at, pa + at, pages - at);
+            CHECK((va + at) % block == 0 && (pa + at) % block == 0 && block <= pages - at && (va + at) / 512 == (va + at + block - 1) / 512);
+            at += static_cast<uint32_t>(block);
+        }
+        CHECK(at == pages);
+    }
     printf("vram_pool_test: ok\n");
 }

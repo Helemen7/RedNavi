@@ -9542,6 +9542,11 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     static int ucUserptr = -1;
     if (ucUserptr < 0) { uint32_t v = 0; bootArg("rednavi_userptr_uc", &v, sizeof(v)); ucUserptr = v == 1; }
     const bool ncData = !ucUserptr;
+    // Opt-in (rednavi_vm_fragments=1): the entries of a VRAM buffer say how large the aligned, contiguous block around them is (AMDGPU_PTE_FRAG, amdgpu_vm_pte_fragment), so that one
+    // TLB entry can cover up to 2 MB. Every page of a block carries the same value. A mapping is only ever removed whole, so no block loses a part of its pages.
+    static int vmFragments = -1;
+    if (vmFragments < 0) { uint32_t v = 0; bootArg("rednavi_vm_fragments", &v, sizeof(v)); vmFragments = v == 1; }
+    uint32_t fragment = 0, blockEnd = 0;
     bool ok = true;
     {
         RNLockGuard pg(vmPtLock);
@@ -9556,8 +9561,12 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
             if (run > pages - done) run = pages - done;
             if (run > 64u) run = 64u;
             for (uint32_t j = 0; j < run; j++) {
-                const uint32_t bp = boPage + done + j;
-                ptes[j] = vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(bp) * 4096) : ncData ? rn_system_pte_nc(bus[bp]) : rn_system_pte(bus[bp]);
+                const uint32_t at = done + j, bp = boPage + at;
+                if (vram && vmFragments && at == blockEnd) {
+                    fragment = rn_vm_fragment(vaPage + at, vramPa / 4096 + bp, pages - at);
+                    blockEnd = at + (1u << fragment);
+                }
+                ptes[j] = vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(bp) * 4096) | (static_cast<uint64_t>(fragment) << 7) : ncData ? rn_system_pte_nc(bus[bp]) : rn_system_pte(bus[bp]);
             }
             rn_vram_wr_ptes(&gpu, ptb + static_cast<uint64_t>(idx) * 8u, ptes, run);
             done += run;
