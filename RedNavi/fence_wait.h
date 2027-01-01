@@ -7,7 +7,7 @@
 // The pauses between two looks at a fence, in microseconds: step 0 is the first one. 0 when the short ones are used up; the caller then sleeps 1 ms at a time.
 // IODelay keeps the CPU busy below 10 us and puts the thread to sleep from there on (XNU, ml_delay_should_spin), so only the 2 and 5 us steps cost their full time in CPU:
 //   16 x 2 us (up to 32 us), 8 x 5 us (72 us), 12 x 12 us (216 us), 40 x 15 us (816 us), 50 x 25 us (2066 us).
-// Short jobs stay in the busy part: an empty dispatch takes about 58 us from commit to completion on an RX 7600. No step may lie just below 10 us, where it would be busy.
+// Short jobs stay in the busy part: an empty dispatch takes about 50 us from commit to completion on an RX 7600. No step may lie just below 10 us, where it would be busy.
 // The end matters: jobs of 1 to 2 ms are common, and at 992 us they slept a whole millisecond or more. Geekbench 7 on the RX 7800 XT: 101000 with 992 us, 110700 with 2042 us.
 // The host test is tests/host/fence_wait_test.cpp.
 static constexpr uint32_t kFenceWaitSteps = 126;
@@ -29,7 +29,8 @@ struct FenceWaitEnd {
 // miss the end of the job by the same amount every time. Waits that end in the busy part do not count.
 struct FenceWaitHistory {
     FenceWaitEnd last, before;
-    void note(const FenceWaitEnd &e) { if (e.to > 72) { before = last; last = e; } }
+    // A thread that is woken late leaves an end known only to within that time. Such an end would agree with nearly any other and have the next wait look all through it: not noted.
+    void note(const FenceWaitEnd &e) { if (e.to > 72 && e.to - e.from <= 32) { before = last; last = e; } }
     FenceWaitEnd guess() const { return before.to && last.near(before) ? last : FenceWaitEnd(); }     // to == 0: the two do not agree
 };
 
