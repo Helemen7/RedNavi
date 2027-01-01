@@ -1,0 +1,193 @@
+# rednavi_vm_fragments=1 on an RX 7800 XT (#154)
+# 2027-01-01, macOS 26.7.3, monitor on DisplayPort at 1920x1080, 144 Hz
+# RedNavi.kext from main ecddb1c (UUID 3558D59E-7256-30D3-B6AA-61488CCE32F7), the same kext both times.
+# Two starts, which differ only in the boot-arg rednavi_vm_fragments=1; rednavi_brightness=1 in both. One start of each.
+# The usual programs (browsers, VS Code and others) were open both times. No gfx-hang and no queue-reset afterwards.
+# Not tested: games, hours of use, and the option as a default (the boot-arg was given).
+
+## Geekbench 7, Metal, three runs each
+
+without   123752  125895  126686   mean 125444   (browser.geekbench.com/v7/gpu/568410, 568418, 568425)
+with      147527  146744  148037   mean 147436   (browser.geekbench.com/v7/gpu/568458, 568470, 568487)   +17.5 %
+
+## Video decoding with the option, by the card's decoder
+
+H.264 4:2:0, H.264 baseline, HEVC 4:2:0, HEVC 10 bit: 120 of 120 frames each, 0 errors
+
+## Memory test, a program of its own (not in this repository)
+
+"random one per 4 KB" puts every line at the same offset in its page, so the lines compete for the same few sets of the cache. That hides the TLB: read nothing into those rows.
+"integrity" writes, copies and reads back private buffers while others are made and freed. "self-check" shows that the test sees a wrong word when there is one.
+
+### without, run 1
+
+AMD Radeon RX 7800 XT (RADV NAVI32)
+random one per 4 KB      4096 lines:   1.08 G/s
+random one per 4 KB      6144 lines:   0.78 G/s
+random one per 4 KB      8192 lines:   0.68 G/s
+random one per 4 KB     12288 lines:   0.60 G/s
+random one per 4 KB     16384 lines:   0.57 G/s
+random one per 4 KB     24576 lines:   0.54 G/s
+random one per 4 KB     32768 lines:   0.51 G/s
+random one per 4 KB     49152 lines:   0.42 G/s
+random one per 4 KB     65536 lines:   0.35 G/s
+random packed (128 B)   4096 lines:  22.26 G/s
+random packed (128 B)   6144 lines:  28.29 G/s
+random packed (128 B)   8192 lines:  33.87 G/s
+random packed (128 B)  12288 lines:  24.67 G/s
+random packed (128 B)  16384 lines:  30.94 G/s
+random packed (128 B)  24576 lines:  30.13 G/s
+random packed (128 B)  32768 lines:  29.83 G/s
+random packed (128 B)  49152 lines:  23.43 G/s
+random packed (128 B)  65536 lines:  15.79 G/s
+random packed (128 B)  98304 lines:  11.84 G/s
+random packed (128 B) 131072 lines:  10.51 G/s
+dependent one per 4 KB      4096 lines:   96.7 ns
+dependent one per 4 KB     16384 lines:  350.5 ns
+dependent one per 4 KB     65536 lines:  418.8 ns
+dependent packed (128 B)   4096 lines:   78.6 ns
+dependent packed (128 B)  16384 lines:   89.6 ns
+dependent packed (128 B)  65536 lines:  193.3 ns
+copy 256 MB: 261.6 GB/s
+register 4 KB: 408 us
+register 1024 KB: 288 us
+integrity: 36444 buffers, 887 GB checked, 0 wrong words, 0 errors
+self-check, wrong on purpose: 2149376 of 2149376 words
+
+### without, run 2
+
+AMD Radeon RX 7800 XT (RADV NAVI32)
+random one per 4 KB      4096 lines:   1.08 G/s
+random one per 4 KB      6144 lines:   0.78 G/s
+random one per 4 KB      8192 lines:   0.68 G/s
+random one per 4 KB     12288 lines:   0.60 G/s
+random one per 4 KB     16384 lines:   0.57 G/s
+random one per 4 KB     24576 lines:   0.54 G/s
+random one per 4 KB     32768 lines:   0.51 G/s
+random one per 4 KB     49152 lines:   0.42 G/s
+random one per 4 KB     65536 lines:   0.35 G/s
+random packed (128 B)   4096 lines:  22.27 G/s
+random packed (128 B)   6144 lines:  28.34 G/s
+random packed (128 B)   8192 lines:  33.68 G/s
+random packed (128 B)  12288 lines:  24.71 G/s
+random packed (128 B)  16384 lines:  30.76 G/s
+random packed (128 B)  24576 lines:  30.22 G/s
+random packed (128 B)  32768 lines:  29.77 G/s
+random packed (128 B)  49152 lines:  23.44 G/s
+random packed (128 B)  65536 lines:  15.79 G/s
+random packed (128 B)  98304 lines:  11.83 G/s
+random packed (128 B) 131072 lines:  10.51 G/s
+dependent one per 4 KB      4096 lines:   98.4 ns
+dependent one per 4 KB     16384 lines:  343.8 ns
+dependent one per 4 KB     65536 lines:  420.5 ns
+dependent packed (128 B)   4096 lines:   83.0 ns
+dependent packed (128 B)  16384 lines:   88.6 ns
+dependent packed (128 B)  65536 lines:  199.6 ns
+copy 256 MB: 261.5 GB/s
+register 4 KB: 408 us
+register 1024 KB: 289 us
+integrity: 36257 buffers, 872 GB checked, 0 wrong words, 0 errors
+self-check, wrong on purpose: 577536 of 577536 words
+
+### with, run 1
+
+AMD Radeon RX 7800 XT (RADV NAVI32)
+random one per 4 KB      4096 lines:   1.08 G/s
+random one per 4 KB      6144 lines:   0.79 G/s
+random one per 4 KB      8192 lines:   0.69 G/s
+random one per 4 KB     12288 lines:   0.62 G/s
+random one per 4 KB     16384 lines:   0.58 G/s
+random one per 4 KB     24576 lines:   0.55 G/s
+random one per 4 KB     32768 lines:   0.54 G/s
+random one per 4 KB     49152 lines:   0.42 G/s
+random one per 4 KB     65536 lines:   0.36 G/s
+random packed (128 B)   4096 lines:  55.69 G/s
+random packed (128 B)   6144 lines:  43.14 G/s
+random packed (128 B)   8192 lines:  39.65 G/s
+random packed (128 B)  12288 lines:  35.75 G/s
+random packed (128 B)  16384 lines:  34.74 G/s
+random packed (128 B)  24576 lines:  32.85 G/s
+random packed (128 B)  32768 lines:  31.79 G/s
+random packed (128 B)  49152 lines:  23.45 G/s
+random packed (128 B)  65536 lines:  15.79 G/s
+random packed (128 B)  98304 lines:  11.87 G/s
+random packed (128 B) 131072 lines:  10.55 G/s
+dependent one per 4 KB      4096 lines:   76.0 ns
+dependent one per 4 KB     16384 lines:  178.2 ns
+dependent one per 4 KB     65536 lines:  186.4 ns
+dependent packed (128 B)   4096 lines:   75.7 ns
+dependent packed (128 B)  16384 lines:   81.3 ns
+dependent packed (128 B)  65536 lines:  192.0 ns
+copy 256 MB: 267.8 GB/s
+register 4 KB: 410 us
+register 1024 KB: 297 us
+integrity: 37802 buffers, 936 GB checked, 0 wrong words, 0 errors
+self-check, wrong on purpose: 2147328 of 2147328 words
+
+### with, run 2
+
+AMD Radeon RX 7800 XT (RADV NAVI32)
+random one per 4 KB      4096 lines:   1.08 G/s
+random one per 4 KB      6144 lines:   0.79 G/s
+random one per 4 KB      8192 lines:   0.69 G/s
+random one per 4 KB     12288 lines:   0.62 G/s
+random one per 4 KB     16384 lines:   0.58 G/s
+random one per 4 KB     24576 lines:   0.55 G/s
+random one per 4 KB     32768 lines:   0.54 G/s
+random one per 4 KB     49152 lines:   0.42 G/s
+random one per 4 KB     65536 lines:   0.36 G/s
+random packed (128 B)   4096 lines:  56.51 G/s
+random packed (128 B)   6144 lines:  43.16 G/s
+random packed (128 B)   8192 lines:  40.10 G/s
+random packed (128 B)  12288 lines:  36.26 G/s
+random packed (128 B)  16384 lines:  34.88 G/s
+random packed (128 B)  24576 lines:  32.93 G/s
+random packed (128 B)  32768 lines:  31.79 G/s
+random packed (128 B)  49152 lines:  23.45 G/s
+random packed (128 B)  65536 lines:  15.80 G/s
+random packed (128 B)  98304 lines:  11.86 G/s
+random packed (128 B) 131072 lines:  10.55 G/s
+dependent one per 4 KB      4096 lines:   72.0 ns
+dependent one per 4 KB     16384 lines:  181.6 ns
+dependent one per 4 KB     65536 lines:  180.7 ns
+dependent packed (128 B)   4096 lines:   75.8 ns
+dependent packed (128 B)  16384 lines:   77.4 ns
+dependent packed (128 B)  65536 lines:  190.6 ns
+copy 256 MB: 267.4 GB/s
+register 4 KB: 405 us
+register 1024 KB: 291 us
+integrity: 38238 buffers, 931 GB checked, 0 wrong words, 0 errors
+self-check, wrong on purpose: 101376 of 101376 words
+
+## tools/vram_bench.m with the option (not run without it on this card)
+
+device: AMD Radeon RX 7800 XT (RADV NAVI32)
+  lines | random reads, billion/s: packed, paged, ratio | dependent read, ns: packed, paged
+    512 |  299.5  100.8   2.97 |    73    53
+   2048 |   69.6   60.1   1.16 |    52    49
+   8192 |   57.0   38.7   1.47 |    83   100
+  16384 |   38.9   30.2   1.29 |    89   109
+  65536 |   28.0   15.4   1.82 |   143   208
+copy of 256 MB in video memory: 267.6 GB/s
+registering memory with the card (newBufferWithBytesNoCopy), wall clock
+      4 KB: median 403 us, 95 % within 421 us
+     64 KB: median 411 us, 95 % within 439 us
+   1024 KB: median 548 us, 95 % within 593 us
+   8192 KB: median 1754 us, 95 % within 1861 us
+recycle, 10 s: 18272 private buffers (99.9 GB), 604.5 GB checked, wrong words 0
+wrong results: 0
+device: AMD Radeon RX 7800 XT (RADV NAVI32)
+  lines    KB | random reads of packed lines, billion/s: median of five buffers | each buffer, in the order they were made
+   4096   256 |   60.1 |   59.9   60.1   60.0   60.2   60.1
+   8192   512 |   57.1 |   57.1   57.1   57.1   57.1   57.1
+  10240   640 |   48.6 |   48.6   48.6   48.6   48.6   48.6
+  12288   768 |   44.1 |   43.9   43.9   44.1   44.1   44.2
+  14336   896 |   41.2 |   41.1   41.1   41.2   41.5   41.4
+  16384  1024 |   39.7 |   39.4   39.5   39.7   39.8   39.7
+  20480  1280 |   36.8 |   36.7   36.6   36.8   36.9   37.0
+  24576  1536 |   34.6 |   34.5   34.5   34.6   34.7   34.7
+  28672  1792 |   33.4 |   33.4   33.4   33.4   33.5   33.5
+  32768  2048 |   32.7 |   32.5   32.6   32.7   32.8   32.7
+  49152  3072 |   30.0 |   30.0   30.0   30.0   30.0   30.1
+  65536  4096 |   29.6 |   29.6   29.7   29.6   29.6   29.7
+wrong results: 0

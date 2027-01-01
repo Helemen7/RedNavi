@@ -9534,7 +9534,7 @@ bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, 
     static int ucUserptr = -1;
     if (ucUserptr < 0) { uint32_t v = 0; bootArg("rednavi_userptr_uc", &v, sizeof(v)); ucUserptr = v == 1; }
     const bool ncData = !ucUserptr;
-    // Opt-in (rednavi_vm_fragments=1): the entries of a VRAM buffer say how large the aligned, contiguous block around them is (AMDGPU_PTE_FRAG, amdgpu_vm_pte_fragment), so that one
+    // rednavi_vm_fragments=1 (the default on Navi 32, opt-in on Navi 33): the entries of a VRAM buffer say how large the aligned, contiguous block around them is (AMDGPU_PTE_FRAG, amdgpu_vm_pte_fragment), so that one
     // TLB entry can cover up to 2 MB. Every page of a block carries the same value. A mapping is only ever removed whole, so no block loses a part of its pages.
     // A large entry cannot outlive its buffer either: vmUnmap flushes the whole VMID before unmapSlot gives the range back, and a space without a VMID is flushed when it gets one.
     static int vmFragments = -1;

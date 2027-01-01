@@ -70,6 +70,7 @@ The Metal plug-in then offers H.264 and HEVC decoding to every program but Windo
 |---|---|
 | `rednavi_uc_anyone=1` | Any program may use the GPU, not only an administrator's. WindowServer and apps need it. See the note below. |
 | `rednavi_bo_budget_mb=4096` | Most host memory, in MB, that GPU buffers may wire. 16 to 16384. Lower it on a machine with 8 GB of RAM. |
+| `rednavi_vm_fragments=1` | The page tables tell the card which parts of a video memory buffer are contiguous, up to 2 MB, so that one entry of its address cache (TLB) covers more than 4 KB. Work that reads all over a large buffer gains most. 0: every page on its own. Geekbench 7 Metal went up 17.5 % on one RX 7800 XT ([log](logs/navi32/rx7800xt/vm-fragments.txt)) and 7.9 % on one RX 7700 XT (#154). Not a default on the RX 7600, where it can be given as a boot-arg: on one of them random reads of one cache line per 4 KB page over 64 MB went from 1.7 to 12.3 billion a second, and copies did not change. |
 
 **Security note on `rednavi_uc_anyone`:** every local program can submit GPU work, and video memory is not cleared before it is given to another program, so one program may read what another left there. Do not use RedNavi on a machine shared with people you do not trust.
 
@@ -115,7 +116,6 @@ Not needed. "If absent" is what happens without the boot-arg.
 | `rednavi_hwcursor` | 0: cursor drawn by software. | hardware cursor |
 | `rednavi_hang_ms` | Time before a GPU job counts as hung, 100 to 9000 ms. | 8000 |
 | `rednavi_power_watch` | 0: no `smu-power` readings (watts, clocks, temperatures, fan; once a second, on the RX 7600 five times) on the `RedNaviProbe` node, and no "% GPU" in Activity Monitor. | on |
-| `rednavi_vm_fragments` | 1: the page tables tell the card which parts of a video memory buffer are contiguous, up to 2 MB, so that one entry of its address cache (TLB) covers more than 4 KB. Meant for work that reads all over a large buffer. Run on one RX 7600: random reads of one cache line per 4 KB page over 64 MB went from 1.7 to 12.3 billion a second, copies did not change. | 0, every page on its own |
 | `rednavi_userptr_uc` | 1: host memory mapped uncached for the GPU; atomics other than add, exchange and compare-exchange are then lost. 0: cached. | 0 |
 | `rednavi_vm_map_noflush` | 1: no TLB flush after a mapping that only fills empty page table entries, as Linux does since GFX9; removing a mapping still flushes. Registering memory with the card takes less time: 268 instead of 380 us for one page in a loop on one RX 7600, where a test of 19896 buffers found no wrong word. | 0 |
 | `rednavi_hdmi_modes` | 0: keep the mode the firmware chose. | modes from the EDID |
