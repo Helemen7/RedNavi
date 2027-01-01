@@ -26,6 +26,7 @@ Radeon RX 7800 XT, RX 7700 XT and RX 7600: native display, Vulkan through RADV, 
 | **RX 7800 XT** | The development card. Starts without boot-args; GPU-drawn desktop, Metal, video decoding | [INSTALL.md](docs/INSTALL.md) |
 | **RX 7700 XT** | Runs on one tester's card, up to 3440x1440 at 240 Hz (with `rednavi_dp_modes=1`). The accelerator starts 30 seconds late, because the start hung there without the wait | [INSTALL.md](docs/INSTALL.md) |
 | **RX 7600** | Earlier builds run on two testers' cards. No video decoding | [INSTALL.md](docs/INSTALL.md) |
+| **RX 7600 XT** | One owner reports the desktop running on their card with their own patched build. This tree has not run on one | [INSTALL.md](docs/INSTALL.md) |
 
 No other card works: on those the driver only reads.
 
@@ -142,6 +143,7 @@ Please post decoded output in an issue, together with your board and BIOS settin
 - **merika** ([@szaaamerik](https://github.com/szaaamerik)) - RX 7800 XT (Sapphire). Found the cause of the boot hangs, captured an HDMI to VGA adapter on Linux, wrote the coding rules. "Big thanks to @merika for finding out the cause for the boot hangs, I have had this problem for months. Deserved that contributor role." (Helemen7)
 - **vv1raq** — OpenGL probe for fixed-function point size, geometry shaders and transform feedback (#79).
 - **Felipe Eliseu** — RX 7600 (Navi 33) on macOS 26.7.5: the probe says when the compute ring test was skipped instead of publishing a result of zeros, tested on their card.
+- **Omar Hany Kasban** ([@SteavenGamerYT](https://github.com/SteavenGamerYT)) — RX 7600 XT (Navi 33, 16 GB) on macOS 26.7.5: its row in the ASIC table, and the I2C line of the HDMI connector read from the VBIOS when the firmware left none. From the GPL-3.0 patch in [their OpenCore EFI](https://github.com/SteavenGamerYT/ASUS-X870-MAX-GAMING-WIFI7-Hackintosh-EFI).
 
 
 ## Contributing

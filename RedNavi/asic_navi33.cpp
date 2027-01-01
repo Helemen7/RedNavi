@@ -13,6 +13,10 @@ static const struct rn_asic_board kNavi33Boards[] = {
     // inherit_gop 1: the probe reads the pipe the GOP lit (navi33_dcn321.h) and publishes its surface as the framebuffer (RedNaviProbe::inheritGopPipe).
     {0x7480, "AMD Radeon RX 7600", 8192, nullptr, 0, {0, 0, 0, 0, 0, 0}, 8128, 0, {0, 0, 0, 0, 0, 0},
      nullptr, 0, {{0, 0, 0}, {0, 0, 0}}, 0, 1},
+    // RX 7600 XT: the same device ID and die with 16 GB, told apart by the memory size. Row by Omar Hany Kasban (SteavenGamerYT), who reports the desktop running on
+    // their card. The TMR offset is not from a Linux log: it is 64 MB below the top of the memory, as on the RX 7600 (rednavi_psp_tmr_off_mb overrides it).
+    {0x7480, "AMD Radeon RX 7600 XT", 16384, nullptr, 0, {0, 0, 0, 0, 0, 0}, 16320, 0, {0, 0, 0, 0, 0, 0},
+     nullptr, 0, {{0, 0, 0}, {0, 0, 0}}, 0, 1},
     {0, nullptr, 0, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0},
 };
 

@@ -118,6 +118,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOMessage.h>
 #include "navi33_dcn321.h"
+#include "navi33_ddc_vbios.h"
 #include "navi33_dp_train.h"
 #include "navi33_modeset.h"
 #include "navi33_multipipe.h"
@@ -1192,6 +1193,7 @@ void RedNaviProbe::dumpRegs(const RNMailboxReg *list, size_t count, const char *
 // Copy one component into the VRAM staging buffer and run the bootloader handshake.
 // Read the legacy x86 image of the PCI expansion ROM (amdgpu_read_bios / amdgpu_read_platform_bios).
 void RedNaviProbe::dumpVbios() {
+    if (vbiosCopy) return;
     uint32_t romReg = pci->configRead32(0x30);
     IODeviceMemory *rom = pci->getDeviceMemoryWithRegister(0x30);
     IOLog("RedNavi: ROM BAR register = 0x%08x, device memory %s\n", romReg, rom ? "present" : "absent");
@@ -4070,6 +4072,13 @@ void RedNaviProbe::dcn321DetectAndReadEdid(uint32_t b1, uint32_t b2) {
         uint32_t speed[5] {};
         for (uint32_t i = 0; i < 5; i++) speed[i] = read(b2, reg::kDcI2cDdcSpeedBase + i * 2);
         ddc = pickDdcLine(read(b2, reg::kDcI2cControl), speed);
+        if (ddc >= 5u) {      // the GOP left no usable line: ask the VBIOS which one this connector has
+            dumpVbios();
+            rn_navi33::vbios::ConnectorTable tbl {};
+            if (vbiosCopy && rn_navi33::vbios::parseDisplayObjects(static_cast<const uint8_t *>(vbiosCopy->getBytesNoCopy()), vbiosCopy->getLength(), &tbl))
+                ddc = rn_navi33::vbios::hdmiDdcLine(tbl, found.dig, found.hpdSel);
+            setProperty("dcn321-ddc-vbios", static_cast<uint64_t>(ddc), 32);
+        }
         if (ddc >= 5u) return;
         ok = dcn321I2cReadBlock(b2, ddc, 0, 0, raw, 128) || dcn321I2cReadBlock(b2, ddc, 0, 0, raw, 128);
         uint8_t sum = 0;
