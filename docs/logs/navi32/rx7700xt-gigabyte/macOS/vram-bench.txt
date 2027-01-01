@@ -1,0 +1,169 @@
+# tools/vram_bench.m with and without rednavi_vm_fragments=1 and rednavi_vm_map_noflush=1 (#154)
+# RX 7700 XT (1002:747E), Ryzen 5 7500F, macOS 26.7.5, 3440x1440 at 240 Hz over DisplayPort
+# RedNavi.kext and the Metal plug-in: main f798254, translator a54a52d. RedNaviFB.kext and RedNaviAccel2.kext: release of 2026-12-27
+# Two starts of the same build on the same day, which differ only in the two boot-args. rednavi_vm_fragments=1 alone was not run with this program.
+
+# Random reads of packed lines, billion/s, mean of the two runs of "vram_bench sizes" below:
+#   lines    KB | neither    both | change
+#    4096   256 |    17.8    63.7 |  +258 %
+#    8192   512 |    22.3    43.6 |   +96 %
+#   10240   640 |    25.1    33.3 |   +32 %
+#   12288   768 |    28.9    29.1 |    +1 %
+#   14336   896 |    31.6    27.1 |   -14 %
+#   16384  1024 |    33.0    26.2 |   -20 %
+#   20480  1280 |    22.0    24.1 |    +9 %
+#   24576  1536 |    25.8    22.9 |   -11 %
+#   28672  1792 |    28.9    22.4 |   -23 %
+#   32768  2048 |    21.9    21.6 |    -2 %
+#   49152  3072 |    19.8    20.0 |    +1 %
+#   65536  4096 |    19.4    19.2 |    -1 %
+
+## Neither
+# 2027-01-01 16:23, RedNavi.kext B70122DD-C2F5-3031-9A46-15E634D0CB30
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_fan=50:25,65:35,75:45,85:60,95:100,zero=0 rednavi_brightness=1
+# 16:23  up 2 mins, 2 users
+
+$ vram_bench
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+  lines | random reads, billion/s: packed, paged, ratio | dependent read, ns: packed, paged
+    512 |  309.3   70.0   4.42 |    47    53
+   2048 |   72.0   33.7   2.14 |    49    56
+   8192 |   21.6    1.9  11.49 |    86   233
+  16384 |   32.1    1.1  30.57 |    98   303
+  65536 |   19.5    0.7  26.14 |   157   488
+copy of 256 MB in video memory: 184.9 GB/s
+registering memory with the card (newBufferWithBytesNoCopy), wall clock
+      4 KB: median 337 us, 95 % within 347 us
+     64 KB: median 339 us, 95 % within 352 us
+   1024 KB: median 386 us, 95 % within 392 us
+   8192 KB: median 835 us, 95 % within 856 us
+recycle, 10 s: 26640 private buffers (145.8 GB), 878.7 GB checked, wrong words 0
+wrong results: 0
+
+$ vram_bench sizes     (run 1)
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+  lines    KB | random reads of packed lines, billion/s: median of five buffers | each buffer, in the order they were made
+   4096   256 |   17.3 |   17.3   17.3   17.3   17.3   17.3
+   8192   512 |   21.7 |   21.6   21.6   21.7   21.7   21.8
+  10240   640 |   24.6 |   24.4   24.5   24.6   24.6   24.6
+  12288   768 |   28.4 |   28.3   28.2   28.4   28.4   28.6
+  14336   896 |   31.1 |   31.1   31.0   31.2   31.1   31.3
+  16384  1024 |   32.7 |   32.7   32.7   33.1   32.7   32.7
+  20480  1280 |   21.8 |   21.7   21.8   21.8   22.0   22.0
+  24576  1536 |   25.7 |   25.6   25.7   25.8   25.8   25.7
+  28672  1792 |   29.0 |   29.0   29.0   29.0   28.9   29.0
+  32768  2048 |   21.9 |   21.9   21.9   21.9   22.0   22.0
+  49152  3072 |   19.8 |   19.8   19.8   19.8   19.8   19.8
+  65536  4096 |   19.5 |   19.3   19.5   19.5   19.5   19.5
+wrong results: 0
+
+$ vram_bench sizes     (run 2)
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+  lines    KB | random reads of packed lines, billion/s: median of five buffers | each buffer, in the order they were made
+   4096   256 |   18.3 |   18.3   18.3   18.3   18.3   18.3
+   8192   512 |   22.9 |   22.9   22.9   22.9   22.9   22.9
+  10240   640 |   25.7 |   25.7   25.7   25.7   25.7   25.7
+  12288   768 |   29.5 |   29.4   29.5   29.5   29.5   29.4
+  14336   896 |   32.0 |   32.0   32.0   32.0   32.2   32.1
+  16384  1024 |   33.2 |   33.2   33.2   33.1   33.2   33.3
+  20480  1280 |   22.2 |   22.2   22.2   22.2   22.1   22.2
+  24576  1536 |   25.9 |   25.9   25.9   25.9   25.9   25.8
+  28672  1792 |   28.9 |   29.0   28.9   28.9   29.1   28.8
+  32768  2048 |   22.0 |   22.0   22.0   22.0   21.9   22.0
+  49152  3072 |   19.8 |   19.7   19.8   19.8   19.8   19.8
+  65536  4096 |   19.4 |   19.3   19.4   19.4   19.5   19.4
+wrong results: 0
+
+$ vram_bench register 8, two copies at once
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+register, 8 s: 12510 registrations (2.3 GB), 12459 of them at an address on the card used before, wrong words 0
+wrong results: 0
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+register, 8 s: 12510 registrations (2.3 GB), 12464 of them at an address on the card used before, wrong words 0
+wrong results: 0
+
+$ vram_bench register 2 wrong; vram_bench recycle 2 wrong     # the check must notice
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+register, 2 s: 5244 registrations (0.9 GB), 5200 of them at an address on the card used before, wrong words 40905728
+wrong results: 40905728
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+recycle, 2 s: 5168 private buffers (28.4 GB), 177.7 GB checked, wrong words 998518784
+wrong results: 998518784
+
+$ ioreg -rn RedNaviProbe -l -w0 | grep -cE 'queue-reset|gfx-hang'
+0
+
+## Both
+# 2027-01-01 16:19, RedNavi.kext B70122DD-C2F5-3031-9A46-15E634D0CB30
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_fan=50:25,65:35,75:45,85:60,95:100,zero=0 rednavi_brightness=1 rednavi_vm_fragments=1 rednavi_vm_map_noflush=1
+# 16:19  up 22 mins, 1 user
+
+$ vram_bench
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+  lines | random reads, billion/s: packed, paged, ratio | dependent read, ns: packed, paged
+    512 |  310.1  104.4   2.97 |    47    45
+   2048 |   72.0   61.8   1.16 |    50    53
+   8192 |   42.4   22.9   1.85 |    80    95
+  16384 |   25.2   18.8   1.34 |    90   113
+  65536 |   18.1    9.3   1.95 |   154   265
+copy of 256 MB in video memory: 183.3 GB/s
+registering memory with the card (newBufferWithBytesNoCopy), wall clock
+      4 KB: median 207 us, 95 % within 220 us
+     64 KB: median 210 us, 95 % within 225 us
+   1024 KB: median 256 us, 95 % within 259 us
+   8192 KB: median 715 us, 95 % within 763 us
+recycle, 10 s: 32104 private buffers (175.7 GB), 1062.7 GB checked, wrong words 0
+wrong results: 0
+
+$ vram_bench sizes     (run 1)
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+  lines    KB | random reads of packed lines, billion/s: median of five buffers | each buffer, in the order they were made
+   4096   256 |   61.8 |   61.5   61.7   62.0   61.8   62.0
+   8192   512 |   42.4 |   42.4   42.4   42.4   42.4   42.2
+  10240   640 |   32.4 |   32.4   32.3   32.4   32.4   32.5
+  12288   768 |   28.4 |   28.4   28.4   28.4   28.4   28.6
+  14336   896 |   26.6 |   26.6   26.5   26.6   26.6   26.8
+  16384  1024 |   25.8 |   25.6   25.8   25.7   25.8   25.9
+  20480  1280 |   23.8 |   23.7   23.7   23.9   23.8   23.9
+  24576  1536 |   22.8 |   22.6   22.7   22.8   22.8   22.9
+  28672  1792 |   22.3 |   22.3   22.3   22.3   22.3   22.2
+  32768  2048 |   21.5 |   21.5   21.5   21.5   21.6   21.6
+  49152  3072 |   20.0 |   20.0   20.0   19.9   20.0   20.0
+  65536  4096 |   19.2 |   19.2   19.1   19.2   19.2   19.2
+wrong results: 0
+
+$ vram_bench sizes     (run 2)
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+  lines    KB | random reads of packed lines, billion/s: median of five buffers | each buffer, in the order they were made
+   4096   256 |   65.6 |   65.5   65.7   65.6   65.4   65.7
+   8192   512 |   44.9 |   44.9   44.9   44.9   44.9   44.9
+  10240   640 |   34.2 |   34.3   34.1   34.3   34.2   34.2
+  12288   768 |   29.9 |   29.9   29.9   29.8   29.8   29.9
+  14336   896 |   27.7 |   27.7   27.7   27.7   27.8   27.8
+  16384  1024 |   26.6 |   26.6   26.6   26.7   26.6   26.6
+  20480  1280 |   24.3 |   24.3   24.3   24.3   24.3   24.3
+  24576  1536 |   23.0 |   23.0   23.0   23.0   23.0   23.0
+  28672  1792 |   22.4 |   22.3   22.4   22.4   22.4   22.4
+  32768  2048 |   21.6 |   21.6   21.6   21.6   21.5   21.5
+  49152  3072 |   20.0 |   20.1   20.0   20.0   20.0   20.1
+  65536  4096 |   19.2 |   19.2   19.2   19.1   19.2   19.2
+wrong results: 0
+
+$ vram_bench register 8, two copies at once
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+register, 8 s: 20778 registrations (3.8 GB), 20725 of them at an address on the card used before, wrong words 0
+wrong results: 0
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+register, 8 s: 20784 registrations (3.8 GB), 20739 of them at an address on the card used before, wrong words 0
+wrong results: 0
+
+$ vram_bench register 2 wrong; vram_bench recycle 2 wrong     # the check must notice
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+register, 2 s: 8268 registrations (1.5 GB), 8224 of them at an address on the card used before, wrong words 61232128
+wrong results: 61232128
+device: AMD Radeon RX 7700 XT (RADV NAVI32)
+recycle, 2 s: 6256 private buffers (34.7 GB), 214.4 GB checked, wrong words 1181691904
+wrong results: 1181691904
+
+$ ioreg -rn RedNaviProbe -l -w0 | grep -cE 'queue-reset|gfx-hang'
+0
