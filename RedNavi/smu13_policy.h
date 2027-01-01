@@ -230,6 +230,9 @@ struct MetricsMonitor {
     }
 };
 
+// The load of the video engine: the busier of its two instances. More than 100 is no reading and is left out.
+inline constexpr u32 vcnLoad(const rn_smu13_metrics &m) { return m.vcn0Activity > m.vcn1Activity ? m.vcn0Activity : m.vcn1Activity; }
+
 template <class Add>
 inline void publishFields(const rn_smu13_metrics &m, u64 now, const MetricsMonitor &mon, Add add) {
     add("sample_uptime_ns", now);
@@ -252,8 +255,7 @@ inline void publishFields(const rn_smu13_metrics &m, u64 now, const MetricsMonit
     if (m.fanPwm <= 100) add("fan_pwm_pct", m.fanPwm);
     if (m.gfxActivity <= 100) add("gfx_activity_pct", m.gfxActivity);
     if (m.uclkActivity <= 100) add("uclk_activity_pct", m.uclkActivity);
-    const u32 vcn = m.vcn0Activity > m.vcn1Activity ? m.vcn0Activity : m.vcn1Activity;
-    if (vcn <= 100) add("vcn_activity_pct", vcn);
+    if (vcnLoad(m) <= 100) add("vcn_activity_pct", vcnLoad(m));
 }
 
 enum class ThermalBand : u32 {

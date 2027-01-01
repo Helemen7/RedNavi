@@ -11102,6 +11102,7 @@ void RedNaviProbe::powerStep() {
         rnPublishOne(out, "soc_mv", m.voltage[1]);
         rnPublishOne(out, "gfx_activity_pct", m.gfxActivity);
         rnPublishOne(out, "uclk_activity_pct", m.uclkActivity);
+        if (rn_smu13::vcnLoad(m) <= 100) rnPublishOne(out, "vcn_activity_pct", rn_smu13::vcnLoad(m));
         rnPublishOne(out, "temp_edge_c", m.temperature[0]);
         rnPublishOne(out, "temp_hotspot_c", m.temperature[1]);
         rnPublishOne(out, "temp_mem_c", m.temperature[4]);
