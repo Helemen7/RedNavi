@@ -1,0 +1,76 @@
+# The load of the video engine in smu-power (vcn_activity_pct): at rest, while a film is decoded, and after it was paused
+# RX 7700 XT (Gigabyte, 1002:747e), Ryzen 5 7500F, macOS 26.7.5 (25G450), 2027-01-01, one start at 21:54
+# RedNavi.kext: main cbe3b21 with this change, UUID 4C463F83-A0D9-33AA-BBE3-8DA171327D4E, vcn 3 from the table of defaults
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_fan=50:25,65:35,75:45,85:60,95:100,zero=0 rednavi_brightness=1
+# RedNaviFB.kext and RedNaviAccel2.kext are from the release of 2026-12-27, the Metal plug-in has the code of #158
+# Monitor: 3440x1440 at 240 Hz on DisplayPort. Each line is one reading of smu-power on RedNaviProbe, taken with ioreg once a second
+
+== At rest, no browser open (21:55)
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=15 board_power_w=66 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=4 board_power_w=57 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=6 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=1 board_power_w=54 temp_edge_c=37
+vcn_activity_pct: 0 to 0, mean 0.0, 20 readings
+
+== A YouTube film in Brave, 2160p60 (21:56)
+vcn_activity_pct=28 gfx_activity_pct=26 board_power_w=62 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=26 board_power_w=62 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=41 board_power_w=78 temp_edge_c=38
+vcn_activity_pct=27 gfx_activity_pct=29 board_power_w=63 temp_edge_c=38
+vcn_activity_pct=27 gfx_activity_pct=29 board_power_w=64 temp_edge_c=38
+vcn_activity_pct=26 gfx_activity_pct=27 board_power_w=64 temp_edge_c=38
+vcn_activity_pct=26 gfx_activity_pct=13 board_power_w=65 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=12 board_power_w=65 temp_edge_c=37
+vcn_activity_pct=26 gfx_activity_pct=11 board_power_w=65 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=11 board_power_w=67 temp_edge_c=37
+vcn_activity_pct=26 gfx_activity_pct=11 board_power_w=66 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=11 board_power_w=65 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=11 board_power_w=66 temp_edge_c=37
+vcn_activity_pct=26 gfx_activity_pct=11 board_power_w=66 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=12 board_power_w=66 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=12 board_power_w=66 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=12 board_power_w=66 temp_edge_c=37
+vcn_activity_pct=26 gfx_activity_pct=11 board_power_w=65 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=11 board_power_w=66 temp_edge_c=37
+vcn_activity_pct=27 gfx_activity_pct=11 board_power_w=66 temp_edge_c=37
+vcn_activity_pct: 26 to 28, mean 26.8, 20 readings
+A sample of Brave's GPU process during the film has rn_vk_video_decode_submit_timed and rn_vk_video_transfer_picture, and no software decoder (vpx, dav1d): the card decodes it
+
+== The same film paused (21:57)
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=53 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=53 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=53 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=53 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=55 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct=0 gfx_activity_pct=2 board_power_w=54 temp_edge_c=37
+vcn_activity_pct: 0 to 0, mean 0.0, 20 readings
