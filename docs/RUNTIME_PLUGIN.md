@@ -105,6 +105,8 @@ RX 7800 XT, private runs of one process, old plug-in against the runtime one, 20
 
 The atomics were 571 (Managed) and 7 (Shared) before 2026-12-27. The Managed figure was the benchmark's: it timed the first use of a storage mode, which costs 5 ms once. The Shared one was the kext's: it mapped host memory uncached, so that each atomic crossed PCIe, and those PCIe does not have (SUB, AND, OR, XOR, MIN, MAX) were lost. `tools/atomic_ops_test.m` checks all of them.
 
+With `librn_m2rt.dylib` built by `scripts/build_pgo.sh` of the translator repository (profile-guided optimization), a frame of `tools/rt_ca_bench.m` takes 1.22 ms of processor time on an RX 7600 in place of 1.48, and the card's times stay as they are ([log](logs/navi33/rx7600-ryzen/pgo.txt)). Private runs of one process. A SceneKit scene of 300 objects takes 3.43 ms in place of 3.65. The desktop ran on the library for 45 minutes, 30 of them under load, without a reset; the processor time of the window server is not compared yet, and one picture of `rt_ca_test` in 228 differed by one level in 339 pixels, why is not known.
+
 ## Geometry Dash, in a level: the vertical blank clock
 
 The level Dash on the RX 7800 XT, 1920x1080 at 144 Hz (the panel runs at 143.98), the game's own vsync setting, the same plug-in in all rows. Three runs each, seconds 2 to 80 of the level, taken with `tools/rn_gl_game_probe.m` (the run's death function returned at once and nothing pressed).
