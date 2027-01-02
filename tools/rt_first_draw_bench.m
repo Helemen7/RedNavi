@@ -78,7 +78,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     const float one[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    double *make = calloc(n, sizeof(double)), *first = calloc(n, sizeof(double)), *second = calloc(n, sizeof(double));
+    double *make = calloc(n, sizeof(double)), *first = calloc(n, sizeof(double)), *second = calloc(n, sizeof(double)), *frame = calloc(n, sizeof(double)), *finished = calloc(n, sizeof(double));
     int wrong = 0;
     const int base = (int)(mach_absolute_time() & 0xffffff) << 7;      // new constants in every run, so that no cache holds the pipelines
     for (int i = 0; i < n; i++) @autoreleasepool {
@@ -91,6 +91,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         id<MTLRenderPipelineState> p = [d newRenderPipelineStateWithDescriptor:pd error:&e];
         make[i] = now() - t;
         if (!p) { printf("pipeline %d: %s\n", i, e.localizedDescription.UTF8String); return 1; }
+        const double from = now();      // the whole frame too: what a draw no longer pays must not come back in the encoder or the commit
         id<MTLCommandBuffer> c = [q commandBuffer];
         id<MTLRenderCommandEncoder> r = [c renderCommandEncoderWithDescriptor:pass];
         [r setRenderPipelineState:p];
@@ -98,11 +99,13 @@ int main(int argc, char **argv) { @autoreleasepool {
         [r setFragmentBytes:one length:sizeof one atIndex:0];
         t = now(); [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; first[i] = now() - t;
         t = now(); [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; second[i] = now() - t;
-        [r endEncoding]; [c commit]; [c waitUntilCompleted];
+        [r endEncoding]; [c commit]; frame[i] = now() - from;
+        [c waitUntilCompleted]; finished[i] = now() - from;
         if (c.status != MTLCommandBufferStatusCompleted || pixel(to) != 0xff336699) { if (!wrong++) printf("pipeline %d: status %lu, pixel %08x instead of ff336699\n", i, (unsigned long)c.status, pixel(to)); }
     }
     printf("%s, %d pipelines\n", d.name.UTF8String, n);
     line("make the pipeline", make, n); line("first draw with it", first, n); line("second draw with it", second, n);
+    line("the frame, to its commit", frame, n); line("the frame, to its completion", finished, n);
 
     pd.fragmentFunction = [l newFunctionWithName:@"store"];
     id<MTLRenderPipelineState> p = [d newRenderPipelineStateWithDescriptor:pd error:&e];

@@ -140,3 +140,103 @@ ok    rt_present_order_test: AMD Radeon RX 7600 (RADV NAVI33), wait: 200 frames,
 # 4 minutes of mixed load, 13 rounds: 12 ok. In one the picture of rt_ca_test differed from the reference by one level in 339 pixels, as seen before this change; why is not known.
 $ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
 0
+
+# ---- The whole frame. tools/rt_first_draw_bench.m now also times it from the making of the command buffer to the return of the commit, and to the completion on the card.
+# Six runs each, 64 pipelines, the order turned round every time, 2027-01-02 10:18. The plug-ins of 429ac21 (before, 7A0328D9) and 1401cb3 (after, E1939EE4), loaded with tools/rt_redirect.m.
+# Range of the medians, before and after: first draw 485.1 to 576.3 and 10.6 to 21.1 us; to the commit 522.5 to 638.1 and 45.0 to 80.5; to the completion 740.2 to 824.5 and 258.6 to 279.6.
+== before, run 1
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  8732.8 us   median  3412.5   longest 135726.1
+first draw with it                 mean   519.1 us   median   493.3   longest  1316.2
+second draw with it                mean     0.8 us   median     0.7   longest     3.4
+the frame, to its commit           mean   594.3 us   median   531.1   longest  3406.8
+the frame, to its completion       mean   825.2 us   median   746.0   longest  4463.5
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 1
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2760.5 us   median  3151.6   longest  5228.4
+first draw with it                 mean    28.0 us   median    14.1   longest   822.9
+second draw with it                mean     0.5 us   median     0.4   longest     3.2
+the frame, to its commit           mean    96.4 us   median    55.8   longest  2436.9
+the frame, to its completion       mean   302.4 us   median   265.6   longest  3606.0
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 2
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2575.2 us   median  3119.6   longest  4793.1
+first draw with it                 mean    24.6 us   median    10.6   longest   821.2
+second draw with it                mean     0.5 us   median     0.4   longest     3.5
+the frame, to its commit           mean    86.8 us   median    45.0   longest  2439.1
+the frame, to its completion       mean   303.4 us   median   258.6   longest  3628.4
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 2
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  3081.3 us   median  3382.4   longest  5886.3
+first draw with it                 mean   591.5 us   median   576.3   longest  1714.4
+second draw with it                mean     1.3 us   median     1.3   longest     4.5
+the frame, to its commit           mean   688.2 us   median   638.1   longest  4146.5
+the frame, to its completion       mean   891.1 us   median   824.5   longest  5321.2
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 3
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2677.3 us   median  3200.1   longest  6565.9
+first draw with it                 mean   503.7 us   median   485.1   longest  1384.3
+second draw with it                mean     0.8 us   median     0.7   longest     3.6
+the frame, to its commit           mean   565.8 us   median   522.5   longest  2950.8
+the frame, to its completion       mean   794.6 us   median   740.2   longest  3939.2
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 3
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2788.1 us   median  3370.1   longest  4905.9
+first draw with it                 mean    28.6 us   median    14.6   longest   878.4
+second draw with it                mean     0.6 us   median     0.6   longest     3.8
+the frame, to its commit           mean    97.0 us   median    58.3   longest  2523.7
+the frame, to its completion       mean   320.6 us   median   279.6   longest  3676.3
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 4
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2730.4 us   median  3206.0   longest  4924.2
+first draw with it                 mean    28.1 us   median    14.2   longest   904.0
+second draw with it                mean     0.5 us   median     0.4   longest     4.1
+the frame, to its commit           mean    97.2 us   median    54.7   longest  2699.3
+the frame, to its completion       mean   314.9 us   median   273.9   longest  3953.4
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 4
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2836.1 us   median  3347.2   longest  4920.6
+first draw with it                 mean   539.3 us   median   519.2   longest  1410.2
+second draw with it                mean     0.9 us   median     0.8   longest     3.6
+the frame, to its commit           mean   616.8 us   median   568.2   longest  3253.3
+the frame, to its completion       mean   851.6 us   median   798.8   longest  4333.3
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 5
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2805.2 us   median  3426.1   longest  4872.1
+first draw with it                 mean   545.2 us   median   524.9   longest  1490.3
+second draw with it                mean     1.0 us   median     0.9   longest     3.8
+the frame, to its commit           mean   618.8 us   median   572.7   longest  3157.1
+the frame, to its completion       mean   851.0 us   median   795.4   longest  4289.4
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 5
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2685.7 us   median  3193.1   longest  4953.5
+first draw with it                 mean    27.0 us   median    12.1   longest   870.8
+second draw with it                mean     0.5 us   median     0.4   longest     3.4
+the frame, to its commit           mean    93.2 us   median    49.8   longest  2507.9
+the frame, to its completion       mean   302.5 us   median   265.4   longest  3772.1
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 6
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  3104.0 us   median  3402.7   longest  6221.7
+first draw with it                 mean    35.5 us   median    21.1   longest   903.9
+second draw with it                mean     0.8 us   median     0.7   longest     3.9
+the frame, to its commit           mean   122.4 us   median    80.5   longest  2720.9
+the frame, to its completion       mean   330.0 us   median   278.5   longest  3962.6
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 6
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2973.5 us   median  3506.8   longest  4991.2
+first draw with it                 mean   600.2 us   median   572.8   longest  1589.2
+second draw with it                mean     1.5 us   median     1.5   longest     4.3
+the frame, to its commit           mean   684.9 us   median   633.1   longest  3265.1
+the frame, to its completion       mean   859.8 us   median   786.2   longest  4492.3
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
