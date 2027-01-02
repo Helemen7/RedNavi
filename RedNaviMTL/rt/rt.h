@@ -258,6 +258,8 @@ RNWrites rn_texture_writes(NSArray *bindings);      // all of them for nil
 @class RedNaviMTLCommandBuffer;
 void rn_residency_use(RedNaviMTLCommandBuffer *cb);      // before its commit: the textures over surfaces that its residency sets name
 void rn_surface_use(RNSurfaceBinds *b, RedNaviMTLCommandBuffer *cb, RNWrites writes);      // before a draw or a dispatch
+// Whether the encoder has one bound. Only then is the pipeline asked for its writes: the first answer reads the shader again, which takes milliseconds in the thread that draws.
+static inline BOOL rn_surface_writable(const RNSurfaceBinds *b) { return b && (b->mask[0] | b->mask[1]); }
 
 @interface RedNaviMTLCommandBuffer : NSObject <MTLCommandBuffer> {
 @public
