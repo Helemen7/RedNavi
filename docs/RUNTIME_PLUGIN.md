@@ -86,7 +86,9 @@ No game or application with mesh shaders was tried, and no other card.
 
 `glReadPixels` from a framebuffer over an IOSurface does not come through Metal: `GLEngine` locks the surface (`IOSurfaceLockPlane`) and copies from its pages. The plug-in redirects that call of OpenGL's libraries, in the program's own memory, and waits there for the last command buffer that used the surface (`rn_gl_reads_surfaces`); a flush does not wait. Test: `tools/gl_surface_read_test.m`. Verified on an RX 7700 XT with macOS 26.7.5 only. A program that locks the surface itself after `glFlush` still has to call `glFinish` first.
 
-Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`). Not tried: geometry shaders, transform feedback.
+Points: the runtime rasterizes none of a vertex function without `[[point_size]]`, as Metal does on an Apple GPU. For any other GPU the renderer leaves `glPointSize` to the driver: it puts the size into vertex buffer 0 behind the program's uniforms and says where in the function's `pluginData`, the state the function is drawn in. `rn_sized_text` in `gl.m` makes the function write it, also in place of its own `gl_PointSize` while `GL_PROGRAM_POINT_SIZE` is off; with it on, a function that writes no size gets 1. Test: `tools/gl_points_test.m`. The other values of that state, such as clip planes, are not read.
+
+Missing: geometry shaders (`tools/gl_missing_probe.m`).
 
 ## Speed
 
