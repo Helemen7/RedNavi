@@ -58,7 +58,7 @@ void rn_surface_use(RNSurfaceBinds *b, RedNaviMTLCommandBuffer *cb, RNWrites wri
 }
 @end
 @implementation RedNaviMTLComputeCommandEncoder
-#define SURFACES if (surfaces) rn_surface_use(surfaces, cb, [(RedNaviMTLComputePipelineState *)pipeline textureWrites])
+#define SURFACES if (rn_surface_writable(surfaces)) rn_surface_use(surfaces, cb, [(RedNaviMTLComputePipelineState *)pipeline textureWrites])
 - (void)endEncoding { if (e) rn_rt_compute_end(e); e = NULL; }
 - (void)dealloc { [self endEncoding]; }
 - (MTLDispatchType)dispatchType { return kind; }

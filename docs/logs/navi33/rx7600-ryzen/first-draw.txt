@@ -1,0 +1,242 @@
+# The first draw with a pipeline while a texture over an IOSurface is bound, before and after "RedNaviMTL/rt: a draw asks for the texture writes only when a surface can be written".
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5. Both plug-ins from the same sources but for the change, over the same librn_m2rt.dylib and RADV, loaded with tools/rt_redirect.m; nothing installed.
+# Runs in turn: before, after, three times. Command: rt_first_draw_bench 64
+
+== before, run 1
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2508.0 us   median  3092.2   longest  4468.1
+first draw with it                 mean   490.1 us   median   473.7   longest  1295.2
+second draw with it                mean     0.7 us   median     0.6   longest     3.8
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 1
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2762.3 us   median  3219.6   longest  4816.3
+first draw with it                 mean    32.1 us   median    17.5   longest   997.8
+second draw with it                mean     0.6 us   median     0.5   longest     4.4
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 2
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2503.4 us   median  3106.5   longest  4345.4
+first draw with it                 mean   485.4 us   median   471.4   longest  1263.0
+second draw with it                mean     0.7 us   median     0.6   longest     4.3
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 2
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2548.1 us   median  3111.4   longest  4476.4
+first draw with it                 mean    23.3 us   median    10.5   longest   783.2
+second draw with it                mean     0.4 us   median     0.4   longest     3.7
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 3
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2530.3 us   median  3106.2   longest  4663.9
+first draw with it                 mean   492.4 us   median   478.6   longest  1301.1
+second draw with it                mean     0.7 us   median     0.6   longest     4.1
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 3
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2542.6 us   median  3102.1   longest  4502.2
+first draw with it                 mean    23.6 us   median    10.8   longest   813.0
+second draw with it                mean     0.4 us   median     0.4   longest     3.5
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+
+# The pipelines QuartzCore makes itself for 24 layers with effects (CARenderer, installed plug-in): what the first textureWrites: of each costs. Second run, its pipelines cached:
+19 pipelines: make mean 3833 longest 9694 us; read again mean 4691 longest 5593 us
+12 pipelines: make mean 854 longest 3275 us; read again mean 6046 longest 25283 us
+
+# The window server, 40 s of desktop use at 180 Hz (997 samples/s): samples of its main thread inside -[RedNaviMTLRenderPipelineState textureWrites:], all from draws of QuartzCore
+37 of 4600 samples
+# The usage it asks for its textures over surfaces, read from the code of macOS 26.7.5: 0x1 (MetalContext::update_surface), 0x5 (MetalContext::create_surface_from_iosurface,
+# QueueEntryMetal::EnsureMetalResourcesForContext). None has ShaderWrite (0x2), so these draws do not ask any more. In the recordings with a fixed desktop load, before and after, no sample was in it: the load uses no effect for the first time.
+
+# Tests, the same result with both plug-ins: rt_surface_test PASS, rt_reflection_test all passed, rt_features_test (8 not ok in both). make test, Release and Debug build.
+
+# ---- Tests. "8 not ok" of rt_features_test are the same 8 items as without the change.
+# This branch alone, on main 429ac21, loaded in the test programs with tools/rt_redirect.m, not installed. RX 7600, Ryzen 5 5500F, macOS 26.7.5, 2027-01-02.
+# tools/rt_first_draw_bench.m, 64 pipelines, three runs
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2861.6 us   median  3158.2   longest 14253.9
+first draw with it                 mean    24.0 us   median    11.2   longest   713.2
+second draw with it                mean     0.6 us   median     0.5   longest     4.1
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2574.4 us   median  3124.4   longest  5328.2
+first draw with it                 mean    23.4 us   median    10.8   longest   744.5
+second draw with it                mean     0.5 us   median     0.4   longest     4.6
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2586.5 us   median  3101.9   longest  5169.7
+first draw with it                 mean    24.5 us   median    11.4   longest   737.9
+second draw with it                mean     0.5 us   median     0.4   longest     4.0
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+# the other programs
+atomic_ops_test            exit 0  0 failed
+function_table_test        exit 0  all passed
+gl_probe                   exit 0  1 context(s) made, 0 failed
+gl_surface_read_test       exit 0  PASSED
+icb_test                   exit 0  all passed
+linked_function_test       exit 0  ok   linked functions, no table (0 wrong)
+rt_archive_test            exit 0  all passed
+rt_compute_test            exit 0  all passed
+rt_features_test           exit 0  8 not ok
+rt_present_order_test      exit 0  AMD Radeon RX 7600 (RADV NAVI33), wait: 200 frames, 0 old (one round of the ring back), 0 otherwise wrong; GPU 0.76 ms a frame, 0.
+rt_present_test            exit 0  PASS: 0 failures
+rt_protected_test          exit 0  all right
+rt_reflection_test         exit 0  all passed
+rt_render_test             exit 0  all passed
+rt_surface_test            exit 0  PASS: 0 failures
+rt_texture_test            exit 0  all passed
+simd_test                  exit 0  simd_max     ok (0 wrong)
+vcn_5codec_verify          exit 0  Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+# 28 clips through VideoToolbox (vt_vector_test), each frame compared
+ok av1-1-b10-00-quantizer-00.ivf AV1 10-bit, 2 of 2 frames, different 0, hardware yes, 82 ms, 640x360 x420
+ok av1-1-b10-00-quantizer-63.ivf AV1 10-bit, 2 of 2 frames, different 0, hardware yes, 75 ms, 640x360 x420
+ok av1-1-b10-23-film_grain-50.ivf AV1 10-bit, 10 of 10 frames, different 0, hardware yes, 93 ms, 352x288 x420
+ok av1-1-b8-00-quantizer-00.ivf AV1 8-bit, 2 of 2 frames, different 0, hardware yes, 82 ms, 352x288 420v
+ok av1-1-b8-00-quantizer-63.ivf AV1 8-bit, 2 of 2 frames, different 0, hardware yes, 76 ms, 352x288 420v
+ok av1-1-b8-01-size-196x198.ivf AV1 8-bit, 2 of 2 frames, different 0, hardware yes, 72 ms, 196x198 420v
+ok av1-1-b8-01-size-226x226.ivf AV1 8-bit, 2 of 2 frames, different 0, hardware yes, 73 ms, 226x226 420v
+ok av1-1-b8-02-allintra.ivf AV1 8-bit, 39 of 39 frames, different 0, hardware yes, 124 ms, 352x288 420v
+ok av1-1-b8-05-mv.ivf AV1 8-bit, 4 of 4 frames, different 0, hardware yes, 83 ms, 352x288 420v
+ok av1-1-b8-06-mfmv.ivf AV1 8-bit, 4 of 4 frames, different 0, hardware yes, 76 ms, 352x288 420v
+ok av1-1-b8-22-svc-L1T2.ivf AV1 8-bit, 8 of 8 frames, different 0, hardware yes, 85 ms, 640x360 420v
+ok av1-1-b8-23-film_grain-50.ivf AV1 8-bit, 10 of 10 frames, different 0, hardware yes, 79 ms, 352x288 420v
+ok vp90-2-00-quantizer-00.webm VP9 8-bit, 2 of 2 frames, different 0, hardware yes, 46 ms, 352x288 420v
+ok vp90-2-00-quantizer-63.webm VP9 8-bit, 2 of 2 frames, different 0, hardware yes, 45 ms, 352x288 420v
+ok vp90-2-01-sharpness-7.webm VP9 8-bit, 10 of 10 frames, different 0, hardware yes, 61 ms, 352x288 420v
+ok vp90-2-03-deltaq.webm VP9 8-bit, 2 of 2 frames, different 0, hardware yes, 47 ms, 352x240 420v
+ok vp90-2-03-size-196x198.webm VP9 8-bit, 10 of 10 frames, different 0, hardware yes, 62 ms, 196x198 420v
+ok vp90-2-03-size-226x226.webm VP9 8-bit, 10 of 10 frames, different 0, hardware yes, 66 ms, 226x226 420v
+ok vp90-2-06-bilinear.webm VP9 8-bit, 10 of 10 frames, different 0, hardware yes, 64 ms, 352x288 420v
+ok vp90-2-09-lf_deltas.webm VP9 8-bit, 30 of 30 frames, different 0, hardware yes, 84 ms, 352x240 420v
+ok vp90-2-10-show-existing-frame.webm VP9 8-bit, 13 of 13 frames, different 0, hardware yes, 64 ms, 352x288 420v
+ok vp90-2-10-show-existing-frame2.webm VP9 8-bit, 16 of 16 frames, different 0, hardware yes, 65 ms, 352x288 420v
+ok vp90-2-15-segkey_adpq.webm VP9 8-bit, 150 of 150 frames, different 0, hardware yes, 372 ms, 852x480 420v
+ok vp90-2-2pass-akiyo.webm VP9 8-bit, 50 of 50 frames, different 0, hardware yes, 101 ms, 352x288 420v
+ok vp90-2-parallelmode-akiyo.webm VP9 8-bit, 25 of 25 frames, different 0, hardware yes, 67 ms, 352x288 420v
+ok vp90-2-segmentation-aq-akiyo.webm VP9 8-bit, 25 of 25 frames, different 0, hardware yes, 60 ms, 352x288 420v
+ok vp90-2-tiling-pedestrian.webm VP9 8-bit, 2 of 2 frames, different 0, hardware yes, 54 ms, 1920x1080 420v
+ok vp92-2-20-10bit-yuv420.webm VP9 10-bit, 10 of 10 frames, different 0, hardware yes, 51 ms, 160x90 x420
+
+# Installed, this change and two others on main a0999aa, kexts RedNavi 60B695E8, RedNaviFB 1DFAC991, RedNaviAccel2 E07272B8, boot-args rednavi_dp_modes=1 rednavi_pipe_watch=2
+ok    rt_compute_test: all passed
+ok    rt_render_test: all passed
+ok    rt_reflection_test: all passed
+ok    rt_texture_test: all passed
+ok    rt_protected_test: all right
+ok    rt_archive_test: all passed
+ok    icb_test: all passed
+ok    function_table_test: all passed
+ok    linked_function_test: ok   linked functions, no table (0 wrong)
+ok    simd_test: simd_max     ok (0 wrong)
+ok    atomic_ops_test: 0 failed
+ok    gl_probe: 1 context(s) made, 0 failed
+ok    rt_surface_test: PASS: 0 failures
+ok    mtl_probe: default device: AMD Radeon RX 7600 (RADV NAVI33)
+ok    vcn_5codec_verify: Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+ok    rt_features_test: 8 not ok
+ok    rt_present_test: PASS: 0 failures
+ok    rt_present_order_test: AMD Radeon RX 7600 (RADV NAVI33), wait: 200 frames, 0 old (one round of the ring back), 0 otherwise wrong; GPU 0.76 ms a frame, 0.3 s
+# the same 28 clips: 28 ok
+# 4 minutes of mixed load, 13 rounds: 12 ok. In one the picture of rt_ca_test differed from the reference by one level in 339 pixels, as seen before this change; why is not known.
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0
+
+# ---- The whole frame. tools/rt_first_draw_bench.m now also times it from the making of the command buffer to the return of the commit, and to the completion on the card.
+# Six runs each, 64 pipelines, the order turned round every time, 2027-01-02 10:18. The plug-ins of 429ac21 (before, 7A0328D9) and 1401cb3 (after, E1939EE4), loaded with tools/rt_redirect.m.
+# Range of the medians, before and after: first draw 485.1 to 576.3 and 10.6 to 21.1 us; to the commit 522.5 to 638.1 and 45.0 to 80.5; to the completion 740.2 to 824.5 and 258.6 to 279.6.
+== before, run 1
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  8732.8 us   median  3412.5   longest 135726.1
+first draw with it                 mean   519.1 us   median   493.3   longest  1316.2
+second draw with it                mean     0.8 us   median     0.7   longest     3.4
+the frame, to its commit           mean   594.3 us   median   531.1   longest  3406.8
+the frame, to its completion       mean   825.2 us   median   746.0   longest  4463.5
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 1
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2760.5 us   median  3151.6   longest  5228.4
+first draw with it                 mean    28.0 us   median    14.1   longest   822.9
+second draw with it                mean     0.5 us   median     0.4   longest     3.2
+the frame, to its commit           mean    96.4 us   median    55.8   longest  2436.9
+the frame, to its completion       mean   302.4 us   median   265.6   longest  3606.0
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 2
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2575.2 us   median  3119.6   longest  4793.1
+first draw with it                 mean    24.6 us   median    10.6   longest   821.2
+second draw with it                mean     0.5 us   median     0.4   longest     3.5
+the frame, to its commit           mean    86.8 us   median    45.0   longest  2439.1
+the frame, to its completion       mean   303.4 us   median   258.6   longest  3628.4
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 2
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  3081.3 us   median  3382.4   longest  5886.3
+first draw with it                 mean   591.5 us   median   576.3   longest  1714.4
+second draw with it                mean     1.3 us   median     1.3   longest     4.5
+the frame, to its commit           mean   688.2 us   median   638.1   longest  4146.5
+the frame, to its completion       mean   891.1 us   median   824.5   longest  5321.2
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 3
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2677.3 us   median  3200.1   longest  6565.9
+first draw with it                 mean   503.7 us   median   485.1   longest  1384.3
+second draw with it                mean     0.8 us   median     0.7   longest     3.6
+the frame, to its commit           mean   565.8 us   median   522.5   longest  2950.8
+the frame, to its completion       mean   794.6 us   median   740.2   longest  3939.2
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 3
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2788.1 us   median  3370.1   longest  4905.9
+first draw with it                 mean    28.6 us   median    14.6   longest   878.4
+second draw with it                mean     0.6 us   median     0.6   longest     3.8
+the frame, to its commit           mean    97.0 us   median    58.3   longest  2523.7
+the frame, to its completion       mean   320.6 us   median   279.6   longest  3676.3
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 4
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2730.4 us   median  3206.0   longest  4924.2
+first draw with it                 mean    28.1 us   median    14.2   longest   904.0
+second draw with it                mean     0.5 us   median     0.4   longest     4.1
+the frame, to its commit           mean    97.2 us   median    54.7   longest  2699.3
+the frame, to its completion       mean   314.9 us   median   273.9   longest  3953.4
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 4
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2836.1 us   median  3347.2   longest  4920.6
+first draw with it                 mean   539.3 us   median   519.2   longest  1410.2
+second draw with it                mean     0.9 us   median     0.8   longest     3.6
+the frame, to its commit           mean   616.8 us   median   568.2   longest  3253.3
+the frame, to its completion       mean   851.6 us   median   798.8   longest  4333.3
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 5
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2805.2 us   median  3426.1   longest  4872.1
+first draw with it                 mean   545.2 us   median   524.9   longest  1490.3
+second draw with it                mean     1.0 us   median     0.9   longest     3.8
+the frame, to its commit           mean   618.8 us   median   572.7   longest  3157.1
+the frame, to its completion       mean   851.0 us   median   795.4   longest  4289.4
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 5
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2685.7 us   median  3193.1   longest  4953.5
+first draw with it                 mean    27.0 us   median    12.1   longest   870.8
+second draw with it                mean     0.5 us   median     0.4   longest     3.4
+the frame, to its commit           mean    93.2 us   median    49.8   longest  2507.9
+the frame, to its completion       mean   302.5 us   median   265.4   longest  3772.1
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== after, run 6
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  3104.0 us   median  3402.7   longest  6221.7
+first draw with it                 mean    35.5 us   median    21.1   longest   903.9
+second draw with it                mean     0.8 us   median     0.7   longest     3.9
+the frame, to its commit           mean   122.4 us   median    80.5   longest  2720.9
+the frame, to its completion       mean   330.0 us   median   278.5   longest  3962.6
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right
+== before, run 6
+AMD Radeon RX 7600 (RADV NAVI33), 64 pipelines
+make the pipeline                  mean  2973.5 us   median  3506.8   longest  4991.2
+first draw with it                 mean   600.2 us   median   572.8   longest  1589.2
+second draw with it                mean     1.5 us   median     1.5   longest     4.3
+the frame, to its commit           mean   684.9 us   median   633.1   longest  3265.1
+the frame, to its completion       mean   859.8 us   median   786.2   longest  4492.3
+pictures: 0 of 64 wrong; a fragment function that writes a surface: right

@@ -1,0 +1,60 @@
+# Textures over IOSurfaces that are only read and ones that are written, mixed in one encoder: tools/rt_surface_writes_test.m.
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5, 2027-01-02. Kexts RedNavi 60B695E8, RedNaviFB 1DFAC991, RedNaviAccel2 E07272B8; boot-args rednavi_dp_modes=1 rednavi_pipe_watch=2; up 1:38.
+# Plug-ins of 429ac21 (before "a draw asks for the texture writes only when a surface can be written", 7A0328D9) and of 1401cb3 (after, E1939EE4), loaded with tools/rt_redirect.m, not installed.
+
+== before, five runs
+AMD Radeon RX 7600 (RADV NAVI33): 55 checks, 0 wrong
+all passed
+(the same in all five)
+== after, five runs
+AMD Radeon RX 7600 (RADV NAVI33): 55 checks, 0 wrong
+all passed
+(the same in all five)
+
+# Does it find a mistake? Four plug-ins made wrong on purpose, from 1401cb3, one run each.
+== wrong: rn_surface_writable always answers no, so rn_surface_use is never called
+WRONG the vertex stage reads, the fragment stage writes: what was written is ff336699, not ff00ff00
+WRONG the vertex stage writes, the fragment stage reads: what was written is ff336699, not ff00ff00
+WRONG the vertex stage reads, the fragment stage writes, two textures: what was written is ff336699, not ff00ff00
+WRONG the vertex stage writes, the fragment stage reads, two textures: what was written is ff336699, not ff00ff00
+WRONG render, read and written in turn: the first surface written is ff111111, not ffff0000
+WRONG render, read and written in turn: the second surface written is ff111111, not ff0000ff
+WRONG render, one pipeline: the first surface written is ff111111, not ff00ff00
+WRONG render, one pipeline: the second surface written is ff111111, not ff0000ff
+WRONG compute, read and written in turn: the first surface written is ff111111, not ffff0000
+WRONG compute, read and written in turn: the second surface written is ff111111, not ff0000ff
+WRONG compute, one pipeline: the first surface written is ff111111, not ff00ff00
+WRONG compute, one pipeline: the second surface written is ff111111, not ff0000ff
+WRONG places: index 100, render is ff111111, not ffff0000
+WRONG places: index 100, compute is ff111111, not ff0000ff
+WRONG places: a view is ff111111, not ff00ff00
+WRONG places: a texture of unknown usage is ff111111, not ff00ff00
+WRONG parallel: the surface written is ff111111, not ffff0000
+WRONG render, a writable surface only read: the surface written is ff111111, not ff00ff00
+WRONG compute, a writable surface only read: the surface written is ff111111, not ff00ff00
+AMD Radeon RX 7600 (RADV NAVI33): 55 checks, 19 wrong
+FAILED
+== wrong: only the first 64 places of the argument table are looked at
+WRONG places: index 100, render is ff111111, not ffff0000
+WRONG places: index 100, compute is ff111111, not ff0000ff
+AMD Radeon RX 7600 (RADV NAVI33): 55 checks, 2 wrong
+FAILED
+== wrong: the first answer of an encoder is kept
+WRONG render, read and written in turn: the first surface written is ff111111, not ffff0000
+WRONG render, read and written in turn: the second surface written is ff111111, not ff0000ff
+WRONG render, one pipeline: the first surface written is ff111111, not ff00ff00
+WRONG render, one pipeline: the second surface written is ff111111, not ff0000ff
+WRONG compute, read and written in turn: the first surface written is ff111111, not ffff0000
+WRONG compute, read and written in turn: the second surface written is ff111111, not ff0000ff
+WRONG compute, one pipeline: the first surface written is ff111111, not ff00ff00
+WRONG compute, one pipeline: the second surface written is ff111111, not ff0000ff
+AMD Radeon RX 7600 (RADV NAVI33): 55 checks, 8 wrong
+FAILED
+== wrong: what the pipeline writes is not asked: every writable surface bound counts as written
+WRONG render, a writable surface only read: what the CPU wrote is ff336699, not ff0000ff
+WRONG compute, a writable surface only read: what the CPU wrote is ff336699, not ff0000ff
+AMD Radeon RX 7600 (RADV NAVI33): 55 checks, 2 wrong
+FAILED
+# The check at the end of tools/rt_first_draw_bench.m finds the first of the four; the second and third pass it, the fourth was not tried with it.
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -c gfx-hang
+0

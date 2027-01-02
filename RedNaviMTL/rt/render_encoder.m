@@ -230,7 +230,7 @@ static void rn_run_late_resolves(RedNaviMTLCommandBuffer *cb, const RNPassSlot s
     [surfaces[n] set:x at:i];
 }
 - (void)useSurfaces {
-    for (int n = 0; n < 4; n++) if (surfaces[n]) rn_surface_use(surfaces[n], cb, [(RedNaviMTLRenderPipelineState *)pipeline textureWrites:n]);
+    for (int n = 0; n < 4; n++) if (rn_surface_writable(surfaces[n])) rn_surface_use(surfaces[n], cb, [(RedNaviMTLRenderPipelineState *)pipeline textureWrites:n]);
 }
 #define SURFACES do { [self markPassWrites]; if (anySurfaces) [self useSurfaces]; } while (0)
 // Private, for AppleMetalOpenGLRenderer (and setProvokingVertexMode: from anyone on Metal's SPI).
