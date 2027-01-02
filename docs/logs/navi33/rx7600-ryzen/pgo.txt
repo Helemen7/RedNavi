@@ -1,0 +1,486 @@
+# librn_m2rt.dylib with and without profile-guided optimization (scripts/build_pgo.sh of rn-air2spirv)
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), 2027-01-01, built from 19:44 and 20:08, measured 20:16 to 20:19
+# the three kexts of main cbe3b21 (DEC8CF3F, 1DFAC991, E07272B8); boot-args of RedNavi: rednavi_dp_modes=1
+# In this first part nothing was installed: each process loaded, through tools/rt_redirect.m, a copy of the runtime plug-in of cbe3b21 (RADV E71A05AC, built without PGO) in which only librn_m2rt.dylib differs.
+# Source (rn-air2spirv a54a52d, metal2vulkan 8c7990d6), lock file and compiler (rustc 1.101.0 (4fe83d837 2026-12-22)) are the same in all of them:
+#   plain   60016949-3693-37F5-B8C1-F5551E0922C4  cargo build --release --locked
+#   plain2  60016949-3693-37F5-B8C1-F5551E0922C4  the same file again, to see the noise
+#   pgo     0DAA6FC3-15B0-3EC7-8A34-F5D1249192F3  build_pgo.sh as of 5f22d87: rt_ca_test started 40 times
+#   final1  722EEC90-32E0-3B18-B627-E950D064AD17  build_pgo.sh that trains on 4000 frames of rt_ca_test
+#   final2  6E159D52-1498-3F7C-BEC0-6D198CA74FE6  the same script again, with a new training run
+# One program at a time, every variant once in each round, the order changed from round to round. Median [lowest to highest]; the change is against plain.
+# The first nine runs of rt_ca_bench (round 1 and most of round 2) took 2.2 to 2.4 times the CPU of the others, whatever the library; why is not known. They are left in. Without rounds 1 and 2 the medians are: plain 1478, plain2 1480, pgo 1262, final1 1218, final2 1220 us.
+# The scene of rt_ca_bench is in none of the profiles. rn_speed_bench and rt_surface_bench are in all of them.
+
+$ rt_ca_bench 400
+CPU a frame (us)
+    plain        1478.00 [1459.00 to 3538.00] n=10
+    plain2       1480.50 [1465.00 to 3595.00]   +0.2 %, lower in 6 of 10
+    pgo          1262.50 [1253.00 to 2833.00]  -14.6 %, lower in 9 of 10
+    final1       1222.00 [1210.00 to 2762.00]  -17.3 %, lower in 9 of 10
+    final2       1224.00 [1211.00 to 2749.00]  -17.2 %, lower in 9 of 10
+CPU a frame, p90 (us)
+    plain        1651.50 [1618.00 to 4251.00] n=10
+    plain2       1664.00 [1619.00 to 4381.00]   +0.8 %, lower in 4 of 10
+    pgo          1413.00 [1348.00 to 3689.00]  -14.4 %, lower in 9 of 10
+    final1       1366.50 [1307.00 to 3547.00]  -17.3 %, lower in 9 of 10
+    final2       1351.00 [1317.00 to 3551.00]  -18.2 %, lower in 9 of 10
+wall a frame (us)
+    plain        1668.50 [1648.00 to 1970.00] n=10
+    plain2       1670.00 [1652.00 to 1978.00]   +0.1 %, lower in 5 of 10
+    pgo          1459.50 [1449.00 to 1498.00]  -12.5 %, lower in 10 of 10
+    final1       1417.00 [1405.00 to 1457.00]  -15.1 %, lower in 10 of 10
+    final2       1416.50 [1405.00 to 1463.00]  -15.1 %, lower in 10 of 10
+
+# the same runs against pgo
+CPU a frame (us)
+    pgo          1262.50 [1253.00 to 2833.00] n=10
+    final1       1222.00 [1210.00 to 2762.00]   -3.2 %, lower in 10 of 10
+    final2       1224.00 [1211.00 to 2749.00]   -3.0 %, lower in 10 of 10
+CPU a frame, p90 (us)
+    pgo          1413.00 [1348.00 to 3689.00] n=10
+    final1       1366.50 [1307.00 to 3547.00]   -3.3 %, lower in 8 of 10
+    final2       1351.00 [1317.00 to 3551.00]   -4.4 %, lower in 9 of 10
+wall a frame (us)
+    pgo          1459.50 [1449.00 to 1498.00] n=10
+    final1       1417.00 [1405.00 to 1457.00]   -2.9 %, lower in 10 of 10
+    final2       1416.50 [1405.00 to 1463.00]   -2.9 %, lower in 10 of 10
+
+$ rn_speed_bench        # a new tag each run: shaders no cache has seen
+library from source (us)
+    plain       41670.00 [41393.00 to 41837.00] n=7
+    pgo         41682.00 [40902.00 to 42279.00]   +0.0 %, lower in 4 of 7
+    final1      41688.00 [41183.00 to 42223.00]   +0.0 %, lower in 2 of 7
+    final2      41348.00 [41010.00 to 41883.00]   -0.8 %, lower in 5 of 7
+compute pipeline (us)
+    plain        2260.00 [2170.00 to 2318.00] n=7
+    pgo          1672.00 [1638.00 to 1782.00]  -26.0 %, lower in 7 of 7
+    final1       1672.00 [1641.00 to 1931.00]  -26.0 %, lower in 7 of 7
+    final2       1659.00 [1540.00 to 1955.00]  -26.6 %, lower in 7 of 7
+render pipeline (us)
+    plain        3146.00 [2573.00 to 3205.00] n=7
+    pgo          2900.00 [2869.00 to 2960.00]   -7.8 %, lower in 5 of 7
+    final1       2920.00 [2890.00 to 23886.00]   -7.2 %, lower in 4 of 7
+    final2       2932.00 [2900.00 to 3115.00]   -6.8 %, lower in 5 of 7
+the same render pipeline again (us)
+    plain          19.80 [19.50 to 22.10] n=7
+    pgo            19.30 [19.10 to 19.50]   -2.5 %, lower in 7 of 7
+    final1         19.50 [19.30 to 19.80]   -1.5 %, lower in 6 of 7
+    final2         19.40 [19.20 to 19.70]   -2.0 %, lower in 7 of 7
+encode: draw (us)
+    plain           0.04 [0.04 to 0.04] n=7
+    pgo             0.03 [0.03 to 0.03]  -25.0 %, lower in 7 of 7
+    final1          0.03 [0.03 to 0.03]  -25.0 %, lower in 7 of 7
+    final2          0.03 [0.03 to 0.03]  -25.0 %, lower in 7 of 7
+encode: draw with new bytes (us)
+    plain           0.15 [0.15 to 0.15] n=7
+    pgo             0.11 [0.11 to 0.13]  -26.7 %, lower in 7 of 7
+    final1          0.11 [0.11 to 0.11]  -26.7 %, lower in 7 of 7
+    final2          0.11 [0.11 to 0.11]  -26.7 %, lower in 7 of 7
+encode: dispatch (us)
+    plain           0.22 [0.22 to 0.23] n=7
+    pgo             0.18 [0.17 to 0.18]  -18.2 %, lower in 7 of 7
+    final1          0.19 [0.19 to 0.19]  -13.6 %, lower in 7 of 7
+    final2          0.17 [0.17 to 0.17]  -22.7 %, lower in 7 of 7
+encode: dispatch with new bytes (us)
+    plain           0.41 [0.41 to 0.42] n=7
+    pgo             0.33 [0.32 to 0.33]  -19.5 %, lower in 7 of 7
+    final1          0.32 [0.32 to 0.33]  -22.0 %, lower in 7 of 7
+    final2          0.32 [0.31 to 0.32]  -22.0 %, lower in 7 of 7
+one dispatch, commit and wait (us)
+    plain          55.60 [55.30 to 56.90] n=7
+    pgo            55.30 [53.80 to 55.70]   -0.5 %, lower in 6 of 7
+    final1         54.80 [54.50 to 56.40]   -1.4 %, lower in 7 of 7
+    final2         55.10 [55.10 to 55.40]   -0.9 %, lower in 6 of 7
+a 256-byte buffer made and freed (us)
+    plain           0.90 [0.87 to 0.92] n=7
+    pgo             0.83 [0.79 to 0.94]   -7.8 %, lower in 5 of 7
+    final1          0.75 [0.73 to 0.85]  -16.7 %, lower in 7 of 7
+    final2          0.74 [0.71 to 0.83]  -17.8 %, lower in 7 of 7
+
+$ rt_surface_bench 60
+sample one surface 256x256: gpu (ms)
+    plain           0.01 [0.01 to 0.01] n=9
+    pgo             0.01 [0.01 to 0.01]   +0.0 %, lower in 0 of 9
+    final1          0.01 [0.01 to 0.01]   +0.0 %, lower in 0 of 9
+    final2          0.01 [0.01 to 0.01]   +0.0 %, lower in 0 of 9
+sample one surface 256x256: wall (ms)
+    plain           0.08 [0.08 to 0.09] n=9
+    pgo             0.08 [0.08 to 0.09]   +0.0 %, lower in 1 of 9
+    final1          0.08 [0.08 to 0.08]   +0.0 %, lower in 2 of 9
+    final2          0.08 [0.08 to 0.09]   +0.0 %, lower in 2 of 9
+render into a surface 256x256: gpu (ms)
+    plain           0.03 [0.03 to 0.03] n=9
+    pgo             0.03 [0.03 to 0.03]   +0.0 %, lower in 0 of 9
+    final1          0.03 [0.03 to 0.03]   +0.0 %, lower in 0 of 9
+    final2          0.03 [0.03 to 0.03]   +0.0 %, lower in 0 of 9
+render into a surface 256x256: wall (ms)
+    plain           0.11 [0.11 to 0.12] n=9
+    pgo             0.10 [0.10 to 0.11]   -9.1 %, lower in 7 of 9
+    final1          0.11 [0.10 to 0.12]   +0.0 %, lower in 7 of 9
+    final2          0.11 [0.10 to 0.11]   +0.0 %, lower in 6 of 9
+new texture each frame, sample 256x256: gpu (ms)
+    plain           0.01 [0.01 to 0.01] n=9
+    pgo             0.01 [0.01 to 0.01]   +0.0 %, lower in 0 of 9
+    final1          0.01 [0.01 to 0.01]   +0.0 %, lower in 0 of 9
+    final2          0.01 [0.01 to 0.01]   +0.0 %, lower in 0 of 9
+new texture each frame, sample 256x256: wall (ms)
+    plain           0.09 [0.09 to 0.10] n=9
+    pgo             0.09 [0.08 to 0.10]   +0.0 %, lower in 3 of 9
+    final1          0.08 [0.08 to 0.10]  -11.1 %, lower in 5 of 9
+    final2          0.08 [0.08 to 0.09]  -11.1 %, lower in 5 of 9
+sample one surface 1920x1080: gpu (ms)
+    plain           0.04 [0.04 to 0.04] n=9
+    pgo             0.04 [0.04 to 0.04]   +0.0 %, lower in 0 of 9
+    final1          0.04 [0.04 to 0.04]   +0.0 %, lower in 0 of 9
+    final2          0.04 [0.04 to 0.04]   +0.0 %, lower in 0 of 9
+sample one surface 1920x1080: wall (ms)
+    plain           0.12 [0.11 to 0.12] n=9
+    pgo             0.11 [0.11 to 0.12]   -8.3 %, lower in 4 of 9
+    final1          0.11 [0.11 to 0.12]   -8.3 %, lower in 3 of 9
+    final2          0.11 [0.11 to 0.11]   -8.3 %, lower in 5 of 9
+render into a surface 1920x1080: gpu (ms)
+    plain           0.66 [0.66 to 0.71] n=9
+    pgo             0.66 [0.66 to 0.71]   +0.0 %, lower in 2 of 9
+    final1          0.66 [0.66 to 0.71]   +0.0 %, lower in 2 of 9
+    final2          0.66 [0.66 to 0.71]   +0.0 %, lower in 2 of 9
+render into a surface 1920x1080: wall (ms)
+    plain           0.78 [0.76 to 0.81] n=9
+    pgo             0.76 [0.75 to 0.80]   -2.6 %, lower in 6 of 9
+    final1          0.77 [0.75 to 0.80]   -1.3 %, lower in 5 of 9
+    final2          0.76 [0.75 to 0.80]   -2.6 %, lower in 6 of 9
+new texture each frame, sample 1920x1080: gpu (ms)
+    plain           0.02 [0.02 to 0.02] n=9
+    pgo             0.02 [0.02 to 0.02]   +0.0 %, lower in 0 of 9
+    final1          0.02 [0.02 to 0.02]   +0.0 %, lower in 0 of 9
+    final2          0.02 [0.02 to 0.02]   +0.0 %, lower in 0 of 9
+new texture each frame, sample 1920x1080: wall (ms)
+    plain           0.10 [0.10 to 0.12] n=9
+    pgo             0.09 [0.09 to 0.10]  -10.0 %, lower in 7 of 9
+    final1          0.09 [0.09 to 0.10]  -10.0 %, lower in 6 of 9
+    final2          0.09 [0.09 to 0.10]  -10.0 %, lower in 7 of 9
+sample one surface 2560x1440: gpu (ms)
+    plain           0.06 [0.06 to 0.06] n=9
+    pgo             0.06 [0.06 to 0.06]   +0.0 %, lower in 0 of 9
+    final1          0.06 [0.06 to 0.06]   +0.0 %, lower in 0 of 9
+    final2          0.06 [0.06 to 0.06]   +0.0 %, lower in 0 of 9
+sample one surface 2560x1440: wall (ms)
+    plain           0.14 [0.13 to 0.15] n=9
+    pgo             0.13 [0.13 to 0.14]   -7.1 %, lower in 8 of 9
+    final1          0.13 [0.13 to 0.14]   -7.1 %, lower in 6 of 9
+    final2          0.13 [0.13 to 0.14]   -7.1 %, lower in 8 of 9
+render into a surface 2560x1440: gpu (ms)
+    plain           1.17 [1.17 to 1.17] n=9
+    pgo             1.17 [1.17 to 1.17]   +0.0 %, lower in 0 of 9
+    final1          1.17 [1.17 to 1.17]   +0.0 %, lower in 0 of 9
+    final2          1.17 [1.17 to 1.17]   +0.0 %, lower in 0 of 9
+render into a surface 2560x1440: wall (ms)
+    plain           1.28 [1.27 to 1.30] n=9
+    pgo             1.27 [1.26 to 1.28]   -0.8 %, lower in 6 of 9
+    final1          1.27 [1.26 to 1.28]   -0.8 %, lower in 8 of 9
+    final2          1.26 [1.26 to 1.28]   -1.6 %, lower in 8 of 9
+new texture each frame, sample 2560x1440: gpu (ms)
+    plain           0.04 [0.04 to 0.04] n=9
+    pgo             0.04 [0.04 to 0.04]   +0.0 %, lower in 0 of 9
+    final1          0.04 [0.04 to 0.04]   +0.0 %, lower in 0 of 9
+    final2          0.04 [0.04 to 0.04]   +0.0 %, lower in 0 of 9
+new texture each frame, sample 2560x1440: wall (ms)
+    plain           0.12 [0.11 to 0.13] n=9
+    pgo             0.11 [0.11 to 0.12]   -8.3 %, lower in 6 of 9
+    final1          0.11 [0.10 to 0.12]   -8.3 %, lower in 5 of 9
+    final2          0.11 [0.11 to 0.12]   -8.3 %, lower in 2 of 9
+compose 20, unchanged, to private 1920x1080: gpu (ms)
+    plain           0.46 [0.46 to 0.47] n=9
+    pgo             0.46 [0.46 to 0.46]   +0.0 %, lower in 2 of 9
+    final1          0.46 [0.46 to 0.47]   +0.0 %, lower in 1 of 9
+    final2          0.46 [0.46 to 0.47]   +0.0 %, lower in 1 of 9
+compose 20, unchanged, to private 1920x1080: wall (ms)
+    plain           0.61 [0.60 to 0.61] n=9
+    pgo             0.59 [0.59 to 0.60]   -3.3 %, lower in 9 of 9
+    final1          0.59 [0.59 to 0.60]   -3.3 %, lower in 9 of 9
+    final2          0.59 [0.59 to 0.60]   -3.3 %, lower in 8 of 9
+compose 20, unchanged, to surface 1920x1080: gpu (ms)
+    plain           1.18 [1.18 to 1.18] n=9
+    pgo             1.18 [1.18 to 1.18]   +0.0 %, lower in 0 of 9
+    final1          1.18 [1.18 to 1.18]   +0.0 %, lower in 0 of 9
+    final2          1.18 [1.18 to 1.18]   +0.0 %, lower in 0 of 9
+compose 20, unchanged, to surface 1920x1080: wall (ms)
+    plain           1.34 [1.34 to 1.34] n=9
+    pgo             1.32 [1.32 to 1.33]   -1.5 %, lower in 9 of 9
+    final1          1.32 [1.32 to 1.33]   -1.5 %, lower in 9 of 9
+    final2          1.32 [1.32 to 1.33]   -1.5 %, lower in 9 of 9
+compose 20, all changed, to surface 1920x1080: gpu (ms)
+    plain           1.21 [1.18 to 1.21] n=9
+    pgo             1.19 [1.18 to 1.21]   -1.7 %, lower in 5 of 9
+    final1          1.20 [1.16 to 1.21]   -0.8 %, lower in 4 of 9
+    final2          1.20 [1.16 to 1.21]   -0.8 %, lower in 4 of 9
+compose 20, all changed, to surface 1920x1080: wall (ms)
+    plain           7.86 [7.80 to 7.92] n=9
+    pgo             7.83 [7.79 to 7.84]   -0.4 %, lower in 8 of 9
+    final1          7.85 [7.72 to 7.86]   -0.1 %, lower in 6 of 9
+    final2          7.81 [7.78 to 7.84]   -0.6 %, lower in 8 of 9
+compose 20, one changed, to surface 1920x1080: gpu (ms)
+    plain           1.16 [1.16 to 1.16] n=9
+    pgo             1.16 [1.16 to 1.16]   +0.0 %, lower in 0 of 9
+    final1          1.16 [1.16 to 1.16]   +0.0 %, lower in 0 of 9
+    final2          1.16 [1.16 to 1.16]   +0.0 %, lower in 0 of 9
+compose 20, one changed, to surface 1920x1080: wall (ms)
+    plain           1.61 [1.61 to 1.62] n=9
+    pgo             1.60 [1.59 to 1.61]   -0.6 %, lower in 9 of 9
+    final1          1.60 [1.59 to 1.60]   -0.6 %, lower in 9 of 9
+    final2          1.60 [1.59 to 1.60]   -0.6 %, lower in 9 of 9
+
+$ gpu_bench             # higher is better; the card does the work
+alu (TFLOP/s)
+    plain           7.48 [7.28 to 7.53] n=9
+    final1          7.44 [7.29 to 7.52]   -0.5 %, lower in 5 of 9
+    final2          7.44 [7.30 to 7.57]   -0.5 %, lower in 4 of 9
+copy private to private (GB/s)
+    plain         241.20 [238.80 to 241.70] n=3
+    final1        238.80 [238.10 to 243.00]   -1.0 %, lower in 2 of 3
+    final2        239.40 [239.20 to 242.60]   -0.7 %, lower in 2 of 3
+copy private to managed (GB/s)
+    plain         240.50 [240.30 to 241.10] n=3
+    final1        239.00 [236.90 to 243.30]   -0.6 %, lower in 2 of 3
+    final2        241.50 [238.00 to 242.10]   +0.4 %, lower in 1 of 3
+copy private to shared (GB/s)
+    plain          27.50 [27.50 to 27.80] n=3
+    final1         27.50 [27.40 to 27.50]   +0.0 %, lower in 2 of 3
+    final2         27.40 [27.40 to 27.80]   -0.4 %, lower in 2 of 3
+copy managed to private (GB/s)
+    plain         237.30 [236.30 to 240.40] n=3
+    final1        238.70 [238.10 to 241.10]   +0.6 %, lower in 1 of 3
+    final2        239.80 [239.20 to 242.30]   +1.1 %, lower in 0 of 3
+copy managed to managed (GB/s)
+    plain         239.40 [238.50 to 241.00] n=3
+    final1        239.70 [239.00 to 240.50]   +0.1 %, lower in 1 of 3
+    final2        239.30 [238.90 to 242.30]   -0.0 %, lower in 2 of 3
+copy managed to shared (GB/s)
+    plain          27.40 [27.40 to 27.70] n=3
+    final1         27.60 [27.30 to 27.70]   +0.7 %, lower in 1 of 3
+    final2         27.80 [27.60 to 27.80]   +1.5 %, lower in 1 of 3
+copy shared to private (GB/s)
+    plain          27.50 [27.40 to 27.60] n=3
+    final1         27.50 [27.50 to 27.70]   +0.0 %, lower in 1 of 3
+    final2         27.50 [27.50 to 27.80]   +0.0 %, lower in 0 of 3
+copy shared to managed (GB/s)
+    plain          27.50 [27.40 to 27.60] n=3
+    final1         27.60 [27.50 to 27.80]   +0.4 %, lower in 0 of 3
+    final2         27.60 [27.50 to 27.60]   +0.4 %, lower in 1 of 3
+copy shared to shared (GB/s)
+    plain          24.30 [24.20 to 24.40] n=3
+    final1         24.40 [24.20 to 24.50]   +0.4 %, lower in 1 of 3
+    final2         24.50 [24.50 to 24.50]   +0.8 %, lower in 0 of 3
+atomic add, private (million/s)
+    plain      125589.50 [124900.90 to 127754.60] n=3
+    final1     125036.10 [124568.90 to 126799.70]   -0.4 %, lower in 1 of 3
+    final2     123553.30 [123523.60 to 126328.30]   -1.6 %, lower in 2 of 3
+atomic add, managed (million/s)
+    plain      122149.60 [119503.90 to 122882.30] n=3
+    final1     125716.80 [124735.80 to 125799.50]   +2.9 %, lower in 0 of 3
+    final2     121896.20 [102030.70 to 123710.70]   -0.2 %, lower in 2 of 3
+atomic add, shared (million/s)
+    plain      114383.80 [110182.30 to 114799.40] n=3
+    final1     113584.60 [113490.50 to 113636.70]   -0.7 %, lower in 2 of 3
+    final2     111399.00 [110525.80 to 112701.60]   -2.6 %, lower in 2 of 3
+
+# what the profiles hold: how much of each is like 1600 frames of rt_ca_bench
+$ llvm-profdata overlap PROFILE rt_ca_bench-1600
+prof/branch:  Edge profile overlap: 3.362%
+final-1/m2rt:  Edge profile overlap: 25.752%
+final-2/m2rt:  Edge profile overlap: 25.752%
+
+$ cat m2rt.txt           # final1; the commit is a local merge of the branches, not a public one
+profile sha256  94f879214dbe1c815bf2cd86bfd69f3dd5323ddcdea475ef7f52e885a5a599d6
+rn-air2spirv    4cce40427382b3eb3c079cb35fc82260f2326b83
+metal2vulkan    8c7990d6326332ca04e0de436bc8971fb6aa9016
+rustc           rustc 1.101.0 (4fe83d837 2026-12-22)
+RedNavi tools   4a602c4b047c0b6997f185f17206c973cfe3eb15
+plug-in         6FB0C3A1-E6CC-303E-83FB-09B1D084E53E, RADV E71A05AC-2F09-3595-B7F4-41D2A7AB4D12
+taken           2027-01-02T04:11:50Z on macOS 26.7.5
+
+$ cat m2rt.txt           # final2; the commit is a local merge of the branches, not a public one
+profile sha256  205c966efd49789f25fc5033a29ce69196ca93a804091dda3cd3cb0dd5fbea2b
+rn-air2spirv    4cce40427382b3eb3c079cb35fc82260f2326b83
+metal2vulkan    8c7990d6326332ca04e0de436bc8971fb6aa9016
+rustc           rustc 1.101.0 (4fe83d837 2026-12-22)
+RedNavi tools   4a602c4b047c0b6997f185f17206c973cfe3eb15
+plug-in         6FB0C3A1-E6CC-303E-83FB-09B1D084E53E, RADV E71A05AC-2F09-3595-B7F4-41D2A7AB4D12
+taken           2027-01-02T04:14:22Z on macOS 26.7.5
+
+# test programs, three at a time, plain; the last line of each
+atomic_ops_test          0 failed
+function_table_test      all passed
+gl_probe                 1 context(s) made, 0 failed
+icb_test                 all passed
+linked_function_test     ok   linked functions, no table (0 wrong)
+rt_archive_test          all passed
+rt_compute_test          all passed
+rt_features_test         8 not ok
+rt_present_order_test    AMD Radeon RX 7600 (RADV NAVI33), wait: 200 frames, 0 old (one round of the ring back), 0 otherwise wrong; GPU
+rt_present_test          PASS: 0 failures
+rt_protected_test        all right
+rt_reflection_test       all passed
+rt_render_test           all passed
+rt_surface_test          PASS: 0 failures
+rt_texture_test          all passed
+simd_test                simd_max     ok (0 wrong)
+vcn_5codec_verify        Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+
+# test programs, three at a time, pgo; the last line of each
+atomic_ops_test          0 failed
+function_table_test      all passed
+gl_probe                 1 context(s) made, 0 failed
+icb_test                 all passed
+linked_function_test     ok   linked functions, no table (0 wrong)
+rt_archive_test          all passed
+rt_compute_test          all passed
+rt_features_test         8 not ok
+rt_present_order_test    AMD Radeon RX 7600 (RADV NAVI33), wait: 200 frames, 0 old (one round of the ring back), 0 otherwise wrong; GPU
+rt_present_test          PASS: 0 failures
+rt_protected_test        all right
+rt_reflection_test       all passed
+rt_render_test           all passed
+rt_surface_test          PASS: 0 failures
+rt_texture_test          all passed
+simd_test                simd_max     ok (0 wrong)
+vcn_5codec_verify        Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+
+# test programs, three at a time, final1; the last line of each
+atomic_ops_test          0 failed
+function_table_test      all passed
+gl_probe                 1 context(s) made, 0 failed
+icb_test                 all passed
+linked_function_test     ok   linked functions, no table (0 wrong)
+rt_archive_test          all passed
+rt_compute_test          all passed
+rt_features_test         8 not ok
+rt_present_order_test    AMD Radeon RX 7600 (RADV NAVI33), wait: 200 frames, 0 old (one round of the ring back), 0 otherwise wrong; GPU
+rt_present_test          PASS: 0 failures
+rt_protected_test        all right
+rt_reflection_test       all passed
+rt_render_test           all passed
+rt_surface_test          PASS: 0 failures
+rt_texture_test          all passed
+simd_test                simd_max     ok (0 wrong)
+vcn_5codec_verify        Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+
+# test programs, three at a time, final2; the last line of each
+atomic_ops_test          0 failed
+function_table_test      all passed
+gl_probe                 1 context(s) made, 0 failed
+icb_test                 all passed
+linked_function_test     ok   linked functions, no table (0 wrong)
+rt_archive_test          all passed
+rt_compute_test          all passed
+rt_features_test         8 not ok
+rt_present_order_test    AMD Radeon RX 7600 (RADV NAVI33), wait: 200 frames, 0 old (one round of the ring back), 0 otherwise wrong; GPU
+rt_present_test          PASS: 0 failures
+rt_protected_test        all right
+rt_reflection_test       all passed
+rt_render_test           all passed
+rt_surface_test          PASS: 0 failures
+rt_texture_test          all passed
+simd_test                simd_max     ok (0 wrong)
+vcn_5codec_verify        Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+
+$ rt_ca_test             # the picture, as a hash
+e47e2e09356916ecf398576e799d30141705155e  plain
+e47e2e09356916ecf398576e799d30141705155e  pgo
+e47e2e09356916ecf398576e799d30141705155e  final1
+e47e2e09356916ecf398576e799d30141705155e  final2
+e47e2e09356916ecf398576e799d30141705155e  plain, rt_ca_test that takes a number of frames, without one
+e47e2e09356916ecf398576e799d30141705155e  plain, the same with 300 frames
+
+$ vt_vector_test         # 28 VP9 and AV1 conformance clips, each frame compared
+plain: ok 28, not ok 0
+pgo: ok 28, not ok 0
+final1: ok 28, not ok 0
+final2: ok 28, not ok 0
+
+# the instrumented library in a bundle that holds both plug-ins: RN_RT_USE=0 is what a program gets without /Library/GPUBundles/rednavi-rt-apps
+RN_RT_USE=0 rt_ca_test        redirected  1, profraw files 0 | rendered
+RN_RT_USE=0 rt_surface_test   redirected  8, profraw files 0 | FAILED: 3 failures
+RN_RT_USE=0 rt_features_test  redirected 28, profraw files 0 | 15 not ok
+RN_RT_USE=1 rt_ca_test        redirected  1, profraw files 1 | rendered
+RN_RT_USE=1 rt_surface_test   redirected  8, profraw files 1 | PASS: 0 failures
+RN_RT_USE=1 rt_features_test  redirected 28, profraw files 1 | 8 not ok
+
+$ ioreg -rn RedNaviProbe -d1 -l -w0 | grep -cE 'queue-reset|gfx-hang'
+0
+
+
+# The plug-in with the library of perf/pgo and patches 0003 to 0006 (training 1), installed, after a restart. RX 7600 (1002:7480), macOS 26.7.5, 2027-01-02 03:18.
+# Programs run on the installed plug-in with RN_RT_USE=1, without rt_redirect.dylib.
+
+$ dwarfdump --uuid librn_m2rt.dylib     # the installed one
+UUID: 722EEC90-32E0-3B18-B627-E950D064AD17 (x86_64)
+
+# lsof: loginwindow, Finder, ControlCenter, Spotlight, Safari and others have this library mapped. The window server could not be read without root;
+# it started after the install and writes /private/var/tmp/rednavi-m2v-cache-u88, a folder that only the runtime plug-in names.
+$ ps -o lstart,etime,time -p WindowServer
+Sat Jan  2 03:07:55 2027       10:09   1:26.32
+# the same process since the restart; no crash report since then
+
+$ ioreg -lw0 | grep -ciE 'queue-reset|gfx-hang'
+0
+
+# 17 test programs, all exit 0 (rt_features_test prints the same as before the install)
+atomic_ops_test: 0 failed
+function_table_test: all passed
+gl_probe: 1 context(s) made, 0 failed
+icb_test: all passed
+linked_function_test: ok   linked functions, no table (0 wrong)
+rt_archive_test: all passed
+rt_compute_test: all passed
+rt_features_test: 8 not ok
+rt_present_order_test: AMD Radeon RX 7600 (RADV NAVI33), wait: 200 frames, 0 old (one round of the ring back), 0 otherwise wrong; GPU 0.76 ms a frame, 0.3 s
+rt_present_test: PASS: 0 failures
+rt_protected_test: all right
+rt_reflection_test: all passed
+rt_render_test: all passed
+rt_surface_test: PASS: 0 failures
+rt_texture_test: all passed
+simd_test: simd_max     ok (0 wrong)
+vcn_5codec_verify: Summary: 5/5 codecs HW-decode ready (PASS=5, FAIL=0)
+
+$ vt_vector_test     # 28 VP9 and AV1 conformance clips
+ok 28, not ok 0
+
+# rt_ca_test, the picture against the one without a profile
+installed: 227 of 228 runs the same byte for byte, before the 30 minutes below
+plain (rt_redirect.dylib): 227 of 227
+# The one that differs is the first run after the restart, with three "log show" running: 339 pixels of 230400, by 1 level of 255 at most, inside x 186..459, y 256..344.
+# It did not come back: 57 runs each alone, 60 four at a time, 110 with the same three "log show" running. Cause not known; one in 228 does not tell the libraries apart.
+
+# com.apple.WebKit.GPU cannot load the plug-in (its sandbox denies file-map-executable). Not from the profile: the same error is in the log of 2027-01-01 13:37 and of 2027-01-02 03:03, before the install.
+
+# A 3D scene as a game draws it, through SceneKit: 300 lit objects, textures, a shadow map, a reflecting floor, 4x MSAA, 1920x1080, off the screen. Private runs again, 7 rounds, the order changed from round to round.
+# It is not a game, and it is in none of the profiles. Median [lowest to highest]; the change is against plain.
+CPU a frame (us)
+    plain        3645 [3589 to 3733] n=7
+    plain2       3666 [3609 to 3702]  +0.6 %
+    final1       3430 [3387 to 3765]  -5.9 %
+GPU a frame (us)
+    plain         978 [960 to 985] n=7
+    plain2        969 [963 to 978]  -0.9 %
+    final1        970 [954 to 991]  -0.8 %
+wall a frame (us)
+    plain        4633 [4562 to 4715] n=7
+    plain2       4646 [4585 to 4687]  +0.3 %
+    final1       4424 [4363 to 4729]  -4.5 %
+# Frame 100 is the same byte for byte in all 21 runs and in the installed plug-in. Its sky is black where the scene asks for blue, without a profile too; not looked into.
+
+# Chess of macOS 26.7.5 on the installed plug-in: it maps the library, no crash report. Its picture was not looked at by Claude Code.
+
+# The window server with the installed library: a window of 80 layers that it animates itself, with a blur, against the same window empty; 8 rounds of 2.5 s each way, 1920x1080 at 180 Hz.
+scene 626 to 646 ms of CPU a second, median 634; empty 48 to 56, median 50
+# There is no figure without a profile yet: that takes the other library installed and a restart.
+
+# 30 minutes of mixed work on the installed plug-in, 03:23 to 03:53: in each round 15 s of the 3D scene and, beside it, one clip, rt_ca_test, rt_compute_test, rt_render_test, rt_surface_test and rt_ca_bench.
+97 rounds, 97 ok: every clip right, rt_ca_test and the scene the same byte for byte each time, 318557 frames of the scene
+CPU a frame of the scene, by round: 3340 to 3696 us, median 3475; last five rounds 3380 to 3475
+window server: the same process all the time, 192 MB at the start and 198 MB at the end; whether that goes on growing is not known
+queue-reset and gfx-hang properties: 0 in each round; no crash report
+
+# Not tested: a game from another maker, another card, hours of use. Sleep and wake were not tried: on 2027-01-01, before this library was installed, three of four sleeps of this machine ended in a restart without a wake in the log.
