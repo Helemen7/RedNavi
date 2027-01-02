@@ -84,6 +84,8 @@ No game or application with mesh shaders was tried, and no other card.
 
 `RedNaviMTL/rt/gl.m` makes the functions: Apple's `libGLVMPlugin` generates an LLVM module from the renderer's request, which the runtime takes as it is since metal2vulkan `36a445d8`. The module does not name its arguments, so the reflection answers the names the renderer binds them by (`rn_gl_name`). A uniform block `k` is at AIR buffer 18 + k in a vertex function and 2 + k in a fragment function. In a GL pass the runtime is given `(znear + zfar) / 2` as `znear`, because the renderer passes `glDepthRange` as the Intel and AMD drivers take it and the runtime maps as an Apple GPU does; lists restart at the restart index too.
 
+`glReadPixels` from a framebuffer over an IOSurface does not come through Metal: `GLEngine` locks the surface (`IOSurfaceLockPlane`) and copies from its pages. The plug-in redirects that call of OpenGL's libraries, in the program's own memory, and waits there for the last command buffer that used the surface (`rn_gl_reads_surfaces`); a flush does not wait. Test: `tools/gl_surface_read_test.m`. Verified on an RX 7700 XT with macOS 26.7.5 only. A program that locks the surface itself after `glFlush` still has to call `glFinish` first.
+
 Missing: `glPointSize` without `gl_PointSize` in the shader (`setPointSize:`). Not tried: geometry shaders, transform feedback.
 
 ## Speed

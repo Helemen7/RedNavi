@@ -73,6 +73,7 @@ static _Atomic uint64_t rn_order;                                  // counts loa
 static RNSurface *rn_newest[RN_HEADS];                             // per-head scanout surface written last: a new one of that head's ring starts from it
 
 static uint64_t rn_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static NSNumber *rn_key(IOSurfaceRef io, NSUInteger p) { return @((uint64_t)IOSurfaceGetID(io) << 8 | p); }      // in rn_all
 
 // ---- the cache
 // The private texture's format by the bytes of an element of the surface; the textures over it are views in a format of the same class.
@@ -192,7 +193,7 @@ RNSurface *rn_surface(id<MTLDevice> d, MTLTextureDescriptor *x, IOSurfaceRef io,
                         texel && rn_texel_bytes(x.pixelFormat) == texel && !(x.usage & ~(MTLTextureUsage)(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
                         MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView));
     if (served) {
-        NSNumber *key = @((uint64_t)IOSurfaceGetID(io) << 8 | p);
+        NSNumber *key = rn_key(io, p);
         NSMutableArray *gone = [NSMutableArray new];
         pthread_mutex_lock(&rn_state_mutex);
         if (!rn_all) rn_all = [NSMutableDictionary new];
@@ -645,15 +646,26 @@ static BOOL rn_fetch(RNSurface *s) {      // a surface shown by the display has 
     pthread_mutex_unlock(&rn_commit_mutex);
     return ok;
 }
+// The pages hold what the last command buffer that used the surface leaves there.
+static BOOL rn_settle(RNSurface *s) {
+    pthread_mutex_lock(&rn_state_mutex); RNRecord *last = s->last; pthread_mutex_unlock(&rn_state_mutex);
+    [last waitFor:2000];      // a committed command buffer sees the texture as it was at its commit, and a read sees what it wrote
+    pthread_mutex_lock(&rn_state_mutex); const BOOL stale = s->pagesStale; pthread_mutex_unlock(&rn_state_mutex);
+    return !stale || rn_fetch(s);
+}
+// For a reader that locks the surface itself (gl.m). NO: no texture of the cache lies over this plane.
+BOOL rn_surface_settle(IOSurfaceRef io, NSUInteger p) {
+    pthread_mutex_lock(&rn_state_mutex); RNSurface *s = rn_all[rn_key(io, p)]; pthread_mutex_unlock(&rn_state_mutex);
+    if (!s) return NO;
+    if (!s->sealed && !rn_settle(s)) rn_log("surface %u: its picture could not be fetched for the CPU", s->sid);
+    return YES;
+}
 BOOL rn_surface_cached(RNSurface *s) { return s->root != nil; }
 BOOL rn_surface_is_scanout(RNSurface *s) { return s && s->scanout; }
 BOOL rn_surface_access(RNSurface *s, BOOL write, MTLRegion r, void *bytes, NSUInteger bpr) {
     if (r.origin.z || r.size.depth != 1 || r.origin.x > s->w || r.size.width > s->w - r.origin.x || r.origin.y > s->h || r.size.height > s->h - r.origin.y ||
         !bytes || (r.size.height > 1 && bpr < r.size.width * s->texel) || s->sealed) return NO;
-    pthread_mutex_lock(&rn_state_mutex); RNRecord *last = s->last; pthread_mutex_unlock(&rn_state_mutex);
-    [last waitFor:2000];      // a committed command buffer sees the texture as it was at its commit, and a read sees what it wrote
-    pthread_mutex_lock(&rn_state_mutex); const BOOL stale = s->pagesStale; pthread_mutex_unlock(&rn_state_mutex);
-    if (stale && !rn_fetch(s)) return NO;
+    if (!rn_settle(s)) return NO;
     const uint32_t lock = write ? 0 : kIOSurfaceLockReadOnly;
     if (IOSurfaceLock(s->io, lock, NULL) != kIOReturnSuccess) return NO;
     uint8_t *at = (uint8_t *)IOSurfaceGetBaseAddress(s->io) + s->offset + r.origin.y * s->row + r.origin.x * s->texel;

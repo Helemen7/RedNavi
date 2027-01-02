@@ -6,6 +6,10 @@
 // entry MTLCompiler uses).
 #import "rt.h"
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <os/lock.h>
 
 static struct {
@@ -116,4 +120,63 @@ void rn_gl_wait(void) {
     NSArray<id<MTLCommandBuffer>> *all = nil;
     if (rn_committed) @synchronized (rn_committed) { all = rn_committed.allObjects; }
     for (id<MTLCommandBuffer> c in all) if (c.status >= MTLCommandBufferStatusCommitted) [c waitUntilCompleted];
+}
+
+// glReadPixels from a framebuffer over an IOSurface does not come through Metal: GLEngine flushes, locks the surface with IOSurfaceLockPlane and copies from its pages
+// (gleReadPixelFromIOSurface, macOS 26.7.5). It relies on the lock to wait for the card, and the lock knows nothing of the work of this plug-in, so the program got an older picture
+// unless it called glFinish. A wait in every flush would cost the programs that read nothing back. So the pointer through which OpenGL's libraries call IOSurfaceLockPlane leads here,
+// in this process only: who reads waits, for the last command buffer that used this surface. In the shared cache of macOS 26.7.5 GLEngine shares the pointer with GLRendererFloat,
+// libGLProgrammability and OpenCL, and with nothing else.
+typedef IOReturn (*RNLockPlane)(IOSurfaceRef, size_t, IOSurfaceLockOptions, uint32_t *);
+static RNLockPlane rn_lock_plane;
+static IOReturn rn_gl_lock_plane(IOSurfaceRef io, size_t plane, IOSurfaceLockOptions how, uint32_t *seed) {
+    if (io && !(how & kIOSurfaceLockAvoidSync) && !rn_surface_settle(io, plane)) rn_gl_wait();
+    return rn_lock_plane(io, plane, how, seed);
+}
+// Each stub of an image is `jmp *slot(%rip)`. The slots of an image in the shared cache are not in its own __got section, so they are found through the stubs.
+static BOOL rn_redirect(const struct mach_header_64 *image, intptr_t slide, const void *from, const void *to) {
+    BOOL done = NO;
+    const struct load_command *c = (const void *)(image + 1);
+    for (uint32_t i = 0; i < image->ncmds; i++, c = (const void *)((const uint8_t *)c + c->cmdsize)) {
+        if (c->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *segment = (const void *)c;
+        const struct section_64 *s = (const void *)(segment + 1);
+        for (uint32_t k = 0; k < segment->nsects; k++) {
+            if ((s[k].flags & SECTION_TYPE) != S_SYMBOL_STUBS || s[k].reserved2 != 6) continue;
+            const uint8_t *stub = (const uint8_t *)(s[k].addr + slide);
+            for (const uint8_t *end = stub + s[k].size; stub + 6 <= end; stub += 6) {
+                int32_t away;
+                memcpy(&away, stub + 2, sizeof away);
+                const void *_Atomic *slot = (const void *_Atomic *)(stub + 6 + away);
+                if (stub[0] != 0xff || stub[1] != 0x25 || *slot != from) continue;
+                const mach_vm_address_t page = (mach_vm_address_t)slot & ~(mach_vm_address_t)(getpagesize() - 1);
+                const kern_return_t r = mach_vm_protect(mach_task_self(), page, getpagesize(), FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                if (r) { rn_log("OpenGL: its pointer to IOSurfaceLockPlane cannot be written (%d)", r); continue; }
+                *slot = to;
+                mach_vm_protect(mach_task_self(), page, getpagesize(), FALSE, VM_PROT_READ);
+                done = YES;
+            }
+        }
+    }
+    return done;
+}
+void rn_gl_reads_surfaces(void) {
+    static _Atomic uint32_t seen;      // the images loaded when this looked last; UINT32_MAX: done
+    const uint32_t images = _dyld_image_count(), before = seen;
+    if (before == UINT32_MAX || before == images) return;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lock);
+    if (seen == before) {
+        seen = images;
+        for (uint32_t i = 0; i < images; i++) {
+            const char *name = _dyld_get_image_name(i), *last = name ? strrchr(name, '/') : NULL;
+            if (!last || strcmp(last, "/GLEngine")) continue;
+            rn_lock_plane = (RNLockPlane)dlsym(RTLD_DEFAULT, "IOSurfaceLockPlane");
+            const BOOL ok = rn_lock_plane && rn_redirect((const struct mach_header_64 *)_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), rn_lock_plane, rn_gl_lock_plane);
+            rn_log(ok ? "OpenGL: a read of a surface waits for the card" : "OpenGL: IOSurfaceLockPlane was not found in GLEngine, so glReadPixels from a surface needs glFinish first");
+            seen = UINT32_MAX;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&lock);
 }

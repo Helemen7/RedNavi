@@ -50,6 +50,7 @@ BOOL rn_stitching_signature(const rn_rt_library *l, uint32_t i, id __strong *res
 void rn_gl_committed(id<MTLCommandBuffer> c);
 BOOL rn_gl_idle(void);                 // none of the command buffers committed since is still running
 void rn_gl_wait(void);
+void rn_gl_reads_surfaces(void);       // with every texture over a surface: once OpenGL is loaded, its own reads of a surface wait for the card
 // What an encoder has bound, which executing an indirect command buffer leaves as it was. The command buffer keeps the buffers.
 typedef struct { __unsafe_unretained id<MTLBuffer> buffer; NSUInteger offset; } RNBound;
 #define RN_BOUND 31
@@ -102,6 +103,7 @@ void rn_surface_texture_added(RNSurface *s);
 void rn_surface_texture_gone(RNSurface *s);
 BOOL rn_surface_access(RNSurface *s, BOOL write, MTLRegion r, void *bytes, NSUInteger bytesPerRow);      // the CPU's, level 0
 void rn_surface_wrote_by_cpu(RNSurface *s);
+BOOL rn_surface_settle(IOSurfaceRef io, NSUInteger plane);      // waits until the surface's pages are as the card leaves them; NO: no such surface here
 
 // What a command buffer does with surfaces, and everything that follows its completion.
 @interface RNRecord : NSObject
