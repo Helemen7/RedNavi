@@ -1,0 +1,79 @@
+# Changing the image of the hardware cursor and display underflow, before and with the VUPDATE lock
+# RX 7600 (1002:7480), Ryzen 5 5500F, macOS 26.7.5 (25G450), one DisplayPort monitor, 1920x1080 at 180 Hz, 2027-01-02
+# RedNavi.kext: main ea602d1 with two changes that are not in main: a look at OPTC_UNDERFLOW_OCCURRED_STATUS every 2 ms that clears it and notes what came before, and, in the last kext, this change.
+# A "record" is one look that found the flag set; one underflow gives several. Record 1 of each start is older than the first mode set. "near" counts records, not underflows.
+# The test program changes the cursor between two images as fast as the window server takes it, or sets one image as often.
+# rednavi boot-args: rednavi_dp_modes=1 rednavi_pipe_watch=2 (the latter is not in main)
+
+# 1. Without the lock (kext E3E2D735). In normal use, 25 minutes after the start, a streak was seen and these records were made, 3.7 ms after a change of the cursor image:
+    2 05:37:05.083 line  778 gap 1.0 before cursor write | move 1.0 on/off 3.7 image 3.7 frame 8.1 clock never | uclk 1124 fclk 2024
+    3 05:37:05.083 line  779 gap 0.0 after cursor write | move 0.0 on/off 3.7 image 3.7 frame 8.1 clock never | uclk 1124 fclk 2024
+    4 05:37:05.083 line  796 gap 0.1 timer | move 0.1 on/off 3.8 image 3.8 frame 8.2 clock never | uclk 1124 fclk 2024
+    5 05:37:05.084 line  976 gap 0.9 before cursor write | move 1.0 on/off 4.7 image 4.7 frame 0.6 clock never | uclk 1124 fclk 2024
+    6 05:37:05.084 line  977 gap 0.0 after cursor write | move 0.0 on/off 4.7 image 4.7 frame 0.6 clock never | uclk 1124 fclk 2024
+    7 05:37:05.085 line   61 gap 1.0 before cursor write | move 1.0 on/off 5.7 image 5.7 frame 1.5 clock never | uclk 1124 fclk 2024
+
+# 2. Without the lock, the test program. The three parts ended early.
+# Sat Jan  2 05:49:48 PST 2027  26.7.5  kext E3E2D735-BA4A-32F4-914A-9B2FBBEC007F
+05:49:49 one image: 5721 cursor sets in 12.6 s; images in the driver 8 (counted in steps of 64); underflow records 0
+05:50:03 two images: 6625 cursor sets in 15.0 s; images in the driver 2664 (counted in steps of 64); underflow records 24
+05:50:21 one image: 1010 cursor sets in 2.2 s; images in the driver 0 (counted in steps of 64); underflow records 0
+05:50:25  31 underflows in 1109228 looks (37.0 min at 2 ms), 180 Hz
+shortly before (12 ms; 250 ms for the clocks):  all looks   underflows   expected by chance
+  cursor position written                 3.37 %    30 of 31      1.04
+  cursor switched on or off               0.98 %    30 of 31      0.30
+  cursor image changed                    0.98 %    30 of 31      0.30
+  new frame                              20.82 %    12 of 31      6.46
+  FCLK or UCLK changed                    0.00 %     0 of 31      0.00
+# In the 8 underflows still held the writes of the new image ended in lines 34 to 43 of 1112 (35 in the one above). VUPDATE is in line 17.
+
+# 3. Four ways in turn in one kext (363A8BF3), 64 changes each. Hidden: the cursor is switched off while its image is copied, as in main. Never hidden: the image goes to another place. Here "underflows" are counted, not records.
+# Sat Jan  2 06:05:47 PST 2027  26.7.5  kext 363A8BF3-0D89-3DE4-ABC1-9023BE217A19
+8276 cursor sets in 12.2 s
+way 0 as today: hidden, no lock: 512 changes, 1 underflows
+way 1 hidden, lock: 557 changes, 0 underflows
+way 2 never hidden, no lock: 576 changes, 0 underflows
+way 3 never hidden, lock: 560 changes, 0 underflows
+underflows not near a change: 0
+06:06:13  10 underflows in 159851 looks (5.3 min at 2 ms), 180 Hz
+shortly before (12 ms; 250 ms for the clocks):  all looks   underflows   expected by chance
+  cursor position written                17.50 %     9 of 10      1.75
+  cursor switched on or off               5.24 %     9 of 10      0.52
+  cursor image changed                   10.51 %     9 of 10      1.05
+  new frame                              24.58 %     9 of 10      2.46
+  FCLK or UCLK changed                    0.00 %     0 of 10      0.00
+
+# Sat Jan  2 06:07:58 PST 2027  26.7.5  kext 363A8BF3-0D89-3DE4-ABC1-9023BE217A19
+43099 cursor sets in 60.0 s
+way 0 as today: hidden, no lock: 2688 changes, 5 underflows
+way 1 hidden, lock: 2727 changes, 0 underflows
+way 2 never hidden, no lock: 2688 changes, 0 underflows
+way 3 never hidden, lock: 2691 changes, 0 underflows
+underflows not near a change: 0
+06:09:02  51 underflows in 241798 looks (8.1 min at 2 ms), 180 Hz
+shortly before (12 ms; 250 ms for the clocks):  all looks   underflows   expected by chance
+  cursor position written                25.05 %    50 of 51     12.78
+  cursor switched on or off               9.54 %    50 of 51      4.87
+  cursor image changed                   18.95 %    50 of 51      9.66
+  new frame                              28.63 %    27 of 51     14.60
+  FCLK or UCLK changed                    0.00 %     0 of 51      0.00
+# Since the start of this kext, normal use included: way 0 6 underflows in 3718 changes, way 1 0 in 3758, way 2 0 in 3712, way 3 0 in 3804.
+
+# 4. With the lock alone (way 1, this change; kext E54EF9A7)
+# Sat Jan  2 06:18:43 PST 2027  26.7.5  kext E54EF9A7-6DDA-3010-9371-369545AC2576
+06:18:43 one image: 12055 cursor sets in 25.0 s; images in the driver 9 (counted in steps of 64); underflow records 0
+06:19:10 two images: 27870 cursor sets in 60.0 s; images in the driver 10745 (counted in steps of 64); underflow records 0
+06:20:13 one image: 10678 cursor sets in 25.0 s; images in the driver 0 (counted in steps of 64); underflow records 0
+06:20:40  1 underflows in 255598 looks (8.5 min at 2 ms), 180 Hz
+shortly before (12 ms; 250 ms for the clocks):  all looks   underflows   expected by chance
+  cursor position written                15.00 %     0 of 1       0.15
+  cursor switched on or off              13.26 %     0 of 1       0.13
+  cursor image changed                   13.28 %     0 of 1       0.13
+  new frame                              28.90 %     0 of 1       0.29
+  FCLK or UCLK changed                    0.00 %     0 of 1       0.00
+ms before each underflow:
+    1 06:11:45.777 line  773 gap 0.0 timer | move never on/off never image never frame never clock never | uclk 0 fclk 0
+gfx-hang: 0
+# At the rate of way 0, 10745 changes would give about 17 underflows.
+
+# Not tested: other modes and rates, a 60 Hz underflow seen once (04:40:34, no cursor data), another card.
