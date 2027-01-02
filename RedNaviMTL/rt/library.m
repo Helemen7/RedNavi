@@ -312,7 +312,8 @@ RedNaviMTLFunction *rn_own_function(id<MTLFunction> f, id<MTLDevice> d) {
     NSData *air = whole ? [[NSData alloc] initWithBytesNoCopy:(void *)p length:n deallocator:^(void *b, NSUInteger length) { (void)whole; }] : held;
     // bitcodeType 1: an OpenGL function, whose data is the request for its AIR (gl.m). Its module names the entry.
     const BOOL gl = [(id)f respondsToSelector:sel_registerName("bitcodeType")] && ((NSUInteger (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeType")) == 1;
-    if (gl) air = rn_gl_bitcode([air copy]);
+    const SEL state = sel_registerName("pluginData");      // of a vertex function: the state it is drawn in
+    if (gl) air = rn_gl_bitcode([air copy], f.functionType == MTLFunctionTypeVertex && [(id)f respondsToSelector:state] ? ((id (*)(id, SEL))objc_msgSend)(f, state) : nil);
     NSError *why = nil;
     RedNaviMTLLibrary *library = air.length ? [[RedNaviMTLLibrary alloc] initWithDevice:d data:air error:&why] : nil;
     RedNaviMTLFunction *own = (RedNaviMTLFunction *)[library newFunctionWithName:gl ? library.functionNames.firstObject : f.name];
