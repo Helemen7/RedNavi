@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 make mtl-rt RN_M2RT="$translator/rn-m2rt" | tail -1
 
 out=build/rt_tests; rm -rf $out; mkdir -p $out
-programs="rt_compute_test rt_render_test rt_texture_test rt_surface_test rt_features_test rt_protected_test icb_test function_table_test linked_function_test simd_test atomic_ops_test gl_probe rn_speed_bench rn_kill_draw"
+programs="rt_compute_test rt_render_test rt_texture_test rt_surface_test rt_surface_writes_test rt_features_test rt_protected_test icb_test function_table_test linked_function_test simd_test atomic_ops_test gl_probe rn_speed_bench rn_kill_draw"
 for p in $programs; do
     clang -arch x86_64 -mmacosx-version-min=14.0 -O2 -w -fobjc-arc -framework Foundation -framework Metal -framework IOSurface -framework CoreGraphics -framework CoreImage -framework QuartzCore \
         -framework MetalPerformanceShaders -framework OpenGL tools/$p.m -o $out/$p
@@ -33,7 +33,7 @@ run() {
     if [ "$rc" = 0 ] && ! grep -qE "WRONG|FAIL " $name.txt; then echo "ok    $name: $(tail -1 $name.txt | cut -c1-120)"; else bad=$((bad + 1)); echo "WRONG $name (exit $rc)"; tail -5 $name.txt; fi
 }
 for p in compute render texture; do run $p ./rt_${p}_test rt_${p}_test.metallib; done
-for p in rt_surface_test rt_features_test rt_protected_test icb_test function_table_test linked_function_test simd_test atomic_ops_test gl_probe rn_speed_bench; do run $p ./$p; done
+for p in rt_surface_test rt_surface_writes_test rt_features_test rt_protected_test icb_test function_table_test linked_function_test simd_test atomic_ops_test gl_probe rn_speed_bench; do run $p ./$p; done
 missing=$(sed -nE '$s/^([0-9]+) not ok$/\1/p' rt_features_test.txt)      # what the plug-in does not support yet
 [ "${missing:-0}" -le 9 ] || { bad=$((bad + 1)); echo "WRONG rt_features_test: $missing not ok, 9 on 2026-12-27"; }
 grep -h "commit and wait" rn_speed_bench.txt
