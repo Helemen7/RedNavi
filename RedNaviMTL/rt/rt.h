@@ -37,6 +37,8 @@ void rn_heap_install(Class k, Class sup);
 void rn_render_install(Class k, Class sup);
 void rn_argument_install(Class k, Class sup);
 void rn_stitch_install(Class k, Class sup);
+void rn_dynamic_install(Class k, Class sup);
+BOOL rn_preloaded_libraries_unsupported(id desc, NSError **error);
 void rn_indirect_install(Class k, Class sup);
 void rn_residency_install(Class k, Class sup);
 void rn_archive_install(Class k, Class sup);

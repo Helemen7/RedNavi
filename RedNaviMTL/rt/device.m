@@ -221,6 +221,7 @@ void rn_compute_install(Class k, Class sup) {
     rn_render_install(k, sup);
     rn_argument_install(k, sup);
     rn_stitch_install(k, sup);
+    rn_dynamic_install(k, sup);
     rn_indirect_install(k, sup);
     rn_residency_install(k, sup);
     rn_archive_install(k, sup);

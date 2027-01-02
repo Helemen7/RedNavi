@@ -88,8 +88,11 @@ static id<MTLFunction> rn_metal_function(id<MTLFunction> f);
     id<MTLDevice> dev;
     NSArray<NSString *> *names;
     NSDictionary<NSString *, NSNumber *> *places;
+@public
     NSData *bytes;
     id<MTLLibrary> twin;
+    MTLLibraryType kind;
+    NSString *install;
 }
 @synthesize label;
 - (instancetype)initWithDevice:(id<MTLDevice>)d data:(NSData *)data error:(NSError **)error {
@@ -97,6 +100,7 @@ static id<MTLFunction> rn_metal_function(id<MTLFunction> f);
     if (!(self = [super init])) return nil;
     dev = d;
     bytes = data;
+    kind = MTLLibraryTypeExecutable;
     l = rn_rt_library_new(data.bytes, data.length);
     if (!l) { if (error) *error = rn_rt_nserror(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"unreadable library"); return nil; }
     const uint32_t n = rn_rt_library_count(l);
@@ -132,8 +136,8 @@ static id<MTLFunction> rn_metal_function(id<MTLFunction> f);
         return twin;
     }
 }
-- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
-- (NSString *)installName { return nil; }
+- (MTLLibraryType)type { return kind; }
+- (NSString *)installName { return install; }
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
     NSNumber *i = name ? places[name] : nil;
     if (!i) { rn_log("function %s: not in the library", name.UTF8String); return nil; }
@@ -195,9 +199,9 @@ static id<MTLFunction> rn_metal_function(id<MTLFunction> f) {
 }
 
 // A library that Metal's compiler service wrote (from source, or stitched) as one of ours, from the metallib it holds; Metal's own object stays as the twin. So its
-// functions keep their constant values and can be linked. A library without one (a dynamic library, say) stays Metal's.
+// functions keep their constant values and can be linked. A library whose contents cannot be read stays Metal's.
 static id rn_own_library(id<MTLLibrary> made, id<MTLDevice> d) {
-    if (!made || made.type != MTLLibraryTypeExecutable || ![(id)made respondsToSelector:sel_registerName("libraryDataContents")]) return made;
+    if (!made || (made.type != MTLLibraryTypeExecutable && made.type != MTLLibraryTypeDynamic) || ![(id)made respondsToSelector:sel_registerName("libraryDataContents")]) return made;
     NSData *data = ((id (*)(id, SEL))objc_msgSend)(made, sel_registerName("libraryDataContents"));
     if (![data isKindOfClass:[NSData class]] || !data.length) return made;
     NSError *e = nil;
@@ -205,6 +209,8 @@ static id rn_own_library(id<MTLLibrary> made, id<MTLDevice> d) {
     if (!own) { rn_log("a library from source: %s", e.localizedDescription.UTF8String); return made; }
     [own setMetalTwin:made];
     own.label = made.label;
+    own->kind = made.type;
+    own->install = [made.installName copy];
     return own;
 }
 
@@ -255,6 +261,104 @@ static id rn_dag_library(id self, NSString *dag, NSArray<id<MTLFunction>> *of, N
     if (library) [kept setObject:library forKey:key];
     else { rn_log("library of a DAG: %s", e.localizedDescription.UTF8String); if (error) *error = e; }
     return library;
+}
+
+// A dynamic library is a library of type dynamic, made installable into pipelines. It keeps the metallib bytes so it can be serialized and loaded back.
+@interface RedNaviMTLDynamicLibrary : NSObject <MTLDynamicLibrary> {
+@public
+    id<MTLDevice> dev;
+    NSData *bytes;
+    NSString *install;
+}
+@end
+@implementation RedNaviMTLDynamicLibrary
+@synthesize label;
+- (instancetype)initWithDevice:(id<MTLDevice>)d bytes:(NSData *)data installName:(NSString *)name error:(NSError **)error {
+    if (error) *error = nil;
+    if (!data.length) {
+        if (error) *error = [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile userInfo:@{NSLocalizedDescriptionKey: @"the library has no contents"}];
+        return nil;
+    }
+    if (!(self = [super init])) return nil;
+    dev = d;
+    bytes = [data copy];
+    install = [name copy] ?: @"";
+    return self;
+}
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)installName { return install; }
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+    NSDictionary *payload = @{@"RedNaviDynamicLibrary": @1, @"installName": install ?: @"", @"library": bytes ?: [NSData data]};
+    NSData *file = [NSPropertyListSerialization dataWithPropertyList:payload format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
+    return file && [file writeToURL:url options:NSDataWritingAtomic error:error];
+}
+@end
+
+static NSData *rn_library_data(id<MTLLibrary> library) {
+    if ([(id)library isKindOfClass:[RedNaviMTLLibrary class]]) return ((RedNaviMTLLibrary *)library)->bytes;
+    if ([(id)library respondsToSelector:sel_registerName("libraryDataContents")]) {
+        id data = ((id (*)(id, SEL))objc_msgSend)(library, sel_registerName("libraryDataContents"));
+        if ([data isKindOfClass:[NSData class]]) return data;
+    }
+    return nil;
+}
+
+static RedNaviMTLDynamicLibrary *rn_dynamic_from_library(id<MTLDevice> self, id<MTLLibrary> library, NSError **error) {
+    if (error) *error = nil;
+    if (!library) {
+        if (error) *error = [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile userInfo:@{NSLocalizedDescriptionKey: @"no library"}];
+        return nil;
+    }
+    if (library.type != MTLLibraryTypeDynamic) {
+        if (error) *error = [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile userInfo:@{NSLocalizedDescriptionKey: @"the library is not a dynamic library"}];
+        return nil;
+    }
+    NSData *data = rn_library_data(library);
+    if (!data.length) {
+        if (error) *error = [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile userInfo:@{NSLocalizedDescriptionKey: @"the dynamic library has no contents"}];
+        return nil;
+    }
+    return [[RedNaviMTLDynamicLibrary alloc] initWithDevice:self bytes:data installName:library.installName error:error];
+}
+
+static RedNaviMTLDynamicLibrary *rn_dynamic_from_url(id<MTLDevice> self, NSURL *url, NSError **error) {
+    if (error) *error = nil;
+    NSData *file = [NSData dataWithContentsOfURL:url options:0 error:error];
+    if (!file) {
+        if (error && !*error) *error = [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile userInfo:@{NSLocalizedDescriptionKey: @"the file cannot be read"}];
+        return nil;
+    }
+    NSDictionary *payload = [NSPropertyListSerialization propertyListWithData:file options:0 format:NULL error:NULL];
+    if ([payload isKindOfClass:NSDictionary.class] && [payload[@"RedNaviDynamicLibrary"] isEqual:@1] && [payload[@"library"] isKindOfClass:NSData.class]) {
+        NSString *install = [payload[@"installName"] isKindOfClass:NSString.class] ? payload[@"installName"] : @"";
+        return [[RedNaviMTLDynamicLibrary alloc] initWithDevice:self bytes:payload[@"library"] installName:install error:error];
+    }
+    if (error) *error = [NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorInvalidFile userInfo:@{NSLocalizedDescriptionKey: @"the file is not a dynamic library of this driver"}];
+    return nil;
+}
+
+BOOL rn_preloaded_libraries_unsupported(id desc, NSError **error) {
+    static SEL sels[3];
+    static const char *names[] = {"preloadedLibraries", "vertexPreloadedLibraries", "fragmentPreloadedLibraries"};
+    for (int i = 0; i < 3; i++) {
+        if (!sels[i]) sels[i] = sel_registerName(names[i]);
+        if (![(id)desc respondsToSelector:sels[i]]) continue;
+        NSArray *libs = ((NSArray *(*)(id, SEL))objc_msgSend)(desc, sels[i]);
+        if (libs.count == 0) continue;
+        if (error) *error = rn_rt_nserror(MTLDynamicLibraryDomain, MTLDynamicLibraryErrorUnsupported,
+                                          [NSString stringWithFormat:@"preloaded dynamic libraries are not supported yet (%s)", names[i]]);
+        return YES;
+    }
+    return NO;
+}
+
+void rn_dynamic_install(Class k, Class sup) {
+    rn_make(k, sup, "newDynamicLibrary:error:", "@32@0:8@16^@24", ^uintptr_t(id self, id library, NSError **e) {
+        return GIVE(rn_dynamic_from_library(self, library, e));
+    });
+    rn_make(k, sup, "newDynamicLibraryWithURL:error:", "@32@0:8@16^@24", ^uintptr_t(id self, NSURL *url, NSError **e) {
+        return GIVE(rn_dynamic_from_url(self, url, e));
+    });
 }
 
 // Stitching is Metal's own work: its compiler service writes the stitched function's AIR, from functions of its own classes. The library that comes out is Metal's, and a
@@ -393,6 +497,7 @@ BOOL rn_link(rn_rt_function *out, id linkedFunctions, id<MTLDevice> d, NSMutable
 }
 + (instancetype)pipelineWithDevice:(id<MTLDevice>)d descriptor:(MTLComputePipelineDescriptor *)desc options:(NSUInteger)options error:(NSError **)error {
     if (error) *error = nil;
+    if (rn_preloaded_libraries_unsupported(desc, error)) return nil;
     RedNaviMTLFunction *f = rn_own_function(desc.computeFunction, d);
     if (!f) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"the function is not from this device's libraries"}];
