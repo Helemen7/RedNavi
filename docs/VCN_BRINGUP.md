@@ -96,8 +96,13 @@ seen from SSH (screencapture has no permission there). Not done: Brave, other co
 
 VP9 and AV1 (2027-01-01, RX 7700 XT): `tools/vt_vector_test.m` compares every frame with the sums published for the conformance clips
 (`docs/logs/navi32/rx7700xt-gigabyte/macOS/vt-vector-test.txt`). AV1 was right; VP9 had three faults, in the plug-in (a repeated frame hung the client), in RADV
-(10-bit at some widths, `mesa-bridge/patches/0004`) and in FFmpeg (a crash, `RedNaviVideo/ffmpeg-vulkan-frames-context.patch`). Still open: after a change of size
-without a key frame the pictures of VP9 are wrong.
+(10-bit at some widths, `mesa-bridge/patches/0004`) and in FFmpeg (a crash, `RedNaviVideo/ffmpeg-vulkan-frames-context.patch`).
+
+VP9 can change its size without a key frame (2027-01-02, RX 7700 XT). FFmpeg then opened a new video session, but the card keeps what the next frames need
+from the ones before in the session, and wrote no pictures after that. `RedNaviVideo/ffmpeg-vp9-resize-session.patch` lets the session go on and only replaces the
+pools of pictures. Of 64 public clips that change their size 27 were wrong before and 1 after
+(`docs/logs/navi32/rx7700xt-gigabyte/macOS/vt-vector-test-resize.txt`). Still open: `vp90-2-22-svc_1280x720_3.ivf`, with three shown pictures of different sizes in
+each packet, where the plug-in gives the first and not the last. Not tried: an RX 7600, an RX 7800 XT, a browser or a player.
 
 ## The release build, and a hang when a program is killed (2026-12-23)
 
