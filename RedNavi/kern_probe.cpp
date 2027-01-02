@@ -119,6 +119,7 @@
 #include "rn_dsc.h"
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOMessage.h>
+#include "navi33_cursor.h"
 #include "navi33_dcn321.h"
 #include "navi33_ddc_vbios.h"
 #include "navi33_dp_train.h"
@@ -6872,6 +6873,17 @@ void RedNaviProbe::cursorProgram(uint32_t head, bool attributes) {
     const uint64_t vramOff = (head == 1u) ? kRNCursor1VramOff : kRNCursorVramOff;
     const rn_mode &mode = (head == 1u) ? dcn321Pipe1Mode : selMode;
     const uint32_t ctlOff = (b2 + 0x678u + hubpOff) * 4u, cnvcOff = (b2 + 0xcf1u + dppOff) * 4u;
+    // RX 7600: nothing of an update is taken over before the whole of it is written (rn_navi33::cursor). Not for pipe 1 or other cards, where it has not been run.
+    uint32_t b3 = 0;
+    const bool hold = head == 0u && asic == &kRNAsicNavi33 && ipBase(kRNHwIdDmu, &b3, 3);
+    const uint32_t lockOff = (b3 + rn_navi33::cursor::kVupdateLockSet0) * 4u;
+    if (hold) {
+        using namespace rn_navi33::modeset;
+        const uint32_t us = rn_navi33::cursor::vupdateWaitUs(rd((b2 + 0x1b4au) * 4u) & 0x7fffu, rd((b2 + reg::kOtg0VBlankStartEnd) * 4u), rd((b2 + reg::kOtg0VStartup) * 4u),      // 0x1b4a: OTG0_OTG_STATUS_POSITION
+                                                             rd((b2 + reg::kOtg0VUpdate) * 4u), mode.vtotal, mode.htotal, mode.pclk_khz);
+        if (us && us <= 500u) IODelay(us);
+        wr(lockOff, 1);
+    }
     if (attributes) {
         const uint64_t mc = kRNVramMcBase + vramOff;
         wr((b2 + 0x67au + hubpOff) * 4u, static_cast<uint32_t>(mc >> 32));
@@ -6904,6 +6916,7 @@ void RedNaviProbe::cursorProgram(uint32_t head, bool attributes) {
     }
     wr(ctlOff, (rd(ctlOff) & ~1u) | (en ? 1u : 0u));
     wr(cnvcOff, (rd(cnvcOff) & ~1u) | (en ? 1u : 0u));
+    if (hold) { wr(lockOff, 0); (void)rd(lockOff); }
 }
 
 void RedNaviProbe::cursorSnapshot(uint32_t head, uint32_t vals[13]) {

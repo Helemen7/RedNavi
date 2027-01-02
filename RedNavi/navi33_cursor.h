@@ -107,6 +107,24 @@ inline Position computePosition(int32_t x, int32_t y, uint32_t cursorW, uint32_t
     return p;
 }
 
+// The cursor registers of the HUBP and of the DPP are taken over at VUPDATE. One between two writes of an update gives the DPP a cursor that the HUBP does not fetch, or the other way round.
+// Linux holds CUR_VUPDATE_LOCK_SET during an update (mpc1_cursor_lock) and waits for VUPDATE to pass when it is less than 70 us away (delay_cursor_until_vupdate, dcn10_hwseq.c).
+constexpr uint32_t kVupdateLockSet0 = 0x03abu;   // DMU segment 3
+constexpr uint32_t kKeepOutUs = 70u;
+
+// Microseconds to wait before an update. line: OTG_VERT_COUNT; the other registers as read from the OTG.
+inline uint32_t vupdateWaitUs(uint32_t line, uint32_t vBlankStartEnd, uint32_t vStartup, uint32_t vUpdate, uint32_t vTotal, uint32_t hTotal, uint32_t pclkKhz) {
+    const uint32_t blankEnd = (vBlankStartEnd >> 16) & 0x7fffu, startup = vStartup & 0x3ffu;
+    if (!pclkKhz || !hTotal || !vTotal || line >= vTotal || startup > blankEnd + vTotal) return 0u;
+    const uint32_t start = (blankEnd + 1u + vTotal - startup) % vTotal;                                    // dcn10_calc_vupdate_position: with a short blank it is at the end of the frame before
+    const uint32_t width = ((vUpdate & 0xffffu) + ((vUpdate >> 16) & 0x3ffu)) / hTotal + 1u;
+    const uint32_t into = (line + vTotal - start) % vTotal;                                                // lines since it last started
+    const uint64_t left = into <= width ? 0u : vTotal - into;                                              // lines until it starts
+    if (left * hTotal * 1000u / pclkKhz > kKeepOutUs) return 0u;
+    const uint64_t lines = into <= width ? width - into + 1u : left + width + 1u;
+    return static_cast<uint32_t>(lines * hTotal * 1000u / pclkKhz) + 1u;
+}
+
 } // namespace cursor
 } // namespace rn_navi33
 

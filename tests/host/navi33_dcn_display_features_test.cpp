@@ -145,6 +145,16 @@ static void testDpms() {
 
 static void testCursor() {
     using namespace rn_navi33::cursor;
+    // An RX 7600 at 1920x1080, 180 Hz (a line is 5.0 us): VUPDATE starts in line 17. Register values read on the card.
+    const auto wait = [](uint32_t line) { return vupdateWaitUs(line, 0x001d0455u, 13u, 0x014001f9u, 1112u, 2020u, 404320u); };
+    assert(wait(18) > 0u && wait(17) > 0u && wait(4) > 0u);                                  // in it, and less than 70 us before it
+    assert(wait(2) == 0u && wait(19) == 0u && wait(35) == 0u && wait(600) == 0u && wait(1111) == 0u && wait(1112) == 0u);
+    for (uint32_t line = 4; line <= 18; line++) assert(line * 5u + wait(line) > 18u * 5u && wait(line) <= 90u);      // it is over after the wait
+    assert(vupdateWaitUs(1111, 0x00040455u, 3u, 0x014001f9u, 1112u, 2020u, 404320u) > 0u);      // VUPDATE in line 2, seen from the end of the frame before
+    // A blank shorter than the start-up, as on an RX 7700 XT at 3440x1440, 240 Hz (blank end 42, start-up 44, 1485 lines; a line of 2.8 us is assumed): VUPDATE starts in line 1484.
+    const auto early = [](uint32_t line) { return vupdateWaitUs(line, 0x002a05cau, 44u, 0x014001f9u, 1485u, 3600u, 1283040u); };
+    assert(early(1484) > 0u && early(0) > 0u && early(1470) > early(1480) && early(2) == 0u && early(700) == 0u && early(1440) == 0u);
+    assert(vupdateWaitUs(17, 0x001d0455u, 13u, 0x014001f9u, 1112u, 0u, 404320u) == 0u && vupdateWaitUs(17, 0x001d0455u, 13u, 0x014001f9u, 1112u, 2020u, 0u) == 0u);
     assert(!selectGeometry(0, 32).valid);
     assert(!selectGeometry(257, 64).valid);
 
