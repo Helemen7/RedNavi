@@ -211,6 +211,7 @@ RedNaviMTLBuffer *rn_surface_pages(id<MTLDevice> d, IOSurfaceRef io, void *base,
 - (instancetype)initWithDevice:(id<MTLDevice>)d descriptor:(MTLTextureDescriptor *)x surface:(IOSurfaceRef)io plane:(NSUInteger)p {
     const size_t planes = IOSurfaceGetPlaneCount(io);
     if (p >= (planes ? planes : 1)) { rn_log("IOSurface texture: no plane %lu", (unsigned long)p); return nil; }
+    rn_gl_reads_surfaces();
     rn_rt_texture *view = NULL;
     RNSurface *s = rn_surface(d, x, io, p, &view);
     if (view) {
