@@ -1,0 +1,122 @@
+# tools/vt_vector_test.m: VP9 clips that change their size, through VideoToolbox, every frame compared with the published MD5
+# RX 7700 XT (1002:747E), VCN 4.0.0, Ryzen 5 7500F, macOS 26.7.5, 2027-01-02. The card was not reset in any of these runs.
+# RedNavi.kext: main a0999aa with the unmerged rednavi_start_mode (014242C4-247C-3473-A053-F24B2637CC2C).
+# Before: the plug-in with the three fixes of #158, installed. After: the same plug-in and the same RADV, with libavcodec and libavutil from
+# scripts/build_video_ffmpeg.sh, which now applies ffmpeg-vp9-resize-session.patch; loaded only in the test program through RN_BUNDLE (rt_redirect.dylib), not installed.
+#
+#                                                            before        after
+#   64 public clips that change their size                   27 wrong      1 wrong
+#     26 of them without a key frame                         26 wrong      26 right
+#     vp90-2-22-svc_1280x720_3.ivf                           wrong         wrong, another fault
+#     the other 37 (a key frame at each change, or one size) 37 right      37 right
+#   the same with --async                                    not run       1 wrong, the same
+#   33 other public clips of VP9 and AV1                     see vt-vector-test.txt   33 right
+#   31 clips of 10-bit VP9 and of our own                    see vt-vector-test.txt   31 right
+#   H.264, HEVC, VP9, AV1 (vcn_5codec_verify)                -             hardware decode in all
+#
+# The clips are at https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/NAME, the sums at NAME.md5.
+# vp90-2-22-svc_1280x720_3.ivf has three pictures in each packet, 320x180, 640x360 and 1280x720. The published sums are of the last one, the plug-in gives the first.
+#
+# In the clips of 30 frames (8 looked at) the wrong pictures were the same three again and again, byte for byte: the card wrote nothing after the change of size.
+# Memory, 9 small clips in a loop: 338 clips and 9380 frames with the fix, all right; the card's memory in use did not grow (3785 MB before, 3721 MB after), the program had 40 to 42 MB.
+
+## Before: the clips that were wrong
+BAD  vp90-2-05-resize.ivf                         VP9  8-bit,  10 of  10 frames, different 7 (first 3), hardware yes, 55 ms, 282x173 420v + 352x288 420v
+BAD  vp90-2-18-resize.ivf                         VP9  8-bit, 100 of 100 frames, different 97 (first 3), hardware yes, 115 ms, 155x115 420v + 248x138 420v + 310x230 420v
+BAD  vp90-2-21-resize_inter_1280x720_5_1-2.webm   VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 81 ms, 1280x720 420v + 640x360 420v
+BAD  vp90-2-21-resize_inter_1280x720_5_3-4.webm   VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 91 ms, 1280x720 420v + 960x540 420v
+BAD  vp90-2-21-resize_inter_1280x720_7_1-2.webm   VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 81 ms, 1280x720 420v + 640x360 420v
+BAD  vp90-2-21-resize_inter_1280x720_7_3-4.webm   VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 92 ms, 1280x720 420v + 960x540 420v
+BAD  vp90-2-21-resize_inter_1920x1080_5_1-2.webm  VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 120 ms, 1920x1080 420v + 960x540 420v
+BAD  vp90-2-21-resize_inter_1920x1080_5_3-4.webm  VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 148 ms, 1440x810 420v + 1920x1080 420v
+BAD  vp90-2-21-resize_inter_1920x1080_7_1-2.webm  VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 120 ms, 1920x1080 420v + 960x540 420v
+BAD  vp90-2-21-resize_inter_1920x1080_7_3-4.webm  VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 149 ms, 1440x810 420v + 1920x1080 420v
+BAD  vp90-2-21-resize_inter_320x180_5_1-2.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 48 ms, 160x90 420v + 320x180 420v
+BAD  vp90-2-21-resize_inter_320x180_5_3-4.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 47 ms, 240x135 420v + 320x180 420v
+BAD  vp90-2-21-resize_inter_320x180_7_1-2.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 46 ms, 160x90 420v + 320x180 420v
+BAD  vp90-2-21-resize_inter_320x180_7_3-4.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 48 ms, 240x135 420v + 320x180 420v
+BAD  vp90-2-21-resize_inter_320x240_5_1-2.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 48 ms, 160x120 420v + 320x240 420v
+BAD  vp90-2-21-resize_inter_320x240_5_3-4.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 48 ms, 240x180 420v + 320x240 420v
+BAD  vp90-2-21-resize_inter_320x240_7_1-2.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 48 ms, 160x120 420v + 320x240 420v
+BAD  vp90-2-21-resize_inter_320x240_7_3-4.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 49 ms, 240x180 420v + 320x240 420v
+BAD  vp90-2-21-resize_inter_640x360_5_1-2.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 54 ms, 320x180 420v + 640x360 420v
+BAD  vp90-2-21-resize_inter_640x360_5_3-4.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 60 ms, 480x270 420v + 640x360 420v
+BAD  vp90-2-21-resize_inter_640x360_7_1-2.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 54 ms, 320x180 420v + 640x360 420v
+BAD  vp90-2-21-resize_inter_640x360_7_3-4.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 57 ms, 480x270 420v + 640x360 420v
+BAD  vp90-2-21-resize_inter_640x480_5_1-2.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 57 ms, 320x240 420v + 640x480 420v
+BAD  vp90-2-21-resize_inter_640x480_5_3-4.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 63 ms, 480x360 420v + 640x480 420v
+BAD  vp90-2-21-resize_inter_640x480_7_1-2.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 57 ms, 320x240 420v + 640x480 420v
+BAD  vp90-2-21-resize_inter_640x480_7_3-4.webm    VP9  8-bit,  30 of  30 frames, different 20 (first 10), hardware yes, 63 ms, 480x360 420v + 640x480 420v
+BAD  vp90-2-22-svc_1280x720_3.ivf                 VP9  8-bit,  20 of  20 frames, different 20 (first 0), hardware yes, 539 ms, 320x180 420v
+64 clips decoded, 2106 frames, BAD 27
+
+## After
+ok   vp90-2-05-resize.ivf                         VP9  8-bit,  10 of  10 frames, different 0, hardware yes, 50 ms, 282x173 420v + 352x288 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-1-2-4-8.webm VP9  8-bit,  50 of  50 frames, different 0, hardware yes, 354 ms, 1280x720 420v + 3840x2160 420v + 432x240 420v + 848x480 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-1-2.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 78 ms, 432x240 420v + 848x480 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-1-4.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 90 ms, 1280x720 420v + 432x240 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-1-8.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 275 ms, 3840x2160 420v + 432x240 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-2-1.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 85 ms, 432x240 420v + 848x480 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-2-4.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 103 ms, 1280x720 420v + 848x480 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-2-8.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 291 ms, 3840x2160 420v + 848x480 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-4-1.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 109 ms, 1280x720 420v + 432x240 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-4-2.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 116 ms, 1280x720 420v + 848x480 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-4-8.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 318 ms, 1280x720 420v + 3840x2160 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-8-1.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 478 ms, 3840x2160 420v + 432x240 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-8-2.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 489 ms, 3840x2160 420v + 848x480 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-8-4-2-1.webm VP9  8-bit,  50 of  50 frames, different 0, hardware yes, 556 ms, 1280x720 420v + 3840x2160 420v + 432x240 420v + 848x480 420v
+ok   vp90-2-14-resize-10frames-fp-tiles-8-4.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 501 ms, 1280x720 420v + 3840x2160 420v
+ok   vp90-2-14-resize-fp-tiles-1-16.webm          VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 324 ms, 4096x2304 420v + 432x240 420v
+ok   vp90-2-14-resize-fp-tiles-1-2-4-8-16.webm    VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 246 ms, 1280x720 420v + 3840x2160 420v + 4096x2304 420v + 432x240 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-1-2.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 98 ms, 432x240 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-1-4.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 109 ms, 1280x720 420v + 432x240 420v
+ok   vp90-2-14-resize-fp-tiles-1-8.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 295 ms, 3840x2160 420v + 432x240 420v
+ok   vp90-2-14-resize-fp-tiles-16-1.webm          VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 323 ms, 4096x2304 420v + 432x240 420v
+ok   vp90-2-14-resize-fp-tiles-16-2.webm          VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 333 ms, 4096x2304 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-16-4.webm          VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 342 ms, 1280x720 420v + 4096x2304 420v
+ok   vp90-2-14-resize-fp-tiles-16-8-4-2-1.webm    VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 347 ms, 1280x720 420v + 3840x2160 420v + 4096x2304 420v + 432x240 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-16-8.webm          VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 527 ms, 3840x2160 420v + 4096x2304 420v
+ok   vp90-2-14-resize-fp-tiles-2-1.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 97 ms, 432x240 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-2-16.webm          VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 333 ms, 4096x2304 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-2-4.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 117 ms, 1280x720 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-2-8.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 301 ms, 3840x2160 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-4-1.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 111 ms, 1280x720 420v + 432x240 420v
+ok   vp90-2-14-resize-fp-tiles-4-16.webm          VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 350 ms, 1280x720 420v + 4096x2304 420v
+ok   vp90-2-14-resize-fp-tiles-4-2.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 118 ms, 1280x720 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-4-8.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 312 ms, 1280x720 420v + 3840x2160 420v
+ok   vp90-2-14-resize-fp-tiles-8-1.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 294 ms, 3840x2160 420v + 432x240 420v
+ok   vp90-2-14-resize-fp-tiles-8-16.webm          VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 528 ms, 3840x2160 420v + 4096x2304 420v
+ok   vp90-2-14-resize-fp-tiles-8-2.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 301 ms, 3840x2160 420v + 848x480 420v
+ok   vp90-2-14-resize-fp-tiles-8-4.webm           VP9  8-bit,  18 of  18 frames, different 0, hardware yes, 314 ms, 1280x720 420v + 3840x2160 420v
+ok   vp90-2-18-resize.ivf                         VP9  8-bit, 100 of 100 frames, different 0, hardware yes, 95 ms, 155x115 420v + 248x138 420v + 310x230 420v
+ok   vp90-2-21-resize_inter_1280x720_5_1-2.webm   VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 75 ms, 1280x720 420v + 640x360 420v
+ok   vp90-2-21-resize_inter_1280x720_5_3-4.webm   VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 89 ms, 1280x720 420v + 960x540 420v
+ok   vp90-2-21-resize_inter_1280x720_7_1-2.webm   VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 75 ms, 1280x720 420v + 640x360 420v
+ok   vp90-2-21-resize_inter_1280x720_7_3-4.webm   VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 89 ms, 1280x720 420v + 960x540 420v
+ok   vp90-2-21-resize_inter_1920x1080_5_1-2.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 123 ms, 1920x1080 420v + 960x540 420v
+ok   vp90-2-21-resize_inter_1920x1080_5_3-4.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 152 ms, 1440x810 420v + 1920x1080 420v
+ok   vp90-2-21-resize_inter_1920x1080_7_1-2.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 117 ms, 1920x1080 420v + 960x540 420v
+ok   vp90-2-21-resize_inter_1920x1080_7_3-4.webm  VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 150 ms, 1440x810 420v + 1920x1080 420v
+ok   vp90-2-21-resize_inter_320x180_5_1-2.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 41 ms, 160x90 420v + 320x180 420v
+ok   vp90-2-21-resize_inter_320x180_5_3-4.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 42 ms, 240x135 420v + 320x180 420v
+ok   vp90-2-21-resize_inter_320x180_7_1-2.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 41 ms, 160x90 420v + 320x180 420v
+ok   vp90-2-21-resize_inter_320x180_7_3-4.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 42 ms, 240x135 420v + 320x180 420v
+ok   vp90-2-21-resize_inter_320x240_5_1-2.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 41 ms, 160x120 420v + 320x240 420v
+ok   vp90-2-21-resize_inter_320x240_5_3-4.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 43 ms, 240x180 420v + 320x240 420v
+ok   vp90-2-21-resize_inter_320x240_7_1-2.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 42 ms, 160x120 420v + 320x240 420v
+ok   vp90-2-21-resize_inter_320x240_7_3-4.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 44 ms, 240x180 420v + 320x240 420v
+ok   vp90-2-21-resize_inter_640x360_5_1-2.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 47 ms, 320x180 420v + 640x360 420v
+ok   vp90-2-21-resize_inter_640x360_5_3-4.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 52 ms, 480x270 420v + 640x360 420v
+ok   vp90-2-21-resize_inter_640x360_7_1-2.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 48 ms, 320x180 420v + 640x360 420v
+ok   vp90-2-21-resize_inter_640x360_7_3-4.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 54 ms, 480x270 420v + 640x360 420v
+ok   vp90-2-21-resize_inter_640x480_5_1-2.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 51 ms, 320x240 420v + 640x480 420v
+ok   vp90-2-21-resize_inter_640x480_5_3-4.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 58 ms, 480x360 420v + 640x480 420v
+ok   vp90-2-21-resize_inter_640x480_7_1-2.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 51 ms, 320x240 420v + 640x480 420v
+ok   vp90-2-21-resize_inter_640x480_7_3-4.webm    VP9  8-bit,  30 of  30 frames, different 0, hardware yes, 57 ms, 480x360 420v + 640x480 420v
+ok   vp90-2-22-svc_1280x720_1.webm                VP9  8-bit, 400 of 400 frames, different 0, hardware yes, 1145 ms, 1280x720 420v
+BAD  vp90-2-22-svc_1280x720_3.ivf                 VP9  8-bit,  20 of  20 frames, different 20 (first 0), hardware yes, 249 ms, 320x180 420v
+64 clips decoded, 2106 frames, BAD 1
+
+## After, --async: only what was wrong
+BAD  vp90-2-22-svc_1280x720_3.ivf                 VP9  8-bit,  20 of  20 frames, different 20 (first 0), hardware yes, 242 ms, 320x180 420v
+64 clips decoded, 2106 frames, BAD 1

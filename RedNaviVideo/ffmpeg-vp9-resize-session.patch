@@ -1,0 +1,207 @@
+--- a/libavcodec/vulkan_decode.c
++++ b/libavcodec/vulkan_decode.c
+@@ -1288,6 +1288,55 @@ int ff_vk_decode_uninit(AVCodecContext *avctx)
+     return 0;
+ }
+ 
++/* The pool of the reference pictures for out-of-place decoding */
++static int create_dpb_pool(FFVulkanDecodeShared *ctx)
++{
++    int err;
++    FFVulkanContext *s = &ctx->s;
++    AVHWFramesContext *dpb_frames;
++    AVVulkanFramesContext *dpb_hwfc;
++
++    ctx->common.dpb_hwfc_ref = av_hwframe_ctx_alloc(s->frames->device_ref);
++    if (!ctx->common.dpb_hwfc_ref)
++        return AVERROR(ENOMEM);
++
++    dpb_frames = (AVHWFramesContext *)ctx->common.dpb_hwfc_ref->data;
++    dpb_frames->format    = s->frames->format;
++    dpb_frames->sw_format = s->frames->sw_format;
++    dpb_frames->width     = s->frames->width;
++    dpb_frames->height    = s->frames->height;
++
++    dpb_hwfc = dpb_frames->hwctx;
++    dpb_hwfc->create_pnext = (void *)ff_vk_find_struct(ctx->s.hwfc->create_pnext,
++                                                       VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR);
++    dpb_hwfc->format[0]    = s->hwfc->format[0];
++    dpb_hwfc->tiling       = VK_IMAGE_TILING_OPTIMAL;
++    dpb_hwfc->usage        = VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
++
++    if (ctx->common.layered_dpb)
++        dpb_hwfc->nb_layers = ctx->caps.maxDpbSlots;
++
++    err = av_hwframe_ctx_init(ctx->common.dpb_hwfc_ref);
++    if (err < 0)
++        return err;
++
++    if (ctx->common.layered_dpb) {
++        ctx->common.layered_frame = vk_get_dpb_pool(ctx);
++        if (!ctx->common.layered_frame)
++            return AVERROR(ENOMEM);
++
++        err = ff_vk_create_view(&ctx->s, &ctx->common,
++                                &ctx->common.layered_view,
++                                &ctx->common.layered_aspect,
++                                (AVVkFrame *)ctx->common.layered_frame->data[0],
++                                s->hwfc->format[0], VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR);
++        if (err < 0)
++            return err;
++    }
++
++    return 0;
++}
++
+ int ff_vk_decode_init(AVCodecContext *avctx)
+ {
+     int err;
+@@ -1310,6 +1359,24 @@ int ff_vk_decode_init(AVCodecContext *avctx)
+     ctx = dec->shared_ctx;
+     s = &ctx->s;
+ 
++    /* A session that goes on with frames of another size */
++    if (ctx->common.session) {
++        err = av_buffer_replace(&s->frames_ref, avctx->hw_frames_ctx);
++        if (err < 0)
++            goto fail;
++        s->frames = (AVHWFramesContext *)s->frames_ref->data;
++        s->hwfc   = s->frames->hwctx;
++
++        if (dec->dedicated_dpb) {
++            av_buffer_unref(&ctx->common.dpb_hwfc_ref);
++            err = create_dpb_pool(ctx);
++            if (err < 0)
++                goto fail;
++        }
++
++        return 0;
++    }
++
+     err = ff_vk_init(s, avctx, NULL, avctx->hw_frames_ctx);
+     if (err < 0)
+         return err;
+@@ -1366,50 +1433,9 @@ int ff_vk_decode_init(AVCodecContext *avctx)
+ 
+     /* If doing an out-of-place decoding, create a DPB pool */
+     if (dec->dedicated_dpb || avctx->codec_id == AV_CODEC_ID_AV1) {
+-        AVHWFramesContext *dpb_frames;
+-        AVVulkanFramesContext *dpb_hwfc;
+-
+-        ctx->common.dpb_hwfc_ref = av_hwframe_ctx_alloc(s->frames->device_ref);
+-        if (!ctx->common.dpb_hwfc_ref) {
+-            err = AVERROR(ENOMEM);
+-            goto fail;
+-        }
+-
+-        dpb_frames = (AVHWFramesContext *)ctx->common.dpb_hwfc_ref->data;
+-        dpb_frames->format    = s->frames->format;
+-        dpb_frames->sw_format = s->frames->sw_format;
+-        dpb_frames->width     = s->frames->width;
+-        dpb_frames->height    = s->frames->height;
+-
+-        dpb_hwfc = dpb_frames->hwctx;
+-        dpb_hwfc->create_pnext = (void *)ff_vk_find_struct(ctx->s.hwfc->create_pnext,
+-                                                           VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR);
+-        dpb_hwfc->format[0]    = s->hwfc->format[0];
+-        dpb_hwfc->tiling       = VK_IMAGE_TILING_OPTIMAL;
+-        dpb_hwfc->usage        = VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
+-
+-        if (ctx->common.layered_dpb)
+-            dpb_hwfc->nb_layers = ctx->caps.maxDpbSlots;
+-
+-        err = av_hwframe_ctx_init(ctx->common.dpb_hwfc_ref);
++        err = create_dpb_pool(ctx);
+         if (err < 0)
+             goto fail;
+-
+-        if (ctx->common.layered_dpb) {
+-            ctx->common.layered_frame = vk_get_dpb_pool(ctx);
+-            if (!ctx->common.layered_frame) {
+-                err = AVERROR(ENOMEM);
+-                goto fail;
+-            }
+-
+-            err = ff_vk_create_view(&ctx->s, &ctx->common,
+-                                    &ctx->common.layered_view,
+-                                    &ctx->common.layered_aspect,
+-                                    (AVVkFrame *)ctx->common.layered_frame->data[0],
+-                                    s->hwfc->format[0], VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR);
+-            if (err < 0)
+-                goto fail;
+-        }
+     }
+ 
+     if (!DECODER_IS_SDR(avctx->codec_id)) {
+--- a/libavcodec/vulkan_vp9.c
++++ b/libavcodec/vulkan_vp9.c
+@@ -50,6 +50,9 @@ typedef struct VP9VulkanDecodePicture {
+     uint8_t frame_id_set;
+     uint8_t frame_id;
+     uint8_t ref_frame_sign_bias_mask;
++
++    /* The session that decoded the picture, for vk_vp9_frame_params() */
++    FFVulkanDecodeShared *session;
+ } VP9VulkanDecodePicture;
+ 
+ static int vk_vp9_fill_pict(AVCodecContext *avctx, const VP9Frame **ref_src,
+@@ -300,6 +303,7 @@ static int vk_vp9_start_frame(AVCodecContext          *avctx,
+     };
+ 
+     ap->dec = dec;
++    av_refstruct_replace(&ap->session, dec->shared_ctx);
+ 
+     return 0;
+ }
+@@ -351,6 +355,42 @@ static void vk_vp9_free_frame_priv(AVRefStructOpaque _hwctx, void *data)
+ 
+     /* Free frame resources, this also destroys the session parameters. */
+     ff_vk_decode_free_frame(hwctx, &ap->vp);
++    av_refstruct_unref(&ap->session);
++}
++
++/* VP9 can change its size without a key frame. The frames after that still need
++ * the probabilities of the ones before, which the implementation keeps in the
++ * video session, so the session has to go on. */
++static int vk_vp9_frame_params(AVCodecContext *avctx, AVBufferRef *hw_frames_ctx)
++{
++    const VP9SharedContext *s = avctx->priv_data;
++    const AVPixFmtDescriptor *pixdesc = av_pix_fmt_desc_get(avctx->sw_pix_fmt);
++    AVHWFramesContext *frames = (AVHWFramesContext *)hw_frames_ctx->data;
++    FFVulkanDecodeContext *dec = avctx->internal->hwaccel_priv_data;
++    int err, goes_on = 0;
++
++    /* With frame threads, others may still use the frames context of the session */
++    if (!s->h.keyframe && !(avctx->active_thread_type & FF_THREAD_FRAME)) {
++        for (int i = 0; i < 8 && !dec->shared_ctx; i++) {
++            const VP9VulkanDecodePicture *rp = s->ref_frames[i].hwaccel_picture_private;
++            if (rp && rp->session && rp->session->common.session &&
++                !rp->session->common.layered_dpb &&
++                rp->session->s.hwctx == frames->device_ctx->hwctx &&
++                rp->std_pic_info.profile == avctx->profile &&
++                rp->color_config.BitDepth == pixdesc->comp[0].depth &&
++                rp->color_config.subsampling_x == pixdesc->log2_chroma_w &&
++                rp->color_config.subsampling_y == pixdesc->log2_chroma_h) {
++                dec->shared_ctx = av_refstruct_ref(rp->session);
++                goes_on = 1;
++            }
++        }
++    }
++
++    err = ff_vk_frame_params(avctx, hw_frames_ctx);
++    if (err < 0 && goes_on)
++        av_refstruct_unref(&dec->shared_ctx);
++
++    return err;
+ }
+ 
+ const FFHWAccel ff_vp9_vulkan_hwaccel = {
+@@ -366,7 +406,7 @@ const FFHWAccel ff_vp9_vulkan_hwaccel = {
+     .init                  = &ff_vk_decode_init,
+     .update_thread_context = &ff_vk_update_thread_context,
+     .uninit                = &ff_vk_decode_uninit,
+-    .frame_params          = &ff_vk_frame_params,
++    .frame_params          = &vk_vp9_frame_params,
+     .priv_data_size        = sizeof(FFVulkanDecodeContext),
+     .caps_internal         = HWACCEL_CAP_ASYNC_SAFE,
+ };

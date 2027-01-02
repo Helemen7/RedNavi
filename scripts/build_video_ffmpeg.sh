@@ -18,6 +18,7 @@ tar xf "$archive"
 cd "ffmpeg-$version"
 patch -p1 < "$root/RedNaviVideo/ffmpeg-av1-output-opaque.patch"
 patch -p1 < "$root/RedNaviVideo/ffmpeg-vulkan-frames-context.patch"
+patch -p1 < "$root/RedNaviVideo/ffmpeg-vp9-resize-session.patch"
 ./configure --prefix="$prefix" --install-name-dir=@loader_path --cc=clang \
     --disable-autodetect --disable-everything --disable-programs --disable-doc \
     --disable-network --disable-avdevice --disable-avformat --disable-avfilter \
