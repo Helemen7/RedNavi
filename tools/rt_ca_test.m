@@ -3,7 +3,7 @@
 
 // QuartzCore's own Metal renderer on the device, without the window server: a CARenderer draws a layer tree into a texture, three frames with a change between them, and the pixels are
 // written to a file. The picture is a grid of 160x120 cells, one feature each, so that tools/rt_ca_compare.py can name the feature that differs from a reference made on another GPU.
-// usage: rt_ca_test out.raw        (640x360 BGRA8)
+// usage: rt_ca_test out.raw [frames]        (640x360 BGRA8; the frames after the third draw the same picture again, for a profile of the drawing and not of the start)
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
 #import <IOSurface/IOSurface.h>
@@ -51,7 +51,8 @@ static IOSurfaceRef surface(size_t w, size_t h, uint8_t blue) CF_RETURNS_RETAINE
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 2) return 2;
+        if (argc < 2 || argc > 3) return 2;
+        const int frames = argc > 2 ? MAX(3, atoi(argv[2])) : 3;
         id<MTLDevice> d = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> q = [d newCommandQueue];
         printf("device: %s\n", d.name.UTF8String);
@@ -149,7 +150,7 @@ int main(int argc, char **argv) {
         r.layer = root;
         r.bounds = root.frame;
         id<MTLBuffer> out = [d newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
-        for (int frame = 0; frame < 3; frame++) {
+        for (int frame = 0; frame < frames; frame++) {
             @autoreleasepool {
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
